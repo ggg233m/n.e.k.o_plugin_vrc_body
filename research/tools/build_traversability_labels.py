@@ -143,8 +143,10 @@ def build_session(raw: Path, dataset_session: Path, *, size: tuple[int, int],
                 matcher = make_sgbm(disparity_range_px(fx))
             disp = stereo_disparity(left, right, matcher)
             d = disp[::2, ::2]
-            v, u = np.mgrid[0:disp.shape[0]:2, 0:disp.shape[1]:2]
+            n_px = int(d.size)
             ok = d > 1.0
+            n_ok = int(ok.sum())
+            v, u = np.mgrid[0:disp.shape[0]:2, 0:disp.shape[1]:2]
             z = fx * baseline / np.maximum(d[ok], 1e-6)
             keep = z <= RINGS[-1][1]
             z = z[keep]
@@ -153,9 +155,13 @@ def build_session(raw: Path, dataset_session: Path, *, size: tuple[int, int],
             points = np.column_stack([z, -x, -y]).astype(np.float32)
             labels, counts, nearest = _classify(points, min_points=min_points)
             row = wanted[idx]
+            # 因果断言：标签只取自**该窗口自己的源帧**（idx == policy_obs.i，1-based），
+            # 不使用任何 t 之后的帧。idx 与 i 不一致说明视频帧序与观测索引错位，必须报错而不是继续。
+            assert int(row["i"]) == idx, (row["i"], idx)
             out_rows.append({"t": row.get("t"), "i": idx,
                              "traversability": labels, "traversability_counts": counts,
                              "nearest_obstacle_m": nearest,
+                             "valid_ratio": (n_ok / n_px) if n_px else 0.0,
                              "label_version": LABEL_VERSION})
     finally:
         for p in (pl, pr):
@@ -169,11 +175,15 @@ def build_session(raw: Path, dataset_session: Path, *, size: tuple[int, int],
                     p.kill()
                 except Exception:
                     pass
+    got = {int(r["i"]) for r in out_rows}
+    missing = sorted(set(wanted) - got)
     out = dataset_session / "traversability.jsonl"
     out.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in out_rows),
                    encoding="utf-8")
-    return {"session": raw.name, "samples": len(out_rows), "out": str(out),
-            "label_version": LABEL_VERSION, "size": list(size)}
+    return {"session": raw.name, "samples": len(out_rows), "wanted": len(wanted),
+            "missing": len(missing), "missing_i_head": missing[:5],
+            "coverage": (len(out_rows) / len(wanted)) if wanted else 0.0,
+            "out": str(out), "label_version": LABEL_VERSION, "size": list(size)}
 
 
 def main(argv=None) -> int:

@@ -27,6 +27,8 @@
     <out>/<sid>/images/<frame_i>_L.jpg      左目 JPEG q90（默认 448×256，按帧号去重）
     <out>/<sid>/policy_obs.jsonl            {"t","t_rel","i","img_L"}
     <out>/<sid>/policy_labels.jsonl         {"t","act":[[vx,vz,omega]×12],"mask":[...],"cls","wp","path","guide"}
+    <out>/<sid>/traversability.jsonl        trav8x4：{"t","i","traversability":[32]∈{-1,0,1},"valid_ratio",...}
+                                            来源 build_traversability_labels.py（SGBM 离线重算），可缺省
     <out>/<sid>/stats.json                  本场统计（含 G3 口径）
     <out>/manifest.json                    汇总
 
@@ -151,6 +153,42 @@ def encode_jpeg(rgb: np.ndarray, q: int = JPEG_Q) -> bytes:
 def read_jsonl(path: Path) -> list[dict]:
     with path.open("r", encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
+
+
+# trav8x4 = 8 扇区 × 4 距离环的三态可通行性标签（1 可走 / 0 阻挡 / -1 未知）。
+# 由 research/tools/build_traversability_labels.py 从 L.mp4/R.mp4 的 SGBM 离线重算，
+# 本工具只做 schema 校验与搬运，不在构建期跑 SGBM。
+TRAV_NAME = "traversability.jsonl"
+TRAV_VERSION = "traversability_v1_8x4"
+TRAV_CELLS = 32
+TRAV_KEYS = ("t", "i", "traversability", "traversability_counts",
+             "nearest_obstacle_m", "valid_ratio", "label_version")
+
+
+def load_trav8x4(sess: Path, kept_i: set[int], sid: str) -> tuple[list[dict], dict]:
+    """读 trav8x4 并按窗口白名单裁剪；缺文件返回空表，覆盖率 <0.9 直接失败。"""
+    path = sess / TRAV_NAME
+    if not path.exists():
+        return [], {"present": False}
+    by_i = {}
+    for r in read_jsonl(path):
+        if r.get("label_version") != TRAV_VERSION:
+            raise SystemExit("%s trav8x4 版本不符：%r" % (sid, r.get("label_version")))
+        lab = list(r["traversability"])
+        if len(lab) != TRAV_CELLS or any(int(x) not in (-1, 0, 1) for x in lab):
+            raise SystemExit("%s trav8x4 标签非法：i=%s len=%d" % (sid, r.get("i"), len(lab)))
+        if not 0.0 <= float(r["valid_ratio"]) <= 1.0:
+            raise SystemExit("%s trav8x4 valid_ratio 越界：i=%s" % (sid, r.get("i")))
+        by_i[int(r["i"])] = r
+    keep = sorted(int(i) for i in kept_i)
+    miss = [i for i in keep if i not in by_i]
+    cov = 1.0 - len(miss) / max(len(keep), 1)
+    if cov < 0.90:
+        raise SystemExit("%s trav8x4 覆盖率 %.3f < 0.90（缺 %d 窗，首例 i=%s）"
+                         % (sid, cov, len(miss), miss[:3]))
+    rows = [by_i[i] for i in keep]
+    return rows, {"present": True, "rows": len(rows), "version": TRAV_VERSION,
+                  "cells": TRAV_CELLS, "coverage": cov, "missing": len(miss)}
 
 
 def load_astar_guidance(sess: Path) -> list[dict]:
@@ -753,6 +791,14 @@ def build_session(sess: Path, out_root: Path, size: tuple[int, int], q: int, lag
         n_img, decoded = extract_images(sess, out_dir, want, size, q)
         if decoded != len(frame_abs):
             print(f"⚠ {sid}: mp4 解出 {decoded} 帧，frames.jsonl {len(frame_abs)} 帧", flush=True)
+
+    trav_rows, trav_stats = load_trav8x4(sess, {k["obs_line"]["i"] for k in kept}, sid)
+    if trav_rows:
+        (out_dir / TRAV_NAME).write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in trav_rows),
+            encoding="utf-8")
+        print("%s  trav8x4 rows=%d cov=%.3f" % (sid, trav_stats["rows"],
+                                                trav_stats["coverage"]), flush=True)
 
     cls_count = {}
     for k in kept:
