@@ -33,7 +33,7 @@ NUMERIC_DIM = 7          # wp dx/dz + topo 3 + body vx/vz（2026-11-06 去 mode�
 VIS_DIM = 1024           # 视觉塔输出维度（Qwen3.5-0.8B-S3）
 VIS_TOKENS = 112         # 448×256，两帧 temporal merge 后的一条序列
 
-READOUT_KINDS = ("none", "vision_query", "additive", "gated")
+READOUT_KINDS = ("none", "vision_query", "spatial_grid", "additive", "gated")
 
 
 class VisionQueryReadout(nn.Module):
@@ -43,14 +43,24 @@ class VisionQueryReadout(nn.Module):
     单头 + 4 个 query 已经给了 4 条独立的「看哪里」通路。
     """
 
-    def __init__(self, vis_dim: int = VIS_DIM, q_dim: int = 256, n_query: int = 4):
+    def __init__(self, vis_dim: int = VIS_DIM, q_dim: int = 256, n_query: int = 4,
+                 n_tokens: int = VIS_TOKENS, pos_emb: bool = False):
         super().__init__()
         self.vis_dim = int(vis_dim)
         self.q_dim = int(q_dim)
         self.n_query = int(n_query)
+        self.n_tokens = int(n_tokens)
+        self.has_pos_emb = bool(pos_emb)
         self.vis_proj = nn.Linear(self.vis_dim, self.q_dim)
         # 小方差初始化：query 初始近似「均匀看全图」，再由梯度分化
         self.query = nn.Parameter(torch.randn(self.n_query, self.q_dim) * 0.02)
+        # 位置编码（2026-11-18）：**必须自己加**。
+        # 为什么不能指望 ViT 自带：RoPE 只在注意力内部旋转 q/k，**不会把位置写进输出
+        # token 向量**；ViT 输出里残留的位置线索只是浅层卷积局部性与序列聚合的间接残影，
+        # 弱到喂不动下游。而 vis_proj 是逐 token 共享的 Linear、注意力池化本身置换等变，
+        # 整条链对 token 顺序不敏感 ⇒ 实测 spatial_perm 的 Δ 精确为 0.0000（5/5 折）。
+        self.pos_emb = nn.Parameter(torch.randn(self.n_tokens, self.q_dim) * 0.02) \
+            if self.has_pos_emb else None
         self.norm = nn.LayerNorm(self.q_dim)
         self.out_dim = self.n_query * self.q_dim
 
@@ -60,11 +70,65 @@ class VisionQueryReadout(nn.Module):
             raise ValueError("VisionQueryReadout 需要 (B,N,D) 的视觉 token，收到 2 维；"
                              "请从 forward hook 捕获后先 reshape")
         kv = self.vis_proj(vis.float())                       # (B, N, q)
+        if self.pos_emb is not None:
+            if kv.shape[1] != self.pos_emb.shape[0]:
+                raise ValueError("位置编码长度 %d != 视觉 token 数 %d；"
+                                 "换分辨率/帧数时必须同步 n_tokens"
+                                 % (self.pos_emb.shape[0], kv.shape[1]))
+            kv = kv + self.pos_emb.unsqueeze(0)               # 逐位置独立参数
         q = self.query.unsqueeze(0).expand(kv.shape[0], -1, -1)   # (B, 4, q)
         att = torch.matmul(q, kv.transpose(1, 2)) / self.q_dim ** 0.5
         w = att.softmax(dim=-1)                               # (B, 4, N)
         out = torch.matmul(w, kv)                             # (B, 4, q)
         return self.norm(out).reshape(kv.shape[0], -1)
+
+
+class SpatialGridReadout(nn.Module):
+    """空间网格读出：保留 8x14 的空间槽位，**不做全局池化**。
+
+    为什么必须这样（2026-11-18 实测）：
+      旧 VisionQueryReadout 的输出是 ``softmax(q·kvᵀ) @ kv``，即对所有位置加权求和。
+      而 ``(a_j + p_j)`` 一起置换后加权和仍相同（手算置换差 8.9e-08），
+      所以**给 kv 加 pos_emb 在数学上不可能带来位置敏感**——实测 spatial_perm 的 Δ
+      仍然精确为 0（逐折 -1.6e-5 … +1.9e-6）。位置信息被池化本身抹掉了，不是编码问题。
+
+    做法：把 token 还原成 (H, W) 网格 → 逐槽位降维 → 局部池化到 (oh, ow) → 展平 → 线性。
+    这样第 (i,j) 个输出槽位**恒对应画面第 (i,j) 块**，token 顺序被打乱时输出必然改变。
+    """
+
+    def __init__(self, vis_dim: int = VIS_DIM, out_dim: int = 256,
+                 grid: tuple = (8, 14), out_grid: tuple = (8, 14), proj_dim: int = 64,
+                 slot_dropout: float = 0.0):
+        super().__init__()
+        self.vis_dim = int(vis_dim)
+        self.out_dim = int(out_dim)
+        self.grid_h, self.grid_w = int(grid[0]), int(grid[1])
+        self.og_h, self.og_w = int(out_grid[0]), int(out_grid[1])
+        if self.grid_h * self.grid_w != VIS_TOKENS:
+            raise ValueError("网格 %dx%d=%d 与 VIS_TOKENS=%d 不符"
+                             % (self.grid_h, self.grid_w,
+                                self.grid_h * self.grid_w, VIS_TOKENS))
+        self.proj = nn.Linear(self.vis_dim, int(proj_dim))
+        self.norm = nn.LayerNorm(int(proj_dim))
+        # 槽位 dropout：整槽位丢弃（Dropout2d 语义），直接针对「按位置记忆动作统计」假设。
+        self.slot_dropout = float(slot_dropout or 0.0)
+        self.drop = nn.Dropout2d(self.slot_dropout) if self.slot_dropout > 0 else None
+        flat = int(proj_dim) * self.og_h * self.og_w
+        self.fc = nn.Linear(flat, self.out_dim)
+        self.out_features = int(out_dim)
+
+    def forward(self, vis: torch.Tensor) -> torch.Tensor:
+        if vis.dim() == 2:
+            raise ValueError("SpatialGridReadout 需要 (B,N,D) 的视觉 token")
+        B, N, _ = vis.shape
+        if N != VIS_TOKENS:
+            raise ValueError("token 数 %d != %d" % (N, VIS_TOKENS))
+        x = self.norm(self.proj(vis.float()))                     # (B,N,p)
+        x = x.transpose(1, 2).reshape(B, -1, self.grid_h, self.grid_w)  # (B,p,H,W)
+        x = torch.nn.functional.adaptive_avg_pool2d(x, (self.og_h, self.og_w))
+        if self.drop is not None:
+            x = self.drop(x)          # (B,p,oh,ow) -> 整槽位置零
+        return self.fc(x.reshape(B, -1))
 
 
 class AdditiveFusion(nn.Module):
@@ -106,14 +170,20 @@ class AdditiveFusion(nn.Module):
 
 
 def build_readout(kind: str, *, vis_dim: int = VIS_DIM, num_dim: int = NUMERIC_DIM,
-                  q_dim: int = 256, n_query: int = 4,
-                  out_dim: int = 256) -> nn.Module | None:
-    """按 ``kind`` 造读出模块。``none`` 返回 None（= 旧路径，不进 extra）。"""
+                  q_dim: int = 256, n_query: int = 4, out_dim: int = 256,
+                  n_tokens: int = VIS_TOKENS, pos_emb: bool = False) -> nn.Module | None:
+    """按 ``kind`` 造读出模块。``none`` 返回 None（= 旧路径，不进 extra）。
+
+    ``pos_emb`` 只对 ``vision_query`` 生效；关掉即为 2026-11-18 之前的行为。
+    """
     k = str(kind or "none").strip().lower()
     if k in ("none", ""):
         return None
     if k == "vision_query":
-        return VisionQueryReadout(vis_dim=vis_dim, q_dim=q_dim, n_query=n_query)
+        return VisionQueryReadout(vis_dim=vis_dim, q_dim=q_dim, n_query=n_query,
+                                  n_tokens=n_tokens, pos_emb=pos_emb)
+    if k == "spatial_grid":
+        return SpatialGridReadout(vis_dim=vis_dim, out_dim=out_dim)
     if k in ("additive", "gated"):
         return AdditiveFusion(vis_dim=vis_dim, num_dim=num_dim, out_dim=out_dim,
                               gated=(k == "gated"))
@@ -124,7 +194,13 @@ def needs_numeric(m: nn.Module | None) -> bool:
     return isinstance(m, AdditiveFusion)
 
 
+def has_pos_emb(m: nn.Module | None) -> bool:
+    return bool(isinstance(m, VisionQueryReadout) and m.pos_emb is not None)
+
+
 def readout_kind(m: nn.Module | None) -> str:
+    if isinstance(m, SpatialGridReadout):
+        return "spatial_grid"
     if isinstance(m, VisionQueryReadout):
         return "vision_query"
     if isinstance(m, AdditiveFusion):
