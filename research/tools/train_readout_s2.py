@@ -179,11 +179,18 @@ ARM_SPECS = {
     "vision_query": ("vision_query", True),
     # 2026-11-18：空间网格读出（保留 8x14 槽位后局部池化）。等参数对照 vision_query。
     "spatial_grid": ("spatial_grid", True),
+    # 2026-11-20：纯数值臂（不读视觉，也不含 trav）。
+    # 用途：区分「视觉有害」与「架构太弱」——
+    # 实测纯数值 ridge(8维) 的 vz=0.49 远高于完整模型 0.28，
+    # 若本臂(trainable MLP, 无视觉)能追上 ridge，说明是视觉在拖后腿；
+    # 若本臂也追不上，说明是「12步联合 head + 早停口径」的优化问题。
+    "numeric": ("numeric", True),
 }
 ARM_LABELS = {"A": "A", "A_prime": "A′", "A_dprime": "A″", "B": "B",
               "trav_only": "body+trav8x4", "B_trav": "body+image+trav8x4",
               "last_token": "last_token", "last_mlp": "last_mlp",
-              "vision_query": "vision_query", "spatial_grid": "spatial_grid"}
+              "vision_query": "vision_query", "spatial_grid": "spatial_grid",
+              "numeric": "numeric_only"}
 STOP_THRESH_SOURCE = "selected_on_train_fold_inner_world_by_idle_f1"
 
 
@@ -226,6 +233,30 @@ class ArmModel(nn.Module):
         self.out_dim = int(out_dim)
         self.head = T.ActionHead(hidden=1024, out=K_STEPS * act_dim,
                                  extra=self.out_dim + num_dim, use_hidden=False)
+
+        # ---- 2026-11-20：omega 残差结构 + 缩短 omega 预测步数 ----
+        # 背景：纯数值 ridge 对 omega 第0步 R2=0.270，而完整模型只有 0.104，
+        # 且最优缩放 persistence 已达 0.211 ⇒ 12 步 loss 把近处几步稀释了。
+        # 做法：
+        #   * omega 只预测前 omega_steps 步（默认 3）；第4步以后 corr^2<0.01，不可预测
+        #   * omega 输出 = a * omega_t + head_omega(...)，a 按 persistence 系数初始化
+        #     ⇒ 起点就是惯性基线，视觉只学「超出惯性」的增量，溢出量即视觉贡献
+        self.omega_steps = int(kwargs.get("omega_steps", 0) or 0)
+        self.omega_residual = bool(kwargs.get("omega_residual", False))
+        # omega_t 在数值旁路的最后一维（numeric7 的第 8 维 = body_omega）
+        self.omega_idx = int(num_dim) - 1 if num_dim >= 8 else None
+        # ⚠️ 2026-11-20 修：模型收到的 num 是**按训练折标准化**过的 z-score，
+        # 残差必须作用在**原始 rad/s** 上，否则 a*num 差 1/sd 倍（实测 R2=-0.44 就是这个 bug）。
+        # 这里存下 omega 维的 mu/sd，forward 里先反标准化再加残差，最后再标准化回去
+        # —— 因为 label 侧也是标准化空间，pred 必须留在同一空间。
+        self.omega_mu = float(kwargs.get("omega_mu", 0.0) or 0.0)
+        self.omega_sd = float(kwargs.get("omega_sd", 1.0) or 1.0)
+        if self.omega_steps > 0:
+            self.head_omega = nn.Linear(self.head.in_dim, self.omega_steps)
+            nn.init.zeros_(self.head_omega.weight)   # 初始输出 0 ⇒ 纯惯性起点
+            nn.init.zeros_(self.head_omega.bias)
+            # a 初始化为 1.0：在**原始空间**照抄当前 omega_t 作为起点
+            self.omega_a = nn.Parameter(torch.ones(1)) if self.omega_residual else None
         # A 臂（无 stop head）只影响停止能力，不影响动作回归；参数里不含 stop 头
         self.stop = StopHead(self.head.in_dim, hidden=stop_hidden) if self.use_stop else None
 
@@ -240,6 +271,18 @@ class ArmModel(nn.Module):
             x = torch.cat([r, num.float()], dim=-1)
         pred = self.head(None, x).view(-1, K_STEPS, self.act_dim)
         logit = self.stop(x) if self.stop is not None else None
+
+        if self.omega_steps > 0:
+            # 只覆盖前 omega_steps 步的 omega 通道；其余步保持 head 的输出（会被 loss mask 掉）
+            w = self.head_omega(x)                       # (B, omega_steps)
+            if self.omega_residual and self.omega_idx is not None:
+                # 反标准化到原始 rad/s，加残差，再标准化回 label 空间
+                z = num.float()[:, self.omega_idx:self.omega_idx + 1]      # (B,1) z-score
+                w_raw = z * self.omega_sd + self.omega_mu                  # 原始 rad/s
+                w_raw = self.omega_a * w_raw + self.head_omega(x)
+                w = (w_raw - self.omega_mu) / self.omega_sd                # 回标准空间
+            pred = pred.clone()
+            pred[:, :self.omega_steps, 2] = w
         return pred, logit
 
     def trainable_params(self) -> int:
@@ -255,7 +298,14 @@ def mse_masked(pred, act, mask, ch: int = 2) -> float:
 
 
 def masked_mse_torch(pred, act, mask, ch: int = 2):
-    err = ((pred[..., :ch] - act[..., :ch]) ** 2).sum(-1)
+    """``mask`` 支持 (B,12) 或 (B,12,ch) 两种形状。
+
+    后者用于「按通道/按步屏蔽」（2026-11-20：omega 只监督前 N 步）。
+    """
+    sq = (pred[..., :ch] - act[..., :ch]) ** 2                     # (B,12,ch)
+    if mask.dim() == 3:
+        return (sq * mask).sum() / (mask.sum() + 1e-8)
+    err = sq.sum(-1)
     return (err * mask).sum() / (mask.sum() * ch + 1e-8)
 
 
@@ -284,14 +334,24 @@ def pick_threshold(p: np.ndarray, y: np.ndarray) -> float:
 
 
 @torch.no_grad()
-def predict_all(model, vis, num, idx, batch=512):
+def predict_all(model, vis, num, idx, batch=512, device="cpu"):
     """→ (动作块 (n,12,3), stop **logits** (n,) 或 None)。"""
     model.eval()
+    _gpu = str(device).startswith(("xpu", "cuda"))
+    # ⚠️ 2026-11-21 修：早先把**整个** vis 搬到显存（23068x112x1024 fp16 = 5.0 GiB），
+    # 评估时再索引 —— 在 15.6 GiB 的 A770 上直接 OOM（实测申请 4.93 GiB 失败）。
+    # 现在改为**按批搬运**：显存里只放当前 batch（512x112x1024 ≈ 112 MB）。
     preds, logits = [], []
     for s in range(0, len(idx), batch):
         b = idx[s:s + batch]
-        p, logit = model(torch.from_numpy(vis[b]), torch.from_numpy(num[b]))
-        preds.append(p.cpu().numpy())
+        if _gpu:
+            _v = torch.from_numpy(np.ascontiguousarray(vis[b])).to(device)
+            _n = torch.from_numpy(np.ascontiguousarray(num[b])).to(device)
+            p, logit = model(_v, _n)
+            del _v, _n
+        else:
+            p, logit = model(torch.from_numpy(vis[b]), torch.from_numpy(num[b]))
+        preds.append(p.float().cpu().numpy())
         if logit is not None:
             logits.append(logit.float().cpu().numpy())
     pred = np.concatenate(preds) if preds else np.zeros((0, K_STEPS, 3), np.float32)
@@ -304,14 +364,14 @@ def _by_class(pred, act, mask, cls) -> dict:
             for c in sorted(set(cls.tolist()))}
 
 
-def evaluate(model, vis, num, act, mask, cls, idx, thresh=None) -> dict:
+def evaluate(model, vis, num, act, mask, cls, idx, thresh=None, device="cpu") -> dict:
     """两套口径分开报：
 
     * ``mse12_raw``  —— stop head **介入前**的动作回归；
     * ``mse12_exec`` —— 按 stop head 阈值把命中窗口的动作块**整块置零**后再与标签比。
       它被 false-stop 主导 ⇒ 只按类别拆开看，**不与 raw 当同口径横向比较**。
     """
-    pred, logit = predict_all(model, vis, num, idx)
+    pred, logit = predict_all(model, vis, num, idx, device=device)
     p_stop = None if logit is None else 1.0 / (1.0 + np.exp(-logit))
     a, m, c = act[idx], mask[idx], cls[idx]
     raw_cls = _by_class(pred, a, m, c)
@@ -358,21 +418,15 @@ def evaluate(model, vis, num, act, mask, cls, idx, thresh=None) -> dict:
         out["stop_recall_head"] = out["stop_head"]["recall"]
     if logit is not None:
         out["_logit"] = logit      # 逐窗 logits，run_fold 落盘后从 summary 里 pop 掉
+    out["_pred"] = pred        # 逐窗动作块 (n,12,3)，同上（2026-11-19：分通道 R² 需要它）
     return out
 
 
 def train_one(kind, vis_tr, num_tr, act, mask, cls, tr, te, inner_te, cfg) -> dict:
     torch.manual_seed(cfg["seed"])
-    model = ArmModel(kind, num_dim=cfg["num_dim"], q_dim=cfg["q_dim"],
-                     n_query=cfg["n_query"],
-                     stop_hidden=cfg["stop_hidden"], use_stop=cfg["use_stop"],
-                     pos_emb=bool(cfg.get("pos_emb", False)),
-                     grid_proj_dim=int(cfg.get("grid_proj_dim", 32)),
-                     grid_oh=int(cfg.get("grid_oh", 8)),
-                     grid_ow=int(cfg.get("grid_ow", 14)),
-                     grid_slot_dropout=float(cfg.get("grid_slot_dropout", 0.0) or 0.0))
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"],
-                            weight_decay=cfg["weight_decay"])
+
+    _dev = str(cfg.get("device", "cpu"))
+    _use_gpu = _dev.startswith("xpu") or _dev.startswith("cuda")
     v_tr, v_ie = vis_tr[tr], vis_tr[inner_te]
     n_tr, n_ie = num_tr[tr], num_tr[inner_te]
     m_tr, c_tr = mask[tr], cls[tr]
@@ -383,7 +437,10 @@ def train_one(kind, vis_tr, num_tr, act, mask, cls, tr, te, inner_te, cfg) -> di
     # 为什么必须标准化：v5(mean) 与 v6(peak) 的 ω 尺度差 1.56 倍（std 1.371 vs 2.135），
     # 不标准化时两者的 ω 在 loss 里权重天然不同，比较不公平。
     n_ch = int(cfg.get("loss_channels", 2))
-    if n_ch >= 3:
+    # 2026-11-19：2 通道也可以选标准化。原始单位求和里 vx 方差只有 vz 的 0.8%，
+    # 梯度几乎为零 —— 标准化后才能判断「vx 学不会」是能力问题还是梯度问题。
+    _std_on = bool(cfg.get("standardize", False)) or n_ch >= 3
+    if _std_on:
         _mu = act[tr].mean(axis=(0, 1))            # (3,)
         _sd = act[tr].std(axis=(0, 1)) + 1e-8      # (3,)
         act_std = (act - _mu) / _sd
@@ -392,23 +449,84 @@ def train_one(kind, vis_tr, num_tr, act, mask, cls, tr, te, inner_te, cfg) -> di
         act_std = act
         cfg["_act_norm"] = None
     y_tr, y_ie = act_std[tr], act_std[inner_te]
+
+    # ⚠️ 模型构造必须放在标准化**之后**：残差路径需要 omega 的 mu/sd
+    # 才能在原始 rad/s 空间做 a*omega_t（早先放在前面，拿到的是默认 0/1 → R2=-0.44 的 bug）。
+    model = ArmModel(kind, num_dim=cfg["num_dim"], q_dim=cfg["q_dim"],
+                     n_query=cfg["n_query"],
+                     stop_hidden=cfg["stop_hidden"], use_stop=cfg["use_stop"],
+                     pos_emb=bool(cfg.get("pos_emb", False)),
+                     grid_proj_dim=int(cfg.get("grid_proj_dim", 32)),
+                     grid_oh=int(cfg.get("grid_oh", 8)),
+                     grid_ow=int(cfg.get("grid_ow", 14)),
+                     grid_slot_dropout=float(cfg.get("grid_slot_dropout", 0.0) or 0.0),
+                     omega_steps=int(cfg.get("omega_steps", 0) or 0),
+                     omega_residual=bool(cfg.get("omega_residual", False)),
+                     omega_mu=float((cfg.get("_act_norm") or {}).get("mu", [0, 0, 0])[2]),
+                     omega_sd=float((cfg.get("_act_norm") or {}).get("sd", [0, 0, 1])[2]))
+    if _use_gpu:
+        model = model.to(_dev)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"],
+                            weight_decay=cfg["weight_decay"])
+
+    # 2026-11-20：omega 只监督前 omega_steps 步。第4步以后 corr^2<0.01（本质不可预测），
+    # 硬拟合 12 步会把近处几步的梯度稀释掉 —— 实测最优 persistence 0.211 vs 模型 0.104。
+    _om_steps = int(cfg.get("omega_steps", 0) or 0)
+    if _om_steps > 0 and _om_steps < K_STEPS:
+        _chan_mask = np.ones((K_STEPS, 3), dtype=np.float32)
+        _chan_mask[_om_steps:, 2] = 0.0          # 第 omega_steps 步之后的 omega 不计损失
+    else:
+        _chan_mask = None
+
+    def _apply_chan_mask(m):
+        """把 (B,12) 的 mask 扩成 (B,12,3) 并按通道屏蔽；返回 (B,12,3)。"""
+        mm = np.repeat(np.asarray(m, np.float32)[:, :, None], 3, axis=2)
+        if _chan_mask is not None:
+            mm = mm * _chan_mask[None, :, :]
+        return mm
+
+    m_tr_c = _apply_chan_mask(m_tr)
+    m_ie_c = _apply_chan_mask(m_ie)
+    # ---- 设备常驻（2026-11-19 GPU 路径）----
+    # 关键：不只是模型，**缓存和随机索引也要在设备上**，
+    # 否则每 epoch 走 PCIe 约 5.3 GB，24x 算力优势被搬运吃掉。
+    if _use_gpu:
+        v_tr_dev = torch.from_numpy(np.ascontiguousarray(v_tr)).to(_dev)
+        n_tr_dev = torch.from_numpy(np.ascontiguousarray(n_tr)).to(_dev)
+        y_tr_dev = torch.from_numpy(np.ascontiguousarray(y_tr)).to(_dev)
+        m_tr_dev = torch.from_numpy(np.ascontiguousarray(m_tr)).to(_dev)
+        m_tr_c_dev = torch.from_numpy(np.ascontiguousarray(m_tr_c)).to(_dev)
+        c_tr_idle_dev = torch.from_numpy(
+            np.ascontiguousarray((c_tr == "idle").astype(np.float32))).to(_dev)
+    else:
+        v_tr_dev = n_tr_dev = y_tr_dev = m_tr_dev = c_tr_idle_dev = m_tr_c_dev = None
     best, best_state, best_ep, bad = None, None, 0, 0
     for ep in range(cfg["epochs"]):
         model.train()
         perm = np.random.default_rng(cfg["seed"] + ep).permutation(len(tr))
         for s in range(0, len(perm), cfg["batch"]):
             b = perm[s:s + cfg["batch"]]
-            pred, logit = model(torch.from_numpy(v_tr[b]), torch.from_numpy(n_tr[b]))
-            loss = masked_mse_torch(pred, torch.from_numpy(y_tr[b]),
-                                    torch.from_numpy(m_tr[b]), ch=n_ch)
-            if logit is not None:
-                loss = loss + cfg["stop_weight"] * nn.functional.binary_cross_entropy_with_logits(
-                    logit, torch.from_numpy((c_tr[b] == "idle").astype(np.float32)))
+            if _use_gpu:
+                bi = torch.as_tensor(b, dtype=torch.long, device=_dev)   # 索引也在设备上
+                pred, logit = model(v_tr_dev[bi], n_tr_dev[bi])
+                loss = masked_mse_torch(pred, y_tr_dev[bi], m_tr_c_dev[bi], ch=n_ch)
+                if logit is not None:
+                    loss = loss + cfg["stop_weight"] * \
+                        nn.functional.binary_cross_entropy_with_logits(logit, c_tr_idle_dev[bi])
+            else:
+                pred, logit = model(torch.from_numpy(v_tr[b]), torch.from_numpy(n_tr[b]))
+                loss = masked_mse_torch(pred, torch.from_numpy(y_tr[b]),
+                                        torch.from_numpy(m_tr_c[b]), ch=n_ch)
+                if logit is not None:
+                    loss = loss + cfg["stop_weight"] * nn.functional.binary_cross_entropy_with_logits(
+                        logit, torch.from_numpy((c_tr[b] == "idle").astype(np.float32)))
             opt.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-        ev = evaluate(model, v_ie, n_ie, y_ie, m_ie, c_ie, np.arange(len(inner_te)))
+        _dev4eval = _dev if _use_gpu else "cpu"
+        ev = evaluate(model, v_ie, n_ie, y_ie, m_ie, c_ie, np.arange(len(inner_te)),
+                      device=_dev4eval)
         # 早停：n_ch>=3 时看标准化后三通道平均 MSE（=1-R² 口径），否则沿用 2ch
         cur = ev["mse12_raw"] if n_ch < 3 else ev["mse12_norm_ch"]
         if best is None or cur < best:
@@ -424,7 +542,8 @@ def train_one(kind, vis_tr, num_tr, act, mask, cls, tr, te, inner_te, cfg) -> di
     # 阈值只在训练折内留出世界选（测试折从不参与）
     thresh = None
     if model.stop is not None:
-        _, lg_ie = predict_all(model, v_ie, n_ie, np.arange(len(inner_te)))
+        _, lg_ie = predict_all(model, v_ie, n_ie, np.arange(len(inner_te)),
+                               device=_dev if _use_gpu else "cpu")
         # ⚠️ predict_all 返回 **logits**；阈值网格是概率尺度，必须先过 sigmoid
         p_ie = 1.0 / (1.0 + np.exp(-lg_ie))
         thresh = pick_threshold(p_ie, (c_ie == "idle").astype(np.float32))
@@ -445,25 +564,51 @@ def run_fold(arm_key, kind, feats, act, mask, cls, tr, te, inner_te, cfg,
     else:
         act_eval = act
     m = evaluate(r["model"], feats["vis"], feats["num"], act_eval, mask, cls, te,
-                 thresh=r["stop_thresh"])
-    # 另用**原始动作**算 2ch，用于和历史的 2.0116 对齐
-    m_raw = evaluate(r["model"], feats["vis"], feats["num"], act, mask, cls, te,
-                     thresh=r["stop_thresh"])
-    m["mse12_raw_orig_2ch"] = m_raw["mse12_raw"]
+                 thresh=r["stop_thresh"], device=str(cfg.get("device", "cpu")))
+    _pred_std = m.pop("_pred", None)      # 标准化空间里的逐窗预测
+    # ⚠️ 2026-11-19 修：模型只在**标准化空间**训练，若要原始空间的指标/预测，
+    # 必须把 pred 反标准化 —— 不能拿标准化 pred 去和原始 act 比（那是跨空间相减，垃圾值）。
+    # 旧实现跑了一次 evaluate(..., act, ...)，产出的 pred_raw / mse12_raw_orig_2ch 全部无效。
+    if _norm is not None and _pred_std is not None:
+        _pred_raw = (_pred_std * _sd[None, None, :] + _mu[None, None, :]).astype(np.float32)
+    else:
+        _pred_raw = _pred_std
     m["act_norm"] = _norm
+    _orig = (mse_masked(_pred_raw, np.asarray(act)[te], np.asarray(mask)[te], ch=2)
+             if _pred_raw is not None else None)
+    m["mse12_raw_orig_2ch"] = _orig
     logit = m.pop("_logit", None)
-    if dump_dir is not None and logit is not None:
-        # 逐窗落盘（诊断唯一数据源）：后续 AUC/PR/代价曲线都不再重算前向
+    if dump_dir is not None:
+        # 逐窗落盘（诊断唯一数据源）：后续 AUC/PR/代价曲线/分通道 R² 都不再重算前向。
+        # 2026-11-19：补 pred / act / mask / 标准化参数 + 权重，避免「换个口径就得重跑」。
         Path(dump_dir).mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            Path(dump_dir) / ("%s_fold%d.npz" % (arm_key, cfg["fold"])),
+        _blob = dict(
             sample_id=np.asarray(np.asarray(ids)[te], dtype="U48"),
             world=np.asarray(np.asarray(worlds)[te], dtype="U40"),
             cls=np.asarray(np.asarray(cls)[te], dtype="U8"),
-            stop_logit=logit.astype(np.float32),
-            thresh=np.float32(r["stop_thresh"]),
+            act_raw=np.asarray(act, dtype=np.float32)[te],
+            act_std=np.asarray(act_eval, dtype=np.float32)[te],
+            mask=np.asarray(mask, dtype=np.float32)[te],
+            thresh=np.float32(r["stop_thresh"] if r["stop_thresh"] is not None else -1.0),
             fold=np.int32(cfg["fold"]),
-            **(dict((k, np.asarray(v)[te]) for k, v in extra.items()) if extra else {}))
+        )
+        if logit is not None:
+            _blob["stop_logit"] = logit.astype(np.float32)
+        if _pred_std is not None:
+            _blob["pred_std"] = np.asarray(_pred_std, dtype=np.float32)
+        if _pred_raw is not None:
+            _blob["pred_raw"] = np.asarray(_pred_raw, dtype=np.float32)
+        if _norm is not None:
+            _blob["act_mu"] = np.asarray(_norm["mu"], dtype=np.float32)
+            _blob["act_sd"] = np.asarray(_norm["sd"], dtype=np.float32)
+        if extra:
+            _blob.update({k: np.asarray(v)[te] for k, v in extra.items()})
+        np.savez_compressed(Path(dump_dir) / ("%s_fold%d.npz" % (arm_key, cfg["fold"])), **_blob)
+        # 权重单独落（torch.save 便于复核与再评估）
+        torch.save(dict(state_dict={k: v.detach().cpu() for k, v in r["model"].state_dict().items()},
+                        kind=kind, cfg={k: v for k, v in cfg.items() if not k.startswith("_")},
+                        act_norm=_norm, fold=int(cfg["fold"])),
+                   str(Path(dump_dir) / ("%s_fold%d.pt" % (arm_key, cfg["fold"]))))
     return dict(arm=arm_key, arm_label=ARM_LABELS.get(arm_key, arm_key), readout=kind,
                 stop_capable=bool(cfg["use_stop"]), fold=cfg["fold"],
                 worlds_test=cfg["worlds_test"],
@@ -512,7 +657,7 @@ def extract_hidden(a, samples: list[dict], cache_dir: Path) -> dict:
     if todo:
         torch.set_grad_enabled(False)
         proc = AutoProcessor.from_pretrained(a.model)
-        model = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16)
+        model = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16, attn_implementation="eager")
         model.to(a.device)
         model.eval()
         inner = getattr(model, "model", model)
@@ -591,6 +736,9 @@ def main(argv=None):
                          "A_dprime(末位+263kMLP+stop) B(4-query+stop)；"
                          "兼容旧写法 last_token/last_mlp/vision_query")
     ap.add_argument("--n-windows", type=int, default=0, help="0 = 全量 23,068")
+    ap.add_argument("--fold-seed", type=int, default=0,
+                    help="折划分的种子。**与 --seed 解耦**：默认 0，使所有 seed 共用同一套"
+                         "世界划分，配对比较才成立。改成非 0 可做折划分的稳健性检查")
     ap.add_argument("--manifest", default="", help="配对实验共用 manifest（json）")
     ap.add_argument("--manifest-out", default="")
     ap.add_argument("--folds", type=int, default=5)
@@ -604,14 +752,23 @@ def main(argv=None):
     ap.add_argument("--stop-weight", type=float, default=1.0)
     ap.add_argument("--q-dim", type=int, default=256)
     ap.add_argument("--n-query", type=int, default=4)
+    ap.add_argument("--omega-steps", type=int, default=0,
+                    help="omega 只监督前 N 步（0=旧行为，全 12 步）。"
+                         "第4步以后 corr^2<0.01 本质不可预测，硬拟合会稀释近处梯度")
+    ap.add_argument("--omega-residual", action="store_true",
+                    help="omega 走残差结构：pred = a*omega_t + head，a 初始化为 1。"
+                         "起点即惯性基线，视觉只学超出惯性的增量")
+    ap.add_argument("--standardize", action="store_true",
+                    help="标签按本折训练集均值/标准差标准化（loss-channels=3 时强制开启）。"
+                         "2 通道下开启它，是为了判断 vx 学不会是不是梯度太小导致")
     ap.add_argument("--loss-channels", type=int, default=2, choices=[2, 3],
                     help="B3：训练损失覆盖几个动作通道。2=只 vx/vz（历史口径）；"
                          "3=含 omega，且**标签按本折训练集均值/标准差标准化**（v5/v6 尺度不同，"
                          "必须标准化后才能跨数据集比较）")
     ap.add_argument("--vision-pos-emb-on", dest="vision_pos_emb", action="store_true",
                     default=False,
-                    help="开启视觉 token 位置编码。默认**关闭**：pos_emb 已证无益"
-                         "（训练后范数只涨 1.8%，spatial_perm 仅 1e-5 量级）")
+                    help="开启视觉 token 位置编码。默认关闭：pos_emb 已证无益"
+                         "（训练后范数只涨 1.8%%，spatial_perm 仅 1e-5 量级）")
     ap.add_argument("--no-vision-pos-emb", dest="vision_pos_emb", action="store_false",
                     default=False, help="显式关闭（默认已关）")
     ap.add_argument("--min-pixels", type=int, default=448 * 28 * 28 // 4 * 4)
@@ -638,12 +795,20 @@ def main(argv=None):
     from policy_text import assert_card_clean, build_policy_text
     _s0 = samples[0]
     assert_card_clean(build_policy_text(_s0.get("wp"), _s0.get("topo"), _s0.get("body")))
-    assert len(numeric7(_s0)) == 7, "数值旁路维数必须是 7（v2 卡，无 mode）"
+    # 2026-11-20：从 7 放宽到 {7,8}。第 8 维 = 历史转向率 body_omega。
+    # 仍然禁止 mode / A* / 任务卡进入数值旁路（下面的 assert_card_clean 与 guide 检查负责）。
+    _ndim = len(numeric7(_s0))
+    assert _ndim in (7, 8), "数值旁路维数必须是 7 或 8（v2 卡 + 可选 body_omega），实测 %d" % _ndim
     _n_guide = sum(1 for s in samples if s.get("path") or s.get("guide"))
     if _n_guide:
         raise SystemExit("数据集含 A*/任务卡字段（path/guide）%d 条；S2 纯感知读出实验拒绝读取"
                          % _n_guide)
-    folds = make_folds(worlds, a.folds, a.seed)
+    # ⚠️ 2026-11-21 修：折划分必须与**初始化种子**解耦。
+    # 早先折也用 a.seed 打乱 => 每个 seed 的测试世界完全不同，
+    # 于是「同 seed 配对比较」实际上在比不同的世界划分，配对 t 检验不成立。
+    # 现在 --fold-seed 单独控制折划分（默认 0 = 所有 seed 共用同一套折），
+    # --seed 只控制参数初始化 / 采样顺序，配对才有意义。
+    folds = make_folds(worlds, a.folds, int(getattr(a, "fold_seed", 0)))
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -660,8 +825,41 @@ def main(argv=None):
         return
 
     cache_index = json.loads((Path(a.cache) / "index.json").read_text(encoding="utf-8"))
+
+    # 2026-11-19：**启动即断言**缓存的历史帧间隔与当前环境一致。
+    # 旧缓存 index 里没有这个字段 ⇒ 按 0.2 处理（当时唯一可能的值），但仍要核对：
+    # 若当前 env 不是 0.2，则直接报错，绝不让它静默当成匹配。
+    from policy_histframe import HISTORY_FRAME_S as _HFS
+    _pl = cache_index.get("payload") or {}
+    _cache_hfs = _pl.get("history_frame_s", None)
+    if _cache_hfs is None:
+        _cache_hfs = 0.2      # 旧缓存的唯一可能值
+        _legacy = True
+    else:
+        _legacy = False
+    if abs(float(_cache_hfs) - float(_HFS)) > 1e-6:
+        raise SystemExit(
+            "历史帧间隔不匹配：缓存=%.2fs（%s） vs 环境 VRC_HISTORY_FRAME_S=%.2fs\n"
+            "  缓存目录：%s\n"
+            "  请用当前间隔重抽缓存，或把环境变量改回缓存对应的值。\n"
+            "  ⚠️ 静默复用会导致「训练口径与缓存不一致」而不报错。"
+            % (float(_cache_hfs), "旧缓存，按 0.2 处理" if _legacy else "index 记录",
+               float(_HFS), a.cache))
+    print("[cache] history_frame_s = %.2fs (%s) == env OK"
+          % (float(_cache_hfs), "legacy->0.2" if _legacy else "index"), flush=True)
     tokens = load_tokens(Path(a.cache), cache_index, samples)
     num_raw = np.array([numeric7(s) for s in samples], dtype=np.float32)
+
+    # 回退比例（2026-11-19）：prev_ok=False 表示「没取到历史帧，回退成当前帧」，
+    # 等价于悄悄喂 [cur, cur]。不同 history_frame_s 之间必须带这个数才能比较。
+    _prev_ok = np.array([bool(s.get("prev_ok", True)) for s in samples], dtype=bool)
+    hist_fallback = dict(n=int(len(_prev_ok)),
+                         n_fallback=int((~_prev_ok).sum()),
+                         rate=float((~_prev_ok).mean()),
+                         history_frame_s=float(__import__("policy_histframe").HISTORY_FRAME_S))
+    print("[hist] fallback %d/%d = %.2f%%  (history_frame_s=%.2fs)"
+          % (hist_fallback["n_fallback"], hist_fallback["n"],
+             100.0 * hist_fallback["rate"], hist_fallback["history_frame_s"]), flush=True)
     if a.numeric_mode == "no_topo":
         # numeric7 = [wp0, wp1, topo0, topo1, topo2, body0, body1] → 去掉 topo 3 维
         num_raw = num_raw[:, [0, 1, 5, 6]]
@@ -732,6 +930,7 @@ def main(argv=None):
     vis_b = tok_big if np.array_equal(row, np.arange(len(row))) else tok_big[row]
 
     summary = {"config": dict(dataset=a.dataset, model=a.model, cache=a.cache,
+                              hist_fallback=hist_fallback,
                               cache_hash=cache_index.get("hash"),
                               n_windows=int(len(sel)), arms=a.arms,
                               arm_specs=[dict(arm=ARM_LABELS.get(k, k), key=k,
@@ -798,6 +997,10 @@ def main(argv=None):
                        q_dim=a.q_dim, n_query=a.n_query, use_stop=use_stop,
                        pos_emb=bool(getattr(a, "vision_pos_emb", False)),
                        loss_channels=int(getattr(a, "loss_channels", 2)),
+                       omega_steps=int(getattr(a, "omega_steps", 0) or 0),
+                       omega_residual=bool(getattr(a, "omega_residual", False)),
+                       standardize=bool(getattr(a, "standardize", False)),
+                       device=str(getattr(a, "device", "cpu")),
                        num_dim=int(num_s.shape[1]))
             r = run_fold(arm_key, kind, {"vis": vis, "num": num_std}, act_s, mask_s,
                          c_sub, tr, te, inner, cfg,

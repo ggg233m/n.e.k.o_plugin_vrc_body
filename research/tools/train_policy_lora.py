@@ -119,17 +119,42 @@ def build_index(dataset: Path, sessions: list[str] | None) -> list[dict]:
             j2 = max(0, min(j + 1, len(t) - 1))
             k4 = j if abs(t[j] - (o["t"] - _hist_s)) <= abs(t[j2] - (o["t"] - _hist_s)) else j2
             prev_img = o["img_L"]
+            # 2026-11-19：记录是否真的取到历史帧。取不到就**回退成当前帧**，
+            # 等于悄悄喂 [cur, cur]。间隔越大回退越多 ⇒ 必须统计比例，
+            # 否则不同间隔之间的比较会混进这个变量。
+            _prev_ok = False
             if abs(t[k4] - (o["t"] - _hist_s)) <= 0.15:
                 prev_img = obs[k4]["img_L"]
+                _prev_ok = True
             # 本体状态（不许用 t+lag 的标签）：取前一个样本（t−0.2 s）的 act[0]
             ip = int(np.searchsorted(t, o["t"] - 0.2, side="right") - 1)
             body = (list(lab[ip]["act"][0][:2]) if ip >= 0 and abs(t[ip] - (o["t"] - 0.2)) <= 0.15 else [0.0, 0.0])
+            # 2026-11-20：转向率输入。三级回退（越靠前越及时）：
+            #   1. r["omega_now"] —— 数据集里按 t 时刻因果算好的 HMD 读数（首选）
+            #   2. lab[ip]["act"][0][2] —— t-0.2 那一段的标签（陈旧 100~200ms）
+            #   3. 0.0
+            # 为什么优先 1：HMD 角速度惯性只覆盖 ~100ms（persistence 第0步 R2=0.116、
+            # 第1步即转负），喂 100~200ms 前的值基本没信息。
+            _wn = r.get("omega_now")
+            if _wn is not None:
+                body_omega = float(_wn)
+            elif ip >= 0 and abs(t[ip] - (o["t"] - 0.2)) <= 0.15:
+                body_omega = float(lab[ip]["act"][0][2])
+            else:
+                body_omega = 0.0
+            # 2026-11-22：绝对朝向（相对会话起点，rad，right+）。
+            # 老数据集没有该字段 -> None，卡片侧退化成不显示。
+            _yaw = r.get("yaw_now")
+            yaw_now = (None if _yaw is None else float(_yaw))
+            _pitch = r.get("pitch_now")
+            pitch_now = (None if _pitch is None else float(_pitch))
             samples.append(dict(
                 sid=sess.name, t=o["t"], cls=r["cls"], split=r["split"],
-                img=sess / o["img_L"], prev_img=sess / prev_img,
+                img=sess / o["img_L"], prev_img=sess / prev_img, prev_ok=_prev_ok,
                 act=np.asarray(r["act"], dtype=np.float32).reshape(K_STEPS, -1),
                 mask=np.asarray(r["mask"], dtype=np.float32),
-                wp=r["wp"], body=body,
+                wp=r["wp"], body=body, body_omega=body_omega,
+                yaw_now=yaw_now, pitch_now=pitch_now,
                 # 方案 §10.6 的记忆卡字段；老数据集没有就退化成 0（缺失值契约）
                 mode=int(r.get("mode", 0) or 0),
                 topo=tuple(r.get("topo") or (0.0, 0.0, 0.0)),
@@ -461,7 +486,7 @@ def load_model(model_dir: str, chunk: int, device: str, vit_lora_blocks: int = 0
             mq.torch_chunk_gated_delta_rule, chunk_size=chunk)
         print(f"[chunk] chunk_size={chunk}", flush=True)
 
-    model = AutoModelForImageTextToText.from_pretrained(model_dir, dtype=torch.bfloat16)
+    model = AutoModelForImageTextToText.from_pretrained(model_dir, dtype=torch.bfloat16, attn_implementation="eager")
     model.to(device)
     model.requires_grad_(False)
     # ---- 视觉塔 LoRA：只挂末尾 N 个 block 的 attn.qkv / attn.proj ----
