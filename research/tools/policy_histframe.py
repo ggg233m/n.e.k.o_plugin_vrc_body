@@ -17,8 +17,32 @@
 """
 from __future__ import annotations
 
-# 视觉历史帧间隔（秒）：当前帧与历史帧的时间差。
-HISTORY_FRAME_S = 0.2
+import os
+
+
+def _env_hist() -> float:
+    """从 VRC_HISTORY_FRAME_S 读覆盖值（2026-11-19）。
+
+    为什么要有覆盖入口：早先这个常量写死在代码里，改一次要动源码；
+    且**视觉缓存的 ident 必须随它变化**，否则换间隔会静默读到旧缓存
+    （与 pos_emb 默认值事故同型）。覆盖入口 + 缓存 key 绑定，两边一起保证。
+
+    ⚠️ 非法值直接报错，不静默回退 0.2 —— 静默回退正是最容易埋雷的地方。
+    """
+    raw = os.environ.get("VRC_HISTORY_FRAME_S", "").strip()
+    if not raw:
+        return 0.2
+    try:
+        v = float(raw)
+    except ValueError:
+        raise ValueError("VRC_HISTORY_FRAME_S=%r 不是数字" % raw)
+    if not (0.0 < v <= 5.0):
+        raise ValueError("VRC_HISTORY_FRAME_S=%r 超出合理范围 (0, 5]" % raw)
+    return v
+
+
+# 视觉历史帧间隔（秒）：当前帧与历史帧的时间差。可用 VRC_HISTORY_FRAME_S 覆盖。
+HISTORY_FRAME_S = _env_hist()
 
 # 观测定点网格步长（秒）。5 Hz。与 HISTORY_FRAME_S 对齐后 = 往前 1 个样本。
 OBS_GRID_S = 0.2

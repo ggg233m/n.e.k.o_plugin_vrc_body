@@ -68,7 +68,10 @@ V_STILL = 0.1
 # ω 用 VRChat 上报的 AngularY：构念上它测的是**身体/胶囊体**，与 VelocityX/Z 同族；
 # 不用 HMD 四元数（那是头的朝向，六点追踪下可以转头而不转身体，实测高频能量比 3.76-6.48）。
 # 换算：probe_omega_source.py 实测 AngularY ≈ -K·(HMD 偏航角速度)，K 均值 1.434 单位/(度/秒)。
-# 符号约定：**ω 正 = 右转**，与 vx（右正）一致；AngularY 与 Y-up 偏航率负相关，故取负。
+# 符号约定：**ω 正 = 右转**，与 vx（右正）一致。
+# AngularY 与「右正航向角 h=atan2(fx,fz)」的导数相关系数为 -0.4571，
+# 故 ANGULARY_RAD_PER_UNIT 取负，使 omega = -K*AngularY 为右正。
+# ⚠️ 2026-11-21 之前的 yaw_from_quat 用 atan2(fx,-fz)（左正），导致 HMD 源的 omega 反号；已修。
 # ⚠️ 单位不是 deg/s！2026-11-03 用「∫AngularY dt vs HMD 偏航角变化量」实测：
 #   K = -0.008953 rad/unit（R² 0.79–0.96，6 个会话一致）
 #   即 1 unit = 0.513 度/秒；满量程 ±1024 unit ≈ ±525 度/秒。
@@ -77,6 +80,13 @@ V_STILL = 0.1
 # 负号：AngularY 增大对应 HMD 向左转（Y-up 偏航角减小）。
 # 我们要的是「ω 正 = 右转」，所以取负。
 ANGULARY_RAD_PER_UNIT = -0.008953
+
+# HMD 源 ω 的截断上限（rad/s）。2026-11-20：
+# 改用 HMD 偏航角速率后实测 max=17.15 rad/s（982 deg/s），而 AngularY 满量程只有 9.17。
+# 超出的部分是**瞬移/传送门导致的方向重置**（偏航角一帧跳变，中心差分算出天文数字），
+# 不是真实身体转向。截到与 AngularY 同一量程，既保留 HMD 的时间准确性，
+# 又不让 snap turn 的离群值主导 MSE。
+OMEGA_HMD_CLIP = 9.17
 
 # ω 标签的**源采样频率**（Hz）。与视觉观测 5 Hz、动作标签 10 Hz 是三件不同的事：
 #   视觉观测 5 Hz   —— 每 0.2 s 一个关键帧（GRID_S）
@@ -102,6 +112,21 @@ WP_FAR_M = 4.0
 # 因果模式（2026-11-05）：wp 恒 (0,0)，topo 换成只依赖历史的 past_prog/past_lateral。
 # 这是部署时真正可得的输入形状 —— 旧 near/far 两个模式都由示教未来轨迹生成。
 WP_MODE_CAUSAL = "causal"
+
+# 2026-11-20：hindsight 路点。causal 模式把 wp 恒设为 [0,0]，模型完全没有目标输入
+# （同一画面左转右转都合理 => omega 天然多峰）。hindsight 给「2~5 秒后的实际位置」，
+# 只告诉模型「往哪走」，不告诉「怎么走」。
+# 为什么不算泄漏：旧 waypoint_body 的 horizon = K_STEPS*STEP_S = 1.2s，与动作块严格等长，
+# 等于把答案直接写进输入；这里跨度放大到 2~5s 且随机，部署时由上层规划器提供。
+WP_MODE_HINDSIGHT = "hindsight"
+HINDSIGHT_HORIZON_S = (2.0, 5.0)   # 默认；可通过 --hindsight-horizon 覆盖
+HINDSIGHT_MAX_M = 8.0              # 可通过 --hindsight-max-m 覆盖
+
+# 2026-11-20：为什么要把 horizon 做成可调——
+# 2~5s 的路点**本身已经把障碍绕好了**（hindsight 是「回看实际走法」），
+# 避障信息全在路点里，视觉在离线自然无事可做。
+# 把路点拉远（5~10s 或片段终点）后，路点只说「目标在哪」，
+# 中间怎么绕要靠画面 —— 这才是能分出视觉价值的设定。
 GAP_SUSPECT_S = 2.5
 IDLE_SILENCE_S = 30.0
 HMD_STILL_S = 10.0
@@ -267,6 +292,24 @@ def load_anchor(sess: Path) -> tuple[float, str]:
     return h0 - f0, "inferred(hmd0-frames0)"
 
 
+def yaw_from_quat(quat: np.ndarray) -> np.ndarray:
+    """四元数 (N,4) = (x,y,z,w) -> Y-up 偏航角 atan2(x, z)，**增大 = 向右转**。
+
+    与 probe_omega_sign_check.py 的 yaw_of() 同一实现：
+    把前向 (0,0,-1) 施加旋转，取 x/z 分量。
+    """
+    q = np.asarray(quat, dtype=np.float64)
+    x, y, z, w = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    fx = 2.0 * (x * z + w * y)
+    fz = 1.0 - 2.0 * (x * x + y * y)
+    # ⚠️ 2026-11-21 修：此前用的是 atan2(fx, -fz)，那是**左转为正**，
+    # 与文档/config 声明的 right_positive 相反，导致 HMD 源的 omega 也是左正。
+    # 端到端验证：恒等四元数 -> h=0；面朝 +Z 转右到 +X -> h=+π/2，故 atan2(fx, fz) 是右正。
+    # 实测 corr(AngularY, d/dt atan2(fx,fz)) = -0.4571，配合 ANGULARY_RAD_PER_UNIT<0
+    # 使 AngularY 路径本来就是右正 —— 现在两条路径一致。
+    return np.arctan2(fx, fz)
+
+
 def load_streams(sess: Path):
     frames = read_jsonl(sess / "frames.jsonl")
     hmd = read_jsonl(sess / "hmd_frames.jsonl")
@@ -306,10 +349,30 @@ def load_streams(sess: Path):
     iz = np.searchsorted(vz_t, t_m, side="right") - 1
     vx_m = vx_v[np.clip(ix, 0, len(vx_v) - 1)]
     vz_m = vz_v[np.clip(iz, 0, len(vz_v) - 1)]
+    # ---- HMD 偏航角速率（2026-11-20 新增，作为 omega 的可选源）----
+    # 为什么需要它：实测 AngularY 与 HMD 真实偏航率 corr 仅 0.766、拟合 R2 0.587、
+    # 且有 -80ms 时间偏移与 0.4% 饱和。用 HMD 才是「实际下发控制量」的真值。
+    # 约定：Y-up 偏航角 atan2(x, z)，**增大 = 向右转**，与 omega 右正一致。
+    hr_t, hr_v = np.zeros(0), np.zeros(0)
+    if len(h_t) >= 5:
+        yaw = yaw_from_quat(quat)
+        yaw = np.unwrap(yaw)
+        # 中心差分，半窗 0.15 s（与 probe_omega_lag.py 同口径）
+        half = 0.15
+        idx0 = np.searchsorted(h_t, h_t - half)
+        idx1 = np.searchsorted(h_t, h_t + half)
+        span = h_t[np.clip(idx1, 0, len(h_t) - 1)] - h_t[np.clip(idx0, 0, len(h_t) - 1)]
+        ok = (idx1 - idx0 >= 4) & (span > 1e-6)
+        if ok.any():
+            dyaw = yaw[np.clip(idx1, 0, len(h_t) - 1)] - yaw[np.clip(idx0, 0, len(h_t) - 1)]
+            rate = np.zeros(len(h_t), dtype=np.float64)
+            rate[ok] = dyaw[ok] / span[ok]        # rad/s，正 = 右转
+            hr_t, hr_v = h_t[ok], rate[ok]
     return dict(f_t=f_t, f_i=f_i, h_t=h_t, quat=quat,
                 t_m=t_m, vx_m=vx_m, vz_m=vz_m,
                 vx_t=vx_t, vx_v=vx_v, vz_t=vz_t, vz_v=vz_v,
-                ay_t=ay_t, ay_v=ay_v)
+                ay_t=ay_t, ay_v=ay_v,
+                hyaw_t=hr_t, hyaw_v=hr_v)
 
 
 # ---------------------------------------------------------------- 姿态与轨迹
@@ -427,6 +490,41 @@ def omega_rad_s_interval(streams: dict, t0: float, t1: float,
 
     返回 None 表示该窗口完全没有 AngularY（调用方按契约写 0.0）。
     """
+    # 2026-11-20：omega_source="hmd" 时改用 HMD 偏航角速率（rad/s，已是最终单位）。
+    # 为什么：实测 AngularY 只有 R2=0.587 能解释真实偏航率、且有 -80ms 偏移，
+    # 用它当标签等于往监督信号里注入四成噪声。HMD 才是实际下发控制量的真值。
+    omega_source = str(streams.get("omega_source") or "angularY")
+    if omega_source == "hmd":
+        th, vh = streams.get("hyaw_t"), streams.get("hyaw_v")
+        if th is None or len(th) == 0:
+            return None
+        if t1 <= t0:
+            return None
+        n = max(1, int(round((t1 - t0) * float(src_hz))))
+        edges = np.linspace(t0, t1, n + 1)
+        mids = 0.5 * (edges[:-1] + edges[1:])
+        vals = []
+        for tq in mids:
+            idx = int(np.searchsorted(th, tq, side="right") - 1)
+            if idx < 0 or idx >= len(th):
+                continue
+            if tq - float(th[idx]) > float(stale_s):
+                continue
+            vals.append(float(max(-OMEGA_HMD_CLIP, min(OMEGA_HMD_CLIP, vh[idx]))))
+        if not vals:
+            return None
+        # 截断：去掉瞬移/传送门造成的方向重置离群值（见 OMEGA_HMD_CLIP 注释）
+        def _clip(v):
+            return float(max(-OMEGA_HMD_CLIP, min(OMEGA_HMD_CLIP, v)))
+
+        if agg == OMEGA_AGG_PEAK:
+            k = max(range(len(vals)), key=lambda i: abs(vals[i]))
+            return _clip(vals[k])
+        # mean：|v| 均值 × 带符号均值的符号（保留方向，避免正负抵消）
+        acc = sum(abs(v) for v in vals) / len(vals)
+        sacc = sum(vals)
+        return _clip((1.0 if sacc >= 0 else -1.0) * acc)
+
     ta, va = streams.get("ay_t"), streams.get("ay_v")
     if ta is None or len(ta) == 0:
         return None
@@ -514,13 +612,69 @@ def topo_at(tq: float, path: dict, topo_xyz: np.ndarray) -> tuple[float, float, 
     return (float(topo_xyz[j, 0]), float(topo_xyz[j, 1]), float(topo_xyz[j, 2]))
 
 
+def hindsight_wp(t_obs: float, path: dict, fwd: np.ndarray,
+                 horizon_s: float, max_m: float = 8.0) -> list[float] | None:
+    """``t_obs + horizon_s`` 时刻的实际位置，转到机体系 (dx 右正, dz 前正)。
+
+    与旧 ``waypoint_body`` 的根本区别：**horizon 是秒级（2~5s），不是动作块长度（1.2s）**。
+    给出的是「目标在哪」，不是「下一步怎么动」。
+    """
+    t, p = path["t"], path["p"]
+    if len(t) < 2 or t_obs < t[0]:
+        return None
+    tq = min(t_obs + float(horizon_s), float(t[-1]))
+    if tq <= t_obs + 1e-6:
+        return None
+
+    def at(tt: float):
+        j = int(np.searchsorted(t, tt, side="right") - 1)
+        j = max(0, min(j, len(t) - 2))
+        frac = (tt - t[j]) / max(t[j + 1] - t[j], 1e-9)
+        return p[j] + frac * (p[j + 1] - p[j])
+
+    p0 = at(t_obs)
+    target = at(tq)
+    d = np.asarray(target, np.float64) - np.asarray(p0, np.float64)
+    n = float(np.hypot(*d))
+    if n > max_m:
+        d = d * (max_m / n)
+        n = max_m
+    if n < 1e-6:
+        return [0.0, 0.0]
+    fx, fz = fwd
+    dx = float(d[0] * fz + d[1] * -fx)   # 右向
+    dz = float(d[0] * fx + d[1] * fz)    # 前向
+    return [round(dx, 4), round(dz, 4)]
+
+
+def omega_now_causal(streams: dict, t_obs: float, lookback_s: float = 0.2):
+    """``t_obs`` 时刻最新的转向率（rad/s，右正），**只回看**。
+
+    实现：取 [t_obs - lookback_s, t_obs] 内最后一条 HMD 偏航角速率读数。
+    这是因果输入（相当于「上一拍观测到的角速度」），不是未来标签。
+    返回 None 表示该时刻没有可用读数（调用方写 0.0）。
+    """
+    th = streams.get("hyaw_t")
+    vh = streams.get("hyaw_v")
+    if th is None or len(th) == 0:
+        return None
+    idx = int(np.searchsorted(th, t_obs, side="right") - 1)
+    if idx < 0:
+        return None
+    if t_obs - float(th[idx]) > float(lookback_s):
+        return None
+    return float(max(-OMEGA_HMD_CLIP, min(OMEGA_HMD_CLIP, vh[idx])))
+
+
 def build_labels(streams: dict, frame_abs: np.ndarray, path: dict,
                  lag_s: float, lookahead_m: float, elapsed_s: float,
                  wp_mode: str = WP_MODE_NEAR,
                  omega_src_hz: int = OMEGA_SOURCE_HZ,
                  omega_agg: str = OMEGA_AGG,
                  guidance_rows: list[dict] | None = None,
-                 use_astar_guidance: bool = False):
+                 use_astar_guidance: bool = False,
+                 hindsight_horizon: tuple[float, float] = HINDSIGHT_HORIZON_S,
+                 hindsight_max_m: float = HINDSIGHT_MAX_M):
     """``omega_src_hz > 0`` 时用 30 Hz 源子网格聚合 ω；0 = 旧行为（单点 ZOH）。
 
     ``omega_agg`` 决定窗口内怎么聚：mean（默认）/ peak（取 |·| 最大的采样，保留符号）。
@@ -595,6 +749,16 @@ def build_labels(streams: dict, frame_abs: np.ndarray, path: dict,
             # topo 换成只依赖历史的 (past_prog, past_lateral, 0)。
             # 见 policy_causal 模块头注释。
             wp = [0.0, 0.0]
+        elif wp_mode == WP_MODE_HINDSIGHT:
+            # 目标条件：给「t + horizon 时刻的实际位置」（机体系，右正/前正）。
+            # horizon 每个样本随机取 [2,5]s，**种子由 (sid, t) 决定** => 重建可复现，
+            # 且不会因为固定跨度被模型当成捷径。
+            _rng = np.random.default_rng(abs(hash((streams.get("sid", ""), round(t_obs, 3)))) % (2 ** 32))
+            _hz = float(_rng.uniform(*hindsight_horizon))
+            wp = hindsight_wp(t_obs, path, fwd_m[n], _hz, hindsight_max_m)
+            if wp is None:
+                wp = [0.0, 0.0]
+            tp = causal_topo(t_obs, path, fwd_m[n])
         elif wp_mode == WP_MODE_FAR:
             # horizon 拉到无穷：目标 = 沿轨迹固定 WP_FAR_M 处（不足则取终点）
             wp = waypoint_body(t_obs, path, fwd_m[n], WP_FAR_M, horizon_s=1e9)
@@ -612,14 +776,47 @@ def build_labels(streams: dict, frame_abs: np.ndarray, path: dict,
         mode = MODE_STOP if spd0 <= V_STILL else MODE_FOLLOW
         if use_astar_guidance and guide is not None and guide.get("valid"):
             mode = int(guide.get("mode", mode))
-        if wp_mode == WP_MODE_CAUSAL:
+        if wp_mode in (WP_MODE_CAUSAL, WP_MODE_HINDSIGHT):
             tp = causal_topo(t_obs, path, fwd_m[n])
         else:
             tp = topo_at(t_obs, path, topo_xyz)
 
+        # ---- t 时刻的瞬时转向率（因果输入，2026-11-20）----
+        # 为什么要它：早先 body_omega 取的是 t-0.2 那一段的 act[0][2]，
+        # 即 100~200ms 之前；而 HMD 角速度的惯性只覆盖 ~100ms（persistence
+        # 第 0 步 R2=0.116、第 1 步已转负）。所以喂「当前」读数才有用。
+        # 因果性：只在 [t_obs - OMEGA_LOOKBACK_S, t_obs] 内做回看，不读未来。
+        w_now = omega_now_causal(streams, t_obs)
+
+        # ---- t 时刻的**绝对朝向**（2026-11-22 新增，因果输入）----
+        # 为什么加：模型此前只有 omega（变化率），没有「我现在朝哪」。
+        # 人类玩家有本体感觉知道自己朝向，HMD 四元数在运行时也能直接读到，
+        # 所以这是完全因果、部署可得的量。
+        # 单位：弧度，right-positive（与 omega 同号约定），以会话起始朝向为 0。
+        # ⚠️ 不能用 atan2 后归一化到 (-pi,pi]：实测 2.7%（629/23082）的样本会在
+        # ±pi 边界出现 6.26 rad 的假跳变，模型会把它当成「瞬间转了 360°」。
+        # 正确做法：用 yaw_from_quat 的**连续展开**角度（unwrap），
+        # 再减去会话首帧朝向 => 相对起点的累计转角，可超出 ±pi 且连续。
+        _yaw_all = np.unwrap(yaw_from_quat(streams["quat"]))
+        _qidx = np.clip(np.searchsorted(streams["h_t"], t_obs, side="right") - 1,
+                        0, len(_yaw_all) - 1)
+        _yaw_rel = float(_yaw_all[_qidx] - _yaw_all[0])
+
+        # ---- t 时刻的**俯仰角**（2026-11-22 新增，因果输入）----
+        # 为什么加：存在「虚空」或四周景物几乎一样的位置时，单凭图像难以判断
+        # 相机是抬头还是低头；pitch 是唯一能区分上下视角的显式信号。
+        # 从 HMD 四元数取前向 y 分量：fwd=(fx,fy,fz)，pitch=asin(fy)，正=抬头。
+        _qq = np.asarray(streams["quat"][_qidx], dtype=np.float64).reshape(-1)
+        _qx, _qy, _qz, _qw = float(_qq[0]), float(_qq[1]), float(_qq[2]), float(_qq[3])
+        _fy = 2.0 * (_qy * _qz - _qw * _qx)
+        _pitch = float(np.degrees(np.arcsin(max(-1.0, min(1.0, _fy)))))
+
         out.append(dict(
             t=round(float(t_obs), 6), t_rel=round(t_rel, 6),
             act=act, mask=mask, cls=cls,
+            omega_now=(None if w_now is None else round(float(w_now), 4)),
+            yaw_now=round(_yaw_rel, 4),          # 相对会话起点的绝对朝向（rad, right+）
+            pitch_now=round(_pitch, 2),          # 俯仰角（度，正=抬头）
             wp=[0.0, 0.0] if wp is None else wp,
             mode=int(mode),
             topo=[round(float(x), 4) for x in tp],
@@ -714,14 +911,22 @@ def build_session(sess: Path, out_root: Path, size: tuple[int, int], q: int, lag
                   wp_mode: str = WP_MODE_NEAR,
                   omega_src_hz: int = OMEGA_SOURCE_HZ,
                   omega_agg: str = OMEGA_AGG,
-                  use_astar_guidance: bool = False) -> dict:
+                  use_astar_guidance: bool = False,
+                  omega_source: str = "angularY",
+                  hindsight_horizon: tuple[float, float] = HINDSIGHT_HORIZON_S,
+                  hindsight_max_m: float = HINDSIGHT_MAX_M) -> dict:
     sid = sess.name
     out_dir = out_root / sid
     if out_dir.exists() and not overwrite:
         raise SystemExit(f"{out_dir} 已存在；要重做加 --overwrite")
     meta = json.loads((sess / "meta.json").read_text(encoding="utf-8"))
+    # 2026-11-20 修：这些字段在 extract_frames() 里定义过，但 build_session() 也要用。
+    # 早先只在走 --astar-guidance 分支时才暴露 NameError（该分支一直没跑过）。
+    control_mode = str(meta.get("control_mode") or "legacy")
     anchor, anchor_src = load_anchor(sess)
     streams = load_streams(sess)
+    streams["omega_source"] = str(omega_source)
+    streams["sid"] = sid
     streams["fwd"] = hmd_forward(streams["quat"])
     frame_abs = streams["f_t"] + anchor
     path = build_dr_path(streams)
@@ -734,7 +939,9 @@ def build_session(sess: Path, out_root: Path, size: tuple[int, int], q: int, lag
                                  float(meta["elapsed_s"]), wp_mode=wp_mode,
                                  omega_src_hz=omega_src_hz, omega_agg=omega_agg,
                                  guidance_rows=guidance_rows,
-                                 use_astar_guidance=use_astar_guidance)
+                                 use_astar_guidance=use_astar_guidance,
+                                 hindsight_horizon=hindsight_horizon,
+                                 hindsight_max_m=hindsight_max_m)
     # 自由探索/局部命令没有 A* 是正常状态，不把它编码成“规划失败”。
     # 显式写出 requested=false，训练提示才能与 requested=true 的坏路径区分。
     for label in labels:
@@ -780,6 +987,13 @@ def build_session(sess: Path, out_root: Path, size: tuple[int, int], q: int, lag
         json.dumps({"t": k["label"]["t"], "act": k["label"]["act"], "mask": k["label"]["mask"],
                     "cls": k["label"]["cls"], "wp": k["label"]["wp"],
                     "mode": k["label"]["mode"], "topo": k["label"]["topo"],
+                    # 2026-11-20：t 时刻的因果转向率（见 omega_now_causal 的注释）。
+                    # 又踩了同型坑：build_labels 算了但白名单没带，会静默丢掉。
+                    "omega_now": k["label"].get("omega_now"),
+                    # 2026-11-22：t 时刻的绝对朝向（相对会话起点，rad，right+）。
+                    # 同型坑第三次预警：build_labels 算了但白名单不带就静默丢失。
+                    "yaw_now": k["label"].get("yaw_now"),
+                    "pitch_now": k["label"].get("pitch_now"),
                     "path": k["label"].get("path"), "guide": k["label"].get("guide"),
                     "control_mode": k["label"].get("control_mode", "legacy"),
                     "split": k["label"]["split"]}, ensure_ascii=False) + "\n"
@@ -830,7 +1044,8 @@ def main(argv=None) -> int:
     ap.add_argument("--q", type=int, default=JPEG_Q)
     ap.add_argument("--lag", type=float, default=DEFAULT_LAG_S, help="osc_lag_s")
     ap.add_argument("--lookahead", type=float, default=DEFAULT_LOOKAHEAD_M)
-    ap.add_argument("--wp-mode", choices=[WP_MODE_NEAR, WP_MODE_FAR, WP_MODE_CAUSAL],
+    ap.add_argument("--wp-mode", choices=[WP_MODE_NEAR, WP_MODE_FAR, WP_MODE_CAUSAL,
+                                          WP_MODE_HINDSIGHT],
                     help="near=1.2 s 行程内的点（模长泄漏速度）；far=沿轨迹固定 4 m（去泄漏）；"
                          "causal=wp 恒 0 + topo 只用历史（部署口径，2026-11-05）")
     ap.add_argument("--astar-guidance", action="store_true",
@@ -844,6 +1059,16 @@ def main(argv=None) -> int:
                     help="ω 标签的源采样频率（默认 30）。用该频率的子网格对每个 0.1 s "
                          "动作步做因果窗口聚合；0 = 退回单点 ZOH 的旧行为。"
                          "注意：只改 ω 标签的计算分辨率，不改视觉 5 Hz 与动作 12x0.1 s")
+    ap.add_argument("--omega-source", choices=["angularY", "hmd"], default="angularY",
+                    help="ω 标签来源。angularY=avatar_params 的 AngularY（历史口径）；"
+                         "hmd=HMD 四元数的偏航角速率（rad/s，右转正）。"
+                         "⚠️ 2026-11-20 实测 AngularY 与真实偏航率 corr 仅 0.766、"
+                         "拟合 R2 0.587、有 -80ms 偏移与 0.4%% 饱和 ⇒ 优先用 hmd")
+    ap.add_argument("--hindsight-horizon", type=float, nargs=2, default=list(HINDSIGHT_HORIZON_S),
+                    metavar=("MIN_S", "MAX_S"),
+                    help="hindsight 路点的时间跨度（秒，默认 2 5）。拉远可测试「路点只说目标、")
+    ap.add_argument("--hindsight-max-m", type=float, default=HINDSIGHT_MAX_M,
+                    help="路点距离截断（米，默认 8）。拉远 horizon 时要同步放宽")
     ap.add_argument("--no-images", action="store_true", help="只生成标签，不抽帧")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--workers", type=int, default=4,
@@ -879,7 +1104,8 @@ def main(argv=None) -> int:
                     build_py=_sys.version.split()[0],
                     # 2026-11-03：动作维从 2 扩到 3（vx, vz, ω），训练侧据此判定头维度
                     act_dim=3, wp_mode=a.wp_mode,
-                    omega=dict(source="AngularY", unit="rad/s",
+                    omega=dict(source=("HMD_yaw_rate" if a.omega_source == "hmd" else "AngularY"),
+                               omega_source=a.omega_source, unit="rad/s",
                                # 2026-11-05：源采样频率元数据。
                                # 30 = 用 30 Hz 子网格做因果窗口聚合（新）；
                                # 0  = 单点 ZOH 的旧行为。
@@ -914,7 +1140,10 @@ def main(argv=None) -> int:
                                          wp_mode=a.wp_mode,
                                          omega_src_hz=a.omega_src_hz,
                                          omega_agg=a.omega_agg,
-                                         use_astar_guidance=a.astar_guidance)
+                                         use_astar_guidance=a.astar_guidance,
+                                         omega_source=a.omega_source,
+                                         hindsight_horizon=tuple(a.hindsight_horizon),
+                                         hindsight_max_m=float(a.hindsight_max_m))
                     for sess in sess_dirs}
             for name, fut in futs.items():
                 manifest["sessions"][name] = fut.result()
@@ -923,7 +1152,10 @@ def main(argv=None) -> int:
             manifest["sessions"][sess.name] = build_session(
                 sess, out, size, a.q, a.lag, a.lookahead, a.no_images, a.overwrite,
                 wp_mode=a.wp_mode, omega_src_hz=a.omega_src_hz,
-                omega_agg=a.omega_agg, use_astar_guidance=a.astar_guidance)
+                omega_agg=a.omega_agg, use_astar_guidance=a.astar_guidance,
+                omega_source=a.omega_source,
+                hindsight_horizon=tuple(a.hindsight_horizon),
+                hindsight_max_m=float(a.hindsight_max_m))
 
     all_cls = {}
     tot = dict(grid=0, kept=0, noimg=0, images=0)
