@@ -62,3 +62,6 @@ las_ckpt/
 # 结论已提炼进 Docs/VLA现状定案（2026-11-06）.md；见 _local_drafts/README.md。
 # 忽略整个目录，防止哪次 `git add -A` 把它们带进版本库。
 /_local_drafts/
+
+tools/llama.cpp/
+tools/inferzero/
