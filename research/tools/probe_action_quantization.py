@@ -19,7 +19,7 @@ import numpy as np
 sys.path.insert(0, "research/tools")
 import train_policy_lora as T
 
-s = T.build_index(Path("G:/vrc_recording/vrc_model/dataset/m0_policy_448_v3far"), None)
+s = T.build_index(Path("G:/vrc_recording/vrc_model/dataset/m0_policy_448_v11rpos"), None)
 tr = [x for x in s if x["split"] == "train"]
 A = np.stack([np.asarray(x["act"]) for x in tr]).astype(np.float64)  # (N,12,3)
 M = np.stack([np.asarray(x["mask"]) for x in tr])

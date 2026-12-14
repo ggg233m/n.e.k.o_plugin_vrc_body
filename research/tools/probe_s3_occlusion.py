@@ -217,7 +217,7 @@ def main(argv=None) -> int:
 
     # ---------- 4) 冻结主干 -> 末位 hidden ----------
     proc = AutoProcessor.from_pretrained(a.model)
-    model = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16)
+    model = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16, attn_implementation="eager")
     model.to(a.device)
     model.eval()
     inner = getattr(model, 'model', model)

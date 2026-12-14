@@ -73,7 +73,7 @@ def main(argv=None) -> int:
 
     # ---------- 1. 探针：冻结 ViT 特征，同一批样本 ----------
     from transformers import AutoModelForImageTextToText
-    vm = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16).to(device)
+    vm = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16, attn_implementation="eager").to(device)
     vm.eval()
     visual = vm.model.visual
 

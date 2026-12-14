@@ -56,7 +56,15 @@ STOP_STEPS = 8                    # stop_recall 只看动作块前 8 步（与�
 STOP_RECALL_SOURCE = "ridge_action_head_first8_all_channels_below_V_STILL_idle_windows"
 VISION_TOKEN_N = 112      # 448×256，patch16×spatial_merge2，两帧 temporal_merge2
 VISION_DIM = 1024
-CACHE_SPEC = "vision_tokens_fp16_v1:112x1024:video2frames"
+from policy_histframe import HISTORY_FRAME_S
+
+# 2026-11-19：spec 里**必须带 history_frame_s**。
+# 早先不含它 ⇒ 改间隔后 ident 不变 ⇒ 静默复用旧缓存（与 pos_emb 事故同型）。
+# 2026-11-22：spec 里必须带 **推理精度 + attention 实现**。
+# 原因：torch 2.14.1+xpu 的 bf16+sdpa 有数值错误（decode 崩、prefill logits 差 0.29），
+# 旧缓存全部是 bf16+sdpa 产的；换实现后若不改 ident，会**静默复用坏缓存**。
+# 实测：fp16 vs fp32 max|diff|=4.8e-02，bf16 vs fp32 = 2.9e-01（差 6 倍）。
+CACHE_SPEC = "vision_tokens_fp16_v1:112x1024:video2frames:hist%.2fs:fp16:eager" % HISTORY_FRAME_S
 
 # 「图像 + A* 路径」= TBD：依赖 astar_guidance.jsonl 的这些字段（build_policy_dataset
 # 的 guide 契约）。当前数据集 0 个 astar_guidance.jsonl ⇒ 不计算，只登记。
@@ -129,8 +137,22 @@ def numeric7(s: dict) -> list:
     wp = s.get("wp") or (0.0, 0.0)
     tp = s.get("topo") or (0.0, 0.0, 0.0)
     bd = s.get("body") or (0.0, 0.0)
-    return [float(wp[0]), float(wp[1]), float(tp[0]), float(tp[1]), float(tp[2]),
-            float(bd[0]), float(bd[1])]
+    v = [float(wp[0]), float(wp[1]), float(tp[0]), float(tp[1]), float(tp[2]),
+         float(bd[0]), float(bd[1])]
+    # 2026-11-20：可选第 8 维 = 历史转向率（body_omega）。
+    # 为什么必须加：早先 body 只有 vx/vz（build_index 里 act[0][:2]），
+    # **模型一直不知道自己上一刻在往哪边转**。加它是最便宜的输入侧修复。
+    if "body_omega" in s:
+        v.append(float(s["body_omega"]))
+    return v
+
+
+def numeric_dim_of(samples) -> int:
+    """从样本推断数值旁路实际维数（7 或 8）。"""
+    n = 0
+    for x in samples[:8]:
+        n = max(n, len(numeric7(x)))
+    return n or 7
 
 
 def body_feats(s: dict) -> list:
@@ -146,6 +168,7 @@ def cache_ident(dataset: Path, model: str, keys: list) -> tuple[str, dict]:
         "manifest_sha256": sha256_file(mf) if mf.exists() else "missing",
         "model": str(model),
         "spec": CACHE_SPEC,
+        "history_frame_s": float(HISTORY_FRAME_S),   # ← ident 的一部分
         "keys_sha256": sha256_text("\n".join(keys)),
         "n": len(keys),
     }
@@ -166,7 +189,10 @@ def extract_vision(model_dir: str, samples: list, cache_dir: Path, ident: str,
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     proc = AutoProcessor.from_pretrained(model_dir)
-    model = AutoModelForImageTextToText.from_pretrained(model_dir, dtype=torch.bfloat16)
+    # 2026-11-22：用 **fp16 + eager** 抽特征（研究口径）。
+    # fp16 尾数 10 位 vs bf16 的 7 位，实测与 fp32 的差小 6 倍（4.8e-02 vs 2.9e-01）。
+    model = AutoModelForImageTextToText.from_pretrained(
+        model_dir, dtype=torch.float16, attn_implementation="eager")
     model.to(device)
     model.eval()
     inner = model.model

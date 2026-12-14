@@ -82,7 +82,7 @@ def main(argv=None) -> int:
 
     # ---- 图像特征：用冻结 ViT 的 pooler 输出 ----
     from transformers import AutoModelForImageTextToText
-    model = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16).to(device)
+    model = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16, attn_implementation="eager").to(device)
     model.eval()
     visual = model.model.visual
 
