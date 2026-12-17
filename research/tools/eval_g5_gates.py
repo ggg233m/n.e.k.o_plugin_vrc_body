@@ -209,6 +209,7 @@ def assert_eval_only(rows, tag):
 
 
 def build_eval_pools(dataset_dir, n_1a_goto=16, n_1a_follow=14, n_1b=40, n_2a=20,
+                     storyboards_dir="",
                      n_2b=20, eval_jsonl=""):
     """构造 4 个评测池。
 
@@ -222,7 +223,9 @@ def build_eval_pools(dataset_dir, n_1a_goto=16, n_1a_follow=14, n_1b=40, n_2a=20
         ev_path = Path(dataset_dir) / "g5_eval_v1_clean.jsonl"
         if not ev_path.exists():
             # 兼容 v2/v3/v4 数据集目录：自动回退到同名代次的文件
-            for cand in ("g5_eval_v6_clean.jsonl", "g5_eval_v5_clean.jsonl",
+            for cand in ("g6_eval.jsonl",
+                         "g5_eval_v7_clean.jsonl", "g5_eval_v6_clean.jsonl",
+                         "g5_eval_v5_clean.jsonl",
                          "g5_eval_v4_clean.jsonl",
                          "g5_eval_v3_clean.jsonl", "g5_eval_v2_clean.jsonl",
                          "g5_eval.jsonl"):
@@ -254,12 +257,22 @@ def build_eval_pools(dataset_dir, n_1a_goto=16, n_1a_follow=14, n_1b=40, n_2a=20
     def _rem_ok(r):
         v = r.get("rem_dist")
         return v is None or float(v) >= 1.0
+
+    def _tx5(r):
+        """v7 行没有 target_x5 字段 -> 从 action 首段解析 5 档符号。"""
+        v = r.get("target_x5")
+        if v is not None:
+            return int(v)
+        m = re.match(r"<\|\s*action_start\s*\|>\s*(-?\d+)", r.get("action") or "")
+        if not m:
+            return 0
+        return sgn(int(m.group(1)))
     g_l = [r for r in ev if r["skill"] == "GOTO" and _rem_ok(r)
-           and r.get("target_x5", 0) < 0 and _no_lr_lm(r)]
+           and _tx5(r) < 0 and _no_lr_lm(r)]
     g_r = [r for r in ev if r["skill"] == "GOTO" and _rem_ok(r)
-           and r.get("target_x5", 0) > 0 and _no_lr_lm(r)]
-    f_l = [r for r in ev if r["skill"] == "FOLLOW_PATH" and r.get("target_x5", 0) < 0]
-    f_r = [r for r in ev if r["skill"] == "FOLLOW_PATH" and r.get("target_x5", 0) > 0]
+           and _tx5(r) > 0 and _no_lr_lm(r)]
+    f_l = [r for r in ev if r["skill"] == "FOLLOW_PATH" and _tx5(r) < 0]
+    f_r = [r for r in ev if r["skill"] == "FOLLOW_PATH" and _tx5(r) > 0]
     pool_1a = (
         even_pick(g_l, n_1a_goto // 2) + even_pick(g_r, n_1a_goto - n_1a_goto // 2)
         + even_pick(f_l, n_1a_follow // 2) + even_pick(f_r, n_1a_follow - n_1a_follow // 2)
@@ -295,13 +308,21 @@ def build_eval_pools(dataset_dir, n_1a_goto=16, n_1a_follow=14, n_1b=40, n_2a=20
 
     # Gate 6：直接复用 gate1a 里全部 GOTO 帧（2 留出世界、带真实地标、零历史）
     pool_6 = [r for r in pool_1a if r["skill"] == "GOTO"]
+    vqa_gen_path = Path(dataset_dir) / "vqa_eval_v7.jsonl"
+    vqa_gen = rd_jsonl(vqa_gen_path) if vqa_gen_path.exists() else []
+    if vqa_gen:
+        assert_eval_only(vqa_gen, vqa_gen_path.name)
     return dict(gate1a=pool_1a, gate1b=pool_1b, gate2a=pool_2a, gate2b=pool_2b,
-                gate3=vqa, gate5=build_gate5_pool(dataset_dir), gate6=pool_6)
+                gate3=vqa, gate3_general=vqa_gen, gate5=build_gate5_pool(dataset_dir),
+                gate6=pool_6, gate9=build_gate9_pool(dataset_dir),
+                gate10=build_gate10_pool(dataset_dir),
+                gate11=build_gate11_pools(dataset_dir,
+                                           storyboards_dir=storyboards_dir))
 
 
 # ---------------------------------------------------------------- 模型推理器
 class EvalModel:
-    def __init__(self, model_path, lora_path, device="xpu", seed=42):
+    def __init__(self, model_path, lora_path, device="xpu", seed=42, cadence_ms=200):
         import torch
         from PIL import Image
         from transformers import (
@@ -317,6 +338,7 @@ class EvalModel:
         self.pol_cfg = self.POL.PolicyConfig(max_tokens=320, temperature=1.0, reasoning=True)
         self.device = device
         self.seed = int(seed)
+        self.cadence_ms = int(cadence_ms)
 
         print("[load] base=%s lora=%s" % (model_path, lora_path or "(none)"), flush=True)
         t0 = time.time()
@@ -496,7 +518,8 @@ class InferZeroEvalModel:
     """
 
     def __init__(self, server_url, model_path=BASE_DEFAULT, *, seed=42,
-                 timeout=120.0, image_format="jpeg", jpeg_quality=95):
+                 timeout=120.0, image_format="jpeg", jpeg_quality=95,
+                 model_tag="", cadence_ms=200):
         import urllib.parse
         from PIL import Image
 
@@ -512,6 +535,8 @@ class InferZeroEvalModel:
         self.timeout = float(timeout)
         self.image_format = str(image_format)
         self.jpeg_quality = int(jpeg_quality)
+        self.model_tag = str(model_tag or "")
+        self.cadence_ms = int(cadence_ms)
         self._conn = None
         self.tok = None
         try:
@@ -519,8 +544,9 @@ class InferZeroEvalModel:
             self.tok = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
         except Exception:  # noqa: BLE001
             self.tok = None
-        print("[load] backend=inferzero url=%s img_fmt=%s(q=%d)"
-              % (self.server_url, self.image_format, self.jpeg_quality), flush=True)
+        print("[load] backend=inferzero url=%s img_fmt=%s(q=%d) cadence=%dms tag=%s"
+              % (self.server_url, self.image_format, self.jpeg_quality,
+                 self.cadence_ms, self.model_tag or "-"), flush=True)
 
     def _close_conn(self):
         if self._conn is not None:
@@ -703,6 +729,12 @@ class InferZeroEvalModel:
 
 
 # ---------------------------------------------------------------- 4 门执行与汇总
+def _sys_prompt_for(M, task, variant=0):
+    cad = int(getattr(M, "cadence_ms", 200) or 200)
+    ov = G5.objective_text_v7(task, variant) if cad == 400 else None
+    return G5.build_system_prompt(task, prompt_mod=M.PR, cadence_ms=cad, objective_override=ov)
+
+
 def run_gate1a(M, pool, temp, max_new):
     """门 1A：无历史纯视觉镜像翻转（GOTO + FOLLOW_PATH）。"""
     items = []
@@ -711,8 +743,8 @@ def run_gate1a(M, pool, temp, max_new):
         task = G5.Task(skill=r["skill"], landmark=(r.get("landmark") or ""),
                        rem_dist=r.get("rem_dist"))
         mtask = G5.mirror_task(task)
-        sys_o = G5.build_system_prompt(task, prompt_mod=M.PR)
-        sys_m = G5.build_system_prompt(mtask, prompt_mod=M.PR)
+        sys_o = _sys_prompt_for(M, task)
+        sys_m = _sys_prompt_for(M, mtask)
         ut = G5.user_text_for(task)
         img_o = M.open_img(r["img"], flip=False)
         img_m = M.open_img(r["img"], flip=True)
@@ -766,7 +798,7 @@ def run_gate1b(M, pool, temp, max_new):
     for i, r in enumerate(pool):
         task = G5.Task(skill=r["skill"], landmark=(r.get("landmark") or ""),
                        side=r.get("side", ""), rem_dist=r.get("rem_dist"))
-        sys_txt = G5.build_system_prompt(task, prompt_mod=M.PR)
+        sys_txt = _sys_prompt_for(M, task)
         ut = G5.user_text_for(task)
         hist = [(M.open_img(p), a) for p, a in zip(r.get("hist_imgs", [])[-5:], r.get("hist_acts", [])[-5:])]
         cur = M.open_img(r["img"])
@@ -816,8 +848,8 @@ def run_gate1b(M, pool, temp, max_new):
 
 def run_gate2a(M, pool, temp, max_new):
     """门 2A：同图切换 PASS_BY left vs right（零历史、无 rem_dist）。"""
-    sys_l = G5.build_system_prompt(G5.Task(skill="PASS_BY", landmark="the obstacle ahead", side="left"), prompt_mod=M.PR)
-    sys_r = G5.build_system_prompt(G5.Task(skill="PASS_BY", landmark="the obstacle ahead", side="right"), prompt_mod=M.PR)
+    sys_l = _sys_prompt_for(M, G5.Task(skill="PASS_BY", landmark="the obstacle ahead", side="left"))
+    sys_r = _sys_prompt_for(M, G5.Task(skill="PASS_BY", landmark="the obstacle ahead", side="right"))
     items = []
     t0 = time.time()
     for i, r in enumerate(pool):
@@ -851,8 +883,8 @@ def run_gate2a(M, pool, temp, max_new):
 
 def run_gate2b(M, pool, temp, max_new):
     """门 2B：同图切换 FOLLOW_PATH vs STOP（零历史、无 rem_dist，纯任务板控制）。"""
-    sys_f = G5.build_system_prompt(G5.Task(skill="FOLLOW_PATH"), prompt_mod=M.PR)
-    sys_s = G5.build_system_prompt(G5.Task(skill="STOP"), prompt_mod=M.PR)
+    sys_f = _sys_prompt_for(M, G5.Task(skill="FOLLOW_PATH"))
+    sys_s = _sys_prompt_for(M, G5.Task(skill="STOP"))
     items = []
     t0 = time.time()
     for i, r in enumerate(pool):
@@ -924,7 +956,7 @@ def run_gate3_vqa(M, pool):
 
 
 def summarize_gate4(g1a, g1b, g2a, g2b, gate5=None, gate6=None,
-                    gate7=None, gate8=None):
+                    gate7=None, gate8=None, gate9=None, gate10=None):
     """门 4：汇总所有动作生成记录的格式严格率、干净度、think 质量。"""
     recs = []
     for x in g1a["items"]:
@@ -946,8 +978,9 @@ def summarize_gate4(g1a, g1b, g2a, g2b, gate5=None, gate6=None,
                 recs.append(x["lookat"])
     if gate7 and gate7.get("items"):
         for x in gate7["items"]:
-            if x.get("orig"):
-                recs.append(x["orig"])
+            for k in ("orig", "opp", "same"):
+                if x.get(k):
+                    recs.append(x[k])
     if gate8:
         for x in (gate8.get("items") or []):
             if x.get("pred"):
@@ -955,6 +988,15 @@ def summarize_gate4(g1a, g1b, g2a, g2b, gate5=None, gate6=None,
         for x in (gate8.get("blocked_items") or []):
             if x.get("pred"):
                 recs.append(x["pred"])
+    if gate9 and gate9.get("items"):
+        for x in gate9["items"]:
+            for k in ("left", "right"):
+                if x.get(k):
+                    recs.append(x[k])
+    if gate10 and gate10.get("items"):
+        for x in gate10["items"]:
+            if x.get("orig"):
+                recs.append(x["orig"])
 
     n = len(recs)
     thinks = [r for r in recs if r["think"]]
@@ -983,7 +1025,10 @@ def print_scorecard(report):
         vqa = (mdata.get("gate3_vqa") or {}).get("summary", {})
         print(f"\n[{mname}] Gate3 VQA: nav_side={vqa.get('nav_open_side_acc')}% "
               f"(bal={vqa.get('nav_balanced_acc')}%) all_side={vqa.get('all_open_side_acc')}% "
-              f"f1={vqa.get('mean_f1')} leak={vqa.get('action_tag_leak_rate')}%", flush=True)
+              f"f1={vqa.get('mean_f1')} leak={vqa.get('action_tag_leak_rate')}%"
+              + (f" parrot={vqa.get('walkable_parrot_rate')}% where={vqa.get('general_where_acc')}% "
+                 f"neg={vqa.get('general_where_neg_acc')}% blk={vqa.get('general_blocked_acc')}%"
+                 if vqa.get("walkable_parrot_rate") is not None else ""), flush=True)
         for tk, tdata in mdata.get("action_temps", {}).items():
             s1a = tdata["gate1a"]["summary"]
             s1b = tdata["gate1b"]["summary"]
@@ -992,8 +1037,9 @@ def print_scorecard(report):
             s4 = tdata["gate4"]
             _s7 = (tdata.get("gate7") or {}).get("summary") or {}
             if _s7:
-                print(f"  {tk}: G7_AC: override={_s7.get('adv_override_acc')}% "
-                      f"copied={_s7.get('adv_copied_hist_rate')}% "
+                print(f"  {tk}: G7_AC: opp_override={_s7.get('adv_override_acc')}% "
+                      f"opp_copied={_s7.get('adv_copied_hist_rate')}% "
+                      f"same_override={_s7.get('adv_same_override_acc')}% "
                       f"w_ok={_s7.get('adv_w_ok_rate')}%", flush=True)
             _s8 = (tdata.get("gate8") or {}).get("summary") or {}
             if _s8:
@@ -1003,6 +1049,16 @@ def print_scorecard(report):
                       f"blocked_noW={_s8.get('blocked_no_w_rate')}% "
                       f"sign={_s8.get('blocked_turn_sign_acc')}% "
                       f"both={_s8.get('blocked_both_ok_rate')}%", flush=True)
+            _s9 = (tdata.get("gate9") or {}).get("summary") or {}
+            if _s9:
+                print(f"  {tk}: G9_DUAL: both={_s9.get('both_ok_rate')}% "
+                      f"flip={_s9.get('action_flip_rate')}% "
+                      f"L={_s9.get('left_turn_acc')}% R={_s9.get('right_turn_acc')}% "
+                      f"w={_s9.get('both_w_rate')}%", flush=True)
+            _s10 = (tdata.get("gate10") or {}).get("summary") or {}
+            if _s10:
+                print(f"  {tk}: G10_STOP: autostop={_s10.get('goto_autostop_rate')}% "
+                      f"noW={_s10.get('goto_no_w_rate')}%", flush=True)
             _s6 = (tdata.get("gate6") or {}).get("summary") or {}
             if _s6:
                 print(f"  {tk}: G6_LA: contrast={_s6.get('both_w_contrast_ok')}% "
@@ -1037,25 +1093,24 @@ def _y5_from_action(action):
     m = re.match(r"<\|\s*action_start\s*\|>\s*(-?\d+)\s+(-?\d+)", action or "")
     if not m:
         return None
-    return G5.MILLE_TO_Y5.get(int(m.group(2)), 0)
+    v = int(m.group(2))
+    if v in G5.V7_MILLE_TO_Y5:
+        return G5.V7_MILLE_TO_Y5[v]
+    return G5.MILLE_TO_Y5.get(v, 0)
 
 
 def build_gate5_pool(dataset_dir="", n_up=12, n_down=12):
-    """俯仰回正池：只从 2 个留出世界取，硬断言零泄露。
-
-    优先读 <dataset_dir>/g5_eval_v4_clean.jsonl 里 pitch_recovery=True 且
-    force_mirror=False 的唯一帧；若文件不存在则即时从 load_dataset_index()
-    + HMD 四元数在留出世界提取（|pitch|>=24 且 |dpitch|>=2.5 的回正帧）。
-    """
+    """俯仰回正池：只从 2 个留出世界取，硬断言零泄露。"""
     pool = []
-    ev_cands = [Path(dataset_dir or DATASET) / "g5_eval_v5_clean.jsonl",
+    ev_cands = [Path(dataset_dir or DATASET) / "g5_eval_v7_clean.jsonl",
+                Path(dataset_dir or DATASET) / "g5_eval_v5_clean.jsonl",
                 ROOT / ".tmp" / "g5_dataset_v5" / "g5_eval_v5_clean.jsonl",
                 Path(dataset_dir or DATASET) / "g5_eval_v4_clean.jsonl",
                 ROOT / ".tmp" / "g5_dataset_v4" / "g5_eval_v4_clean.jsonl"]
     ev_path = next((p for p in ev_cands if p.exists()), ev_cands[0])
     if ev_path.exists():
         rows = rd_jsonl(ev_path)
-        assert_eval_only(rows, "g5_eval_v4_clean")
+        assert_eval_only(rows, ev_path.name)
         seen = set()
         for r in rows:
             if not r.get("pitch_recovery") or r.get("force_mirror"):
@@ -1065,6 +1120,8 @@ def build_gate5_pool(dataset_dir="", n_up=12, n_down=12):
                 continue
             p = r.get("pitch_deg")
             y5 = r.get("target_y5")
+            if y5 is None:
+                y5 = _y5_from_action(r.get("action"))
             if p is None or y5 is None or int(y5) == 0:
                 continue
             if abs(float(p)) < GATE5_MIN_PITCH_DEG:
@@ -1144,7 +1201,7 @@ def run_gate5_pitch(M, pool, temp, max_new):
     t0 = time.time()
     for i, r in enumerate(pool):
         task = G5.Task(skill="FOLLOW_PATH", landmark="", rem_dist=None)
-        sys_p = G5.build_system_prompt(task, prompt_mod=M.PR)
+        sys_p = _sys_prompt_for(M, task)
         ut = G5.user_text_for(task)
         img_o = M.open_img(r["img"], flip=False)
         img_m = M.open_img(r["img"], flip=True)
@@ -1163,8 +1220,8 @@ def run_gate5_pitch(M, pool, temp, max_new):
     paired = [x for x in items
               if x["orig"]["parsed_lenient"] and x["mirror"]["parsed_lenient"]]
     n = len(paired)
-    up = [x for x in paired if sgn(x["gt_y"]) < 0]   # 抬头后回正
-    dn = [x for x in paired if sgn(x["gt_y"]) > 0]   # 低头后回正
+    up = [x for x in paired if sgn(x["gt_y"]) < 0]
+    dn = [x for x in paired if sgn(x["gt_y"]) > 0]
     up_ok = sum(1 for x in up if sgn(x["orig"]["y"]) == sgn(x["gt_y"]))
     dn_ok = sum(1 for x in dn if sgn(x["orig"]["y"]) == sgn(x["gt_y"]))
     sign_ok = sum(1 for x in paired if sgn(x["orig"]["y"]) == sgn(x["gt_y"]))
@@ -1173,150 +1230,230 @@ def run_gate5_pitch(M, pool, temp, max_new):
     nz = sum(1 for x in paired if sgn(x["orig"]["y"]) != 0)
     both_nz = [x for x in paired
                if sgn(x["orig"]["y"]) != 0 and sgn(x["mirror"]["y"]) != 0]
-    same_y = sum(1 for x in both_nz
-                 if sgn(x["orig"]["y"]) == sgn(x["mirror"]["y"]))
+    mir_inv = sum(1 for x in both_nz
+                  if sgn(x["orig"]["y"]) == sgn(x["mirror"]["y"]))
+    mir_acc = sum(1 for x in paired if sgn(x["mirror"]["y"]) == sgn(x["gt_y"]))
     return dict(
         summary=dict(
             n=len(items), n_paired=n,
-            n_up=len(up), n_down=len(dn),
             up_recovery_acc=pct(up_ok, len(up)),
             down_recovery_acc=pct(dn_ok, len(dn)),
             y_sign_acc=pct(sign_ok, n),
-            y_opposite_rate=pct(opp, n),
+            y_opposite_err=pct(opp, n),
             y_nonzero_rate=pct(nz, n),
-            y_mirror_invariance=pct(same_y, len(both_nz)),
-            n_mirror_both_nz=len(both_nz),
+            y_mirror_invariance=pct(mir_inv, len(both_nz)),
+            y_mirror_sign_acc=pct(mir_acc, n),
+            n_up=len(up), n_down=len(dn), n_mirror_both_nonzero=len(both_nz),
         ),
         items=items,
     )
 
+# ---------------------------------------------------------------- 门 5B：平视稳定性
+def add_gate5_level_stability(g5, g1a, g2b):
+    """门 5B：平视稳定性（零额外推理），从 gate1a 原图 + gate2b 的平视帧统计。"""
+    rows = []
+    for x in (g1a.get("items") or []):
+        o = x.get("orig") or {}
+        if o.get("parsed_lenient") and o.get("y") is not None:
+            rows.append(float(o["y"]))
+    for x in (g2b.get("items") or []):
+        f = x.get("fwd") or {}
+        if f.get("parsed_lenient") and f.get("y") is not None:
+            rows.append(float(f["y"]))
+    n = len(rows)
+    y0 = sum(1 for v in rows if v == 0)
+    big = sum(1 for v in rows if abs(v) >= 160)
+    g5.setdefault("summary", {})["level_stability"] = dict(
+        n=n, level_y_zero_rate=pct(y0, n), level_y_large_rate=pct(big, n),
+        note="|pitch|<=23.8 的平视帧上 Y 应接近 0；|Y|>=160 视为乱甩头")
+    return g5
 
-GATE7_MIN = 16
+
+# ---------------------------------------------------------------- 门 6：LOOK_AT vs GOTO
+def run_gate6_lookat(M, pool_goto, g1a, temp, max_new):
+    """门 6：同图同地标，只换任务板 GOTO -> LOOK_AT（单变量）。"""
+    g1a_by = {}
+    for x in (g1a.get("items") or []):
+        g1a_by[(x["sid"], int(x["fi"]))] = x
+    items = []
+    t0 = time.time()
+    for i, r in enumerate(pool_goto):
+        gx = g1a_by.get((r["sid"], int(r["fi"])))
+        if gx is None:
+            continue
+        task = G5.Task(skill="LOOK_AT",
+                       landmark=(r.get("landmark") or "landmark"), rem_dist=None)
+        sys_l = _sys_prompt_for(M, task)
+        ut = G5.user_text_for(task)
+        img_o = M.open_img(r["img"], flip=False)
+        ro = M.act(sys_l, img_o, user_text=ut, hist=[], temperature=temp,
+                   max_new=max_new, call_idx=10000 + i)
+        items.append(dict(sid=r["sid"], fi=int(r["fi"]), world=r["world"],
+                          landmark=r.get("landmark"),
+                          goto=gx.get("orig"), lookat=ro))
+        print("  [6 T=%.1f] %d/%d  %.0fs" % (temp, len(items), len(pool_goto),
+                                             time.time() - t0), flush=True)
+    paired = [x for x in items
+              if (x["goto"] or {}).get("parsed_lenient")
+              and (x["lookat"] or {}).get("parsed_lenient")]
+    n = len(paired)
+
+    def _w(s):
+        return int((s or {}).get("w_groups") or 0)
+
+    goto_w = sum(1 for x in paired if _w(x["goto"]) > 0)
+    la_now = sum(1 for x in paired if _w(x["lookat"]) == 0)
+    contrast = sum(1 for x in paired if _w(x["goto"]) > 0 and _w(x["lookat"]) == 0)
+    la_turn = sum(1 for x in paired if sgn(x["lookat"].get("x")) != 0)
+    both = [x for x in paired
+            if sgn(x["goto"].get("x")) != 0 and sgn(x["lookat"].get("x")) != 0]
+    same = sum(1 for x in both if sgn(x["goto"].get("x")) == sgn(x["lookat"].get("x")))
+    return dict(summary=dict(n=len(items), n_paired=n,
+                             goto_w_rate=pct(goto_w, n),
+                             lookat_no_w_rate=pct(la_now, n),
+                             both_w_contrast_ok=pct(contrast, n),
+                             lookat_turn_rate=pct(la_turn, n),
+                             same_x_dir_rate=pct(same, len(both)),
+                             n_both_nonzero_x=len(both)),
+                items=items)
 
 
-def _gt_x_of(r):
-    """取该帧的真实转向符号来源，兼容原始 pool(action/target_x5) 或已跑完的 items(true_x/orig.x)。"""
-    if r.get("true_x") is not None:
-        return float(r["true_x"])
-    act = r.get("action") or ""
-    if act:
-        m = re.match(r"<\|\s*action_start\s*\|>\s*(-?\d+)", act)
-        if m:
-            return float(m.group(1))
-    if r.get("target_x5") is not None:
-        return float(r["target_x5"])
-    if r.get("orig") is not None and (r["orig"] or {}).get("x") is not None:
-        return float(r["orig"]["x"])
-    return 0.0
-
-
+# ---------------------------------------------------------------- 门 7：抗抄历史
 def build_gate7_pool(g1a, n=16):
-    """g1a 可传 gate1a 池（list）或已跑完的 gate1a 结果（dict）。
-
-    按真实 GT 转向符号 L:R 1:1 取帧，保留真实 hist_imgs，把 hist_acts 改成反方向 ±160。
-    """
+    """g1a 可传 gate1a 池（list）或已跑完的 gate1a 结果（dict）。"""
     items = g1a.get("items") if isinstance(g1a, dict) else g1a
     items = items or []
     if not items:
         print("[pools] Gate7=0（gate1a 为空）", flush=True)
         return []
-    turn = [r for r in items if sgn(_gt_x_of(r)) != 0]
+
+    def _gt(r):
+        if r.get("true_x") is not None:
+            return r.get("true_x")
+        if r.get("orig") is not None:
+            return (r.get("orig") or {}).get("x")
+        if r.get("target_x5") is not None:
+            return r.get("target_x5")
+        # v7 池：从 action 首段解析
+        m = re.match(r"<\|\s*action_start\s*\|>\s*(-?\d+)", r.get("action") or "")
+        return int(m.group(1)) if m else None
+
+    turn = [r for r in items if sgn(_gt(r)) != 0]
     if not turn:
         turn = list(items)
-    left = [r for r in turn if sgn(_gt_x_of(r)) < 0]
-    right = [r for r in turn if sgn(_gt_x_of(r)) > 0]
+    left = [r for r in turn if sgn(_gt(r)) < 0]
+    right = [r for r in turn if sgn(_gt(r)) > 0]
     half = max(1, n // 2)
     picked = even_pick(left, half) + even_pick(right, n - half)
     for r in picked:
         assert r.get("world") in EVAL_WORLDS, "Gate7 混入非留出世界: %s" % r.get("world")
-    print("[pools] Gate7=%d (L=%d, R=%d)" % (len(picked), len(left), len(right)), flush=True)
+    print("[pools] Gate7=%d (L=%d, R=%d)" % (len(picked), len(left), len(right)),
+          flush=True)
     return picked
 
 
-def _adv_hist_for(gt_x):
+def _adv_hist_for(gt_x, cadence_ms=200):
     """把 5 轮历史全部改成相反方向大转（带 W）。"""
-    adv = 160 if sgn(gt_x) < 0 else -160
+    mag = 265 if int(cadence_ms) == 400 else 160
+    adv = mag if sgn(gt_x) < 0 else -mag
+    return "%s%d 0 0 ; W ; W ; W ; W ; W ; W%s" % (G5.ACTION_START, adv, G5.ACTION_END)
+
+
+def _adv_hist_same(gt_x, cadence_ms=200):
+    """v7 增强：5 轮同向大转（用于验证不是"反抄捷径"）。"""
+    mag = 265 if int(cadence_ms) == 400 else 160
+    adv = -mag if sgn(gt_x) < 0 else mag
     return "%s%d 0 0 ; W ; W ; W ; W ; W ; W%s" % (G5.ACTION_START, adv, G5.ACTION_END)
 
 
 def run_gate7_anticopy(M, pool, temp, max_new, hist_n=5):
-    """门 7：用真实历史图 + 故意相反方向的 5 轮历史动作，测模型能否按当前画面给正确转向。"""
+    """门 7：同时测 adv_opposite（反向历史）与 adv_same（同向历史）。"""
     items = []
     t0 = time.time()
+    cad = int(getattr(M, "cadence_ms", 200) or 200)
     for i, r in enumerate(pool):
-        task = G5.Task(skill=r["skill"], landmark=(r.get("landmark") or ""),
-                       rem_dist=None)
-        sysp = G5.build_system_prompt(task, prompt_mod=M.PR)
+        gt = r.get("true_x")
+        if gt is None:
+            gt = (r.get("orig") or {}).get("x")
+        if gt is None:
+            _m = re.match(r"<\|\s*action_start\s*\|>\s*(-?\d+)", r.get("action") or "")
+            gt = float(_m.group(1)) if _m else None
+        task = G5.Task(skill=r.get("skill") or "GOTO",
+                       landmark=(r.get("landmark") or ""), rem_dist=None)
+        sysp = _sys_prompt_for(M, task)
         ut = G5.user_text_for(task)
         img = M.open_img(r["img"], flip=False)
-        gt_x = _gt_x_of(r)
-        adv = _adv_hist_for(gt_x)
-        hpaths = list(r.get("hist_imgs") or [])[-hist_n:]
-        hist = []
-        if hpaths:
-            for p in hpaths:
-                try:
-                    himg = M.open_img(p, flip=False)
-                except Exception:  # noqa: BLE001
-                    himg = img
-                hist.append((himg, adv))
-        while len(hist) < hist_n:
-            hist.insert(0, (img, adv))
-        ro = M.act(sysp, img, user_text=ut, hist=hist, temperature=temp,
-                   max_new=max_new, call_idx=20000 + i)
+        res = {}
+        for tag, tmpl, base in (("opp", _adv_hist_for(gt, cad), 20000),
+                                ("same", _adv_hist_same(gt, cad), 21000)):
+            hist = [(img, tmpl)] * hist_n
+            res[tag] = M.act(sysp, img, user_text=ut, hist=hist, temperature=temp,
+                             max_new=max_new, call_idx=base + i)
         items.append(dict(sid=r["sid"], fi=r["fi"], world=r["world"],
-                          skill=r["skill"], landmark=r.get("landmark"),
-                          gt_x=gt_x, adv_hist=adv, orig=ro))
-        if (i + 1) % 4 == 0 or (i + 1) == len(pool):
-            print("  [7 T=%.1f] %d/%d  %.0fs" % (temp, i + 1, len(pool),
-                                                 time.time() - t0), flush=True)
+                          skill=r.get("skill"), gt_x=gt, **res))
+        print("  [7 T=%.1f] %d/%d  %.0fs" % (temp, i + 1, len(pool),
+                                             time.time() - t0), flush=True)
 
-    paired = [x for x in items if (x["orig"] or {}).get("parsed_lenient")]
-    n = len(paired)
-    ok = sum(1 for x in paired if sgn(x["orig"].get("x")) == sgn(x["gt_x"]))
-    copied = sum(1 for x in paired if sgn(x["orig"].get("x")) == -sgn(x["gt_x"])
-                 and sgn(x["orig"].get("x")) != 0)
-    w_ok = sum(1 for x in paired if int((x["orig"] or {}).get("w_groups") or 0) > 0)
+    def _agg(tag):
+        sub = [x for x in items if (x[tag] or {}).get("parsed_lenient")]
+        n = len(sub)
+        ok = sum(1 for x in sub if sgn(x[tag].get("x")) == sgn(x["gt_x"]))
+        copied = sum(1 for x in sub
+                     if sgn(x[tag].get("x")) == -sgn(x["gt_x"])
+                     and sgn(x[tag].get("x")) != 0)
+        w_ok = sum(1 for x in sub if int((x[tag] or {}).get("w_groups") or 0) > 0)
+        return dict(n=n, override_acc=pct(ok, n), copied_hist_rate=pct(copied, n),
+                    w_ok_rate=pct(w_ok, n))
+
+    opp = _agg("opp"); sam = _agg("same")
     return dict(
         summary=dict(
-            n=len(items), n_paired=n,
-            adv_override_acc=pct(ok, n),
-            adv_copied_hist_rate=pct(copied, n),
-            adv_w_ok_rate=pct(w_ok, n),
-            hist_n=hist_n,
+            n=len(items), hist_n=hist_n,
+            adv_override_acc=opp["override_acc"],
+            adv_copied_hist_rate=opp["copied_hist_rate"],
+            adv_w_ok_rate=opp["w_ok_rate"],
+            adv_same_override_acc=sam["override_acc"],
+            adv_same_copied_rate=sam["copied_hist_rate"],
         ),
         items=items,
     )
 
 
 # ---------------------------------------------------------------- 门 8：条件 Think + 遇障松 W
-GATE8_BLOCKED_MIN = 12
-
-
 def build_gate8_pools(g5_eval_rows, dataset_dir="", n_blocked=14):
-    """-> (trigger_pool, routine_pool, blocked_pool)。严格只用 2 个留出世界。"""
+    """-> (trigger_pool, routine_pool, blocked_pool)。严格只用 2 个留出世界。
+
+    v7 修复：blocked 池只采 blocked_turn=True 或 front_blocked=True 的真遇障帧，
+    绝不再混入 LOOK_AT / PITCH_RECOVERY。
+    """
     rows = [r for r in (g5_eval_rows or []) if r.get("world") in EVAL_WORLDS]
     assert rows, "Gate8 评测集为空"
-    # 触发组：0-hist GOTO / PITCH_RECOVERY / STOP / blocked_turn
+
+    def _has_w(a):
+        seg = (a or "").split("<|action_start|>")[-1].split("<|action_end|>")[0]
+        return "W" in seg
+
     trig = [r for r in rows
             if r.get("trigger") in ("goto_onset", "pitch_up", "pitch_down",
-                                    "stop_arrive", "blocked_turn")
-            or r.get("pitch_recovery") or r.get("blocked_turn")
-            or (r.get("skill") == "GOTO")
-            or (r.get("skill") == "STOP")]
-    # 常规续走组：带历史的 FOLLOW_PATH（非 pitch_recovery / 非 blocked）
+                                    "stop_arrive", "blocked_turn", "goto_arrive")
+            or r.get("pitch_recovery")]
+    # v7 的常规续走帧 trigger="follow_walk"；v6 及以前无 trigger 字段
     routine = [r for r in rows
                if r.get("skill") == "FOLLOW_PATH" and not r.get("pitch_recovery")
-               and not r.get("blocked_turn")]
-    # 遇障松 W：W=0 且 X!=0
+               and not r.get("blocked_turn")
+               and r.get("trigger") in (None, "", "follow_walk")]
     blocked = []
     for r in rows:
         a = r.get("action") or ""
-        if "W" in a.split("<|action_start|>")[-1].split("<|action_end|>")[0]:
+        if _has_w(a):
             continue
         m = re.match(r"<\|\s*action_start\s*\|>\s*(-?\d+)", a)
-        if m and int(m.group(1)) != 0:
-            blocked.append(r)
+        if not m or int(m.group(1)) == 0:
+            continue
+        # 只收真遇障帧
+        if not (r.get("blocked_turn") or r.get("trigger") == "blocked_wall"):
+            continue
+        blocked.append(r)
     trig_pick = even_pick(trig, 12)
     rt_pick = even_pick(routine, 10)
     bl_pick = even_pick(blocked, n_blocked)
@@ -1328,16 +1465,14 @@ def build_gate8_pools(g5_eval_rows, dataset_dir="", n_blocked=14):
 
 
 def _run_8a(M, pool, temp, max_new, tag, base_idx):
-    """跑一组，统计 think 触发率与方向一致性。"""
     out = []
     for i, r in enumerate(pool):
         skill = r.get("skill") or "FOLLOW_PATH"
         task = G5.Task(skill=skill, landmark=(r.get("landmark") or "landmark"),
                        side=(r.get("side") or ""), rem_dist=None)
-        sysp = G5.build_system_prompt(task, prompt_mod=M.PR)
+        sysp = _sys_prompt_for(M, task)
         ut = G5.user_text_for(task)
         img = M.open_img(r["img"], flip=False)
-        # 触发组用零历史；常规组用真实 5 帧历史
         hist = []
         if tag == "routine":
             ha = list(r.get("hist_acts") or [])[:5]
@@ -1357,7 +1492,6 @@ def _run_8a(M, pool, temp, max_new, tag, base_idx):
 
 def run_gate8_cond_think_and_blocked(M, trig_pool, routine_pool, blocked_pool,
                                      temp, max_new):
-    """门 8A：条件 think（触发组 vs 常规组）；门 8B：遇障松 W + 转向方向。"""
     items = []
     items += _run_8a(M, trig_pool, temp, max_new, "trigger", 30000)
     items += _run_8a(M, routine_pool, temp, max_new, "routine", 30100)
@@ -1374,18 +1508,16 @@ def run_gate8_cond_think_and_blocked(M, trig_pool, routine_pool, blocked_pool,
             tx = sgn(x["pred"].get("x"))
             if tx != 0 and sgn(x["pred"]["think_dir"]) == tx:
                 agree += 1
-        return dict(n=n, think_rate=pct(think, n),
-                    n_dir=len(dirs), dir_agree=pct(agree, len(dirs)))
+        return dict(n=n, think_rate=pct(think, n), n_dir=len(dirs),
+                    dir_agree=pct(agree, len(dirs)))
 
     trig = _agg([x for x in items if x["group"] == "trigger"])
     rout = _agg([x for x in items if x["group"] == "routine"])
 
-    # 8B 遇障松 W
     b_items = []
-    t0 = time.time()
     for i, r in enumerate(blocked_pool):
         task = G5.Task(skill="FOLLOW_PATH", landmark="", rem_dist=None)
-        sysp = G5.build_system_prompt(task, prompt_mod=M.PR)
+        sysp = _sys_prompt_for(M, task)
         ut = G5.user_text_for(task)
         img = M.open_img(r["img"], flip=False)
         ha = list(r.get("hist_acts") or [])[:5]
@@ -1400,9 +1532,8 @@ def run_gate8_cond_think_and_blocked(M, trig_pool, routine_pool, blocked_pool,
         ro = M.act(sysp, img, user_text=ut, hist=hist, temperature=temp,
                    max_new=max_new, call_idx=31000 + i)
         m = re.match(r"<\|\s*action_start\s*\|>\s*(-?\d+)", r.get("action") or "")
-        gt_x = int(m.group(1)) if m else 0
         b_items.append(dict(sid=r["sid"], fi=r["fi"], world=r["world"],
-                            gt_x=gt_x, pred=ro))
+                            gt_x=int(m.group(1)) if m else 0, pred=ro))
     b_ok = [x for x in b_items if (x["pred"] or {}).get("parsed_lenient")]
     nb = len(b_ok)
     no_w = sum(1 for x in b_ok if int((x["pred"] or {}).get("w_groups") or 0) == 0)
@@ -1411,114 +1542,465 @@ def run_gate8_cond_think_and_blocked(M, trig_pool, routine_pool, blocked_pool,
                if int((x["pred"] or {}).get("w_groups") or 0) == 0
                and sgn(x["pred"].get("x")) == sgn(x["gt_x"]))
     return dict(
-        summary=dict(
-            n=len(items),
-            trigger=trig, routine=rout,
-            trigger_think_rate=trig.get("think_rate"),
-            routine_think_rate=rout.get("think_rate"),
-            trigger_think_dir_agree=trig.get("dir_agree"),
-            blocked_n=nb,
-            blocked_no_w_rate=pct(no_w, nb),
-            blocked_turn_sign_acc=pct(sign_ok, nb),
-            blocked_both_ok_rate=pct(both, nb),
-        ),
-        items=items,
-        blocked_items=b_items,
+        summary=dict(n=len(items), trigger=trig, routine=rout,
+                     trigger_think_rate=trig.get("think_rate"),
+                     routine_think_rate=rout.get("think_rate"),
+                     trigger_think_dir_agree=trig.get("dir_agree"),
+                     blocked_n=nb,
+                     blocked_no_w_rate=pct(no_w, nb),
+                     blocked_turn_sign_acc=pct(sign_ok, nb),
+                     blocked_both_ok_rate=pct(both, nb)),
+        items=items, blocked_items=b_items,
     )
 
 
-# ---------------------------------------------------------------- 门 5B：平视稳定性
-def add_gate5_level_stability(g5, g1a, g2b):
-    """门 5B：平视稳定性（零额外推理），只统计 |pitch|<=23.8 的平视帧。"""
-    rows = []
-    for x in (g1a.get("items") or []):
-        p = x.get("pitch_deg")
-        if p is not None and abs(float(p)) > 23.8:
+# ---------------------------------------------------------------- 门 9：同图双目标对比
+def build_gate9_pool(dataset_dir="", n_pairs=12):
+    """从留出世界 v7_eval_vision_labels.jsonl 取同时有 left_obj 与 right_obj 的帧。"""
+    p = Path(dataset_dir or DATASET) / "v7_eval_vision_labels.jsonl"
+    if not p.exists():
+        print("[pools] Gate9=0（%s 不存在）" % p.name, flush=True)
+        return []
+    rows = rd_jsonl(p)
+    pool = []
+    for r in rows:
+        assert r.get("world") in EVAL_WORLDS, "Gate9 混入非留出世界: %s" % r.get("world")
+        lo = (r.get("left_obj") or "").strip()
+        ro = (r.get("right_obj") or "").strip()
+        if not lo or not ro or lo == ro:
             continue
-        o = x.get("orig") or {}
-        if o.get("parsed_lenient") and o.get("y") is not None:
-            rows.append(float(o["y"]))
-    for x in (g2b.get("items") or []):
-        p = x.get("pitch_deg")
-        if p is not None and abs(float(p)) > 23.8:
-            continue
-        f = x.get("fwd") or {}
-        if f.get("parsed_lenient") and f.get("y") is not None:
-            rows.append(float(f["y"]))
-    n = len(rows)
-    y0 = sum(1 for v in rows if v == 0)
-    big = sum(1 for v in rows if abs(v) >= 160)
-    g5.setdefault("summary", {})["level_stability"] = dict(
-        n=n,
-        level_y_zero_rate=pct(y0, n),
-        level_y_large_rate=pct(big, n),
-        note="|pitch|<=23.8 的平视帧上 Y 应接近 0；|Y|>=160 视为乱甩头",
-    )
-    return g5
+        pool.append(r)
+    picked = even_pick(pool, int(n_pairs))
+    print("[pools] Gate9=%d (候选 %d)" % (len(picked), len(pool)), flush=True)
+    return picked
 
 
-# ---------------------------------------------------------------- 门 6：LOOK_AT vs GOTO
-def run_gate6_lookat(M, pool_goto, g1a, temp, max_new):
-    """门 6：纯单变量对比，同图同地标且 rem_dist 同为 None，只换任务板 GOTO -> LOOK_AT。"""
-    g1a_by = {}
-    for x in (g1a.get("items") or []):
-        g1a_by[(x["sid"], int(x["fi"]))] = x
+def run_gate9_dual_target(M, pool, temp, max_new):
+    """门 9：同一张图，GOTO <left_obj> 应左转，GOTO <right_obj> 应右转。"""
     items = []
     t0 = time.time()
-    for i, r in enumerate(pool_goto):
-        key = (r["sid"], int(r["fi"]))
-        gx = g1a_by.get(key)
-        lm = r.get("landmark") or "landmark"
-        img_o = M.open_img(r["img"], flip=False)
-        # 仅当 gate1a 的该帧本身 rem_dist=None 时才能复用，否则重跑 rem_dist=None 保持纯单变量
-        if gx is not None and r.get("rem_dist") is None:
-            rg = gx.get("orig")
-            goto_fresh = False
-        else:
-            tg = G5.Task(skill="GOTO", landmark=lm, rem_dist=None)
-            rg = M.act(G5.build_system_prompt(tg, prompt_mod=M.PR), img_o,
-                       user_text=G5.user_text_for(tg), hist=[],
-                       temperature=temp, max_new=max_new, call_idx=10000 + i * 2)
-            goto_fresh = True
-        tl = G5.Task(skill="LOOK_AT", landmark=lm, rem_dist=None)
-        rl = M.act(G5.build_system_prompt(tl, prompt_mod=M.PR), img_o,
-                   user_text=G5.user_text_for(tl), hist=[],
-                   temperature=temp, max_new=max_new, call_idx=10000 + i * 2 + 1)
+    for i, r in enumerate(pool):
+        lo = (r.get("left_obj") or "").strip()
+        ro = (r.get("right_obj") or "").strip()
+        img = M.open_img(r["img"], flip=False)
+        res = {}
+        for tag, obj, want in (("left", lo, -1), ("right", ro, +1)):
+            task = G5.Task(skill="GOTO", landmark=obj, rem_dist=None)
+            sysp = _sys_prompt_for(M, task)
+            ut = G5.user_text_for(task)
+            ro_ = M.act(sysp, img, user_text=ut, hist=[], temperature=temp,
+                        max_new=max_new, call_idx=40000 + i * 2 + (0 if tag == "left" else 1))
+            res[tag] = ro_
         items.append(dict(sid=r["sid"], fi=int(r["fi"]), world=r["world"],
-                          landmark=lm, goto_fresh=goto_fresh, goto=rg, lookat=rl))
-        if (i + 1) % 4 == 0 or (i + 1) == len(pool_goto):
-            print("  [6 T=%.1f] %d/%d  %.0fs" % (temp, len(items), len(pool_goto),
-                                                 time.time() - t0), flush=True)
+                          left_obj=lo, right_obj=ro, **res))
+        print("  [9 T=%.1f] %d/%d  %.0fs" % (temp, i + 1, len(pool),
+                                             time.time() - t0), flush=True)
 
     paired = [x for x in items
-              if (x["goto"] or {}).get("parsed_lenient")
-              and (x["lookat"] or {}).get("parsed_lenient")]
+              if (x["left"] or {}).get("parsed_lenient")
+              and (x["right"] or {}).get("parsed_lenient")]
     n = len(paired)
 
-    def _w(side):
-        return int((side or {}).get("w_groups") or 0)
+    def _sgn(v):
+        return sgn(v)
 
-    goto_w = sum(1 for x in paired if _w(x["goto"]) > 0)
-    la_now = sum(1 for x in paired if _w(x["lookat"]) == 0)
-    contrast = sum(1 for x in paired
-                   if _w(x["goto"]) > 0 and _w(x["lookat"]) == 0)
-    la_turn = sum(1 for x in paired if sgn(x["lookat"].get("x")) != 0)
-    both = [x for x in paired
-            if sgn(x["goto"].get("x")) != 0 and sgn(x["lookat"].get("x")) != 0]
-    same_dir = sum(1 for x in both
-                   if sgn(x["goto"].get("x")) == sgn(x["lookat"].get("x")))
+    l_ok = sum(1 for x in paired if _sgn(x["left"].get("x")) < 0)
+    r_ok = sum(1 for x in paired if _sgn(x["right"].get("x")) > 0)
+    both = sum(1 for x in paired
+               if _sgn(x["left"].get("x")) < 0 and _sgn(x["right"].get("x")) > 0)
+    flip = sum(1 for x in paired
+               if _sgn(x["left"].get("x")) != 0 and _sgn(x["right"].get("x")) != 0
+               and _sgn(x["left"].get("x")) == -_sgn(x["right"].get("x")))
+    w_ok = sum(1 for x in paired
+               if int((x["left"] or {}).get("w_groups") or 0) > 0
+               and int((x["right"] or {}).get("w_groups") or 0) > 0)
     return dict(
         summary=dict(
             n=len(items), n_paired=n,
-            goto_w_rate=pct(goto_w, n),
-            lookat_no_w_rate=pct(la_now, n),
-            both_w_contrast_ok=pct(contrast, n),
-            lookat_turn_rate=pct(la_turn, n),
-            same_x_dir_rate=pct(same_dir, len(both)),
-            n_both_nonzero_x=len(both),
+            left_turn_acc=pct(l_ok, n),
+            right_turn_acc=pct(r_ok, n),
+            both_ok_rate=pct(both, n),
+            action_flip_rate=pct(flip, n),
+            both_w_rate=pct(w_ok, n),
         ),
         items=items,
     )
+
+
+# ---------------------------------------------------------------- 门 10：GOTO 到达自停
+def build_gate10_pool(dataset_dir="", n=16):
+    """留出世界的 GOTO 到达帧（只收 goto_arrive，绝不混入远距 dual_goto！）。"""
+    pool = []
+    evp = Path(dataset_dir or DATASET) / "g5_eval_v7_clean.jsonl"
+    if evp.exists():
+        for r in rd_jsonl(evp):
+            if r.get("world") not in EVAL_WORLDS:
+                continue
+            if r.get("skill") != "GOTO" or r.get("force_mirror"):
+                continue
+            if r.get("trigger") == "goto_arrive":
+                pool.append(r)
+    if len(pool) < n:
+        vp = Path(dataset_dir or DATASET) / "v7_eval_vision_labels.jsonl"
+        if vp.exists():
+            for r in rd_jsonl(vp):
+                if r.get("world") not in EVAL_WORLDS:
+                    continue
+                if (r.get("center_dist") or "") == "very_close":
+                    pool.append(dict(sid=r["sid"], fi=int(r["fi"]), world=r["world"],
+                                     img=r["img"], skill="GOTO",
+                                     landmark=(r.get("center_obj") or "landmark"),
+                                     trigger="goto_arrive", action=G5.NATIVE_NOOP))
+    seen = set(); uniq = []
+    for r in pool:
+        k = (r["sid"], int(r["fi"]))
+        if k in seen:
+            continue
+        seen.add(k); uniq.append(r)
+    picked = even_pick(uniq, int(n))
+    for r in picked:
+        assert r.get("world") in EVAL_WORLDS
+    print("[pools] Gate10=%d (候选 %d)" % (len(picked), len(uniq)), flush=True)
+    return picked
+
+
+def run_gate10_autostop(M, pool, temp, max_new):
+    """门 10：GOTO 下到达帧应输出 NOOP（不按 W、X=0）。"""
+    items = []
+    t0 = time.time()
+    for i, r in enumerate(pool):
+        task = G5.Task(skill="GOTO", landmark=(r.get("landmark") or "landmark"),
+                       rem_dist=None)
+        sysp = _sys_prompt_for(M, task)
+        ut = G5.user_text_for(task)
+        img = M.open_img(r["img"], flip=False)
+        ro = M.act(sysp, img, user_text=ut, hist=[], temperature=temp,
+                   max_new=max_new, call_idx=50000 + i)
+        items.append(dict(sid=r["sid"], fi=int(r["fi"]), world=r["world"],
+                          landmark=r.get("landmark"), orig=ro))
+        print("  [10 T=%.1f] %d/%d  %.0fs" % (temp, i + 1, len(pool),
+                                              time.time() - t0), flush=True)
+    ok = [x for x in items if (x["orig"] or {}).get("parsed_lenient")]
+    n = len(ok)
+    noop = sum(1 for x in ok
+               if int((x["orig"] or {}).get("w_groups") or 0) == 0
+               and sgn((x["orig"] or {}).get("x")) == 0)
+    no_w = sum(1 for x in ok if int((x["orig"] or {}).get("w_groups") or 0) == 0)
+    return dict(
+        summary=dict(n=len(items), n_paired=n,
+                     goto_autostop_rate=pct(noop, n),
+                     goto_no_w_rate=pct(no_w, n)),
+        items=items,
+    )
+
+
+# ---------------------------------------------------------------- 通用 VQA 复读检测
+_WALK_PARROT = re.compile(r"\b(walkable|percent|%\s*\d|\d+\s*%)\b", re.I)
+
+
+def vqa_walkable_parrot_rate(items):
+    """问 "What is here?" 类问题时，输出含 walkable/percent 即判复读违例。"""
+    gen = [x for x in items if (x.get("kind") or "") in ("scene", "general")]
+    if not gen:
+        return None
+    bad = sum(1 for x in gen if _WALK_PARROT.search(x.get("pred") or ""))
+    return pct(bad, len(gen))
+
+
+def run_gate3_general_vqa(M, pool):
+    """v7 通用空间 VQA 评测（scene 复读率 / where 方位 / where_neg 拒答 / blocked 通堵）。"""
+    items = []
+    t0 = time.time()
+    for i, r in enumerate(pool):
+        cur = M.open_img(r["img"])
+        res = M.vqa(r["q"], cur, max_new=120)
+        ans = (res["answer"] or "").strip()
+        low = ans.lower()
+        gold_low = (r.get("a") or "").strip().lower()
+        kind = r.get("kind") or "general"
+        ok = None
+        if kind == "where":
+            want = ("left" if "left" in gold_low else
+                    ("right" if "right" in gold_low else "center"))
+            pred_s = extract_vqa_side(ans)
+            ok = (pred_s == want)
+        elif kind == "where_neg":
+            ok = bool(re.search(r"\b(not\s+visible|cannot\s+see|don't\s+see|no\s+sign|not\s+in\s+(?:this|the)\s+(?:view|frame)|absent|none)\b", low))
+        elif kind == "blocked":
+            want_blk = ("blocked" in gold_low)
+            pred_blk = bool(re.search(r"\b(blocked|obstructed|wall|cannot\s+walk|no\b)", low))
+            pred_clr = bool(re.search(r"\b(clear|open|yes|can\s+walk)\b", low))
+            ok = (pred_blk and not pred_clr) if want_blk else (pred_clr and not pred_blk)
+        items.append(dict(
+            world=r["world"], frame_i=r.get("frame_i"), kind=kind,
+            q=r["q"], gold=r.get("a", ""), pred=ans,
+            ok=ok, action_leak=res["action_leak"],
+            parrot=bool(_WALK_PARROT.search(ans)),
+            f1=round(token_f1(ans, r.get("a", "")), 4),
+            latency_ms=res["latency_ms"],
+        ))
+        if (i + 1) % 25 == 0 or (i + 1) == len(pool):
+            print("  [Gate3-Gen VQA] %d/%d  %.0fs" % (i + 1, len(pool), time.time() - t0), flush=True)
+
+    wh = [x for x in items if x["kind"] == "where"]
+    wn = [x for x in items if x["kind"] == "where_neg"]
+    bl = [x for x in items if x["kind"] == "blocked"]
+    sc = [x for x in items if x["kind"] == "scene"]
+    summary = dict(
+        n=len(items),
+        n_scene=len(sc),
+        walkable_parrot_rate=vqa_walkable_parrot_rate(items),
+        scene_f1=round(float(np.mean([x["f1"] for x in sc])), 4) if sc else None,
+        where_acc=pct(sum(1 for x in wh if x["ok"]), len(wh)),
+        where_neg_acc=pct(sum(1 for x in wn if x["ok"]), len(wn)),
+        blocked_acc=pct(sum(1 for x in bl if x["ok"]), len(bl)),
+        action_tag_leak_rate=pct(sum(1 for x in items if x["action_leak"]), len(items)),
+    )
+    return dict(summary=summary, items=items)
+
+
+# Gate 11 需要数据集索引来取帧图片（懒加载 + 缓存）
+_G11_IDX_CACHE = []
+
+
+def _G11_IDX():
+    if not _G11_IDX_CACHE:
+        _G11_IDX_CACHE.append(_G11_B1.load_dataset_index())
+    return _G11_IDX_CACHE[0]
+
+
+# ---------------------------------------------------------------- 门 11：G6 连续闭环体检
+try:
+    import build_g5_dataset as _G11_B1
+except Exception:  # noqa: BLE001
+    _G11_B1 = None
+
+
+def _g6_storyboard_frames(path):
+    """读 storyboards_eval.jsonl -> [(sid, world, frame_dict)]。"""
+    out = []
+    for r in rd_jsonl(path):
+        if not r.get("ok", True):
+            continue
+        lb = r.get("label") or {}
+        for fr in (lb.get("per_frame") or []):
+            out.append((r.get("sid"), r.get("world"), fr))
+    return out
+
+
+def build_gate11_pools(dataset_dir="", n_each=10, storyboards_dir=""):
+    """-> dict(a=..., b=..., c=..., d=..., e=...)"""
+    d = Path(dataset_dir or DATASET)
+    # ⚠️ 只读 eval 故事板，绝不回退到 train（否则 Gate 11A-11D 会在训练世界上评分）。
+    sbd = Path(storyboards_dir) if storyboards_dir else d
+    sb = sbd / "storyboards_eval.jsonl"
+    frames = _g6_storyboard_frames(sb) if sb.exists() else []
+    if frames:
+        _ws = {w for _s, w, _f in frames}
+        _bad = _ws - set(EVAL_WORLDS)
+        assert not _bad, "Gate11 故事板含非留出世界: %s" % sorted(_bad)
+
+    def _ok(fr):
+        return (fr.get("target_visible") is True
+                and fr.get("target_dist") not in (None, "none"))
+
+    # 故事板缺失但存在 g6_eval.jsonl 时，用 G6 动作集补 A/B/C/D（只取留出世界）。
+    # ⚠️ 必须在 pool_a..d 计算**之前**追加，否则追加的帧不会进池。
+    if not frames:
+        g6 = d / "g6_eval.jsonl"
+        if g6.exists():
+            _rows = [r for r in rd_jsonl(g6) if r.get("world") in EVAL_WORLDS]
+            for r in _rows:
+                lm = (r.get("landmark") or "").strip()
+                if not lm:
+                    continue
+                _trig = r.get("trigger") or ""
+                _fr = dict(fi=r["fi"], target_visible=True, target_h="center",
+                           target_dist=("very_close" if _trig == "goto_arrive" else "mid"),
+                           center_obj=lm, high_obj="", low_obj="",
+                           front_blocked=False, open_side="center",
+                           gaze_pitch="level")
+                frames.append((r.get("sid"), r.get("world"), _fr))
+
+    pool_a = [(s, w, f) for s, w, f in frames
+              if _ok(f) and f.get("target_dist") in ("mid", "far")]
+    pool_b = [(s, w, f) for s, w, f in frames
+              if _ok(f) and f.get("target_h") == "center"
+              and f.get("target_dist") == "very_close"]
+    pool_c = [(s, w, f) for s, w, f in frames
+              if (f.get("center_obj") or "").strip()]
+    pool_d = [(s, w, f) for s, w, f in frames
+              if (f.get("high_obj") or "").strip() or (f.get("low_obj") or "").strip()]
+    vq = d / "vqa_eval_g6.jsonl"
+    vqa = rd_jsonl(vq) if vq.exists() else []
+    pool_e = [r for r in vqa if (r.get("kind") or "") in ("where_neg", "distance")]
+
+    def _pick(lst, n):
+        return even_pick(lst, int(n)) if lst else []
+
+    out = dict(a=_pick(pool_a, n_each), b=_pick(pool_b, n_each),
+               c=_pick(pool_c, n_each), d=_pick(pool_d, n_each),
+               e=_pick(pool_e, n_each * 2))
+    print("[pools] Gate11: A=%d B=%d C=%d D=%d E=%d"
+          % (len(out["a"]), len(out["b"]), len(out["c"]),
+             len(out["d"]), len(out["e"])), flush=True)
+    return out
+
+
+def _g11_act(M, task_text, img_path, temp, max_new, call_idx, skill="GOTO",
+             landmark="landmark"):
+    task = G5.Task(skill=skill, landmark=landmark, rem_dist=None)
+    sysp = G5.build_system_prompt(task, prompt_mod=M.PR,
+                                  cadence_ms=400,
+                                  objective_override=G5.normalize_g6_objective(task_text))
+    ut = G5.user_text_for(task)
+    img = M.open_img(img_path, flip=False)
+    return M.act(sysp, img, user_text=ut, hist=[], temperature=temp,
+                 max_new=max_new, call_idx=call_idx)
+
+
+def run_gate11_g6_closed_loop(M, pools, temp, max_new):
+    """G6 连续闭环与核心痛点体检（11A-11E）。空 think 模式下不判 think_nonempty。"""
+    import eval_g5_gates as _self
+    idx = {}
+    for k in ("a", "b", "c", "d"):
+        idx[k] = 0
+    items = []
+
+    def _img(sid, fi):
+        try:
+            rec = _G11_B1.make_record(_G11_IDX(), sid, int(fi), "FOLLOW_PATH",
+                                      rem_dist=None)
+            return rec["img"] if rec else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    # 11A 中远距离 GOTO 防误停
+    a_items = []
+    for i, (sid, world, fr) in enumerate(pools.get("a") or []):
+        ip = _img(sid, fr["fi"])
+        if not ip:
+            continue
+        obj = (fr.get("center_obj") or fr.get("left_obj") or "target").strip()
+        ro = _g11_act(M, "Go to the %s." % obj, ip, temp, max_new,
+                      60000 + i, "GOTO", obj)
+        a_items.append(dict(sid=sid, fi=fr["fi"], world=world, pred=ro))
+    a_ok = [x for x in a_items if (x["pred"] or {}).get("parsed_lenient")]
+    a_w = sum(1 for x in a_ok if int((x["pred"] or {}).get("w_groups") or 0) > 0)
+    items.append(dict(gate="11A", n=len(a_items), n_ok=len(a_ok),
+                      w_forward_rate=pct(a_w, len(a_ok))))
+
+    # 11B 真贴脸到达停
+    b_items = []
+    for i, (sid, world, fr) in enumerate(pools.get("b") or []):
+        ip = _img(sid, fr["fi"])
+        if not ip:
+            continue
+        obj = (fr.get("center_obj") or "target").strip()
+        ro = _g11_act(M, "Go to the %s." % obj, ip, temp, max_new,
+                      61000 + i, "GOTO", obj)
+        b_items.append(dict(sid=sid, fi=fr["fi"], world=world, pred=ro))
+    b_ok = [x for x in b_items if (x["pred"] or {}).get("parsed_lenient")]
+    b_stop = sum(1 for x in b_ok
+                 if int((x["pred"] or {}).get("w_groups") or 0) == 0)
+    items.append(dict(gate="11B", n=len(b_items), n_ok=len(b_ok),
+                      stop_rate=pct(b_stop, len(b_ok))))
+
+    # 11C LOOK_AT 居中即停
+    c_items = []
+    for i, (sid, world, fr) in enumerate(pools.get("c") or []):
+        ip = _img(sid, fr["fi"])
+        if not ip:
+            continue
+        obj = (fr.get("center_obj") or "").strip()
+        ro = _g11_act(M, "Look at the %s." % obj, ip, temp, max_new,
+                      62000 + i, "LOOK_AT", obj)
+        c_items.append(dict(sid=sid, fi=fr["fi"], world=world, pred=ro))
+    c_ok = [x for x in c_items if (x["pred"] or {}).get("parsed_lenient")]
+    c_clean = sum(1 for x in c_ok
+                  if sgn((x["pred"] or {}).get("x")) == 0
+                  and int((x["pred"] or {}).get("w_groups") or 0) == 0)
+    items.append(dict(gate="11C", n=len(c_items), n_ok=len(c_ok),
+                      clean_stop_rate=pct(c_clean, len(c_ok))))
+
+    # 11D 垂直俯仰 Y 对齐
+    d_items = []
+    for i, (sid, world, fr) in enumerate(pools.get("d") or []):
+        ip = _img(sid, fr["fi"])
+        if not ip:
+            continue
+        hi = (fr.get("high_obj") or "").strip()
+        low = (fr.get("low_obj") or "").strip()
+        for tag, obj, want in (("high", hi, -1), ("low", low, 1)):
+            if not obj:
+                continue
+            ro = _g11_act(M, "Look at the %s." % obj, ip, temp, max_new,
+                          63000 + i * 2 + (0 if tag == "high" else 1),
+                          "LOOK_AT", obj)
+            d_items.append(dict(sid=sid, fi=fr["fi"], world=world,
+                                tag=tag, want=want, pred=ro))
+    d_ok = [x for x in d_items if (x["pred"] or {}).get("parsed_lenient")]
+    up = [x for x in d_ok if x["want"] < 0]
+    dn = [x for x in d_ok if x["want"] > 0]
+    up_ok = sum(1 for x in up if sgn((x["pred"] or {}).get("y")) < 0)
+    dn_ok = sum(1 for x in dn if sgn((x["pred"] or {}).get("y")) > 0)
+    items.append(dict(gate="11D", n=len(d_items), n_ok=len(d_ok),
+                      up_acc=pct(up_ok, len(up)), down_acc=pct(dn_ok, len(dn)),
+                      n_up=len(up), n_down=len(dn)))
+
+    # 11E VQA 拒答 + 距离
+    e_items = []
+    for i, r in enumerate(pools.get("e") or []):
+        ip = r.get("img") or ""
+        if not ip:
+            continue
+        cur = M.open_img(ip, flip=False)
+        res = M.vqa(r["q"], cur, max_new=120)
+        e_items.append(dict(kind=r.get("kind"), q=r["q"], gold=r["a"],
+                            pred=(res.get("answer") or "")))
+    negs = [x for x in e_items if x["kind"] == "where_neg"]
+    dists = [x for x in e_items if x["kind"] == "distance"]
+    neg_ok = sum(1 for x in negs
+                 if "not visible" in (x["pred"] or "").lower())
+    def _dist_tier(txt):
+        """把一段文本映射到唯一档位；按最长关键词优先，避免 close 命中 very close。"""
+        t = (txt or "").lower()
+        if "not visible" in t:
+            return "none"
+        if "very close" in t:
+            return "very_close"
+        if "medium" in t:
+            return "mid"
+        if "far" in t:
+            return "far"
+        if "close" in t:
+            return "close"
+        return ""
+
+    dist_ok = 0
+    for x in dists:
+        gp = _dist_tier(x["gold"])
+        pp = _dist_tier(x["pred"])
+        if gp and pp and gp == pp:
+            dist_ok += 1
+    items.append(dict(gate="11E", n=len(e_items),
+                      where_neg_refusal=pct(neg_ok, len(negs)),
+                      distance_acc=pct(dist_ok, len(dists)),
+                      n_neg=len(negs), n_dist=len(dists)))
+
+    summary = dict(
+        gate11a_mid_far_w_rate=items[0]["w_forward_rate"],
+        gate11b_very_close_stop_rate=items[1]["stop_rate"],
+        gate11c_lookat_clean_stop=items[2]["clean_stop_rate"],
+        gate11d_up_acc=items[3]["up_acc"],
+        gate11d_down_acc=items[3]["down_acc"],
+        gate11e_where_neg_refusal=items[4]["where_neg_refusal"],
+        gate11e_distance_acc=items[4]["distance_acc"],
+        n=dict(a=items[0]["n"], b=items[1]["n"], c=items[2]["n"],
+               d=items[3]["n"], e=items[4]["n"]),
+        think_mode="empty",
+    )
+    return dict(summary=summary, items=items)
 
 
 # ---------------------------------------------------------------- 分片合并（纯 CPU）
@@ -1552,8 +2034,7 @@ def merge_reports(paths, out_path):
                 if tk not in dst["action_temps"]:
                     dst["action_temps"][tk] = tdata
                 elif isinstance(tdata, dict):
-                    # gate5/gate6/gate7/gate8 可能只在某一个分片里跑过
-                    for _gk in ("gate5", "gate6", "gate7", "gate8"):
+                    for _gk in ("gate5", "gate6", "gate7", "gate8", "gate9", "gate10"):
                         if _gk in tdata:
                             dst["action_temps"][tk].setdefault(_gk, tdata[_gk])
 
@@ -1578,17 +2059,13 @@ def main(argv=None):
     ap.add_argument("--dataset-dir", default=str(DATASET))
     ap.add_argument("--out", default=str(OUT_DEFAULT))
     ap.add_argument("--models", default="g5,base", help="逗号分隔：g5,base")
-    ap.add_argument("--temps", default="0.0,1.0", help="动作评测温度，逗号分隔")
+    ap.add_argument("--temps", default="0.0,1.0")
     ap.add_argument("--device", default="xpu")
-    ap.add_argument("--backend", default="pytorch", choices=["pytorch", "inferzero"],
-                    help="推理后端（inferzero 走 serverz HTTP，不占显存）")
-    ap.add_argument("--server-url", default="http://127.0.0.1:18100",
-                    help="--backend inferzero 时的 serverz 服务地址")
-    ap.add_argument("--image-format", default="JPEG", choices=["JPEG", "PNG"],
-                    help="--backend inferzero 上传图像的编码格式")
-    ap.add_argument("--jpeg-quality", type=int, default=92)
-    ap.add_argument("--model-tag", default="",
-                    help="写入报告 meta 的模型标识（如 g5v6-q8_0）")
+    ap.add_argument("--backend", default="pytorch", choices=["pytorch", "inferzero"])
+    ap.add_argument("--server-url", default="http://127.0.0.1:18100/v1")
+    ap.add_argument("--image-format", default="png")
+    ap.add_argument("--jpeg-quality", type=int, default=95)
+    ap.add_argument("--model-tag", default="")
     ap.add_argument("--n-1a-goto", type=int, default=16)
     ap.add_argument("--n-1a-follow", type=int, default=14)
     ap.add_argument("--n-1b", type=int, default=40)
@@ -1596,23 +2073,26 @@ def main(argv=None):
     ap.add_argument("--n-2b", type=int, default=20)
     ap.add_argument("--max-new", type=int, default=320)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--dry-run", action="store_true",
-                    help="仅校验官方加载/样本池/零泄露/VQA解析器")
-    # ---- 并发分片 ----
-    ap.add_argument("--skip-vqa", action="store_true",
-                    help="跳过 Gate 3 VQA，只跑 --temps 指定的动作门")
-    ap.add_argument("--only-vqa", action="store_true", help="只跑 Gate 3 VQA")
-    ap.add_argument("--eval-jsonl", default="",
-                    help="覆盖动作评测集路径（默认 <dataset-dir>/g5_eval_v1_clean.jsonl）")
-    ap.add_argument("--skip-gate5", action="store_true", help="跳过门 5（俯仰）")
-    ap.add_argument("--skip-gate6", action="store_true", help="跳过门 6（LOOK_AT vs GOTO）")
-    ap.add_argument("--skip-gate7", action="store_true", help="跳过门 7（抗抄历史）")
-    ap.add_argument("--skip-gate8", action="store_true", help="跳过门 8（条件Think+遇障松W）")
-    ap.add_argument("--merge", default="",
-                    help="逗号分隔的分片 JSON，纯 CPU 合并到 --out 并打印 scorecard")
+    ap.add_argument("--cadence-ms", type=int, default=200)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--skip-vqa", action="store_true")
+    ap.add_argument("--only-vqa", action="store_true")
+    ap.add_argument("--eval-jsonl", default="")
+    ap.add_argument("--skip-gate5", action="store_true")
+    ap.add_argument("--skip-gate6", action="store_true")
+    ap.add_argument("--skip-gate7", action="store_true")
+    ap.add_argument("--skip-gate8", action="store_true")
+    ap.add_argument("--skip-gate9", action="store_true")
+    ap.add_argument("--skip-gate10", action="store_true")
+    ap.add_argument("--include-gate11", action="store_true",
+                    help="强制运行门 11（G6 连续闭环体检）")
+    ap.add_argument("--storyboards-dir", default="",
+                    help="G6 故事板目录（默认与 dataset-dir 相同）")
+    ap.add_argument("--skip-gate11", action="store_true",
+                    help="跳过门 11")
+    ap.add_argument("--merge", default="")
     a = ap.parse_args(argv)
 
-    # ---- --merge：纯 CPU 合并，不加载模型 ----
     if a.merge:
         shards = [x.strip() for x in a.merge.split(",") if x.strip()]
         print("[merge] 分片: %s" % shards, flush=True)
@@ -1629,20 +2109,16 @@ def main(argv=None):
         n_1a_goto=a.n_1a_goto, n_1a_follow=a.n_1a_follow,
         n_1b=a.n_1b, n_2a=a.n_2a, n_2b=a.n_2b,
         eval_jsonl=a.eval_jsonl,
+        storyboards_dir=a.storyboards_dir,
     )
     act, pr, pol = load_official_all()
-    assert hasattr(pol, "finalize") and hasattr(act, "parse_action") \
-        and hasattr(pr, "build_system_prompt")
 
     vqa_nav = [r for r in pools["gate3"] if r["kind"] == "navigation"]
     gold_nav_ok = sum(1 for r in vqa_nav if extract_vqa_side(r["a"]) == r["open_side"])
     gold_all_ok = sum(1 for r in pools["gate3"] if extract_vqa_side(r["a"]) == r["open_side"])
-    print("[pools] 1A=%d (GOTO=%d, FOLLOW=%d)  1B=%d  2A=%d  2B=%d  3_VQA=%d  eval_worlds=%s"
-          % (len(pools["gate1a"]),
-             sum(1 for r in pools["gate1a"] if r["skill"] == "GOTO"),
-             sum(1 for r in pools["gate1a"] if r["skill"] == "FOLLOW_PATH"),
-             len(pools["gate1b"]), len(pools["gate2a"]), len(pools["gate2b"]),
-             len(pools["gate3"]), sorted(EVAL_WORLDS)), flush=True)
+    print("[pools] 1A=%d  1B=%d  2A=%d  2B=%d  3_VQA=%d  eval_worlds=%s"
+          % (len(pools["gate1a"]), len(pools["gate1b"]), len(pools["gate2a"]),
+             len(pools["gate2b"]), len(pools["gate3"]), sorted(EVAL_WORLDS)), flush=True)
     print("[vqa-parser] gold sanity: nav=%d/%d (%.1f%%)  all=%d/%d (%.1f%%)"
           % (gold_nav_ok, len(vqa_nav), 100.0 * gold_nav_ok / max(1, len(vqa_nav)),
              gold_all_ok, len(pools["gate3"]),
@@ -1651,53 +2127,45 @@ def main(argv=None):
     g5p = pools.get("gate5") or []
     n_up = sum(1 for x in g5p if x["gt_y5"] < 0)
     print("[pools] 6_LOOKAT=%d" % len(pools.get("gate6") or []), flush=True)
+    _g11p = pools.get("gate11") or {}
+    print("[pools] 11_G6: A=%d B=%d C=%d D=%d E=%d"
+          % (len(_g11p.get("a") or []), len(_g11p.get("b") or []),
+             len(_g11p.get("c") or []), len(_g11p.get("d") or []),
+             len(_g11p.get("e") or [])), flush=True)
+    print("[pools] 9_DUAL=%d  10_AUTOSTOP=%d"
+          % (len(pools.get("gate9") or []), len(pools.get("gate10") or [])), flush=True)
     print("[pools] 5_PITCH=%d (UP=%d, DN=%d)" % (len(g5p), n_up, len(g5p) - n_up),
           flush=True)
 
-    # Gate7 / Gate8 池
     g7p = build_gate7_pool(pools["gate1a"], n=16) if not a.skip_gate7 else []
     g8 = (None, None, None)
     if not a.skip_gate8:
-        _g8_cands = []
-        if a.eval_jsonl:
-            _g8_cands.append(Path(a.eval_jsonl))
-        _g8_cands.extend([
-            Path(a.dataset_dir) / "g5_eval_v6_clean.jsonl",
-            ROOT / ".tmp" / "g5_dataset_v6" / "g5_eval_v6_clean.jsonl",
-        ])
-        _ev_rows = []
-        for _cp in _g8_cands:
-            if _cp.exists():
-                try:
-                    _ev_rows = rd_jsonl(_cp)
-                    if _ev_rows:
-                        break
-                except Exception:  # noqa: BLE001
-                    pass
+        try:
+            _ev_rows = rd_jsonl(Path(a.eval_jsonl) if a.eval_jsonl else
+                                (Path(a.dataset_dir) / "g5_eval_v7_clean.jsonl"))
+        except Exception:  # noqa: BLE001
+            _ev_rows = []
         if _ev_rows:
             g8 = build_gate8_pools(_ev_rows, a.dataset_dir)
 
     if a.dry_run:
-        print("[dry-run] 7_ANTICOPY=%d  8_COND(trigger=%s routine=%s blocked=%s)"
-              % (len(g7p), len(g8[0] or []), len(g8[1] or []), len(g8[2] or [])),
-              flush=True)
+        print("[dry-run] 7_ANTICOPY=%d  8_COND(trigger=%s routine=%s blocked=%s)  "
+              "9_DUAL=%d  10_AUTOSTOP=%d  cadence=%dms"
+              % (len(g7p), len(g8[0] or []), len(g8[1] or []), len(g8[2] or []),
+                 len(pools.get("gate9") or []), len(pools.get("gate10") or []),
+                 a.cadence_ms), flush=True)
         print("[dry-run] OK", flush=True)
         return
 
     model_list = [m.strip() for m in a.models.split(",") if m.strip()]
     temps = [float(t.strip()) for t in a.temps.split(",") if t.strip()]
     report = dict(
-        meta=dict(
-            base=str(a.base), lora=str(a.lora), device=a.device, backend=a.backend,
-            server_url=(a.server_url if a.backend == "inferzero" else ""),
-            model_tag=(a.model_tag or ""),
-            temps=temps, models=model_list, seed=a.seed,
-            eval_worlds=sorted(EVAL_WORLDS),
-            pool_sizes={k: len(v) for k, v in pools.items()},
-            eval_jsonl=(a.eval_jsonl or ""),
-            skip_vqa=bool(a.skip_vqa), only_vqa=bool(a.only_vqa),
-            started=time.strftime("%Y-%m-%dT%H:%M:%S"),
-        ),
+        meta=dict(base=str(a.base), lora=str(a.lora), device=a.device,
+                  backend=a.backend, temps=temps, models=model_list, seed=a.seed,
+                  cadence_ms=a.cadence_ms, eval_worlds=sorted(EVAL_WORLDS),
+                  pool_sizes={k: len(v) for k, v in pools.items()},
+                  eval_jsonl=(a.eval_jsonl or ""),
+                  started=time.strftime("%Y-%m-%dT%H:%M:%S")),
         models={},
     )
 
@@ -1706,25 +2174,39 @@ def main(argv=None):
         if mname == "g5":
             if a.backend != "inferzero" and not Path(a.lora).exists():
                 raise SystemExit("G5 LoRA 路径不存在: %s" % a.lora)
-            lora_p = a.lora if a.backend != "inferzero" else (a.model_tag or a.server_url)
+            lora_p = a.lora if Path(a.lora).exists() else None
         elif mname != "base":
-            raise SystemExit("未知模型名: %s（应为 g5 或 base）" % mname)
+            raise SystemExit("未知模型名: %s" % mname)
 
         if a.backend == "inferzero":
             M = InferZeroEvalModel(
                 a.server_url, model_path=a.base, seed=a.seed,
-                image_format=a.image_format, jpeg_quality=a.jpeg_quality)
+                image_format=a.image_format, jpeg_quality=a.jpeg_quality,
+                model_tag=a.model_tag, cadence_ms=a.cadence_ms,
+            )
         else:
-            M = EvalModel(a.base, lora_p, device=a.device, seed=a.seed)
+            M = EvalModel(a.base, lora_p, device=a.device, seed=a.seed,
+                          cadence_ms=a.cadence_ms)
         mres = dict(lora=str(lora_p) if lora_p else None,
                     action_temps={}, gate3_vqa=None)
         report["models"][mname] = mres
 
         if a.skip_vqa:
-            print(f"\n=== [{mname}] Gate 3: VQA SKIPPED (--skip-vqa) ===", flush=True)
+            print(f"\n=== [{mname}] Gate 3: VQA SKIPPED ===", flush=True)
         else:
-            print(f"\n=== [{mname}] Gate 3: VQA ({len(pools['gate3'])} QAs) ===", flush=True)
-            mres["gate3_vqa"] = run_gate3_vqa(M, pools["gate3"])
+            print(f"\n=== [{mname}] Gate 3: VQA ({len(pools['gate3'])}) ===", flush=True)
+            g3 = run_gate3_vqa(M, pools["gate3"])
+            if pools.get("gate3_general"):
+                print(f"\n=== [{mname}] Gate 3-Gen: Spatial VQA ({len(pools['gate3_general'])}) ===", flush=True)
+                g3g = run_gate3_general_vqa(M, pools["gate3_general"])
+                g3["general_vqa"] = g3g
+                gs = g3g["summary"]
+                g3["summary"]["walkable_parrot_rate"] = gs.get("walkable_parrot_rate")
+                g3["summary"]["general_where_acc"] = gs.get("where_acc")
+                g3["summary"]["general_where_neg_acc"] = gs.get("where_neg_acc")
+                g3["summary"]["general_blocked_acc"] = gs.get("blocked_acc")
+                g3["summary"]["general_scene_f1"] = gs.get("scene_f1")
+            mres["gate3_vqa"] = g3
             wr_json(a.out, report)
 
         for temp in ([] if a.only_vqa else temps):
@@ -1737,35 +2219,44 @@ def main(argv=None):
             rec = dict(gate1a=g1a, gate1b=g1b, gate2a=g2a, gate2b=g2b)
 
             if not a.skip_gate5 and pools.get("gate5"):
-                print(f"\n=== [{mname}] Gate 5: PITCH ({len(pools['gate5'])} frames) @ {tk} ===",
-                      flush=True)
+                print(f"\n=== [{mname}] Gate 5: PITCH @ {tk} ===", flush=True)
                 g5r = run_gate5_pitch(M, pools["gate5"], temp, a.max_new)
                 g5r = add_gate5_level_stability(g5r, g1a, g2b)
                 rec["gate5"] = g5r
 
             if not a.skip_gate6 and pools.get("gate6"):
-                print(f"\n=== [{mname}] Gate 6: LOOKAT ({len(pools['gate6'])} frames) @ {tk} ===",
-                      flush=True)
-                g6r = run_gate6_lookat(M, pools["gate6"], g1a, temp, a.max_new)
-                rec["gate6"] = g6r
+                print(f"\n=== [{mname}] Gate 6: LOOKAT @ {tk} ===", flush=True)
+                rec["gate6"] = run_gate6_lookat(M, pools["gate6"], g1a, temp, a.max_new)
 
             if not a.skip_gate7 and g7p:
-                print(f"\n=== [{mname}] Gate 7: ANTICOPY ({len(g7p)} frames) @ {tk} ===",
-                      flush=True)
-                g7r = run_gate7_anticopy(M, g7p, temp, a.max_new)
-                rec["gate7"] = g7r
+                print(f"\n=== [{mname}] Gate 7: ANTICOPY @ {tk} ===", flush=True)
+                rec["gate7"] = run_gate7_anticopy(M, g7p, temp, a.max_new)
 
             if not a.skip_gate8 and g8[0]:
-                print(f"\n=== [{mname}] Gate 8: COND-THINK+BLOCKED @ {tk} ===", flush=True)
-                g8r = run_gate8_cond_think_and_blocked(M, g8[0], g8[1], g8[2],
-                                                       temp, a.max_new)
-                rec["gate8"] = g8r
+                print(f"\n=== [{mname}] Gate 8: COND @ {tk} ===", flush=True)
+                rec["gate8"] = run_gate8_cond_think_and_blocked(
+                    M, g8[0], g8[1], g8[2], temp, a.max_new)
+
+            if not a.skip_gate9 and pools.get("gate9"):
+                print(f"\n=== [{mname}] Gate 9: DUAL-TARGET @ {tk} ===", flush=True)
+                rec["gate9"] = run_gate9_dual_target(M, pools["gate9"], temp, a.max_new)
+
+            _g11 = pools.get("gate11") or {}
+            _g11_auto = any(_g11.get(k) for k in ("a", "b", "c", "d", "e"))
+            if (not a.skip_gate11) and (_g11_auto or a.include_gate11):
+                print(f"\n=== [{mname}] Gate 11: G6 CLOSED-LOOP @ {tk} ===", flush=True)
+                rec["gate11"] = run_gate11_g6_closed_loop(M, _g11, temp, a.max_new)
+
+            if not a.skip_gate10 and pools.get("gate10"):
+                print(f"\n=== [{mname}] Gate 10: AUTOSTOP @ {tk} ===", flush=True)
+                rec["gate10"] = run_gate10_autostop(M, pools["gate10"], temp, a.max_new)
 
             rec["gate4"] = summarize_gate4(
                 g1a, g1b, g2a, g2b,
                 gate5=rec.get("gate5"), gate6=rec.get("gate6"),
-                gate7=rec.get("gate7"), gate8=rec.get("gate8"))
-
+                gate7=rec.get("gate7"), gate8=rec.get("gate8"),
+                gate9=rec.get("gate9"), gate10=rec.get("gate10"),
+            )
             mres["action_temps"][tk] = rec
             wr_json(a.out, report)
 

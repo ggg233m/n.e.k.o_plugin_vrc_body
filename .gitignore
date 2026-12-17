@@ -65,3 +65,7 @@ las_ckpt/
 
 tools/llama.cpp/
 tools/inferzero/
+
+# G6 VLM 密钥（防误提交）
+.env
+.env.local
