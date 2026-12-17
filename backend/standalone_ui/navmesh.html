@@ -19,6 +19,16 @@
     .rampstrip i { display:block; width:100%; height:100%;
       background:linear-gradient(to right,#30123b,#4145ab,#2fb47c,#f9e721,#f66b19,#900c00); }
     select { background:#11151c; color:#e6edf3; border:1px solid var(--line); padding:4px 6px; }
+    .lm-box { margin-top:12px; padding-top:10px; border-top:1px solid var(--line); }
+    .lm-list { max-height:220px; overflow:auto; display:flex; flex-direction:column; gap:6px; margin-top:6px; }
+    .lm-row { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:5px 8px;
+      background:#0d1117; border:1px solid var(--line); border-radius:6px; font-size:12px; }
+    .lm-row .lm-meta { color:var(--muted); font-size:11px; }
+    .lm-row button { background:#21262d; color:#e6edf3; border:1px solid var(--line); border-radius:5px;
+      padding:3px 8px; cursor:pointer; font-size:12px; white-space:nowrap; }
+    .lm-row button:hover:not(:disabled) { border-color:#58a6ff; }
+    .lm-row button:disabled { opacity:.45; cursor:not-allowed; }
+    .lm-dot { display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:5px; vertical-align:0; }
   </style>
 </head>
 <body>
@@ -42,6 +52,8 @@
           <option value="bands">高度分带（主带）</option>
           <option value="clearance">离非可走区的余隙</option>
         </select>
+        <label class="muted" title="在实时栅格上叠加在线增量 3D 语义 OBB 占地与标签"><input type="checkbox" id="showSemantic" checked> 叠加语义框</label>
+        <label class="muted" title="显示天花板灯串、冰柱、顶梁等高空不可达装饰（默认隐藏以免遮挡地面）"><input type="checkbox" id="showOverhead"> 含高空/吊饰</label>
         <span class="muted" id="layerNote"></span>
       </div>
       <canvas id="grid" width="900" height="600"></canvas>
@@ -75,6 +87,7 @@
         <!-- 关键帧左右原图：离线重算视差 / 跨经过稠密对齐 / 给点云上色都要用。
              彩色约 +0.78 MB/关键帧（720），采集端只给灰度时退回灰度、约 +0.26 MB。 -->
         <label class="muted" title="另存关键帧左右彩色原图（kf_img/），720 下每关键帧约 +0.78 MB；采集端只给灰度时落灰度、约 +0.26 MB"><input type="checkbox" id="recordImages" disabled> 含双目原图</label>
+        <label class="muted" title="启用在线增量 3D 语义 OBB 建图（异步调用 .env 中的云端 VLM，零额外显存）"><input type="checkbox" id="semantic"> 语义 3D (VLM)</label>
       </div>
       <p id="recInfo" class="muted"></p>
       <!-- 世界身份：跨会话检索 / 采纳 / 世界先验消费**全都**挂在它上面，没设就是整条链不启动。
@@ -108,12 +121,21 @@
         <span>朝向校验 / 跳变</span><b id="yawDiag">—</b>
         <span>跨会话检索</span><b id="xsession">—</b>
         <span>世界先验</span><b id="prior">—</b>
+        <span>语义 3D (VLM)</span><b id="semanticState">—</b>
         <span>近距障碍</span><b id="near">—</b>
         <span>自主</span><b id="autonomy">—</b>
         <span>驾驶阻塞</span><b id="block">—</b>
         <span>控制输出</span><b id="step">—</b>
       </div>
       <p id="plan" class="reason">—</p>
+      <div class="lm-box">
+        <div class="controls" style="margin:0 0 6px">
+          <span class="title" style="margin:0">语义地标</span>
+          <input id="lmFilter" placeholder="搜索 label（如 stool / door）" style="width:160px">
+          <button id="lmRefresh">刷新</button>
+        </div>
+        <div class="lm-list" id="lmList"><span class="muted">未启用或尚未识别到地标。</span></div>
+      </div>
       <p id="msg" class="muted"></p>
       <pre id="errors"></pre>
     </section>

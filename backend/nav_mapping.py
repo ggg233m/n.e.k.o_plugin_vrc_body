@@ -1615,6 +1615,8 @@ class NavSession:
         # 跨会话世界先验（P0.3b）：callable 返回已投影到本会话帧的 ``nav_prior.PriorOverlay``，
         # 没有 gauge / 过不了质量闸时返回 None —— 先验一格不许用（见 backend/nav_prior.py）。
         self.prior = prior
+        # 在线增量 3D 语义硬危险区刷写器：callable(ng) -> 刷入格数（在 ng.build 之前执行，不改 compute 签名）。
+        self.hazard_stamper: Callable[[NavGrid], int] | None = None
         # 给了就异步：跟随器要重规划 / 到达 frontier 时只发请求，由建图线程去算；
         # 不给（离线回放、测试）就当场 on_map_update。
         self.request_update = request_update
@@ -1704,6 +1706,14 @@ class NavSession:
         _t0 = time.perf_counter()
         prior_info = None if ovl is None else ovl.apply_into(ng, walked)
         _t("prior", _t0)
+        haz_n = 0
+        if self.hazard_stamper is not None:
+            _t0 = time.perf_counter()
+            try:
+                haz_n = int(self.hazard_stamper(ng) or 0)
+            except Exception:  # noqa: BLE001 - 语义危险区刷写失败不拖垮建图
+                haz_n = 0
+            _t("semantic_hazards", _t0)
         _t0 = time.perf_counter()
         stats = ng.build(radius_m=self.radius_m, walked=walked)
         _t("build", _t0)
@@ -1713,6 +1723,8 @@ class NavSession:
                                 "blocks": len(self.blocks_status())}
         if prior_info is not None:
             info["prior"] = prior_info
+        if haz_n > 0:
+            info["semantic_hazard_cells"] = haz_n
         res["info"] = info
         if mode in ("idle", "done") or here is None:
             info["reason"] = "not_localized" if here is None else mode

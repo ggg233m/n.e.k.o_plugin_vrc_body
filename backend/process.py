@@ -394,6 +394,17 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         if path == "/worldmodel/navmesh/coverage":
             self._json(200, self.server.service.navmesh_coverage())
             return
+        if path == "/worldmodel/navmesh/landmarks":
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            nav_only = str(q.get("navigable_only", "0")).lower() in {"1", "true", "yes"}
+            inc_ov = str(q.get("include_overhead", "0")).lower() in {"1", "true", "yes"}
+            self._json(200, self.server.service.navmesh_semantic_landmarks(
+                query=q.get("q") or q.get("query"),
+                category=q.get("category"),
+                navigable_only=nav_only,
+                include_overhead=inc_ov,
+            ))
+            return
         if path.startswith("/worldmodel/navmesh/memory"):
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             svc = self.server.service
@@ -599,12 +610,20 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                     value.get("world_key"), value.get("world_name")
                 )
             elif self.path == "/worldmodel/navmesh/start":
+                sem_raw = value.get("semantic")
+                sem_opt = sem_raw if isinstance(sem_raw, bool) else None
                 result = self.server.service.navmesh_start(record=value.get("record") is True,
-                                                           record_images=value.get("record_images") is True)
+                                                           record_images=value.get("record_images") is True,
+                                                           semantic=sem_opt)
             elif self.path == "/worldmodel/navmesh/stop":
                 result = self.server.service.navmesh_stop()
             elif self.path == "/worldmodel/navmesh/goto":
                 result = self.server.service.navmesh_goto(value.get("x"), value.get("y"))
+            elif self.path == "/worldmodel/navmesh/goto_landmark":
+                result = self.server.service.navmesh_semantic_goto(
+                    entity_id=value.get("entity_id"),
+                    query=value.get("query") or value.get("q"),
+                )
             elif self.path == "/worldmodel/navmesh/explore":
                 result = self.server.service.navmesh_explore()
             elif self.path == "/worldmodel/navmesh/cancel":

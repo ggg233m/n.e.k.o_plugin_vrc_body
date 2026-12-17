@@ -8,6 +8,38 @@ const $ = (id) => document.getElementById(id);
 const num = (v, d = 2) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : "—";
 
 let meta = null, view = null, pending = null, lastPng = null, pollBusy = false;
+let semData = {entities: [], frontiers: [], active_landmark: null}, semRev = -1, semInitChecked = false, navRunning = false;
+const SEM_COLORS = {hazard_zone: "#f54137", soft_ground: "#6baf73", mirror: "#28dcf5",
+  portal: "#d75feb", doorway: "#6ee137", furniture: "#ffa523", prop: "#37e6e1", decor: "#5a9bfa"};
+const SEM_OV_RE = /\b(ceiling|overhead|string light|fairy light|icicle|chandelier|pendant|palm frond|canopy|rafter|skylight|hanging)\b/i;
+const SEM_FAKE_FLOOR_RE = /\b(dark floor|recessed floor|floor zone)\b/i;
+function isSemOverhead(e) {
+  if (typeof e.is_overhead === "boolean") return e.is_overhead;
+  // 兼容未重启的老后端：按 corners_8 相对相机高度与标签做兜底判定
+  const c8 = e.corners_8_map_world;
+  const zmin = Array.isArray(c8) && c8.length ? Math.min(...c8.map((p) => Number(p[2]) || 0)) : -1;
+  const lbl = String(e.label || "");
+  if (zmin >= 0.45 && (e.fit_mode !== "wall_plane" || SEM_OV_RE.test(lbl))) return true;
+  if (zmin >= 0.05 && SEM_OV_RE.test(lbl)) return true;
+  return false;
+}
+function semVisible(e) {
+  if (e.hazard_level === "hard" && SEM_FAKE_FLOOR_RE.test(String(e.label || ""))) return false;
+  const showOv = $("showOverhead") && $("showOverhead").checked;
+  if (!showOv && isSemOverhead(e)) return false;
+  return true;
+}
+function semColor(e) {
+  if (e.hazard_level === "hard") return SEM_COLORS.hazard_zone;
+  if (e.hazard_level === "soft") return SEM_COLORS.soft_ground;
+  return SEM_COLORS[e.category] || SEM_COLORS.furniture;
+}
+function worldToPx(x, y) {
+  const s = meta.world_scale, res = meta.resolution_track_m, o = meta.origin_xy_track_m;
+  const cf = (x / s - o[0]) / res;
+  const rf = meta.rows - (y / s - o[1]) / res;
+  return [view.ox + cf * view.k, view.oy + rf * view.k];
+}
 const img = new Image();
 img.onload = () => draw();
 
@@ -71,6 +103,72 @@ function draw() {
   view = {k, ox, oy};
   ctx.imageSmoothingEnabled = false;
   ctx.drawImage(img, ox, oy, meta.cols * k, meta.rows * k);
+  // 在线增量 3D 语义 OBB 矢量叠加（纯前端绘制，不改动 _GRID_LAYERS）
+  if ((!$("showSemantic") || $("showSemantic").checked) && semData.entities && semData.entities.length) {
+    const ord = {floor_patch: 0, wall_plane: 1, solid_obb: 2};
+    const visEnts = semData.entities.filter(semVisible);
+    const sorted = [...visEnts].sort((a, b) => (ord[a.fit_mode] ?? 2) - (ord[b.fit_mode] ?? 2));
+    for (const e of sorted) {
+      const fp = e.footprint_map_world;
+      if (!Array.isArray(fp) || fp.length < 3) continue;
+      const col = semColor(e);
+      const isSoft = e.hazard_level === "soft";
+      const isDecor = e.category === "decor";
+      const isOv = isSemOverhead(e);
+      ctx.save();
+      ctx.beginPath();
+      fp.forEach(([wx, wy], i) => {
+        const [px0, py0] = worldToPx(wx, wy);
+        if (i === 0) ctx.moveTo(px0, py0); else ctx.lineTo(px0, py0);
+      });
+      ctx.closePath();
+      ctx.globalAlpha = isOv ? 0.10 : (isSoft ? 0.16 : (isDecor ? 0.14 : 0.34));
+      ctx.fillStyle = col;
+      ctx.fill();
+      ctx.globalAlpha = isOv ? 0.45 : (isSoft || isDecor ? 0.72 : 0.95);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = (isOv || isSoft || isDecor) ? 1 : 2;
+      if (isOv) ctx.setLineDash([4, 3]);
+      ctx.stroke();
+      ctx.restore();
+    }
+    // 标签单独一趟绘制，按多视角帧数与尺寸优先，且在 k >= 0.8（大地图）时依然显示
+    if (k >= 0.8) {
+      const placed = [];
+      const lblSorted = [...visEnts].sort((a, b) => {
+        const dk = ((b.kf_ids && b.kf_ids.length) || 0) - ((a.kf_ids && a.kf_ids.length) || 0);
+        if (dk !== 0) return dk;
+        const da = (a.size_lwh ? a.size_lwh[0] * a.size_lwh[1] : 0);
+        const db = (b.size_lwh ? b.size_lwh[0] * b.size_lwh[1] : 0);
+        return db - da;
+      });
+      for (const e of lblSorted) {
+        if (!e.center_map_world || !e.label) continue;
+        const [cx0, cy0] = worldToPx(e.center_map_world[0], e.center_map_world[1]);
+        const overlap = placed.some(([px1, py1]) => Math.abs(px1 - cx0) < 58 && Math.abs(py1 - cy0) < 13);
+        if (overlap) continue;
+        placed.push([cx0, cy0]);
+        const txt = ((e.kf_ids && e.kf_ids.length >= 2) ? `${e.label} ×${e.kf_ids.length}` : e.label).slice(0, 26);
+        ctx.font = "11px sans-serif";
+        const tw = ctx.measureText(txt).width;
+        ctx.fillStyle = "rgba(8,11,16,0.78)";
+        ctx.fillRect(cx0 - tw / 2 - 2, cy0 - 11, tw + 4, 13);
+        ctx.fillStyle = semColor(e);
+        ctx.fillText(txt, cx0 - tw / 2, cy0 - 1);
+      }
+    }
+    const act = semData.active_landmark;
+    if (act && act.view_xy_world && act.entity_xy_world) {
+      const [vx0, vy0] = worldToPx(act.view_xy_world[0], act.view_xy_world[1]);
+      const [ex0, ey0] = worldToPx(act.entity_xy_world[0], act.entity_xy_world[1]);
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = "#37e6e1";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(vx0, vy0); ctx.lineTo(ex0, ey0); ctx.stroke();
+      ctx.restore();
+    }
+  }
   // 1 m 刻度尺
   const cellM = meta.resolution_track_m * meta.world_scale, px = k / cellM;
   ctx.strokeStyle = "#8b949e"; ctx.lineWidth = 2;
@@ -108,7 +206,8 @@ $("gotoClear").onclick = () => {
   $("clickInfo").textContent = "点击栅格选择目标。"; draw();
 };
 $("start").onclick = () => act("启动", "/worldmodel/navmesh/start",
-  {record: $("record").checked, record_images: $("record").checked && $("recordImages").checked});
+  {record: $("record").checked, record_images: $("record").checked && $("recordImages").checked,
+   semantic: $("semantic") ? $("semantic").checked : undefined});
 $("record").onchange = () => { $("recordImages").disabled = !$("record").checked; };
 $("stop").onclick = () => act("停止", "/worldmodel/navmesh/stop");
 $("explore").onclick = () => act("探索", "/worldmodel/navmesh/explore");
@@ -138,11 +237,19 @@ function stereoBackendText(sb) {
 
 function render(s, auto) {
   const running = !!s.running;
+  navRunning = running;
   $("state").textContent = running ? "运行中" : "未运行";
   $("state").className = `state ${running ? "running" : "stopped"}`;
   $("start").disabled = running; $("stop").disabled = !running; $("explore").disabled = !running;
   $("record").disabled = running;
   $("recordImages").disabled = running || !$("record").checked;
+  if ($("semantic")) {
+    if (!semInitChecked && s.semantic && typeof s.semantic.enabled === "boolean") {
+      $("semantic").checked = !!s.semantic.enabled;
+      semInitChecked = true;
+    }
+    $("semantic").disabled = running;
+  }
   const rec = s.recording;
   $("recInfo").textContent = rec ? `录制：${rec.keyframes} 关键帧${rec.images ? "（含原图）" : ""} · ${rec.mb} MB${rec.stopped ? " · " + rec.stopped : ""} · ${rec.dir}` : "";
   $("mode").textContent = s.mode || "—";
@@ -155,8 +262,8 @@ function render(s, auto) {
   // 丢弃量不为 0 = 现场真的撞上了这个洞（不是误差条，是没算进去的那段）。
   const ho = s.odometry_holdout || {};
   const hoText = ho.last_sample_age_s == null ? "—" : `${num(ho.last_sample_age_s, 1)} s`;
-  $("odoHold").textContent = `${hoText} / ${num(ho.dropped_m, 1)} m · 最长合法空档 ${num(ho.max_legit_gap_s, 2)} s`;
-  flag($("odoHold"), (ho.dropped_m || 0) > 0.5
+  const odoHoldStr = `${hoText} / ${num(ho.dropped_m, 1)} m · 最长合法空档 ${num(ho.max_legit_gap_s, 2)} s`;
+  flag($("odoHold"), odoHoldStr, (ho.dropped_m || 0) > 0.5
     || (ho.max_legit_gap_s || 0) > (ho.zoh_max_s || 2.5) ? "bad" : "ok");
   const sen = s.sensors;
   $("sensors").textContent = sen && sen.size ? `${sen.size[0]}×${sen.size[1]} fx ${num(sen.fx, 1)} 基线 ${num(sen.baseline_m, 3)}` : "未打开";
@@ -267,6 +374,31 @@ function render(s, auto) {
         ? tileText + freeText + gaugeText
         : `${PRIOR_WHY[pr.state] || pr.state || "—"}${gaugeText}`),
     priorOk ? "ok" : (pr.enabled === false || PRIOR_SOFT.includes(pr.state) ? "warn" : "bad"));
+  const sem = s.semantic || {};
+  if ($("semanticState")) {
+    if (!sem.enabled && !sem.entities) {
+      const why = sem.reason === "missing_vlm_api_key" ? "缺少 VLM API Key（检查 .env）"
+        : (sem.reason === "disabled" ? "已关闭（启动前勾选启用）" : (sem.reason || "未启用"));
+      flag($("semanticState"), why, sem.reason === "missing_vlm_api_key" ? "bad" : "warn");
+    } else if (sem.reason === "missing_vlm_api_key") {
+      flag($("semanticState"), "缺少 VLM API Key（检查 .env）", "bad");
+    } else {
+      const v = sem.vlm || {};
+      const stateTag = sem.active ? "运行中" : "已停止（只读）";
+      const cost = v.cost_rmb != null ? ` · ¥${Number(v.cost_rmb).toFixed(4)}` : "";
+      const manh = sem.manhattan_deg != null ? ` · 主轴 ${sem.manhattan_deg}°` : "";
+      const err = v.calls_err ? ` · 失败 ${v.calls_err}` : "";
+      const act = sem.active_landmark ? ` · 前往 ${sem.active_landmark.label} (${sem.active_landmark.state})` : "";
+      flag($("semanticState"),
+        `${stateTag} · ${sem.entities ?? 0} 实体（融合 ${sem.multi_view_fused ?? 0}）· 在途 ${v.in_flight ?? 0} · 完成 ${v.calls_ok ?? 0}${err}${cost}${manh}${act}`,
+        v.last_error ? "warn" : "ok");
+      $("semanticState").title = [v.model ? `模型: ${v.model}` : "", v.last_summary ? `最近摘要: ${v.last_summary}` : "",
+        v.last_error ? `最近错误: ${v.last_error}` : "", sem.saved_path ? `存档: ${sem.saved_path}` : ""].filter(Boolean).join("\n");
+    }
+  }
+  const curRev = Number(sem.revision ?? 0);
+  semData.active_landmark = sem.active_landmark || null;
+  if (curRev !== semRev) { semRev = curRev; loadLandmarks(); }
   const near = s.near_obstacle || {};
   flag($("near"), near.stop ? `停（${near.points} 点）` : `无（${near.points ?? 0} 点）`, near.stop ? "bad" : "ok");
   if (auto) {
@@ -464,6 +596,58 @@ if ($("worldSet")) $("worldSet").onclick = async () => {
 };
 
 // 切图层：立刻重画，不必等下一拍。也清掉 lastPng，否则同一张图会不刷新。
+async function loadLandmarks() {
+  try {
+    const incOv = ($("showOverhead") && $("showOverhead").checked) ? "?include_overhead=1" : "";
+    const res = await api(`/worldmodel/navmesh/landmarks${incOv}`, 4000);
+    if (res && res.available) semData = res;
+    else semData = {entities: [], frontiers: [], active_landmark: null};
+    renderLandmarks();
+    draw();
+  } catch (_) {}
+}
+function renderLandmarks() {
+  const box = $("lmList");
+  if (!box) return;
+  const q = ($("lmFilter") ? $("lmFilter").value : "").trim().toLowerCase();
+  const ents = (semData.entities || []).filter((e) => semVisible(e) && (!q || String(e.label || "").toLowerCase().includes(q)
+    || String(e.category || "").toLowerCase().includes(q)));
+  box.replaceChildren();
+  if (!ents.length) {
+    const sp = document.createElement("span");
+    sp.className = "muted";
+    sp.textContent = (semData.entities && semData.entities.length) ? "没有匹配的地标。" : "未启用或尚未识别到地标。";
+    box.appendChild(sp);
+    return;
+  }
+  for (const e of ents.slice(0, 60)) {
+    const row = document.createElement("div");
+    row.className = "lm-row";
+    const left = document.createElement("div");
+    const dot = document.createElement("span");
+    dot.className = "lm-dot";
+    dot.style.background = semColor(e);
+    const title = document.createElement("strong");
+    title.textContent = e.label + (e.kf_ids && e.kf_ids.length >= 2 ? ` ×${e.kf_ids.length}` : "");
+    const metaEl = document.createElement("div");
+    metaEl.className = "lm-meta";
+    const sz = Array.isArray(e.size_lwh) ? `${num(e.size_lwh[0], 1)}×${num(e.size_lwh[1], 1)}×${num(e.size_lwh[2], 1)}m` : "";
+    const dm = e.dist_m != null ? ` · 距 ${num(e.dist_m, 1)}m` : "";
+    const nb = (e.neighbors && e.neighbors.length) ? ` · 近 ${e.neighbors.join(", ")}` : "";
+    metaEl.textContent = `${e.category}${e.blocks_nav ? " · 禁行" : ""} · ${sz}${dm}${nb}`;
+    left.append(dot, title, metaEl);
+    const btn = document.createElement("button");
+    btn.textContent = "前往";
+    btn.disabled = !navRunning;
+    btn.onclick = () => act(`前往 ${e.label}`, "/worldmodel/navmesh/goto_landmark", {entity_id: e.entity_id});
+    row.append(left, btn);
+    box.appendChild(row);
+  }
+}
+if ($("showSemantic")) $("showSemantic").addEventListener("change", () => draw());
+if ($("showOverhead")) $("showOverhead").addEventListener("change", () => { semRev = -1; loadLandmarks(); });
+if ($("lmFilter")) $("lmFilter").addEventListener("input", () => renderLandmarks());
+if ($("lmRefresh")) $("lmRefresh").addEventListener("click", () => { semRev = -1; loadLandmarks(); });
 if ($("layer")) $("layer").addEventListener("change", () => { lastPng = null; poll(); });
 
 if ($("memoryLink") && token) $("memoryLink").href = `/navmesh/memory#token=${encodeURIComponent(token)}`;

@@ -646,10 +646,24 @@ class BackendService:
         view = self.navmesh.coverage_view()
         return view if view is not None else {"available": False, "reason": "no_map_yet"}
 
-    def navmesh_start(self, record: bool = False, record_images: bool = False) -> dict[str, Any]:
+    def navmesh_start(self, record: bool = False, record_images: bool = False,
+                      semantic: bool | None = None) -> dict[str, Any]:
         if not self._started:
             return {**self.navmesh.status(), "ok": False, "reason": "backend_not_started"}
-        return {**self.navmesh.start(record=record, record_images=record_images), "ok": True}
+        return {**self.navmesh.start(record=record, record_images=record_images, semantic=semantic), "ok": True}
+
+    def navmesh_semantic_landmarks(self, query: str | None = None, category: str | None = None,
+                                   navigable_only: bool = False, include_overhead: bool = False) -> dict[str, Any]:
+        return self.navmesh.semantic_landmarks(
+            query=query, category=category, navigable_only=bool(navigable_only),
+            include_overhead=bool(include_overhead),
+        )
+
+    def navmesh_semantic_goto(self, entity_id: Any = None, query: Any = None) -> dict[str, Any]:
+        return self.navmesh.goto_landmark(
+            entity_id=None if entity_id is None else str(entity_id),
+            query=None if query is None else str(query),
+        )
 
     def navmesh_stop(self) -> dict[str, Any]:
         return {**self.navmesh.stop(), "ok": True}

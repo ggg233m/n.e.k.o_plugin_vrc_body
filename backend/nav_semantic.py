@@ -1,0 +1,1366 @@
+# -*- coding: utf-8 -*-
+"""在线增量 3D 语义 OBB 建图引擎（``KeyframeGridMapper`` 的轻量孪生派生层）。
+
+核心设计（确保同一区域反复扫描、异步乱序回包与回环拉回均不膨胀、不拉胖、不跳号）：
+1. **入口双门控 + ``in-flight`` 占位（``try_reserve_keyframe``）**：
+   - 自动丢弃 ``refresh`` 原地补帧、快转帧、大俯仰帧、以及 ``detect_stereo_tear`` 左右眼撕裂帧；
+   - 门控 A（位姿邻近）：与任意已完成或**在途（``in-flight``）**关键帧满足 ``dist < min_dist_m`` 且
+     ``|Δyaw| < min_yaw_deg`` 时跳过（支持可选低频 ``revisit_ttl_s`` 复检与每分钟限速）；
+   - 门控 B（2D 朝向视锥新颖度）：维护 ``(gx, gy, dir_bin)`` 8 朝向桶覆盖栅格（``0.5 m``/格），
+     仅当当前帧 ``0.55..4.8 m`` 障碍表面中「未标注过的新格占比 ``>= min_novel_ratio``」时才派发 VLM；
+   - 发请求前立即写入 ``in-flight`` 占位，超时/失败调 ``release_ticket`` 回滚。
+2. **双层不可变状态机（只存关键帧局部锚定，绝不累加写死全局坐标）**：
+   - 底层真值 ``LocalObservation`` 只存 ``(kf_id, local_corners_lvl_world, local_pts_lvl_world, ...)``；
+   - 每次 ``commit_vlm_result`` 懒绑定此刻**最新** ``T_map[kf_id]``，避免 25 s 延迟回包用过期位姿；
+   - 单实体保留 **Top-K（默认 8）** 条最高质量观测，长会话内存与 JSON 有严格上界。
+3. **在线曼哈顿主轴收敛 + 历史框自动回正**：
+   - 每来一帧干净关键帧即累计墙角样本（4× 圆均值 + ``±15°`` 离群剔除）；
+   - 当全局主轴首次确立（``>= 3`` 帧且 ``conf >= 0.58``）或变动 ``> 2.5°`` 时，利用保存的轻量局部点云
+     自动把早期入库的观测重拟合到新主轴，使流式增量结果收敛到离线两趟批量精度。
+4. **回环幂等重投影 + 稳定 ``entity_id`` + ``merged_into`` 别名转发**：
+   - ``update_poses(poses)`` 直接挂接 ``nav_online.py`` 的回环回调：重算覆盖栅格 + 全部局部观测刚体变换
+     + 确定性 ``merge_map_obbs``（跨圈保留最优单视角紧凑尺寸，绝不拉胖小凳子）；
+   - 实体 ID 通过观测集合多数投票继承，被吸收的旧 ID 记入 ``merged_into``（``resolve_entity_id`` 透明转发）。
+5. **动态小道具射线穿透清理（``carve_free_space``）**：
+   - 仅针对 ``category == "prop"``（绝不误删大家具/门窗/硬危险区）：若连续 ``carve_miss_threshold`` 个独立干净帧
+     看到一条严格穿过旧框中心、打在 ``+0.50 m`` 后方墙面的有效深度，判定道具已移走并移除。
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import json
+import math
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+
+from .nav_grid import OCC, NavGrid, TerrainClass
+from .nav_obb import (
+    IntrinsicsLike,
+    _angle_diff_mod90_deg,
+    _box_corners_from_rect,
+    _fit_2d_obb,
+    _lvl_to_map_points,
+    canonical_label_family,
+    classify_hazard_level,
+    compute_global_manhattan_rad,
+    depitch_points,
+    detect_stereo_tear,
+    estimate_local_manhattan_yaw,
+    extract_frame_obbs,
+    is_overhead_label,
+    merge_map_obbs,
+)
+
+
+def _pose_yaw_pitch_deg(T: np.ndarray) -> tuple[float, float]:
+    R = np.asarray(T[:3, :3], dtype=np.float64)
+    yaw = math.degrees(math.atan2(float(R[1, 0]), float(R[0, 0])))
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, float(R[2, 0])))))
+    return yaw, pitch
+
+
+def _wrap_deg(a: float) -> float:
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def _downsample_pts(pts: np.ndarray, max_n: int = 96, voxel_m: float = 0.06) -> list[list[float]]:
+    """保密度确定性均匀抽样（避免体素去重放大稀疏飞点占比，破坏 ``_fit_2d_obb`` 的 ``p2.5..p97.5`` 截尾）。"""
+    del voxel_m
+    if len(pts) == 0:
+        return []
+    arr = np.asarray(pts, dtype=np.float32).reshape(-1, 3)
+    n = len(arr)
+    if n > max_n:
+        rng = np.random.default_rng(n * 2654435761 & 0xFFFFFFFF)
+        pick = np.sort(rng.choice(n, size=max_n, replace=False))
+        sub = arr[pick]
+    else:
+        sub = arr
+    return [[round(float(x), 3), round(float(y), 3), round(float(z), 3)] for x, y, z in sub]
+
+
+def _extract_local_cov_voxels(
+    pts_cam_track: np.ndarray,
+    world_scale: float,
+    pitch_up_deg: float,
+    floor_z: float,
+    *,
+    cell_m: float = 0.50,
+    max_range_m: float = 4.8,
+    max_voxels: int = 220,
+) -> np.ndarray:
+    """提取当前帧有效障碍表面（离地 ``>= 0.20 m``）的轻量相机系 2D 采样点（追踪米，``(M, 2)``）。"""
+    if len(pts_cam_track) == 0:
+        return np.zeros((0, 2), dtype=np.float32)
+    pts_w = np.asarray(pts_cam_track[::4], dtype=np.float32) * float(world_scale)
+    r_xy = np.hypot(pts_w[:, 0], pts_w[:, 1])
+    ok = (pts_w[:, 0] >= 0.45) & (r_xy <= max_range_m)
+    if not np.any(ok):
+        return np.zeros((0, 2), dtype=np.float32)
+    sub_cam_w = pts_w[ok]
+    sub_lvl = depitch_points(sub_cam_w, pitch_up_deg)
+    obs = (sub_lvl[:, 2] - floor_z) >= 0.20
+    if not np.any(obs):
+        return np.zeros((0, 2), dtype=np.float32)
+    xy_w = sub_cam_w[obs, :2]
+    q = np.floor(xy_w / cell_m).astype(np.int32)
+    _, idx = np.unique(q, axis=0, return_index=True)
+    # 存相机追踪米，回环后直接与最新 T_map[:2,:2] 变换
+    xy_tr = xy_w[idx] / max(1e-6, float(world_scale))
+    if len(xy_tr) > max_voxels:
+        pick = np.linspace(0, len(xy_tr) - 1, max_voxels).round().astype(int)
+        xy_tr = xy_tr[pick]
+    return xy_tr.astype(np.float32)
+
+
+def _cov_keys_in_map(
+    local_xy_tr: np.ndarray,
+    T_map: np.ndarray,
+    world_scale: float,
+    cell_m: float = 0.50,
+) -> set[tuple[int, int, int]]:
+    """将相机局部覆盖点变到地图世界米并编码为 ``(gx, gy, dir_bin_0_7)``（8 朝向桶，区分墙体正背面）。"""
+    if len(local_xy_tr) == 0:
+        return set()
+    R2 = np.asarray(T_map[:2, :2], dtype=np.float64)
+    t2 = np.asarray(T_map[:2, 3], dtype=np.float64)
+    cam_w = t2 * float(world_scale)
+    pts_w = (local_xy_tr.astype(np.float64) @ R2.T + t2[None, :]) * float(world_scale)
+    gx = np.floor(pts_w[:, 0] / cell_m).astype(np.int32)
+    gy = np.floor(pts_w[:, 1] / cell_m).astype(np.int32)
+    dx = pts_w[:, 0] - cam_w[0]
+    dy = pts_w[:, 1] - cam_w[1]
+    ang_deg = np.degrees(np.arctan2(dy, dx)) % 360.0
+    dbin = (np.floor(ang_deg / 45.0).astype(np.int32)) % 8
+    return set(zip(gx.tolist(), gy.tolist(), dbin.tolist()))
+
+
+@dataclass
+class SemanticConfig:
+    """增量 3D 语义建图配置（距离单位均为世界米）。"""
+
+    enabled: bool = False
+    world_scale: float = 0.755
+    default_eye_height_m: float = 1.26
+    max_range_world_m: float = 5.0
+
+    # 云端 VLM 派发与预处理（并发硬上限 <= 10）
+    max_landmarks: int = 15
+    dim_far: bool = True
+    min_luma: float = 10.0
+    img_width: int = 720
+    img_height: int = 405
+    vlm_timeout_s: float = 75.0
+    stamp_hazards: bool = True
+    hazard_min_kfs: int = 2   # 至少被 N 个独立关键帧观测到的硬危险区才刷入 NavGrid，防单帧误判封路
+    overhead_min_height_m: float = 1.50
+    enable_carve: bool = True
+    auto_save: bool = True
+    save_interval_s: float = 30.0
+
+    # 入口过滤（防废帧与重复扫）
+    max_abs_pitch_deg: float = 22.0
+    max_yaw_rate_dps: float = 40.0
+    min_points_for_vlm: int = 12000
+    min_dist_world_m: float = 1.25
+    min_yaw_deg: float = 35.0
+    cov_cell_world_m: float = 0.50
+    min_novel_ratio: float = 0.22
+    min_cov_voxels: int = 6
+    novelty_check_radius_m: float = 6.5
+
+    # 长期低频复检（None 或 <=0 表示禁用，永不重复复检同一视角）
+    revisit_ttl_s: float | None = 300.0
+    max_revisits_per_min: float = 1.0
+    max_in_flight: int = 6
+
+    # 在线曼哈顿主轴收敛与重拟合
+    manhattan_min_samples: int = 3
+    manhattan_min_conf: float = 0.58
+    manhattan_refit_delta_deg: float = 2.5
+
+    # 观测上界 & 回环重建阈值
+    max_obs_per_entity: int = 8
+    pose_rebuild_min_shift_m: float = 0.03
+
+    # 动态小道具（仅 category == "prop"）射线穿透清理
+    carve_grace_s: float = 20.0
+    carve_grace_kfs: int = 15
+    carve_clear_margin_m: float = 0.70
+    carve_drift_radius_m: float = 0.30
+    carve_miss_threshold: int = 3
+    carve_miss_kf_gap: int = 10
+    carve_max_range_m: float = 4.2
+
+
+@dataclass(frozen=True)
+class CoverageTicket:
+    """``try_reserve_keyframe`` 颁发的在途请求票据（用于防并发重复派发与失败回滚）。"""
+
+    session_id: str
+    kf_id: int
+    reserved_t: float
+    is_revisit: bool
+    novel_ratio: float
+    local_cov_xy_tr: np.ndarray = field(repr=False)
+    pitch_up_deg: float = 0.0
+    yaw_ccw_deg: float = 0.0
+    floor_z: float = -1.26
+
+
+@dataclass
+class _TicketState:
+    ticket: CoverageTicket
+    status: str  # "in_flight" | "completed"
+    completed_t: float = 0.0
+
+
+@dataclass
+class LocalObservation:
+    """不可变（除在线曼哈顿重对齐的几何外接框外）的关键帧局部 3D 观测。"""
+
+    obs_id: str
+    kf_id: int
+    frame_yaw_deg: float
+    pitch_up_deg: float
+    floor_z: float
+    label: str
+    canonical_family: str
+    category: str
+    fit_mode: str
+    hazard_level: str
+    blocks_nav: bool
+    coverage: float
+    quality_score: float
+    clipped: bool
+    cam_dist_m: float
+    created_t: float
+    local_corners_lvl_world: list[list[float]]
+    local_size_lwh: list[float]
+    local_pts_lvl_world: list[list[float]]   # <= 64 下采样水平系世界米点（用于主轴更新后即时重拟合）
+    local_z_lvl_range: list[float]           # [z_lo, z_hi]
+    miss_kfs: list[int] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "obs_id": self.obs_id,
+            "kf_id": self.kf_id,
+            "frame_yaw_deg": self.frame_yaw_deg,
+            "pitch_up_deg": self.pitch_up_deg,
+            "floor_z": self.floor_z,
+            "label": self.label,
+            "canonical_family": self.canonical_family,
+            "category": self.category,
+            "fit_mode": self.fit_mode,
+            "hazard_level": self.hazard_level,
+            "blocks_nav": self.blocks_nav,
+            "coverage": self.coverage,
+            "quality_score": self.quality_score,
+            "clipped": self.clipped,
+            "cam_dist_m": self.cam_dist_m,
+            "created_t": self.created_t,
+            "local_corners_lvl_world": self.local_corners_lvl_world,
+            "local_size_lwh": self.local_size_lwh,
+            "local_pts_lvl_world": self.local_pts_lvl_world,
+            "local_z_lvl_range": self.local_z_lvl_range,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "LocalObservation":
+        return cls(
+            obs_id=str(d["obs_id"]),
+            kf_id=int(d["kf_id"]),
+            frame_yaw_deg=float(d["frame_yaw_deg"]),
+            pitch_up_deg=float(d["pitch_up_deg"]),
+            floor_z=float(d["floor_z"]),
+            label=str(d["label"]),
+            canonical_family=str(d["canonical_family"]),
+            category=str(d["category"]),
+            fit_mode=str(d["fit_mode"]),
+            hazard_level=str(d["hazard_level"]),
+            blocks_nav=bool(d["blocks_nav"]),
+            coverage=float(d["coverage"]),
+            quality_score=float(d["quality_score"]),
+            clipped=bool(d.get("clipped", False)),
+            cam_dist_m=float(d.get("cam_dist_m", 2.0)),
+            created_t=float(d.get("created_t", 0.0)),
+            local_corners_lvl_world=d["local_corners_lvl_world"],
+            local_size_lwh=[float(v) for v in d["local_size_lwh"]],
+            local_pts_lvl_world=d.get("local_pts_lvl_world") or [],
+            local_z_lvl_range=[float(v) for v in d.get("local_z_lvl_range") or [-1.0, 0.0]],
+        )
+
+
+@dataclass
+class SemanticEntity:
+    """对外暴露的稳定 3D 语义实体（由底层 ``LocalObservation`` + 最新 ``T_map`` 派生）。"""
+
+    entity_id: str
+    label: str
+    canonical_family: str
+    category: str
+    hazard_level: str
+    blocks_nav: bool
+    navigable: bool
+    fit_mode: str
+    best_kf_id: int
+    best_obs_id: str
+    obs_ids: list[str]
+    kf_ids: list[int]
+    center_map_world: list[float]
+    size_lwh: list[float]
+    footprint_map_world: list[list[float]]
+    corners_8_map_world: list[list[float]]
+    confidence: float
+    last_seen_t: float
+    is_overhead: bool = False
+    min_height_m: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entity_id": self.entity_id,
+            "label": self.label,
+            "canonical_family": self.canonical_family,
+            "category": self.category,
+            "hazard_level": self.hazard_level,
+            "blocks_nav": self.blocks_nav,
+            "navigable": self.navigable,
+            "fit_mode": self.fit_mode,
+            "best_kf_id": self.best_kf_id,
+            "best_obs_id": self.best_obs_id,
+            "obs_ids": self.obs_ids,
+            "kf_ids": self.kf_ids,
+            "center_map_world": self.center_map_world,
+            "size_lwh": self.size_lwh,
+            "footprint_map_world": self.footprint_map_world,
+            "corners_8_map_world": self.corners_8_map_world,
+            "confidence": self.confidence,
+            "last_seen_t": self.last_seen_t,
+            "is_overhead": self.is_overhead,
+            "min_height_m": self.min_height_m,
+        }
+
+
+class IncrementalSemanticMap:
+    """线程安全的在线增量 3D 语义 OBB 地图（零 GPU 显存、零 ``research/`` 依赖）。"""
+
+    def __init__(self, cfg: SemanticConfig | None = None, *, session_id: str = "s0") -> None:
+        self.cfg = cfg or SemanticConfig()
+        self._lock = threading.RLock()
+        self._session_id = str(session_id)
+
+        self._poses: dict[int, np.ndarray] = {}
+        self._tickets: dict[int, _TicketState] = {}
+        self._cov_grid: set[tuple[int, int, int]] = set()
+        self._revisit_times: deque[float] = deque()
+
+        self._manh_samples: dict[int, tuple[float, float]] = {}
+        self._map_manh_rad: float | None = None
+        self._map_manh_conf: float = 0.0
+        self._applied_manh_rad: float | None = None
+        self._applied_manh_conf: float = 0.0
+        self._manhattan_refit_count: int = 0
+
+        self._observations: dict[str, LocalObservation] = {}
+        self._obs_seq: int = 0
+        self._entities: dict[str, SemanticEntity] = {}
+        self._prev_obs_to_eid: dict[str, str] = {}
+        self._prev_eid_size: dict[str, int] = {}
+        self._merged_into: dict[str, str] = {}
+        self._next_eid: int = 1
+        self._revision: int = 0
+
+        # 可观测统计
+        self._skip_counts: dict[str, int] = {}
+        self._reserved_total: int = 0
+        self._reserved_revisit: int = 0
+        self._committed_kfs: int = 0
+        self._released_tickets: int = 0
+        self._stale_commits: int = 0
+        self._obs_evicted_topk: int = 0
+        self._obs_carved: int = 0
+        self._rebuild_count: int = 0
+        self._rebuild_ms_hist: deque[float] = deque(maxlen=256)
+        self._loop_rebuilds: int = 0
+
+    @property
+    def session_id(self) -> str:
+        with self._lock:
+            return self._session_id
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
+
+    def reset_session(self, new_session_id: str) -> None:
+        """切换世界或头像缩放重开会话：递增代际号并清空状态，旧会话在途 VLM 回包将自动丢弃。"""
+        with self._lock:
+            self._session_id = str(new_session_id)
+            self._poses.clear()
+            self._tickets.clear()
+            self._cov_grid.clear()
+            self._revisit_times.clear()
+            self._manh_samples.clear()
+            self._map_manh_rad = None
+            self._map_manh_conf = 0.0
+            self._applied_manh_rad = None
+            self._applied_manh_conf = 0.0
+            self._observations.clear()
+            self._entities.clear()
+            self._prev_obs_to_eid.clear()
+            self._prev_eid_size.clear()
+            self._merged_into.clear()
+            self._next_eid = 1
+            self._revision += 1
+
+    def close_session(self) -> None:
+        """结束当前会话（停止接收迟到的在途 VLM 回包），但保留已建实体供 UI 只读查看。"""
+        with self._lock:
+            self._session_id = f"{self._session_id}__closed"
+            self._tickets = {k: st for k, st in self._tickets.items() if st.status == "completed"}
+            self._rebuild_cov_grid_locked()
+
+    def _inc_skip(self, reason: str) -> None:
+        self._skip_counts[reason] = self._skip_counts.get(reason, 0) + 1
+
+    def _rebuild_cov_grid_locked(self) -> None:
+        grid: set[tuple[int, int, int]] = set()
+        ws = self.cfg.world_scale
+        cell = self.cfg.cov_cell_world_m
+        for k, st in self._tickets.items():
+            T = self._poses.get(k)
+            if T is None:
+                continue
+            grid.update(_cov_keys_in_map(st.ticket.local_cov_xy_tr, T, ws, cell_m=cell))
+        self._cov_grid = grid
+
+    def _update_manhattan_locked(self, kf_id: int, pts_lvl_world: np.ndarray, floor_z: float, yaw_deg: float) -> bool:
+        """登记单帧墙角样本；若全局主轴收敛或偏移 > 阈值，原地重拟合全部历史观测并返回 True。"""
+        # 已用足够多的干净帧稳固锁定主轴、或在曲面世界攒满 96 帧样本后不再无限追加（防长会话膨胀）
+        if len(self._manh_samples) >= 96:
+            return False
+        if (
+            self._applied_manh_rad is not None
+            and len(self._manh_samples) >= 64
+            and self._map_manh_conf >= 0.72
+        ):
+            return False
+        if kf_id not in self._manh_samples:
+            myaw, mconf = estimate_local_manhattan_yaw(pts_lvl_world, floor_z)
+            if myaw is not None and mconf >= 0.45:
+                map_ang = (math.degrees(myaw) + yaw_deg) % 90.0
+                self._manh_samples[kf_id] = (map_ang, float(mconf))
+        if len(self._manh_samples) < self.cfg.manhattan_min_samples:
+            return False
+        new_rad, new_conf = compute_global_manhattan_rad(
+            list(self._manh_samples.values()),
+            min_r_vec=self.cfg.manhattan_min_conf,
+            trim_deg=15.0,
+        )
+        self._map_manh_rad = new_rad
+        self._map_manh_conf = new_conf
+        if new_rad is None:
+            return False
+        changed = self._applied_manh_rad is None or (
+            _angle_diff_mod90_deg(math.degrees(new_rad), math.degrees(self._applied_manh_rad))
+            >= self.cfg.manhattan_refit_delta_deg
+        )
+        if not changed:
+            return False
+        self._applied_manh_rad = new_rad
+        self._applied_manh_conf = new_conf
+        if self._observations:
+            self._refit_observations_to_manhattan_locked(new_rad, new_conf)
+            return True
+        return False
+
+    def _refit_observations_to_manhattan_locked(self, map_manh_rad: float, map_manh_conf: float) -> None:
+        """用最新全局曼哈顿主轴原地重拟合已入库的局部观测，使早期单帧框自动回正。"""
+        self._manhattan_refit_count += 1
+        for obs in self._observations.values():
+            local_yaw = (map_manh_rad - math.radians(obs.frame_yaw_deg)) % (math.pi / 2.0)
+            c8_cur = np.asarray(obs.local_corners_lvl_world, dtype=np.float64)
+            fp_cur = c8_cur[:4, :2]
+            e0 = fp_cur[1] - fp_cur[0]
+            e1 = fp_cur[2] - fp_cur[1]
+            v_long = e0 if math.hypot(float(e0[0]), float(e0[1])) >= math.hypot(float(e1[0]), float(e1[1])) else e1
+            cur_deg = math.degrees(math.atan2(float(v_long[1]), float(v_long[0]))) % 90.0
+            tgt_deg = math.degrees(local_yaw) % 90.0
+            cur_diff = _angle_diff_mod90_deg(cur_deg, tgt_deg)
+            delta = ((tgt_deg - cur_deg + 45.0) % 90.0) - 45.0
+            # 已对齐到目标主轴（<= 1.5°）的框保留原始全点云拟合，避免重复扰动
+            if cur_diff <= 1.5:
+                continue
+            # 已接近目标主轴（<= 12°）的框直接绕中心微旋对齐：避免用下采样 96 点重拟合时因面积比波动反而“退对齐”拧歪
+            if cur_diff <= 12.0 or obs.fit_mode == "wall_plane":
+                if cur_diff <= 15.0:
+                    ctr = fp_cur.mean(axis=0)
+                    r = math.radians(delta)
+                    rot = np.array([[math.cos(r), -math.sin(r)], [math.sin(r), math.cos(r)]], dtype=np.float64)
+                    fp_new = (fp_cur - ctr) @ rot.T + ctr
+                    z0, z1 = float(obs.local_z_lvl_range[0]), float(obs.local_z_lvl_range[1])
+                    c8, _, _, lwh, _ = _box_corners_from_rect(fp_new, z0, max(z0 + 0.08, z1))
+                    obs.local_corners_lvl_world = c8
+                    obs.local_size_lwh = list(lwh)
+                continue
+            if obs.fit_mode in ("solid_obb", "floor_patch") and len(obs.local_pts_lvl_world) >= 6:
+                pts = np.asarray(obs.local_pts_lvl_world, dtype=np.float64)
+                min_s = 0.18 if obs.fit_mode == "floor_patch" else 0.12
+                ratio = 1.95 if obs.fit_mode == "floor_patch" else 1.85
+                rect4 = _fit_2d_obb(
+                    pts[:, :2],
+                    min_side=min_s,
+                    manhattan_yaw_rad=local_yaw,
+                    manhattan_conf=map_manh_conf,
+                    manhattan_area_ratio_max=ratio,
+                )
+                ne0, ne1 = rect4[1] - rect4[0], rect4[2] - rect4[1]
+                nv = ne0 if math.hypot(float(ne0[0]), float(ne0[1])) >= math.hypot(float(ne1[0]), float(ne1[1])) else ne1
+                new_diff = _angle_diff_mod90_deg(math.degrees(math.atan2(float(nv[1]), float(nv[0]))) % 90.0, tgt_deg)
+                # 仅当新框确实更贴近目标主轴时才替换，杜绝重拟合把框拧歪
+                if new_diff < cur_diff - 1.0:
+                    z0, z1 = float(obs.local_z_lvl_range[0]), float(obs.local_z_lvl_range[1])
+                    c8, _, _, lwh, _ = _box_corners_from_rect(rect4, z0, max(z0 + 0.08, z1))
+                    obs.local_corners_lvl_world = c8
+                    obs.local_size_lwh = list(lwh)
+
+    def _can_revisit_locked(self, now_s: float) -> bool:
+        ttl = self.cfg.revisit_ttl_s
+        if ttl is None or ttl <= 0.0:
+            return False
+        while self._revisit_times and (now_s - self._revisit_times[0]) > 60.0:
+            self._revisit_times.popleft()
+        return len(self._revisit_times) < int(max(1, math.floor(self.cfg.max_revisits_per_min)))
+
+    def try_reserve_keyframe(
+        self,
+        kf_id: int,
+        pts_cam_track: np.ndarray,
+        T_map: np.ndarray,
+        *,
+        refresh: bool = False,
+        yaw_rate_dps: float = 0.0,
+        now_s: float | None = None,
+        skip_novelty_gate: bool = False,
+    ) -> CoverageTicket | None:
+        """原子判定该关键帧是否值得派发给云端 VLM；通过则立刻写入 ``in-flight`` 占位并返回票据。"""
+        t_now = time.monotonic() if now_s is None else float(now_s)
+        c = self.cfg
+        T_copy = np.asarray(T_map, dtype=np.float64).copy()
+        yaw_deg, pitch_deg = _pose_yaw_pitch_deg(T_copy)
+
+        with self._lock:
+            self._poses[int(kf_id)] = T_copy
+
+            if refresh:
+                self._inc_skip("refresh")
+                return None
+            if abs(pitch_deg) > c.max_abs_pitch_deg:
+                self._inc_skip("pitch")
+                return None
+            if abs(float(yaw_rate_dps)) > c.max_yaw_rate_dps:
+                self._inc_skip("fast_turn")
+                return None
+            pts = np.asarray(pts_cam_track, dtype=np.float32)
+            if len(pts) < c.min_points_for_vlm:
+                self._inc_skip("few_pts")
+                return None
+
+            # 1/4 抽稀检测 L/R 异步撕裂（快速且准确）
+            sub_lvl = depitch_points(pts[::4] * c.world_scale, pitch_deg)
+            torn, floor_z, _ = detect_stereo_tear(sub_lvl, c.default_eye_height_m)
+            if torn:
+                self._inc_skip("stereo_tear")
+                return None
+
+            # 即使本帧最终不送 VLM，也顺手贡献墙角样本加速全局曼哈顿主轴收敛
+            refitted = self._update_manhattan_locked(int(kf_id), sub_lvl, floor_z, yaw_deg)
+            if refitted:
+                self._rebuild_entities_locked()
+
+            in_flight_n = sum(1 for st in self._tickets.values() if st.status == "in_flight")
+            if in_flight_n >= c.max_in_flight:
+                self._inc_skip("max_in_flight")
+                return None
+
+            existing = self._tickets.get(int(kf_id))
+            if existing is not None:
+                self._inc_skip("same_kf")
+                return None
+
+            # 门控 A：位姿邻近（对比所有已完成 & 在途关键帧的最新 T_map）
+            pos_w = T_copy[:2, 3] * c.world_scale
+            nearest_close_dist = 999.0
+            nearest_close_age = 0.0
+            blocked_by_in_flight = False
+            any_within_nov_rad = False
+
+            for ok_kf, st in self._tickets.items():
+                To = self._poses.get(ok_kf)
+                if To is None:
+                    continue
+                op_w = To[:2, 3] * c.world_scale
+                d = float(np.hypot(pos_w[0] - op_w[0], pos_w[1] - op_w[1]))
+                if d <= c.novelty_check_radius_m:
+                    any_within_nov_rad = True
+                oyaw, _ = _pose_yaw_pitch_deg(To)
+                dy = abs(_wrap_deg(yaw_deg - oyaw))
+                if d < c.min_dist_world_m and dy < c.min_yaw_deg:
+                    if st.status == "in_flight":
+                        blocked_by_in_flight = True
+                        break
+                    age = max(0.0, t_now - st.completed_t)
+                    if d < nearest_close_dist:
+                        nearest_close_dist = d
+                        nearest_close_age = age
+
+            if blocked_by_in_flight:
+                self._inc_skip("in_flight_nearby")
+                return None
+
+            is_revisit = False
+            if nearest_close_dist < c.min_dist_world_m:
+                ttl = c.revisit_ttl_s
+                if ttl is not None and ttl > 0.0 and nearest_close_age >= ttl and self._can_revisit_locked(t_now):
+                    is_revisit = True
+                else:
+                    self._inc_skip("pose_covered")
+                    return None
+
+            # 门控 B：2D 朝向视锥新颖度（防止换个站位重复拍同一面已被标满的墙）
+            local_cov = _extract_local_cov_voxels(
+                pts, c.world_scale, pitch_deg, floor_z, cell_m=c.cov_cell_world_m, max_range_m=c.max_range_world_m - 0.2
+            )
+            if len(local_cov) < c.min_cov_voxels:
+                self._inc_skip("empty_view")
+                return None
+
+            keys = _cov_keys_in_map(local_cov, T_copy, c.world_scale, cell_m=c.cov_cell_world_m)
+            unseen = keys - self._cov_grid
+            novel_ratio = len(unseen) / max(1, len(keys))
+            if (not skip_novelty_gate) and (not is_revisit) and any_within_nov_rad and novel_ratio < c.min_novel_ratio:
+                self._inc_skip("frustum_covered")
+                return None
+
+            # 通过全部门控 → 立即登记 in-flight 占位并刷入覆盖栅格
+            ticket = CoverageTicket(
+                session_id=self._session_id,
+                kf_id=int(kf_id),
+                reserved_t=t_now,
+                is_revisit=is_revisit,
+                novel_ratio=round(novel_ratio, 3),
+                local_cov_xy_tr=local_cov,
+                pitch_up_deg=pitch_deg,
+                yaw_ccw_deg=yaw_deg,
+                floor_z=floor_z,
+            )
+            self._tickets[int(kf_id)] = _TicketState(ticket=ticket, status="in_flight")
+            self._cov_grid.update(keys)
+            self._reserved_total += 1
+            if is_revisit:
+                self._reserved_revisit += 1
+                self._revisit_times.append(t_now)
+            return ticket
+
+    def release_ticket(self, ticket: CoverageTicket) -> None:
+        """VLM 请求超时/失败/取消时释放占位并回滚其覆盖栅格。"""
+        with self._lock:
+            if ticket.session_id != self._session_id:
+                return
+            st = self._tickets.get(ticket.kf_id)
+            if st is None or st.status != "in_flight":
+                return
+            del self._tickets[ticket.kf_id]
+            self._released_tickets += 1
+            self._rebuild_cov_grid_locked()
+
+    def commit_vlm_result(
+        self,
+        ticket: CoverageTicket,
+        landmarks: list[dict[str, Any]],
+        pts_cam_track_snapshot: np.ndarray,
+        intrinsics: IntrinsicsLike,
+        *,
+        now_s: float | None = None,
+    ) -> dict[str, Any]:
+        """提交异步云端 VLM 返回的 2D 框：使用拍摄快照提取局部 3D OBB，并懒绑定此刻最新 ``T_map[kf_id]``。"""
+        t_now = time.monotonic() if now_s is None else float(now_s)
+        c = self.cfg
+
+        with self._lock:
+            if ticket.session_id != self._session_id:
+                self._stale_commits += 1
+                return {"accepted": False, "reason": "stale_session", "added": 0}
+            if ticket.kf_id not in self._poses:
+                self.release_ticket(ticket)
+                return {"accepted": False, "reason": "missing_pose", "added": 0}
+            g_rad = self._applied_manh_rad
+            g_conf = self._applied_manh_conf
+
+        g_local_yaw = (
+            (g_rad - math.radians(ticket.yaw_ccw_deg)) % (math.pi / 2.0)
+            if g_rad is not None
+            else None
+        )
+        # 在锁外做重几何计算（RANSAC / minAreaRect），避免阻塞主建图线程读取实体
+        accepted, rejected, fmeta = extract_frame_obbs(
+            landmarks,
+            pts_cam_track_snapshot,
+            intrinsics,
+            world_scale=c.world_scale,
+            pitch_up_deg=ticket.pitch_up_deg,
+            default_eye_height_m=c.default_eye_height_m,
+            max_range_world_m=c.max_range_world_m,
+            global_manhattan_yaw_rad=g_local_yaw,
+            global_manhattan_conf=g_conf,
+        )
+
+        with self._lock:
+            if ticket.session_id != self._session_id:
+                self._stale_commits += 1
+                return {"accepted": False, "reason": "stale_session", "added": 0}
+
+            st = self._tickets.get(ticket.kf_id)
+            if st is not None:
+                st.status = "completed"
+                st.completed_t = t_now
+            else:
+                self._tickets[ticket.kf_id] = _TicketState(ticket=ticket, status="completed", completed_t=t_now)
+                self._rebuild_cov_grid_locked()
+            self._committed_kfs += 1
+
+            added = 0
+            for lm, obb, cl_pts in accepted:
+                lbl = str(lm["label"])
+                cat = str(lm.get("category") or "prop")
+                haz, blk = classify_hazard_level(lbl, cat)
+                bx1, by1, bx2, by2 = (float(v) for v in lm["bbox_2d"])
+                clipped = (bx1 <= 12.0) or (bx2 >= 988.0) or (by1 <= 12.0) or (by2 >= 988.0)
+                cam_dist = max(0.6, math.hypot(obb.center_xyz[0], obb.center_xyz[1]))
+                q_score = float(obb.coverage_ratio) * (0.72 if clipped else 1.25) / cam_dist
+
+                self._obs_seq += 1
+                obs_id = f"obs_{ticket.kf_id}_{self._obs_seq}"
+                zs = [p[2] for p in obb.corners_8]
+                self._observations[obs_id] = LocalObservation(
+                    obs_id=obs_id,
+                    kf_id=int(ticket.kf_id),
+                    frame_yaw_deg=ticket.yaw_ccw_deg,
+                    pitch_up_deg=ticket.pitch_up_deg,
+                    floor_z=float(fmeta.get("floor_z", ticket.floor_z)),
+                    label=lbl,
+                    canonical_family=canonical_label_family(lbl),
+                    category=cat,
+                    fit_mode=obb.fit_mode,
+                    hazard_level=haz,
+                    blocks_nav=blk,
+                    coverage=float(obb.coverage_ratio),
+                    quality_score=round(q_score, 4),
+                    clipped=clipped,
+                    cam_dist_m=round(cam_dist, 3),
+                    created_t=t_now,
+                    local_corners_lvl_world=obb.corners_8,
+                    local_size_lwh=list(obb.size_lwh),
+                    local_pts_lvl_world=_downsample_pts(cl_pts, max_n=96),
+                    local_z_lvl_range=[round(float(min(zs)), 4), round(float(max(zs)), 4)],
+                )
+                added += 1
+
+            # 若锁外期间已应用的全局曼哈顿主轴发生确立或跳变，立刻补对齐观测
+            if self._applied_manh_rad is not None and self._applied_manh_rad != g_rad and added > 0:
+                self._refit_observations_to_manhattan_locked(self._applied_manh_rad, self._applied_manh_conf)
+
+            if added > 0 or ticket.is_revisit:
+                self._rebuild_entities_locked()
+
+            return {
+                "accepted": True,
+                "kf_id": ticket.kf_id,
+                "added": added,
+                "rejected": len(rejected),
+                "entities": len(self._entities),
+                "revision": self._revision,
+            }
+
+    def update_poses(self, poses: dict[int, np.ndarray], *, force_rebuild: bool = False) -> dict[str, Any]:
+        """挂接 ``LoopCloser`` 回环回调：更新位姿表，若锚定关键帧发生位移则幂等重投影与重聚类。"""
+        with self._lock:
+            ws = self.cfg.world_scale
+            anchored = set(self._tickets.keys()) | {o.kf_id for o in self._observations.values()}
+            max_shift = 0.0
+            for k, T in poses.items():
+                ki = int(k)
+                T_new = np.asarray(T, dtype=np.float64).copy()
+                if ki in anchored and ki in self._poses:
+                    shift = float(np.linalg.norm(T_new[:3, 3] - self._poses[ki][:3, 3])) * ws
+                    if shift > max_shift:
+                        max_shift = shift
+                self._poses[ki] = T_new
+
+            if not force_rebuild and max_shift < self.cfg.pose_rebuild_min_shift_m:
+                return {"rebuilt": False, "max_shift_m": round(max_shift, 4), "entities": len(self._entities)}
+
+            self._rebuild_cov_grid_locked()
+            self._loop_rebuilds += 1
+            dt_ms = self._rebuild_entities_locked()
+            return {
+                "rebuilt": True,
+                "max_shift_m": round(max_shift, 4),
+                "rebuild_ms": round(dt_ms, 2),
+                "entities": len(self._entities),
+                "revision": self._revision,
+            }
+
+    def _rebuild_entities_locked(self) -> float:
+        t0 = time.perf_counter()
+        ws = self.cfg.world_scale
+        items: list[dict[str, Any]] = []
+        for obs in sorted(self._observations.values(), key=lambda o: (o.kf_id, o.obs_id)):
+            T = self._poses.get(obs.kf_id)
+            if T is None:
+                continue
+            c8_map = _lvl_to_map_points(np.asarray(obs.local_corners_lvl_world, dtype=np.float32), T, ws, obs.pitch_up_deg)
+            pts_map = (
+                _lvl_to_map_points(np.asarray(obs.local_pts_lvl_world, dtype=np.float32), T, ws, obs.pitch_up_deg)
+                if obs.local_pts_lvl_world
+                else None
+            )
+            fp_map = c8_map[:4, :2]
+            items.append(
+                {
+                    "obs_id": obs.obs_id,
+                    "kf_id": obs.kf_id,
+                    "label": obs.label,
+                    "canonical_family": obs.canonical_family,
+                    "category": obs.category,
+                    "hazard_level": obs.hazard_level,
+                    "blocks_nav": obs.blocks_nav,
+                    "navigable": (not obs.blocks_nav),
+                    "fit_mode": obs.fit_mode,
+                    "size_lwh": obs.local_size_lwh,
+                    "coverage": obs.coverage,
+                    "quality_score": obs.quality_score,
+                    "center_map_world": [round(float(v), 3) for v in c8_map.mean(axis=0)],
+                    "footprint_map_world": [[round(float(x), 3), round(float(y), 3)] for x, y in fp_map],
+                    "corners_8_map_world": [[round(float(x), 4), round(float(y), 4), round(float(z), 4)] for x, y, z in c8_map],
+                    "_pts_map": pts_map,
+                }
+            )
+
+        merged_raw = merge_map_obbs(items, map_manh_rad=self._applied_manh_rad, map_manh_conf=self._applied_manh_conf)
+
+        # 稳定 entity_id 继承：先按观测数降序分配，防止一个旧 ID 被两个分裂簇同时抢走
+        claimed_eids: set[str] = set()
+        new_entities: dict[str, SemanticEntity] = {}
+        new_obs_to_eid: dict[str, str] = {}
+        new_eid_size: dict[str, int] = {}
+        prev_obs_remaining_by_eid: dict[str, set[str]] = {}
+        for oid, eid in self._prev_obs_to_eid.items():
+            prev_obs_remaining_by_eid.setdefault(eid, set()).add(oid)
+
+        merged_raw.sort(key=lambda m: (-len(m.get("obs_ids") or []), m["best_kf_id"], m["label"]))
+        evict_ids: list[str] = []
+
+        for m in merged_raw:
+            oids = list(m.get("obs_ids") or [])
+            best_oid = str(m.get("best_obs_id") or (oids[0] if oids else ""))
+            # Top-K 观测剪枝：长会话下单个实体最多保留 K 条最高质量观测（始终保住 best_obs）
+            k_cap = self.cfg.max_obs_per_entity
+            if k_cap > 0 and len(oids) > k_cap:
+                ranked = sorted(
+                    oids,
+                    key=lambda oid: (
+                        oid == best_oid,
+                        self._observations[oid].quality_score if oid in self._observations else 0.0,
+                        self._observations[oid].created_t if oid in self._observations else 0.0,
+                    ),
+                    reverse=True,
+                )
+                keep_set = set(ranked[:k_cap])
+                for oid in ranked[k_cap:]:
+                    if oid in self._observations:
+                        evict_ids.append(oid)
+                oids = [oid for oid in oids if oid in keep_set]
+
+            # 统计原 entity_id 投票
+            votes: dict[str, tuple[int, float, int]] = {}
+            for oid in oids:
+                peid = self._prev_obs_to_eid.get(oid)
+                if peid is None or peid in claimed_eids:
+                    continue
+                cnt, qsum, psz = votes.get(peid, (0, 0.0, self._prev_eid_size.get(peid, 0)))
+                oq = self._observations[oid].quality_score if oid in self._observations else 0.0
+                votes[peid] = (cnt + 1, qsum + oq, psz)
+
+            if votes:
+                chosen_eid = max(votes.keys(), key=lambda e: (votes[e][0], votes[e][1], votes[e][2], e))
+                claimed_eids.add(chosen_eid)
+            else:
+                chosen_eid = f"ent_{self._next_eid:05d}"
+                self._next_eid += 1
+
+            # 记录被本簇完全吸收的旧 entity_id → merged_into 别名转发
+            absorbed_candidates = {self._prev_obs_to_eid[oid] for oid in oids if oid in self._prev_obs_to_eid} - {chosen_eid}
+            oid_set = set(oids)
+            for aeid in absorbed_candidates:
+                prev_all = prev_obs_remaining_by_eid.get(aeid) or set()
+                if prev_all and prev_all.issubset(oid_set):
+                    self._merged_into[aeid] = chosen_eid
+
+            last_t = max((self._observations[oid].created_t for oid in oids if oid in self._observations), default=0.0)
+            kf_ids = sorted({self._observations[oid].kf_id for oid in oids if oid in self._observations})
+            conf = round(min(1.0, 0.45 + 0.18 * len(kf_ids)), 2)
+            c8_ent = list(m["corners_8_map_world"])
+            best_o = self._observations.get(best_oid)
+            ref_floor = float(best_o.floor_z) if best_o is not None else -abs(self.cfg.default_eye_height_m)
+            # 若该关键帧位姿带竖直 z，用相机 z + floor_z 对齐到地图地面
+            if best_o is not None and best_o.kf_id in self._poses:
+                ref_floor += float(self._poses[best_o.kf_id][2, 3]) * ws
+            z_min_ent = min((float(p[2]) for p in c8_ent), default=ref_floor)
+            h_min = round(z_min_ent - ref_floor, 2)
+            lbl_str = str(m["label"])
+            fm_str = str(m["fit_mode"])
+            ov_thr = float(self.cfg.overhead_min_height_m)
+            if fm_str == "wall_plane" and not is_overhead_label(lbl_str):
+                is_ov = h_min >= max(1.85, ov_thr + 0.35)
+            else:
+                is_ov = (h_min >= ov_thr) or (h_min >= 1.05 and is_overhead_label(lbl_str))
+            nav_flag = False if is_ov else bool(m["navigable"])
+
+            ent = SemanticEntity(
+                entity_id=chosen_eid,
+                label=lbl_str,
+                canonical_family=str(m["canonical_family"]),
+                category=str(m["category"]),
+                hazard_level=str(m["hazard_level"]),
+                blocks_nav=bool(m["blocks_nav"]),
+                navigable=nav_flag,
+                fit_mode=fm_str,
+                best_kf_id=int(m["best_kf_id"]),
+                best_obs_id=best_oid,
+                obs_ids=oids,
+                kf_ids=kf_ids,
+                center_map_world=list(m["center_map_world"]),
+                size_lwh=list(m["size_lwh"]),
+                footprint_map_world=list(m["footprint_map_world"]),
+                corners_8_map_world=list(m["corners_8_map_world"]),
+                confidence=conf,
+                last_seen_t=last_t,
+                is_overhead=is_ov,
+                min_height_m=h_min,
+            )
+            new_entities[chosen_eid] = ent
+            new_eid_size[chosen_eid] = len(oids)
+            for oid in oids:
+                new_obs_to_eid[oid] = chosen_eid
+
+        # 兜底：若某个旧 entity_id 在回环重聚类中被拆分并分别并入不同更大簇（未存活且非单一簇子集），
+        # 将其转发给承接其最多/质量最高剩余观测的新簇（被 carve 彻底清空的旧 ID 则保持 None）
+        for old_eid in self._prev_eid_size:
+            if old_eid in new_entities or old_eid in self._merged_into:
+                continue
+            prev_oids = prev_obs_remaining_by_eid.get(old_eid) or set()
+            dest_votes: dict[str, tuple[int, float]] = {}
+            for oid in prev_oids:
+                neid = new_obs_to_eid.get(oid)
+                if neid is None:
+                    continue
+                cnt, qsum = dest_votes.get(neid, (0, 0.0))
+                oq = self._observations[oid].quality_score if oid in self._observations else 0.0
+                dest_votes[neid] = (cnt + 1, qsum + oq)
+            if dest_votes:
+                best_dest = max(dest_votes.keys(), key=lambda e: (dest_votes[e][0], dest_votes[e][1], e))
+                self._merged_into[old_eid] = best_dest
+
+        for oid in evict_ids:
+            if self._observations.pop(oid, None) is not None:
+                self._obs_evicted_topk += 1
+
+        self._entities = new_entities
+        self._prev_obs_to_eid = new_obs_to_eid
+        self._prev_eid_size = new_eid_size
+        self._revision += 1
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self._rebuild_count += 1
+        self._rebuild_ms_hist.append(dt_ms)
+        return dt_ms
+
+    def carve_free_space(
+        self,
+        kf_id: int,
+        pts_cam_track: np.ndarray,
+        T_map: np.ndarray,
+        intrinsics: IntrinsicsLike,
+        *,
+        now_s: float | None = None,
+    ) -> int:
+        """动态小道具（仅 ``category == "prop"``）射线穿透清理：连续穿透旧框中心达阈值则移除幽灵道具。"""
+        t_now = time.monotonic() if now_s is None else float(now_s)
+        c = self.cfg
+        pts = np.asarray(pts_cam_track, dtype=np.float32)
+        if len(pts) < 500:
+            return 0
+        _, pitch_deg = _pose_yaw_pitch_deg(T_map)
+        torn, _, _ = detect_stereo_tear(depitch_points(pts[::4] * c.world_scale, pitch_deg), c.default_eye_height_m)
+        if torn:
+            return 0
+
+        # 构造轻量 1/4 深度投影索引
+        pts_w = pts * c.world_scale
+        ok = pts_w[:, 0] >= 0.35
+        if not np.any(ok):
+            return 0
+        pw = pts_w[ok]
+        u = intrinsics.fx * (-pw[:, 1] / pw[:, 0]) + intrinsics.cx
+        v = intrinsics.fy * (-pw[:, 2] / pw[:, 0]) + intrinsics.cy
+        x_d = pw[:, 0]
+
+        R = np.asarray(T_map[:3, :3], dtype=np.float64)
+        t = np.asarray(T_map[:3, 3], dtype=np.float64)
+
+        removed = 0
+        with self._lock:
+            to_drop: list[str] = []
+            for oid, obs in self._observations.items():
+                if obs.category != "prop" or obs.fit_mode != "solid_obb" or obs.blocks_nav:
+                    continue
+                if (t_now - obs.created_t) < c.carve_grace_s:
+                    continue
+                if abs(int(kf_id) - obs.kf_id) < c.carve_grace_kfs:
+                    continue
+                if int(kf_id) in obs.miss_kfs:
+                    continue
+                To = self._poses.get(obs.kf_id)
+                if To is None:
+                    continue
+                c8_map = _lvl_to_map_points(np.asarray(obs.local_corners_lvl_world, dtype=np.float32), To, c.world_scale, obs.pitch_up_deg)
+                ctr_map = c8_map.mean(axis=0)
+                ctr_cam = ((ctr_map / c.world_scale) - t) @ R * c.world_scale
+                px_cam = float(ctr_cam[0])
+                if px_cam < 0.65 or px_cam > c.carve_max_range_m:
+                    continue
+                uc = intrinsics.fx * (-float(ctr_cam[1]) / px_cam) + intrinsics.cx
+                vc = intrinsics.fy * (-float(ctr_cam[2]) / px_cam) + intrinsics.cy
+                # 按 SLAM 漂移容差半径自适应投影锥（避免近距 10px = 4cm 细射线因 15cm 漂移擦过花瓶）
+                r_px = max(12.0, min(70.0, intrinsics.fx * c.carve_drift_radius_m / px_cam))
+                margin_px = max(16.0, min(40.0, r_px * 0.5))
+                if uc < margin_px or uc >= intrinsics.width - margin_px or vc < margin_px or vc >= intrinsics.height - margin_px:
+                    continue
+                patch = (np.abs(u - uc) <= r_px) & (np.abs(v - vc) <= r_px)
+                if int(np.count_nonzero(patch)) < 12:
+                    continue
+                half_l = 0.5 * float(obs.local_size_lwh[0])
+                d_front = px_cam - half_l - 0.35
+                d_back = px_cam + half_l + c.carve_clear_margin_m
+                d_near = float(np.percentile(x_d[patch], 5.0))
+                if d_front <= d_near <= d_back:
+                    # 再次命中该道具（或其漂移容差锥内表面）→ 清零历史 miss 计数，防偶发单帧噪声累积误删
+                    if obs.miss_kfs:
+                        obs.miss_kfs.clear()
+                elif d_near > d_back:
+                    if (not obs.miss_kfs) or abs(int(kf_id) - obs.miss_kfs[-1]) >= c.carve_miss_kf_gap:
+                        obs.miss_kfs.append(int(kf_id))
+                        if len(obs.miss_kfs) >= c.carve_miss_threshold:
+                            to_drop.append(oid)
+            for oid in to_drop:
+                if self._observations.pop(oid, None) is not None:
+                    removed += 1
+                    self._obs_carved += 1
+            if removed > 0:
+                self._rebuild_entities_locked()
+        return removed
+
+    def resolve_entity_id(self, entity_id: str) -> str | None:
+        """透明解析可能已被回环合并吸收的旧 ``entity_id``，返回当前存活的 ID（不存在则返回 ``None``）。"""
+        with self._lock:
+            cur = str(entity_id)
+            seen: set[str] = set()
+            while cur not in self._entities and cur in self._merged_into and cur not in seen:
+                seen.add(cur)
+                cur = self._merged_into[cur]
+            return cur if cur in self._entities else None
+
+    def get_entity(self, entity_id: str) -> SemanticEntity | None:
+        with self._lock:
+            eid = self.resolve_entity_id(entity_id)
+            return None if eid is None else self._entities.get(eid)
+
+    def _attach_neighbors_locked(self, dicts: list[dict[str, Any]], k: int = 2, max_dist_m: float = 4.5) -> None:
+        all_ents = list(self._entities.values())
+        if len(all_ents) <= 1:
+            for d in dicts:
+                d["neighbors"] = []
+            return
+        for d in dicts:
+            eid = d["entity_id"]
+            cx, cy = float(d["center_map_world"][0]), float(d["center_map_world"][1])
+            cands: list[tuple[float, str]] = []
+            for other in all_ents:
+                if other.entity_id == eid or other.is_overhead:
+                    continue
+                dist = math.hypot(other.center_map_world[0] - cx, other.center_map_world[1] - cy)
+                if dist <= max_dist_m:
+                    cands.append((dist, other.label))
+            cands.sort(key=lambda t: (t[0], t[1]))
+            d["neighbors"] = [f"{lbl} ({dist:.1f}m)" for dist, lbl in cands[:k]]
+
+    def viewing_pose_world(self, entity_id: str) -> dict[str, Any] | None:
+        """返回实体的观赏站位点（``best_kf_id`` 当时所站的 ``FREE`` 坐标与拍摄朝向），供 ``goto_landmark`` 使用。"""
+        with self._lock:
+            eid = self.resolve_entity_id(entity_id)
+            if eid is None:
+                return None
+            ent = self._entities.get(eid)
+            if ent is None:
+                return None
+            T = self._poses.get(ent.best_kf_id)
+            if T is None:
+                return None
+            ws = self.cfg.world_scale
+            vx = float(T[0, 3]) * ws
+            vy = float(T[1, 3]) * ws
+            obs = self._observations.get(ent.best_obs_id)
+            if obs is not None:
+                vyaw = float(obs.frame_yaw_deg)
+            else:
+                vyaw, _ = _pose_yaw_pitch_deg(T)
+            return {
+                "entity_id": ent.entity_id,
+                "label": ent.label,
+                "category": ent.category,
+                "best_kf_id": ent.best_kf_id,
+                "view_xy_world": [round(vx, 3), round(vy, 3)],
+                "view_yaw_deg": round(vyaw, 1),
+                "entity_xy_world": [round(float(ent.center_map_world[0]), 3), round(float(ent.center_map_world[1]), 3)],
+                "navigable": bool(ent.navigable),
+                "blocks_nav": bool(ent.blocks_nav),
+            }
+
+    def list_landmarks(
+        self,
+        *,
+        navigable_only: bool = False,
+        category: str | None = None,
+        include_neighbors: bool = False,
+        include_overhead: bool = False,
+    ) -> list[dict[str, Any]]:
+        """返回供高层 LLM 浏览的当前语义地标清单（默认过滤头顶/天花板吊饰 ``is_overhead``）。"""
+        with self._lock:
+            out = []
+            for e in self._entities.values():
+                if not include_overhead and e.is_overhead:
+                    continue
+                if navigable_only and not e.navigable:
+                    continue
+                if category is not None and e.category != category:
+                    continue
+                out.append(e.to_dict())
+            out.sort(key=lambda d: (-len(d["kf_ids"]), d["entity_id"]))
+            if include_neighbors:
+                self._attach_neighbors_locked(out)
+            return out
+
+    def query_landmark(
+        self,
+        query: str,
+        *,
+        ref_xy_world: tuple[float, float] | None = None,
+        navigable_only: bool = False,
+        include_neighbors: bool = False,
+        include_overhead: bool = False,
+    ) -> list[dict[str, Any]]:
+        """按标签关键词或语义族检索候选地标（若提供 ``ref_xy_world`` 则按距离升序，默认排除高空吊饰）。"""
+        q_low = query.lower().strip()
+        if not q_low:
+            return []
+        q_fam = canonical_label_family(q_low)
+        with self._lock:
+            hits: list[tuple[int, float, dict[str, Any]]] = []
+            for e in self._entities.values():
+                if not include_overhead and e.is_overhead:
+                    continue
+                if navigable_only and not e.navigable:
+                    continue
+                exact = (e.label == q_low) or (q_low in e.label)
+                fam_hit = (e.canonical_family == q_fam)
+                if not (exact or fam_hit):
+                    continue
+                pri = 0 if exact else 1
+                dist = (
+                    math.hypot(e.center_map_world[0] - ref_xy_world[0], e.center_map_world[1] - ref_xy_world[1])
+                    if ref_xy_world is not None
+                    else -float(len(e.kf_ids))
+                )
+                hits.append((pri, dist, e.to_dict()))
+            hits.sort(key=lambda t: (t[0], t[1]))
+            out = [h[2] for h in hits]
+            if include_neighbors:
+                self._attach_neighbors_locked(out)
+            return out
+
+    def stamp_hard_hazards(self, grid: NavGrid, *, into_grid: bool = True, min_kfs: int | None = None) -> int:
+        """将经多帧确认的 ``blocks_nav=True`` 硬危险区刷入 ``NavGrid`` 禁行层（请在 ``grid.build`` 前调用）。"""
+        req_kfs = max(1, int(self.cfg.hazard_min_kfs if min_kfs is None else min_kfs))
+        with self._lock:
+            hazards = [e for e in self._entities.values() if e.blocks_nav and not e.is_overhead and len(e.kf_ids) >= req_kfs]
+        if not hazards:
+            return 0
+        h, w = grid.grid.shape
+        stamped = 0
+        for e in hazards:
+            pts_rc = [grid.to_cell((x, y)) for x, y in e.footprint_map_world]
+            poly = np.array([[c, r] for r, c in pts_rc], dtype=np.int32)
+            mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillConvexPoly(mask, poly, 255)
+            cnt = int(np.count_nonzero(mask))
+            if cnt == 0:
+                continue
+            if into_grid:
+                grid.grid[mask > 0] = OCC
+            if grid.terrain_class is not None:
+                is_pit = any(k in e.label for k in ("pool", "water", "cliff", "void", "pit", "lava"))
+                tval = int(TerrainClass.PIT if is_pit else TerrainClass.OBSTACLE)
+                grid.terrain_class[mask > 0] = tval
+                if grid.terrain_conf is not None:
+                    grid.terrain_conf[mask > 0] = max(0.85, float(e.confidence))
+            stamped += cnt
+        return stamped
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            ms = list(self._rebuild_ms_hist)
+            ms_p50 = round(float(np.median(ms)), 2) if ms else 0.0
+            ms_p95 = round(float(np.percentile(ms, 95)), 2) if ms else 0.0
+            ms_max = round(float(max(ms)), 2) if ms else 0.0
+            return {
+                "session_id": self._session_id,
+                "revision": self._revision,
+                "entities": len(self._entities),
+                "entities_ground": sum(1 for e in self._entities.values() if not e.is_overhead),
+                "entities_overhead": sum(1 for e in self._entities.values() if e.is_overhead),
+                "multi_view_fused": sum(1 for e in self._entities.values() if len(e.kf_ids) >= 2),
+                "hard_hazards": sum(1 for e in self._entities.values() if e.blocks_nav),
+                "observations": len(self._observations),
+                "poses": len(self._poses),
+                "tickets_total": len(self._tickets),
+                "tickets_in_flight": sum(1 for st in self._tickets.values() if st.status == "in_flight"),
+                "cov_cells": len(self._cov_grid),
+                "reserved_total": self._reserved_total,
+                "reserved_revisit": self._reserved_revisit,
+                "committed_kfs": self._committed_kfs,
+                "released_tickets": self._released_tickets,
+                "stale_commits": self._stale_commits,
+                "obs_evicted_topk": self._obs_evicted_topk,
+                "obs_carved": self._obs_carved,
+                "skip_counts": dict(self._skip_counts),
+                "manhattan_deg": round(math.degrees(self._map_manh_rad), 1) if self._map_manh_rad is not None else None,
+                "manhattan_conf": round(self._map_manh_conf, 2),
+                "manhattan_samples": len(self._manh_samples),
+                "manhattan_refits": self._manhattan_refit_count,
+                "rebuild_count": self._rebuild_count,
+                "loop_rebuilds": self._loop_rebuilds,
+                "rebuild_ms": {"p50": ms_p50, "p95": ms_p95, "max": ms_max},
+                "merged_aliases": len(self._merged_into),
+            }
+
+    def save(self, path: str | Path) -> None:
+        """持久化关键帧局部观测、位姿与实体别名表（兼容 ``nav_memory.py`` 会话目录落盘）。"""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            anchored_kfs = {o.kf_id for o in self._observations.values()} | {
+                k for k, st in self._tickets.items() if st.status == "completed"
+            }
+            payload = {
+                "version": 1,
+                "session_id": self._session_id,
+                "world_scale": self.cfg.world_scale,
+                "next_eid": self._next_eid,
+                "obs_seq": self._obs_seq,
+                "map_manh_rad": self._map_manh_rad,
+                "map_manh_conf": self._map_manh_conf,
+                "applied_manh_rad": self._applied_manh_rad,
+                "applied_manh_conf": self._applied_manh_conf,
+                "manh_samples": {str(k): list(v) for k, v in self._manh_samples.items()},
+                "merged_into": dict(self._merged_into),
+                "prev_obs_to_eid": dict(self._prev_obs_to_eid),
+                "prev_eid_size": dict(self._prev_eid_size),
+                "completed_tickets": [
+                    {
+                        "kf_id": k,
+                        "completed_t": st.completed_t,
+                        "pitch_up_deg": st.ticket.pitch_up_deg,
+                        "yaw_ccw_deg": st.ticket.yaw_ccw_deg,
+                        "floor_z": st.ticket.floor_z,
+                        "local_cov_xy_tr": [[round(float(x), 3), round(float(y), 3)] for x, y in st.ticket.local_cov_xy_tr],
+                    }
+                    for k, st in self._tickets.items()
+                    if st.status == "completed"
+                ],
+                "poses": {str(k): self._poses[k].tolist() for k in sorted(anchored_kfs) if k in self._poses},
+                "observations": [o.to_dict() for o in self._observations.values()],
+                "entities": [e.to_dict() for e in self._entities.values()],
+            }
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        # Windows 偶发 WinError 5（杀软/索引器短暂占用目标文件），与 nav_memory._write_atomic 同口径重试
+        last_exc: OSError | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, p)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.01 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
+
+    @classmethod
+    def load(cls, path: str | Path, cfg: SemanticConfig | None = None) -> "IncrementalSemanticMap":
+        """从持久化 ``semantic_obbs.json`` 恢复增量地图并重建覆盖栅格与实体视图。"""
+        data = json.loads(Path(path).read_text("utf-8"))
+        c = cfg or SemanticConfig(world_scale=float(data.get("world_scale") or 0.755))
+        sm = cls(c, session_id=str(data.get("session_id") or "loaded"))
+        sm._next_eid = int(data.get("next_eid") or 1)
+        sm._obs_seq = int(data.get("obs_seq") or 0)
+        sm._map_manh_rad = data.get("map_manh_rad")
+        sm._map_manh_conf = float(data.get("map_manh_conf") or 0.0)
+        sm._applied_manh_rad = data.get("applied_manh_rad")
+        sm._applied_manh_conf = float(
+            data.get("applied_manh_conf")
+            if data.get("applied_manh_conf") is not None
+            else (sm._map_manh_conf if sm._applied_manh_rad is not None else 0.0)
+        )
+        sm._manh_samples = {int(k): (float(v[0]), float(v[1])) for k, v in (data.get("manh_samples") or {}).items()}
+        sm._merged_into = {str(k): str(v) for k, v in (data.get("merged_into") or {}).items()}
+        sm._prev_obs_to_eid = {str(k): str(v) for k, v in (data.get("prev_obs_to_eid") or {}).items()}
+        sm._prev_eid_size = {str(k): int(v) for k, v in (data.get("prev_eid_size") or {}).items()}
+        sm._poses = {int(k): np.asarray(v, dtype=np.float64) for k, v in (data.get("poses") or {}).items()}
+        for td in data.get("completed_tickets") or []:
+            cov = np.asarray(td.get("local_cov_xy_tr") or [], dtype=np.float32).reshape(-1, 2)
+            tk = CoverageTicket(
+                session_id=sm._session_id,
+                kf_id=int(td["kf_id"]),
+                reserved_t=float(td.get("completed_t") or 0.0),
+                is_revisit=False,
+                novel_ratio=1.0,
+                local_cov_xy_tr=cov,
+                pitch_up_deg=float(td.get("pitch_up_deg") or 0.0),
+                yaw_ccw_deg=float(td.get("yaw_ccw_deg") or 0.0),
+                floor_z=float(td.get("floor_z") or -c.default_eye_height_m),
+            )
+            sm._tickets[tk.kf_id] = _TicketState(ticket=tk, status="completed", completed_t=tk.reserved_t)
+        for od in data.get("observations") or []:
+            obs = LocalObservation.from_dict(od)
+            sm._observations[obs.obs_id] = obs
+        sm._rebuild_cov_grid_locked()
+        sm._rebuild_entities_locked()
+        return sm

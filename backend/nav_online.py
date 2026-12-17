@@ -58,9 +58,12 @@ from policy_modes import (decide_localization, from_follower_axes,  # noqa: E402
                           from_session_mode)
 from .nav_loop import LoopCloser, LoopConfig, extract_features
 from .nav_memory import NavMemoryStore, SessionWriter, make_thumbnail
+from .nav_obb import PinholeIntrinsics
 from .nav_prior import L_FREE, L_OCC, PriorConfig, PriorConsumer
+from .nav_semantic import IncrementalSemanticMap, SemanticConfig
+from .nav_semantic_vlm import SemanticVlmWorker, VlmCallable, is_dark_frame, resolve_vlm_config
 from .nav_xsession import XSessionConfig, XSessionTracker, align_into_auto, align_world_tree
-from .nav_mapping import KeyframeGridMapper, MapperConfig, NavSession, stereo_points
+from .nav_mapping import KeyframeGridMapper, MapperConfig, NavSession, frontiers, stereo_points
 from .pacing import Gate, Pacer, sleep_until
 from .stereo_backend import (StereoBusy, StereoWorkerError, close_las2, las2_prewarm,
                              las2_prewarm_status, las2_worker_status, make_stereo_backend,
@@ -184,8 +187,10 @@ class OnlineNavConfig:
     stereo_stale_s: float = 0.8
     dr_sigma_m: float = 0.2          # 相对**自身地图**的误差，不是全局误差
     move_hold_ms: int = 400
-    stop_ahead_m: float = 0.7        # 世界米；近距急停检测区
+    stop_ahead_m: float = 0.7        # 世界米；近距急停检测区（低速下限）
     stop_min_pts: int = 40
+    # 基于单帧双目深度（1–4 cm 精度，无全局漂移）的动态速度衰减 + 轻柔侧向避障
+    local_avoid: bool = True
     radius_m: float = 0.25
     yaw_jump_dps: float = 400.0      # 调度器转向上限 360°/s，留点余量
     yaw_jump_min_deg: float = 10.0
@@ -196,6 +201,8 @@ class OnlineNavConfig:
     # 的三态先验（产出见 research/tools/offline_fusion.py --write-prior）。默认开，带质量闸；
     # 没有先验文件 / gauge 不够格时零注入（状态如实进 status()["prior"]）。
     prior: PriorConfig = field(default_factory=PriorConfig)
+    # 在线增量 3D 语义 OBB 建图（默认关；零额外显存，异步调用 .env 云端 VLM）。
+    semantic: SemanticConfig = field(default_factory=SemanticConfig)
     loop_closure: bool = True
     loop: LoopConfig = field(default_factory=LoopConfig)
     # 录制上限。⚠️ 2026-10-29 由 2048 提到 4096：实测（20261029_024332）1080p 彩色录制每帧
@@ -221,16 +228,19 @@ class OnlineNavConfig:
             self.mapper = replace(self.mapper, world_scale=self.world_scale)
         if self.loop.world_scale != self.world_scale:
             self.loop = replace(self.loop, world_scale=self.world_scale)
+        if self.semantic.world_scale != self.world_scale:
+            self.semantic = replace(self.semantic, world_scale=self.world_scale)
 
     @classmethod
     def from_plugin(cls, nav: Any) -> "OnlineNavConfig":
-        """由 ``config.NavmeshConfig`` 构造：顶层字段 + online/mapper/loop/prior 四组覆盖项（键已在 config 校验）。"""
+        """由 ``config.NavmeshConfig`` 构造：顶层字段 + online/mapper/loop/prior/semantic 五组覆盖项（键已在 config 校验）。"""
         mapper = replace(MapperConfig(), **dict(nav.mapper))
         loop = replace(LoopConfig(), **dict(nav.loop))
         prior = replace(PriorConfig(), **dict(getattr(nav, "prior", ())))
+        semantic = replace(SemanticConfig(), **dict(getattr(nav, "semantic", ())))
         return cls(world_scale=nav.world_scale, expected_baseline_m=nav.expected_baseline_m,
                    baseline_tol_m=nav.baseline_tol_m, loop_closure=nav.loop_closure,
-                   mapper=mapper, loop=loop, prior=prior, **dict(nav.online))
+                   mapper=mapper, loop=loop, prior=prior, semantic=semantic, **dict(nav.online))
 
 
 def check_baseline(measured_m: float, cfg: OnlineNavConfig) -> dict[str, Any]:
@@ -1071,6 +1081,52 @@ def near_obstacle(points_base: np.ndarray, r_ob: np.ndarray, *, cam_h: float, sc
     return count >= min_pts, count
 
 
+def local_clearance(
+    points_base: np.ndarray,
+    r_ob: np.ndarray,
+    *,
+    cam_h: float,
+    scale: float,
+    ground_tol_m: float,
+    top_m: float,
+    max_range_m: float = 2.8,
+    center_half_w_m: float = 0.35,
+    side_outer_w_m: float = 1.05,
+    min_pts: int = 12,
+) -> tuple[float, float, float]:
+    """从单帧双目点云（1/4 抽稀，~0.4 ms）计算中/左/右三条前向走廊的最近障碍距离（世界米）。
+
+    不依赖全局 SLAM 位姿，用于长距离航位漂移或回环跳变时做「提前渐变减速 + 往空旷侧轻柔绕偏」。
+    """
+    hi = float(max_range_m)
+    if len(points_base) < min_pts:
+        return hi, hi, hi
+    sub = points_base[::4] if len(points_base) > 4000 else points_base
+    q = np.asarray(sub, np.float32) @ np.asarray(r_ob, np.float32).T
+    fwd = np.array([r_ob[0, 0], r_ob[1, 0]], np.float32)
+    n = float(np.hypot(*fwd))
+    if n < 1e-6:
+        return hi, hi, hi
+    fwd /= n
+    along = (q[:, 0] * fwd[0] + q[:, 1] * fwd[1]) * float(scale)
+    across = (-q[:, 0] * fwd[1] + q[:, 1] * fwd[0]) * float(scale)  # + = 左 (CCW), - = 右
+    h = q[:, 2] + float(cam_h)
+    valid = (along > 0.15) & (along < hi) & (np.abs(across) < side_outer_w_m) & (h > ground_tol_m) & (h < top_m)
+    if int(valid.sum()) < min_pts:
+        return hi, hi, hi
+    av = along[valid]
+    cv_a = across[valid]
+    # 抽稀后用下限阈值 5..min_pts 过滤单点飞噪
+    req = max(5, min_pts // 2)
+    c_pts = av[np.abs(cv_a) <= center_half_w_m]
+    l_pts = av[(cv_a > 0.18) & (cv_a <= side_outer_w_m)]
+    r_pts = av[(cv_a < -0.18) & (cv_a >= -side_outer_w_m)]
+    dc = float(np.percentile(c_pts, 8.0)) if len(c_pts) >= req else hi
+    dl = float(np.percentile(l_pts, 8.0)) if len(l_pts) >= req else hi
+    dr = float(np.percentile(r_pts, 8.0)) if len(r_pts) >= req else hi
+    return dc, dl, dr
+
+
 class OnlineNavigator:
     """三条线程：感知（位姿 20 Hz + 双目）、建图（排队的关键帧/轨迹 → 栅格化 + 重规划）、控制 10 Hz。
 
@@ -1093,8 +1149,10 @@ class OnlineNavigator:
                  world_identity: Callable[[], dict[str, Any]] | None = None,
                  vertical_history: Callable[[], Sequence[dict[str, Any]]] | None = None,
                  param_history: Callable[[], Sequence[dict[str, Any]]] | None = None,
-                 avatar_snapshot: Callable[[], dict[str, Any]] | None = None) -> None:
+                 avatar_snapshot: Callable[[], dict[str, Any]] | None = None,
+                 semantic_vlm_fn: VlmCallable | None = None) -> None:
         self.cfg = cfg or OnlineNavConfig()
+        self._semantic_vlm_fn = semantic_vlm_fn
         # start() 把 cfg 换成按头像缩放修正过的那份（_cfg_eff）；_cfg_user 留着配置原值，重启不会叠乘。
         # 外部直接赋值 self.cfg（测试）时以新值为准。
         self._cfg_user = self._cfg_eff = self.cfg
@@ -1184,6 +1242,7 @@ class OnlineNavigator:
         self._policy_hist: deque[tuple[float, np.ndarray]] = deque(maxlen=12)
         self._near = False
         self._near_pts = 0
+        self._clearance: tuple[float, float, float] = (9.9, 9.9, 9.9)
         # 解耦双目：交接槽（maxsize=1，满则丢最新，绝不阻塞位姿线程）。
         self._stereo_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
         # 帧序号（仅用于日志/调试）与关键帧编号。解耦线程与位姿线程共享这些计数器，所以取号要在
@@ -1261,23 +1320,41 @@ class OnlineNavigator:
         # 会话末自动采纳（P0.3b）：write_back 成功后后台线程跑 align_into_auto。
         self._align_out: dict | None = None
         self._align_thread: threading.Thread | None = None
+        # 在线增量 3D 语义 OBB 建图（零 GPU 显存，异步云端 VLM）。
+        self._semantic: IncrementalSemanticMap | None = None
+        self._semantic_vlm: SemanticVlmWorker | None = None
+        self._semantic_reason = "not_started"
+        self._semantic_saved_at = -math.inf
+        self._semantic_saved_rev = -1
+        self._semantic_save_path_str: str | None = None
+        self._semantic_last_hazards = 0
+        self._semantic_dark_skipped = 0
+        self._active_landmark: dict[str, Any] | None = None
+        self._last_yaw_rate_dps = 0.0
+        self._semantic_loop_at = -math.inf
+        self._semantic_carve_seq = 0
+        self._semantic_reproj_busy = False
+        self._semantic_pose_dirty = False
 
     # ---- 生命周期 ----
     @property
     def running(self) -> bool:
         return any(t.is_alive() for t in self._threads)
 
-    def start(self, record: bool = False, record_images: bool = False) -> dict[str, Any]:
+    def start(self, record: bool = False, record_images: bool = False,
+              semantic: bool | None = None) -> dict[str, Any]:
         """``record=True``：把这次会话的原始输入录到 ``record_root/<时间>/``（默认不录）。
-        ``record_images=True``：录制时另存关键帧左右原图（只在 ``record`` 时生效）。"""
+        ``record_images=True``：录制时另存关键帧左右原图（只在 ``record`` 时生效）。
+        ``semantic``：可选覆写本场会话是否启用在线增量 3D 语义 VLM 建图（``None`` 沿用配置）。"""
         with self._life_lock:
-            return self._start(record, record_images)
+            return self._start(record, record_images, semantic)
 
-    def _start(self, record: bool, record_images: bool) -> dict[str, Any]:
+    def _start(self, record: bool, record_images: bool, semantic: bool | None = None) -> dict[str, Any]:
         if self.running:
             return self.status()
         self._stop.clear()
-        self._start_args = {"record": bool(record), "record_images": bool(record_images)}
+        self._start_args = {"record": bool(record), "record_images": bool(record_images),
+                            "semantic": None if semantic is None else bool(semantic)}
         try:
             avatar = dict(self._avatar_snapshot() or {})
         except Exception as exc:  # noqa: BLE001 - 快照拿不到不能挡住导航/录制，按不缩放走
@@ -1310,6 +1387,7 @@ class OnlineNavigator:
         self._mem_flushed_at = -math.inf
         self._begin_memory()
         self._begin_xsession()
+        self._begin_semantic(semantic)
         loops = [("perception", self._perception_loop),
                  ("mapping", self._mapping_loop),
                  ("control", self._control_loop),
@@ -1421,7 +1499,7 @@ class OnlineNavigator:
                 pending, self._pending = self._pending, []
             for kind, item in pending:
                 if kind == "kf":
-                    k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item
+                    k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item[:9]
                     # T_map 没进位姿图：按最后一个入图关键帧的修正量平移（与逐帧 trail 同口径）。
                     T_map = T if self.loops is None else self.loops.correct(T)
                     rec.keyframe(k, pts, T, T_map, dist, feat, images=imgs)
@@ -1469,6 +1547,7 @@ class OnlineNavigator:
         # （2026-10-05 live 实测：线程里再读 self._mem 恒为 None ⇒ xsession_align 永远报
         # memory_gone，采纳从未真正跑过——旧测试直接调线程体，绕开了这个顺序。）
         mem = self._mem
+        self._end_semantic()
         self._end_memory()
         self._end_xsession(None if mem is None else str(mem.session_id))
         return self.status()
@@ -1520,6 +1599,164 @@ class OnlineNavigator:
         except Exception as exc:                  # noqa: BLE001 - 先验坏了导航照常
             self._prior = None
             self._fail("prior", exc)
+
+    # ---- 在线增量 3D 语义 OBB 建图 ----
+    def _semantic_target_path(self) -> Path | None:
+        if self._mem is not None:
+            return Path(self._mem.dir) / "semantic_obbs.json"
+        if self.recorder is not None:
+            return Path(self.recorder.dir) / "semantic_obbs.json"
+        return None
+
+    def _begin_semantic(self, override: bool | None = None) -> None:
+        self._semantic = None
+        self._semantic_vlm = None
+        self._semantic_save_path_str = None
+        self._semantic_dark_skipped = 0
+        self._active_landmark = None
+        self._semantic_loop_at = -math.inf
+        self._semantic_carve_seq = 0
+        self._semantic_pose_dirty = False
+        scfg = self.cfg.semantic
+        enabled = scfg.enabled if override is None else bool(override)
+        if not enabled:
+            self._semantic_reason = "disabled"
+            return
+        base_url, api_key, model, effort = resolve_vlm_config()
+        if self._semantic_vlm_fn is None and (not base_url or not api_key):
+            self._semantic_reason = "missing_vlm_api_key"
+            return
+        try:
+            eye_m = float(self.cfg.avatar_ref_eye_height_m or scfg.default_eye_height_m)
+            if self._avatar_scale is not None:
+                eye_m *= float(self._avatar_scale.get("factor") or 1.0)
+            ttl = None if (scfg.revisit_ttl_s is None or scfg.revisit_ttl_s <= 0.0) else float(scfg.revisit_ttl_s)
+            eff_scfg = replace(scfg, enabled=True, world_scale=self.cfg.world_scale,
+                               default_eye_height_m=max(0.4, eye_m), revisit_ttl_s=ttl)
+            sid = f"g{self._gen}_{self._mem.session_id}" if self._mem is not None else f"g{self._gen}"
+            sm = IncrementalSemanticMap(eff_scfg, session_id=sid)
+            worker = SemanticVlmWorker(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                reasoning_effort=effort,
+                max_workers=eff_scfg.max_in_flight,
+                max_landmarks=eff_scfg.max_landmarks,
+                dim_far=eff_scfg.dim_far,
+                img_size=(eff_scfg.img_width, eff_scfg.img_height),
+                timeout_s=eff_scfg.vlm_timeout_s,
+                vlm_fn=self._semantic_vlm_fn,
+            )
+            self._semantic = sm
+            self._semantic_vlm = worker
+            self._semantic_reason = ""
+            self._semantic_saved_at = self._clock()
+            self._semantic_saved_rev = sm.revision
+            if eff_scfg.stamp_hazards:
+                self.session.hazard_stamper = sm.stamp_hard_hazards
+        except Exception as exc:  # noqa: BLE001 - 语义建图坏了导航照常
+            self._semantic = None
+            self._semantic_vlm = None
+            self._semantic_reason = f"init_error:{type(exc).__name__}"
+            self._fail("semantic", exc)
+
+    def _on_semantic_committed(self, res: dict[str, Any]) -> None:
+        sm = self._semantic
+        if sm is None:
+            return
+        if int(res.get("added") or 0) > 0:
+            self._refresh_landmark_goal()
+            st = sm.status()
+            haz = int(st.get("hard_hazards") or 0)
+            if haz != self._semantic_last_hazards:
+                self._semantic_last_hazards = haz
+                self._request_map_update()
+
+    def _save_semantic(self, *, force: bool = False) -> None:
+        sm = self._semantic
+        if sm is None or not sm.cfg.auto_save:
+            return
+        if not force and sm.revision == self._semantic_saved_rev:
+            return
+        path = self._semantic_target_path()
+        if path is None:
+            return
+        try:
+            sm.save(path)
+            self._semantic_saved_at = self._clock()
+            self._semantic_saved_rev = sm.revision
+            self._semantic_save_path_str = str(path)
+        except Exception as exc:  # noqa: BLE001
+            self._fail("semantic_save", exc)
+
+    def _end_semantic(self) -> None:
+        sm = self._semantic
+        worker = self._semantic_vlm
+        if worker is not None:
+            try:
+                worker.shutdown(wait=False)
+            except Exception as exc:  # noqa: BLE001
+                self._fail("semantic_stop", exc)
+        if sm is not None:
+            if self.loops is not None:
+                try:
+                    sm.update_poses(self.loops.poses())
+                except Exception as exc:  # noqa: BLE001
+                    self._fail("semantic_final_poses", exc)
+            self._save_semantic(force=True)
+            sm.close_session()
+        self.session.hazard_stamper = None
+        self._active_landmark = None
+
+    def _schedule_semantic_pose_update(self, moved_world_m: float = 0.0) -> None:
+        """回环发生明显位移（>=0.12 m）时在后台线程合并异步重投影语义地图，不阻塞建图/A* 线程。"""
+        sm = self._semantic
+        if sm is None or self.loops is None:
+            return
+        if moved_world_m >= 0.12:
+            self._semantic_pose_dirty = True
+        if not self._semantic_pose_dirty:
+            return
+        now = self._clock()
+        if self._semantic_reproj_busy or (now - self._semantic_loop_at) < 2.5:
+            return
+        self._semantic_pose_dirty = False
+        self._semantic_reproj_busy = True
+        self._semantic_loop_at = now
+        poses_copy = {int(k): np.asarray(v, dtype=np.float64).copy() for k, v in self.loops.poses().items()}
+
+        def _run() -> None:
+            try:
+                if self._semantic is sm:
+                    sm.update_poses(poses_copy)
+                    self._refresh_landmark_goal()
+            except Exception as exc:  # noqa: BLE001
+                self._fail("semantic_loop", exc)
+            finally:
+                self._semantic_reproj_busy = False
+
+        threading.Thread(target=_run, name="navmesh-sem-reproj", daemon=True).start()
+
+    def _refresh_landmark_goal(self) -> None:
+        """回环或语义合并后刷新当前 ``goto_landmark`` 的观赏站位点（仅当位移 > 0.15 m 时重发）。"""
+        sm = self._semantic
+        with self._nav_lock:
+            act = dict(self._active_landmark) if self._active_landmark is not None else None
+            mode = self.session.mode
+        if sm is None or act is None or act.get("state") != "approaching" or mode != "goto":
+            return
+        vp = sm.viewing_pose_world(str(act["entity_id"]))
+        if vp is None:
+            return
+        ox, oy = float(act["view_xy_world"][0]), float(act["view_xy_world"][1])
+        nx, ny = float(vp["view_xy_world"][0]), float(vp["view_xy_world"][1])
+        with self._nav_lock:
+            if self._active_landmark is None or self._active_landmark.get("state") != "approaching":
+                return
+            self._active_landmark.update(vp)
+            if math.hypot(nx - ox, ny - oy) > 0.15:
+                self.session.goto((nx, ny))
+                self._request_map_update()
 
     def _end_xsession(self, mem_sid: str | None = None) -> None:
         """会话末把本会话并入世界索引。在 ``_end_memory`` 之后调用（特征已落盘、线程已 join）。
@@ -1769,7 +2006,8 @@ class OnlineNavigator:
         # `read_stereo_rgb` 与 `read_stereo` 是**同一次采集**（只差一次 cvtColor），成本差可忽略。
         # 曾经这里只看 mem，于是“没有世界记忆”的会话录下的原图**永远只有灰度**，下游无法上色。
         need_rgb = (mem is not None or (self.recorder is not None and self.recorder.images)
-                    or c.stereo_backend == "las2" or self.policy_frames)
+                    or c.stereo_backend == "las2" or self.policy_frames
+                    or self._semantic is not None)
         read_rgb = getattr(sensors, "read_stereo_rgb", None) if need_rgb else None
         if bl["ok"] is False:
             self._fail("baseline_mismatch", RuntimeError(
@@ -1946,6 +2184,7 @@ class OnlineNavigator:
                                 yaw = math.atan2(T[1, 0], T[0, 0])
                                 (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
                                 rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
+                                self._last_yaw_rate_dps = float(rate)
                                 kf_kind = policy.decide(tick, T[:2, 3], yaw, rate)
                                 self._stereo_seq += 1
                                 job = (self._stereo_seq, tick, pair[0], pair[1],
@@ -1975,9 +2214,14 @@ class OnlineNavigator:
                                 pts, r_ob, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
                                 half_width_m=c.radius_m, ground_tol_m=c.mapper.ground_tol_m,
                                 top_m=c.mapper.obst_top_m, min_pts=c.stop_min_pts)
+                            clr = local_clearance(
+                                pts, r_ob, cam_h=self._cam_h, scale=s,
+                                ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
+                                center_half_w_m=max(0.30, c.radius_m))
                             yaw = math.atan2(T[1, 0], T[0, 0])
                             (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
                             rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
+                            self._last_yaw_rate_dps = float(rate)
                             kf_kind = policy.decide(tick, T[:2, 3], yaw, rate)
                             new_kf = kf_kind is not None
                             if new_kf and snap_devices is not None:
@@ -1994,11 +2238,15 @@ class OnlineNavigator:
                             self._rate_stereo.mark(tick)
                             with self._state_lock:
                                 self._near, self._near_pts = near, n
+                                self._clearance = clr
                                 self._stereo_at = tick
                                 self._stereo_ms = near_state[3]
                             if new_kf:
                                 self._commit_keyframe(kf_id, pts, T, feat, tick, kf_kind,
-                                                      mem, left_rgb, rgb, pair)
+                                                      mem, left_rgb, rgb, pair,
+                                                      intr=(float(sensors.fx), float(sensors.cx), float(sensors.cy),
+                                                            int(pair[0].shape[1]), int(pair[0].shape[0])),
+                                                      yaw_rate_dps=float(rate))
                                 kf_id += 1
         except OSError as exc:  # noqa: BLE001 - 原生层崩（SteamVR 被关掉/退出）走这里
             # 本地 VR 上下文已失效，本场不可能自愈：把话说到"该怎么办"，并保留原始错误文本。
@@ -2031,7 +2279,9 @@ class OnlineNavigator:
             return None
 
     def _commit_keyframe(self, kf_id: int, pts: Any, T: np.ndarray, feat: Any, tick: float,
-                         kf_kind: str, mem: Any, left_rgb: Any, rgb: Any, pair: Any) -> None:
+                         kf_kind: str, mem: Any, left_rgb: Any, rgb: Any, pair: Any,
+                         *, intr: tuple[float, float, float, int, int] | None = None,
+                         yaw_rate_dps: float | None = None) -> None:
         """关键帧入队。内联与解耦两条路径共用，保证行为逐位相同。"""
         with self._state_lock:
             thumb = None
@@ -2042,8 +2292,14 @@ class OnlineNavigator:
             if self.recorder is not None and self.recorder.images:
                 imgs = ((rgb[0].copy(), rgb[1].copy()) if rgb is not None
                         else (pair[0].copy(), pair[1].copy()))
+            sem_payload = None
+            if self._semantic is not None and kf_kind != "refresh":
+                s_rgb = left_rgb if left_rgb is not None else (rgb[0] if rgb is not None else None)
+                if s_rgb is not None and intr is not None:
+                    yr = self._last_yaw_rate_dps if yaw_rate_dps is None else float(yaw_rate_dps)
+                    sem_payload = (s_rgb.copy(), intr, yr)
             self._pending.append(("kf", (kf_id, pts, T.copy(), self.dr.dist_m, feat, tick,
-                                         kf_kind == "refresh", thumb, imgs)))
+                                         kf_kind == "refresh", thumb, imgs, sem_payload)))
             # 发布「已入队」的关键帧号：它与上面的 append 在同一个临界区里，且排在任何
             # 后续 trail 入队之前 ⇒ 建图线程按 _pending 顺序必先见到 kf、再见 trail。
             # trail 必须挂这个号，不能挂 _kf_next_id-1（那是**正在提交**的那一帧，
@@ -2149,6 +2405,10 @@ class OnlineNavigator:
                     pts, r_ob, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
                     half_width_m=c.radius_m, ground_tol_m=c.mapper.ground_tol_m,
                     top_m=c.mapper.obst_top_m, min_pts=c.stop_min_pts)
+                clr = local_clearance(
+                    pts, r_ob, cam_h=self._cam_h, scale=s,
+                    ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
+                    center_half_w_m=max(0.30, c.radius_m))
                 t3, c3 = time.perf_counter(), time.thread_time()
                 stage = {"disp": t1 - t0, "points": t2 - t1, "near": t3 - t2, "total": t3 - t0,
                          "disp_cpu": c1 - c0, "points_cpu": c2 - c1, "near_cpu": c3 - c2,
@@ -2161,6 +2421,7 @@ class OnlineNavigator:
                 stage["n_pts"] = float(len(pts))
                 with self._state_lock:
                     self._near, self._near_pts = near, n
+                    self._clearance = clr
                     self._stereo_at = tick
                     self._stereo_ms = (t3 - t0) * 1000.0
                     self._stereo_stages.append(stage)
@@ -2177,7 +2438,10 @@ class OnlineNavigator:
                     kid = self._kf_next_id
                     self._kf_next_id += 1
                 self._commit_keyframe(kid, pts, T, feat, tick, kf_kind, self._mem,
-                                      rgb[0] if rgb is not None else None, rgb, (left, right))
+                                      rgb[0] if rgb is not None else None, rgb, (left, right),
+                                      intr=(float(fx), float(cx), float(cy),
+                                            int(left.shape[1]), int(left.shape[0])),
+                                      yaw_rate_dps=self._last_yaw_rate_dps)
             except StereoBusy:
                 # 子进程还在载入/编译，或上一帧没回来。这是**预期状态**：编译期每 ~100 ms
                 # 就有一帧到这里，记错误会把 _errors 刷爆、把真正的故障挤掉。只计数。
@@ -2241,7 +2505,8 @@ class OnlineNavigator:
                             self._pending[:0] = pending[i:]
                         return
                     if kind == "kf":
-                        k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item
+                        k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item[:9]
+                        sem_payload = item[9] if len(item) > 9 else None
                         dirty = True
                         found = []
                         if self.loops is None:
@@ -2299,6 +2564,37 @@ class OnlineNavigator:
                             if self._prior is not None:
                                 # 回环改了全表位姿 ⇒ 会话帧内容变了，先验的 gauge 必须重估。
                                 self._prior.note_map_moved()
+                            if self._semantic is not None:
+                                self._schedule_semantic_pose_update(moved * c.world_scale)
+                        if self._semantic is not None:
+                            try:
+                                sm = self._semantic
+                                T_sem = T if self.loops is None else self.loops.pose(k)
+                                if sem_payload is not None and not refresh:
+                                    s_rgb, s_intr, s_yr = sem_payload
+                                    fx_s, cx_s, cy_s, w_s, h_s = s_intr
+                                    intr_obj = PinholeIntrinsics(w_s, h_s, fx_s, fx_s, cx_s, cy_s)
+                                    if is_dark_frame(s_rgb, min_mean_luma=sm.cfg.min_luma):
+                                        self._semantic_dark_skipped += 1
+                                    else:
+                                        tk = sm.try_reserve_keyframe(
+                                            k, pts, T_sem, refresh=False, yaw_rate_dps=s_yr,
+                                        )
+                                        if tk is not None and self._semantic_vlm is not None:
+                                            if not self._semantic_vlm.submit(
+                                                tk, s_rgb, pts.copy(), intr_obj, sm,
+                                                on_committed=self._on_semantic_committed,
+                                            ):
+                                                sm.release_ticket(tk)
+                                    self._semantic_carve_seq += 1
+                                    if sm.cfg.enable_carve and (self._semantic_carve_seq % 4 == 0) and sm.status()["observations"] > 0:
+                                        sm.carve_free_space(k, pts[::4] if len(pts) > 8000 else pts, T_sem, intr_obj)
+                                    if self._semantic_pose_dirty:
+                                        self._schedule_semantic_pose_update(0.0)
+                                else:
+                                    sm.update_poses({k: T_sem})
+                            except Exception as exc:  # noqa: BLE001 - 语义入帧失败不拖垮建图
+                                self._fail("semantic_kf", exc)
                         loop_status = self.loops.status()
                         with self._state_lock:
                             self._offset = self.loops.offset()
@@ -2319,6 +2615,9 @@ class OnlineNavigator:
                         dirty = True
                 if rec is not None:
                     rec.flush()
+                if (self._semantic is not None and self._semantic.cfg.auto_save
+                        and self._clock() - self._semantic_saved_at >= self._semantic.cfg.save_interval_s):
+                    self._save_semantic()
                 mem = self._mem
                 # ⚠️ 录制**自带** `kf/<id>.npz`（且是权威副本：位置去重、终态位姿都从它算），
                 # 而会话侧的位姿表会覆盖同一批文件。有录制器时这个周期转存跳过：
@@ -2455,13 +2754,39 @@ class OnlineNavigator:
             self.policy_hold = False
             return
         if mode in ("idle", "done"):
+            # 到达 goto_landmark 观赏站位点后：若自主已武装且无阻塞，温和转向目标朝向（<= 45°/s）
+            if mode == "done" and self._active_landmark is not None:
+                with self._nav_lock:
+                    act = self._active_landmark
+                    if act is not None and act.get("state") == "approaching":
+                        block = self._drive_block_reason()
+                        est = self._est()
+                        self._drive_block = block
+                        if block is None and est.get("state") == "localized":
+                            ex, ey = float(act["entity_xy_world"][0]), float(act["entity_xy_world"][1])
+                            px, py = float(est["xy"][0]), float(est["xy"][1])
+                            tgt_yaw = (math.atan2(ey - py, ex - px)
+                                       if math.hypot(ex - px, ey - py) > 0.25
+                                       else math.radians(float(act["view_yaw_deg"])))
+                            err_deg = math.degrees(_wrap(tgt_yaw - float(est["theta"])))
+                            if abs(err_deg) <= 12.0:
+                                act["state"] = "arrived"
+                            else:
+                                step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
+                                self._send_turn(step_deg)
+                                self._last_step = {"state": "align_landmark", "reason": str(act["label"]),
+                                                   "forward": 0.0,
+                                                   "turn_rate": round(math.radians(step_deg * c.control_hz), 3)}
+                                return
+                        elif block is not None:
+                            act["state"] = "arrived_view"
             self._drive_block = None
             self._halt()
             return
         block = self._drive_block_reason()
         est = self._est()
         with self._state_lock:
-            stereo_at, near = self._stereo_at, self._near
+            stereo_at, near, clr = self._stereo_at, self._near, self._clearance
         if block is None and est.get("state") != "localized":
             block = est.get("reason", "pose_stale")
         # 同 _est()：max(0.0, ...) 只保证报告值为非负，**不**能让跨域错误触发出停车。
@@ -2473,10 +2798,17 @@ class OnlineNavigator:
         if block is not None:
             self._halt()
             return
+        dc, dl, dr = clr
+        v_cur = float(np.hypot(*self.dr._v)) if c.local_avoid else 0.0
+        # 按当前速度动态拉长急停距离（补偿 LAS2 + 控制 + OSC ≈ 0.32–0.36 s 反应滞后）
+        dyn_stop = max(c.stop_ahead_m, 0.50 + 0.32 * v_cur) if c.local_avoid else c.stop_ahead_m
+        near_eff = bool(near or (c.local_avoid and dc < dyn_stop))
         with self._nav_lock:
-            out = self.session.step(est, local_stop=near)
+            out = self.session.step(est, local_stop=near_eff)
         self._last_step = {k: out.get(k) for k in
                            ("state", "reason", "forward", "turn_rate")}
+        if c.local_avoid and dc < 9.0:
+            self._last_step["clearance_m"] = [round(dc, 2), round(dl, 2), round(dr, 2)]
         # 跟随器**本拍本可以**给出的前进轴（0..1）。VLA 接管时它不发，但值是真的 ——
         # 策略的「不许比跟随器差」下限（policy_executor.SafetyGate.floor_frac）要用它。
         # 注意单位：这是 OSC 轴值，不是 m/s；换算在 policy_executor.mps_to_axes 里。
@@ -2488,6 +2820,20 @@ class OnlineNavigator:
         self._follower_motion_mode = from_follower_axes(fwd_ax, turn_ax)
         forward = float(out.get("forward") or 0.0)
         turn_rate = float(out.get("turn_rate") or 0.0)
+        if c.local_avoid and forward > 0.0 and not near_eff:
+            # 2.6 m 内提前线性减速（避免 4 m/s 满速逼近墙角来不及刹）
+            if dc < 2.6:
+                slow = float(np.clip((dc - dyn_stop) / max(0.45, 2.6 - dyn_stop), 0.25, 1.0))
+                forward *= slow
+                self._last_step["avoid_slow"] = round(slow, 2)
+            # 2.1 m 内遇偏置墙角时，按左右余隙差轻柔转向更空旷一侧（+ 左 / - 右）
+            side_min = min(dl, dr)
+            if (dc < 2.1 or side_min < 0.85) and abs(dl - dr) > 0.25:
+                closeness = float(np.clip((2.1 - min(dc, side_min + 0.70)) / 1.40, 0.0, 1.0))
+                bias = float(np.clip((dl - dr) / 1.20, -1.0, 1.0))
+                max_tr = math.radians(95.0)
+                turn_rate = float(np.clip(turn_rate + closeness * bias * 0.95, -max_tr, max_tr))
+                self._last_step["avoid_turn"] = round(turn_rate, 3)
         if forward <= 0.0 and turn_rate == 0.0:
             self._halt()
             return
@@ -2507,6 +2853,7 @@ class OnlineNavigator:
         with self._nav_lock:
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
+            self._active_landmark = None
             self.session.goto((float(x), float(y)))
         self._request_map_update()
         return {"ok": True, "mode": "goto", "goal_xy_m": [float(x), float(y)]}
@@ -2515,15 +2862,148 @@ class OnlineNavigator:
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
         with self._nav_lock:
+            self._active_landmark = None
             self.session.explore()
         self._request_map_update()
         return {"ok": True, "mode": "explore"}
 
     def cancel(self) -> dict[str, Any]:
         with self._nav_lock:
+            self._active_landmark = None
             self.session.cancel()
         self._halt()
         return {"ok": True, "mode": "idle"}
+
+    # ---- 语义地标对外 API（供高层 LLM 与 /navmesh UI）----
+    def semantic_status(self) -> dict[str, Any]:
+        sm = self._semantic
+        worker = self._semantic_vlm
+        if sm is None:
+            return {
+                "enabled": bool(self.cfg.semantic.enabled),
+                "active": False,
+                "reason": self._semantic_reason,
+                "revision": 0,
+                "entities": 0,
+                "active_landmark": None,
+            }
+        st = sm.status()
+        st["enabled"] = True
+        st["active"] = bool(self.running and not str(sm.session_id).endswith("__closed"))
+        st["reason"] = "" if st["active"] else "stopped"
+        st["dark_skipped"] = int(self._semantic_dark_skipped)
+        st["saved_path"] = self._semantic_save_path_str
+        st["vlm"] = worker.status() if worker is not None else None
+        with self._nav_lock:
+            st["active_landmark"] = dict(self._active_landmark) if self._active_landmark is not None else None
+        return st
+
+    def semantic_landmarks(
+        self,
+        *,
+        query: str | None = None,
+        category: str | None = None,
+        navigable_only: bool = False,
+        include_neighbors: bool = True,
+        include_overhead: bool = False,
+    ) -> dict[str, Any]:
+        sm = self._semantic
+        if sm is None:
+            return {
+                "available": False,
+                "reason": self._semantic_reason,
+                "revision": 0,
+                "entities": [],
+                "frontiers": [],
+                "active_landmark": None,
+            }
+        est = self._est()
+        here = tuple(est["xy"]) if est.get("state") == "localized" else None
+        has_q = bool(query and str(query).strip())
+        if has_q:
+            ents = sm.query_landmark(
+                str(query),
+                ref_xy_world=here,
+                navigable_only=navigable_only,
+                include_neighbors=include_neighbors,
+                include_overhead=include_overhead,
+            )
+            if category:
+                ents = [e for e in ents if e.get("category") == category]
+        else:
+            ents = sm.list_landmarks(
+                navigable_only=navigable_only,
+                category=category or None,
+                include_neighbors=include_neighbors,
+                include_overhead=include_overhead,
+            )
+        if here is not None:
+            for e in ents:
+                e["dist_m"] = round(math.hypot(e["center_map_world"][0] - here[0],
+                                               e["center_map_world"][1] - here[1]), 2)
+        f_list: list[dict[str, Any]] = []
+        if here is not None:
+            with self._nav_lock:
+                ng = self.session.ng
+            if ng is not None:
+                try:
+                    all_ents = sm.list_landmarks() if has_q else ents
+                    for fr in frontiers(ng, here, limit=6):
+                        fx_f, fy_f = float(fr.goal_xy_m[0]), float(fr.goal_xy_m[1])
+                        near_lbl = None
+                        near_d = 4.0
+                        for e in all_ents:
+                            d = math.hypot(e["center_map_world"][0] - fx_f, e["center_map_world"][1] - fy_f)
+                            if d < near_d:
+                                near_d = d
+                                near_lbl = f"{e['label']} ({d:.1f}m)"
+                        f_list.append({
+                            "goal_xy_m": [round(fx_f, 2), round(fy_f, 2)],
+                            "dist_m": round(float(fr.dist_m), 2),
+                            "size_m": round(float(fr.size_m), 2),
+                            "near": near_lbl,
+                        })
+                except Exception:  # noqa: BLE001
+                    pass
+        with self._nav_lock:
+            act = dict(self._active_landmark) if self._active_landmark is not None else None
+        return {
+            "available": True,
+            "revision": sm.revision,
+            "entities": ents,
+            "frontiers": f_list,
+            "active_landmark": act,
+        }
+
+    def goto_landmark(self, entity_id: str | None = None, query: str | None = None) -> dict[str, Any]:
+        """导航到语义地标的观赏站位点（``best_kf_id`` 的 ``FREE`` 位置），回环自动刷新终点，到达后转向地标。"""
+        if not self.running:
+            return {"ok": False, "reason": "navmesh_not_running"}
+        sm = self._semantic
+        if sm is None:
+            return {"ok": False, "reason": f"semantic_inactive:{self._semantic_reason}"}
+        target_eid = str(entity_id).strip() if entity_id else ""
+        if not target_eid:
+            q = str(query or "").strip()
+            if not q:
+                return {"ok": False, "reason": "entity_id_or_query_required"}
+            est = self._est()
+            here = tuple(est["xy"]) if est.get("state") == "localized" else None
+            hits = sm.query_landmark(q, ref_xy_world=here)
+            if not hits:
+                return {"ok": False, "reason": "landmark_not_found", "query": q}
+            target_eid = str(hits[0]["entity_id"])
+        vp = sm.viewing_pose_world(target_eid)
+        if vp is None:
+            return {"ok": False, "reason": "landmark_not_found", "entity_id": target_eid}
+        vx, vy = float(vp["view_xy_world"][0]), float(vp["view_xy_world"][1])
+        with self._nav_lock:
+            if not len(self.mapper):
+                return {"ok": False, "reason": "no_keyframes_yet"}
+            self._active_landmark = {**vp, "state": "approaching"}
+            self.session.goto((vx, vy))
+        self._request_map_update()
+        return {"ok": True, "mode": "goto_landmark", "landmark": dict(vp), "goal_xy_m": [vx, vy]}
 
     # ---- 外部控制头（VLA 头 A）的输入口 ----
     def policy_frame(self) -> tuple[np.ndarray, float] | None:
@@ -2834,6 +3314,7 @@ class OnlineNavigator:
             "prior": (self._prior.status() if self._prior is not None else
                       {"enabled": bool(self.cfg.prior.enabled),
                        "state": "no_xsession" if self._xs is None else "not_started"}),
+            "semantic": self.semantic_status(),
             # P0.3b 会话末自动采纳：None=还没跑到，running=后台线程在算，其余为结果/跳过原因
             "xsession_align": ({"state": "running"} if self._align_out is None and self._align_thread is not None
                                and self._align_thread.is_alive() else

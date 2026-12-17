@@ -260,6 +260,8 @@ NAVMESH_ONLINE_KEYS: dict[str, tuple[type, float, float]] = {
     "kf_still_deg": (float, 0.0, 90.0),
     "kf_defer_dps": (float, 1.0, 10000.0),
     "stop_ahead_m": (float, 0.1, 5.0),
+    # 单帧双目近距渐变减速 + 轻柔侧向避障（防长距离 SLAM 漂移时 4 m/s 满速撞墙）。
+    "local_avoid": (bool, 0, 1),
     "stop_min_pts": (int, 1, 100000),
     "radius_m": (float, 0.05, 2.0),
     "move_hold_ms": (int, 100, 5000),
@@ -351,6 +353,26 @@ NAVMESH_PRIOR_KEYS: dict[str, tuple[type, float, float]] = {
     # 先验只注障碍、不注 free（2026-10-06 默认 False）：free 是上千关键帧在漂移位姿下
     # 累积扫出来的，约束 gauge 合格不代表 free 不糊（渲染实证呈放射状星芒）。见 nav_prior。
     "inject_free": (bool, 0, 1),
+}
+# [navmesh.semantic]：在线增量 3D 语义 OBB 建图（默认关；可在 /navmesh 页面勾选单次开启，或在 plugin.toml 设 enabled=true）。
+# 云端 VLM 密钥从环境变量或根目录 .env 读取（G6_VLM_* / OPENAI_* / VRC_SEMANTIC_VLM_*），绝不写入配置。
+NAVMESH_SEMANTIC_KEYS: dict[str, tuple[type, float, float]] = {
+    "enabled": (bool, 0, 1),
+    "max_in_flight": (int, 1, 10),
+    "max_landmarks": (int, 1, 30),
+    "dim_far": (bool, 0, 1),
+    "min_luma": (float, 0.0, 255.0),
+    "max_range_world_m": (float, 1.5, 10.0),
+    "min_dist_world_m": (float, 0.2, 10.0),
+    "min_yaw_deg": (float, 5.0, 180.0),
+    "min_novel_ratio": (float, 0.0, 1.0),
+    "revisit_ttl_s": (float, 0.0, 86400.0),   # 0 = 禁用复检，标完永不重复调用
+    "max_revisits_per_min": (float, 0.0, 10.0),
+    "stamp_hazards": (bool, 0, 1),
+    "hazard_min_kfs": (int, 1, 10),
+    "enable_carve": (bool, 0, 1),
+    "auto_save": (bool, 0, 1),
+    "save_interval_s": (float, 5.0, 600.0),
 }
 
 # 字符串型覆盖项的合法取值（spec 里写 ``(str, 0, 0)``，范围位不用）。
@@ -444,6 +466,7 @@ class NavmeshConfig:
     mapper: NavmeshOverrides = ()
     loop: NavmeshOverrides = ()
     prior: NavmeshOverrides = ()
+    semantic: NavmeshOverrides = ()
     memory: NavmeshMemoryConfig = NavmeshMemoryConfig()
 
 
@@ -768,8 +791,8 @@ class PluginConfig:
         )
         navmesh = _section(root, "navmesh")
         navmesh_top = {"world_scale", "expected_baseline_m", "baseline_tol_m", "loop_closure",
-                       "mapper", "loop", "prior", "memory"}
-        for sub in ("mapper", "loop", "prior", "memory"):
+                       "mapper", "loop", "prior", "semantic", "memory"}
+        for sub in ("mapper", "loop", "prior", "semantic", "memory"):
             if sub in navmesh and not isinstance(navmesh[sub], Mapping):
                 raise ValueError(f"navmesh.{sub} must be a table")
         navmesh_config = NavmeshConfig(
@@ -781,6 +804,7 @@ class PluginConfig:
             mapper=_navmesh_overrides(_section(navmesh, "mapper"), NAVMESH_MAPPER_KEYS, prefix="navmesh.mapper"),
             loop=_navmesh_overrides(_section(navmesh, "loop"), NAVMESH_LOOP_KEYS, prefix="navmesh.loop"),
             prior=_navmesh_overrides(_section(navmesh, "prior"), NAVMESH_PRIOR_KEYS, prefix="navmesh.prior"),
+            semantic=_navmesh_overrides(_section(navmesh, "semantic"), NAVMESH_SEMANTIC_KEYS, prefix="navmesh.semantic"),
             memory=_navmesh_memory(_section(navmesh, "memory")),
         )
         vision_source = str(vision.get("source", "none")).strip().lower() or "none"
