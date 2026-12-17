@@ -414,7 +414,8 @@ class DirectHmdOscSink:
     def __init__(self, *, hmd_host: str = HMD_HOST_DEFAULT, hmd_port: int = HMD_PORT_DEFAULT,
                  osc_host: str = OSC_HOST_DEFAULT, osc_port: int = OSC_PORT_DEFAULT,
                  dry_run: bool = True, pitch_limit_deg: float = 45.0,
-                 rate_hz: float = 60.0, safety: 'SafetyConfig | None' = None,
+                 rate_hz: float = 60.0, smooth_ms: float = 0.0,
+                 safety: 'SafetyConfig | None' = None,
                  log_size: int = DEFAULT_LOG_SIZE) -> None:
         self.hmd_host = str(hmd_host)
         self.hmd_port = int(hmd_port)
@@ -423,6 +424,7 @@ class DirectHmdOscSink:
         self.dry_run = bool(dry_run)
         self.pitch_limit_deg = abs(float(pitch_limit_deg))
         self.rate_hz = max(1.0, float(rate_hz))
+        self.smooth_s = max(0.0, float(smooth_ms)) / 1000.0
         # SafetyConfig 是 frozen dataclass，只在 encode_head_frame 里做位姿校验用。
         # 默认值 max_position_abs_m=3.0 / max_y_m=2.0，而 HMD 在 y=1.50，没被卡。
         self.safety = safety if safety is not None else SafetyConfig()
@@ -430,6 +432,10 @@ class DirectHmdOscSink:
         self._lock = threading.RLock()
         self.yaw_rad = 0.0
         self.pitch_rad = 0.0
+        # 60Hz 平滑插值起点/时刻（smooth_ms=0 时退化为瞬时跳变，100% 兼容既有单测）
+        self._ramp_from_yaw = 0.0
+        self._ramp_from_pitch = 0.0
+        self._ramp_t0 = 0.0
         self.vertical = 0.0
         self.horizontal = 0.0
         self._closed = False
@@ -523,18 +529,21 @@ class DirectHmdOscSink:
             self.last_error = str(message)[:300]
 
     # ---------------------------------------------------------- HMD 帧
-    def head_rotation(self) -> tuple[float, float, float, float]:
-        '''当前累加出来的 HMD 四元数（x, y, z, w）。
-
-        直接调 ``motion.euler_rotation(yaw_deg=, pitch_deg=)``：pitch 已经被
-        ``_extract_command`` 翻成「正 = 抬头」，yaw 是「正 = 左转」。
-        euler_rotation 内部是 ``yaw ⊗ (pitch ⊗ roll)``，对 HMD 这种只有 yaw+pitch
-        的头部姿态正是想要的（先俯仰、再在父系里偏航）。
-        '''
+    def _interpolated_angles_rad(self) -> tuple[float, float]:
+        """当前时刻下发给 HMD 的 (yaw_rad, pitch_rad)。smooth_s>0 时在 60Hz 线程里线性插值。"""
         with self._lock:
-            yaw_deg = math.degrees(self.yaw_rad)
-            pitch_deg = math.degrees(self.pitch_rad)
-        return euler_rotation(yaw_deg=yaw_deg, pitch_deg=pitch_deg)
+            if self.smooth_s <= 1e-6 or self._ramp_t0 <= 0.0:
+                return self.yaw_rad, self.pitch_rad
+            # perf_counter：60Hz 线程与单测都用它（Windows monotonic 只有 ~15.6ms 分辨率，会抖）
+            alpha = min(1.0, max(0.0, (time.perf_counter() - self._ramp_t0) / self.smooth_s))
+            y = self._ramp_from_yaw + alpha * (self.yaw_rad - self._ramp_from_yaw)
+            p = self._ramp_from_pitch + alpha * (self.pitch_rad - self._ramp_from_pitch)
+            return y, p
+
+    def head_rotation(self) -> tuple[float, float, float, float]:
+        '''当前 HMD 四元数（x, y, z, w）。smooth_ms>0 时按当前插值角生成。'''
+        y_rad, p_rad = self._interpolated_angles_rad()
+        return euler_rotation(yaw_deg=math.degrees(y_rad), pitch_deg=math.degrees(p_rad))
 
     def head_euler_deg(self) -> dict[str, float]:
         '''当前 HMD 姿态在 scheduler 口径下的欧拉角（pitch_deg / yaw_deg / roll_deg）。'''
@@ -570,6 +579,11 @@ class DirectHmdOscSink:
             # 增量累加：correction_deg 是「相对当前实际朝向」的量，与
             # scheduler._apply_turn_command 里 ``target = _yaw_rad + radians(correction)``
             # 完全同口径。pitch 同理，且写回时就地硬限幅。
+            if self.smooth_s > 1e-6:
+                cur_y, cur_p = self._interpolated_angles_rad()
+                self._ramp_from_yaw = cur_y
+                self._ramp_from_pitch = cur_p
+                self._ramp_t0 = time.perf_counter()
             self.yaw_rad += math.radians(command['correction_deg'])
             self.pitch_rad = _clamp(
                 self.pitch_rad + math.radians(command['hmd_pitch_deg']),
@@ -693,6 +707,7 @@ class DirectHmdOscSink:
         '''一键回平：pitch 归零并在真实模式下立刻推一帧平视的 HMD。'''
         with self._lock:
             self.pitch_rad = 0.0
+            self._ramp_from_pitch = 0.0
             loop = self._hmd_loop
         rotation = self.head_rotation()
         commands = [{

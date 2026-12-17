@@ -1153,214 +1153,381 @@ def test_supervised_loss_y_weight_targets_y_tokens(tmp_path):
         assert y_hit > hit + 1, "Y 起点必须在 X 段之后（不重叠）"
 
 
-# ---------------------------------------------------------------- 15: G5-v6 (2026-12-14)
-def _v6():
+# ---------------------------------------------------------------- 16: G5-v7 (2026-12-14)
+def _v7():
     import importlib
-    return importlib.import_module("build_g5_dataset_v6")
+    return importlib.import_module("build_g5_dataset_v7")
 
 
-def test_v6_plural_landmark_agreement():
-    """复数地标用 are centered / toward them，单数用 is centered / toward it。"""
-    cases = [("pine trees", True), ("beige couches", True), ("windows", True),
-             ("lanterns", True), ("stairs", True), ("glass windows", True),
-             ("wooden beams", True), ("stone steps", True), ("boxes", True),
-             ("camp sign", False), ("window", False), ("glass", False),
-             ("grass", False), ("boat railing", False), ("cherry tree", False),
-             ("tent", False), ("the obstacle ahead", False)]
-    for lm, want in cases:
-        assert G5.landmark_is_plural(lm) is want, "%s 应为 plural=%s" % (lm, want)
-    # 渲染核对
-    t = G5.Task(skill="GOTO", landmark="pine trees")
-    txt = G5.objective_text(t)
-    assert "are centered" in txt and "toward them" in txt, txt
-    assert " is centered" not in txt
-    t2 = G5.Task(skill="GOTO", landmark="camp sign")
-    txt2 = G5.objective_text(t2)
-    assert "is centered" in txt2 and "toward it" in txt2, txt2
-    t3 = G5.Task(skill="LOOK_AT", landmark="lanterns")
-    assert "are centered" in G5.objective_text(t3)
-    t4 = G5.Task(skill="LOOK_AT", landmark="camp sign")
-    assert "is centered" in G5.objective_text(t4)
+def test_v7_400ms_x5_encoding():
+    """400ms X 5 档：死区 4.0°、大小档 16.0°、千分比 ±90/±265。"""
+    import math
+    assert G5.encode_x5_v7(math.radians(0)) == 0
+    assert G5.encode_x5_v7(math.radians(3.9)) == 0
+    assert G5.encode_x5_v7(math.radians(4.0)) == 1
+    assert G5.encode_x5_v7(math.radians(15.9)) == 1
+    assert G5.encode_x5_v7(math.radians(16.0)) == 2
+    assert G5.encode_x5_v7(math.radians(-16.0)) == -2
+    assert G5.x5_to_mille_v7(2) == 265
+    assert G5.x5_to_mille_v7(1) == 90
+    assert G5.x5_to_mille_v7(-1) == -90
+    assert G5.x5_to_mille_v7(-2) == -265
 
 
-def test_v6_corrupt_hist_direction_and_balance():
-    """--corrupt-hist-prob 1.0：X<0 注入 +160、X>0 注入 -160、X==0 平衡 ±160。"""
+def test_v7_400ms_y5_encoding():
+    """400ms Y 5 档：死区 3.5°、大小档 10.0°、千分比 ±65/±165。"""
+    import math
+    assert G5.encode_y5_v7(math.radians(0)) == 0
+    assert G5.encode_y5_v7(math.radians(3.4)) == 0
+    assert G5.encode_y5_v7(math.radians(3.5)) == 1
+    assert G5.encode_y5_v7(math.radians(9.9)) == 1
+    assert G5.encode_y5_v7(math.radians(10.0)) == 2
+    assert G5.y5_to_mille_v7(2) == 165
+    assert G5.y5_to_mille_v7(-2) == -165
+    # 符号铁律：pitch>0 低头 -> Y>0
+    assert G5.encode_y5_v7(math.radians(12.0)) > 0
+    assert G5.encode_y5_v7(math.radians(-12.0)) < 0
+
+
+def test_v7_real_w_steps_0_to_6():
+    """encode_action_v7 必须支持真实 0..6 步 W（打破"非 0 即 6"）。"""
+    for ws in range(7):
+        a = G5.encode_action_v7(dyaw_rad=0.0, dpitch_rad=0.0, w_steps=ws)
+        assert G5.w_steps_of_action(a) == ws, (ws, a)
+    # 显式 w_steps=3 应恰好 3 组 W
+    a3 = G5.encode_action_v7(w_steps=3)
+    assert a3.count("W") == 3, a3
+
+
+def test_v7_w_steps_from_act400_samples_real_distribution():
+    """从 act[:4] 采样真实 0..6 步：全空 -> 0，全按 -> 6，且能出现中间档。"""
+    import numpy as np
+    act0 = np.zeros((12, 3)); mask = np.ones(12)
+    assert G5.w_steps_from_act400(act0, mask) == 0
+    act6 = np.zeros((12, 3)); act6[:, 1] = 1.0
+    assert G5.w_steps_from_act400(act6, mask) == 6
+    # 采样点覆盖 400ms 的 6 个步长中心（t=33/100/167/233/300/367ms），
+    # 故按 100ms 片段全开时只能命中部分档位；这里遍历所有 16 种前缀组合，
+    # 断言**能出现中间档**（1..5），即打破了"非 0 即 6"。
+    seen = set()
+    for bits in range(16):
+        act = np.zeros((12, 3))
+        for k in range(4):
+            if bits >> k & 1:
+                act[k, 1] = 1.0
+        seen.add(G5.w_steps_from_act400(act, mask))
+    mids = {v for v in seen if 1 <= v <= 5}
+    assert mids, "必须能采样出 1..5 中间档，实际 %s" % sorted(seen)
+    assert 0 in seen and 6 in seen, "0 与 6 也必须可达: %s" % sorted(seen)
+
+
+def test_v7_objective_variants_and_mirror_symmetry():
+    """objective_text_v7：每技能 6~8 变体，且 side 镜像后 left<->right 互换。"""
+    for sk in G5.SKILLS:
+        n = G5.objective_variant_count(sk)
+        assert 6 <= n <= 8, "%s 变体数 %d 不在 6~8" % (sk, n)
+    # PASS_BY side 互换
+    t_l = G5.Task(skill="PASS_BY", landmark="the obstacle ahead", side="left")
+    t_r = G5.Task(skill="PASS_BY", landmark="the obstacle ahead", side="right")
+    s_l = G5.objective_text_v7(t_l, 0)
+    s_r = G5.objective_text_v7(t_r, 0)
+    assert "left" in s_l and "right" not in s_l, s_l
+    assert "right" in s_r and "left" not in s_r, s_r
+    # 复数主谓一致
+    t_pl = G5.Task(skill="GOTO", landmark="pine trees")
+    assert "are centered" in G5.objective_text_v7(t_pl, 0)
+    t_sg = G5.Task(skill="GOTO", landmark="camp sign")
+    assert "is centered" in G5.objective_text_v7(t_sg, 0)
+    # 无 the the 双冠词
+    for sk in G5.SKILLS:
+        for lm in ("the obstacle ahead", "camp sign", "pine trees"):
+            t = G5.Task(skill=sk, landmark=lm, side="left")
+            for v in range(G5.objective_variant_count(sk)):
+                s = G5.objective_text_v7(t, v)
+                assert "the the " not in s and "A the " not in s, s
+
+
+def test_v7_400ms_prompt_rewrites_cadence_and_encourages_think():
+    """400ms prompt：200ms->400ms、33ms->66ms，且抑制思考句改为鼓励。"""
+    t = G5.Task(skill="GOTO", landmark="camp sign")
+    p200 = G5.build_system_prompt(t)
+    p400 = G5.build_system_prompt(t, cadence_ms=400,
+                                  objective_override=G5.objective_text_v7(t, 0))
+    assert "200ms" in p200 and "400ms" not in p200
+    assert "400ms" in p400 and "200ms" not in p400
+    assert "33ms" in p200 and "66ms" in p400
+    assert "output the action directly" in p200
+    assert "output the action directly" not in p400
+    assert "short sentence" in p400.lower()
+    # 官方 6 段 **...** 标题必须一字不改
+    import re as _re
+    h200 = _re.findall(r"^\*\*.+\*\*$", p200, _re.M)
+    h400 = _re.findall(r"^\*\*.+\*\*$", p400, _re.M)
+    assert h200 == h400 and h200, "6 段骨架被改动"
+
+
+def test_v7_x_weight_normalized_symmetric():
+    """X 段按字段 token 数归一：+X 与 -X 字段总权重严格相等，且单 token 权重 > 1.0。"""
+    from transformers import AutoTokenizer
+    try:
+        tk = AutoTokenizer.from_pretrained(
+            r"G:\vrc_recording\vrc_model\weights\GameScaling-0.8B-S3")
+    except Exception:
+        pytest.skip("无 tokenizer")
     T = _load_g5_train()
 
-    class _A:
-        corrupt_hist_prob = 1.0
-    a = _A()
-    LEFT = G5.ACTION_START + "-55 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
-    RIGHT = G5.ACTION_START + "55 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
-    ZERO = G5.ACTION_START + "0 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
+    def span(action):
+        ids = tk.encode(action, add_special_tokens=False)
+        as_ids = tk.encode(G5.ACTION_START[:-1], add_special_tokens=False)
+        hit = -1
+        for j in range(len(ids) - len(as_ids) + 1):
+            if ids[j:j + len(as_ids)] == as_ids:
+                hit = j + len(as_ids)
+        assert hit > 0
+        return T._x_field_span(tk, ids, hit)
 
-    # X<0（左转）-> 历史全填 +160（右转大转）
-    hit, tmpl = T._corrupt_hist_actions(LEFT, "s", 1.0, False, 0, 0, a)
+    for v in (90, 265):
+        sp = span(G5.ACTION_START + f"{v} 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END)
+        sn = span(G5.ACTION_START + f"-{v} 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END)
+        assert sp == sn, f"+{v} ({sp}) 与 -{v} ({sn}) 字段 span 应一致"
+        x_w, x_tok = 2.5, 2
+        per_p = (x_w * x_tok) / sp
+        per_n = (x_w * x_tok) / sn
+        assert per_p > 1.0 and per_n > 1.0, (per_p, per_n)
+        assert abs(per_p * sp - per_n * sn) < 1e-9
+
+
+def test_v7_think_span_ignores_history_and_hits_final_turn():
+    """有 5 轮空 think 历史时，_think_span 必须命中最终被监督轮的 think，绝不返回空！"""
+    from transformers import AutoTokenizer
+    try:
+        tk = AutoTokenizer.from_pretrained(
+            r"G:\vrc_recording\vrc_model\weights\GameScaling-0.8B-S3")
+    except Exception:
+        pytest.skip("无 tokenizer")
+    T = _load_g5_train()
+    hist_txt = ("<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                + G5.NATIVE_NOOP + "<|im_end|>\n") * 5
+    final_txt = ("<|im_start|>assistant\n<think>\nThe sofa is on the left; turn left.\n</think>\n\n"
+                 + G5.ACTION_START + "-265 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END + "<|im_end|>")
+    h_ids = tk.encode(hist_txt, add_special_tokens=False)
+    f_ids = tk.encode(final_txt, add_special_tokens=False)
+    row = h_ids + f_ids
+    lab_row = [-100] * len(h_ids) + list(f_ids)
+    lo, hi = len(h_ids), len(row) - 1
+    span = T._think_span(tk, row, lab_row, lo=lo, hi=hi)
+    assert len(span) >= 5, f"有历史时 _think_span 不得为空: {span}"
+    assert all(p >= lo for p in span), "绝不能命中历史轮位置"
+    decoded = tk.decode([row[p + 1] for p in span])
+    assert "sofa" in decoded.lower() and "left" in decoded.lower(), decoded
+
+
+def test_v7_w_region_bounds_stops_before_action_end():
+    """_w_region_bounds 必须只盖 6 组按键，不得越界污染 <|action_end|> 或 <|im_end|>。"""
+    from transformers import AutoTokenizer
+    try:
+        tk = AutoTokenizer.from_pretrained(
+            r"G:\vrc_recording\vrc_model\weights\GameScaling-0.8B-S3")
+    except Exception:
+        pytest.skip("无 tokenizer")
+    T = _load_g5_train()
+    txt = G5.ACTION_START + "-90 0 0 ; W ; W ; W ;  ;  ; " + G5.ACTION_END + "<|im_end|>"
+    ids = tk.encode(txt, add_special_tokens=False)
+    as_ids = tk.encode(G5.ACTION_START[:-1], add_special_tokens=False)
+    hit = next(j + len(as_ids) for j in range(len(ids) - len(as_ids) + 1)
+               if ids[j:j + len(as_ids)] == as_ids)
+    w_lo, w_hi = T._w_region_bounds(tk, ids, hit, len(ids) - 1)
+    assert 0 <= w_lo < w_hi < len(ids)
+    sub = tk.decode(ids[w_lo:w_hi])
+    assert "W" in sub and "action_end" not in sub and "im_end" not in sub, sub
+
+
+def test_v7_vqa_disk_unswapped_and_single_swap_in_build_prompts(tmp_path):
+    """VQA 磁盘不预 swap，g5_train.build_prompts 在线仅做一次 swap（杜绝双翻）。"""
+    import types
+    from PIL import Image
+    V7 = _v7()
+    T = _load_g5_train()
+    arr = np.zeros((8, 8, 3), np.uint8); arr[:, :4] = 255
+    img_p = tmp_path / "vqa.png"
+    Image.fromarray(arr).save(img_p)
+    vis = [dict(sid="s1", fi=10, world="home", img=str(img_p),
+                scene="A desk on the left.", left_obj="wooden desk",
+                right_obj="red lamp", center_obj="hallway",
+                center_dist="far", front_blocked=False, open_side="center")]
+    rows, _ = V7.build_vqa_v7(vis, [], "", tag="train")
+    assert V7._vqa_no_preswap(rows) == 0, "磁盘 VQA 镜像对必须保留相同原文"
+    wh = [r for r in rows if r["kind"] == "where" and "wooden desk" in r["q"]]
+    assert len(wh) == 2 and wh[0]["a"] == wh[1]["a"] == "On the left."
+
+    class _DummyProc:
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False):
+            return msgs[-1]["content"]
+
+    a = types.SimpleNamespace(mirror_prob=0.0)
+    samples = [dict(vqa=True, img=r["img"], question=r["q"], answer=r["a"],
+                    force_mirror=r["force_mirror"]) for r in wh]
+    _t, _imgs, targets = T.build_prompts(_DummyProc(), samples, epoch=0, a=a)
+    assert targets == ["On the left.", "On the right."], targets
+
+
+def test_v7_eval_inferzero_model_accepts_cadence_and_tag():
+    """InferZeroEvalModel 与 EvalModel 必须接受 cadence_ms 与 model_tag（不抛 TypeError）。"""
+    import importlib
+    EG = importlib.import_module("eval_g5_gates")
+    m = EG.InferZeroEvalModel("http://127.0.0.1:18199", model_tag="g5v7-q8_0", cadence_ms=400)
+    assert m.cadence_ms == 400 and m.model_tag == "g5v7-q8_0"
+    sysp = EG._sys_prompt_for(m, G5.Task(skill="GOTO", landmark="beige sofa"))
+    assert "400ms" in sysp and "66ms" in sysp and "short sentence" in sysp.lower()
+    m.close()
+
+
+def test_v7_corrupt_hist_random_mode_distribution():
+    """corrupt-hist-mode=random：每轮独立，X 与 W 都应有多样取值。"""
+    T = _load_g5_train()
+    class A:
+        corrupt_hist_prob = 1.0
+        corrupt_hist_mode = "random"
+        n_history = 5
+    a = A()
+    LEFT = G5.ACTION_START + "-265 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
+    hit, seq = T._corrupt_hist_actions(LEFT, "s", 1.0, False, 0, 0, a)
     assert hit is True
-    assert ">160 0 0" in tmpl, tmpl
-    # X>0（右转）-> 历史全填 -160
-    hit2, tmpl2 = T._corrupt_hist_actions(RIGHT, "s", 1.0, False, 0, 0, a)
-    assert hit2 is True and ">-160 0 0" in tmpl2, tmpl2
-    # X==0 -> 按哈希 50:50，多次取样应两种都出现
-    vals = set()
-    for k in range(40):
-        h, t = T._corrupt_hist_actions(ZERO, "s%d" % k, float(k), False, 0, 0, a)
-        assert h is True
-        vals.add("+160" if ">160 0 0" in t else "-160")
-    assert vals == {"+160", "-160"}, "X==0 应 50:50，实际 %s" % vals
-    # 注入的历史必须带 W
-    assert "W ; W ; W ; W ; W ; W" in tmpl
+    assert isinstance(seq, (list, tuple)), "random 模式应返回 list"
+    assert len(seq) == 5
+    # 5 轮不应全部相同（随机性）
+    xs = set(); ws = set()
+    for t in seq:
+        m = __import__("re").match(r"<\|action_start\|>\s*(-?\d+)", t)
+        xs.add(int(m.group(1)))
+        ws.add(G5.w_steps_of_action(t))
+    assert len(xs) > 1, "random 模式的 X 应有多种取值: %s" % xs
+    # 跨多个 key 应覆盖到 W 的多个档位
+    wall = set()
+    for k in range(30):
+        _, sq = T._corrupt_hist_actions(LEFT, "s%d" % k, float(k), False, 0, 0, a)
+        for t in sq:
+            wall.add(G5.w_steps_of_action(t))
+    assert len(wall) >= 2, "random 模式的 W 应覆盖多档: %s" % wall
 
 
-def test_v6_corrupt_hist_prob_zero_never_fires():
-    """corrupt_hist_prob=0.0（默认）必须永不注入，保持向后兼容。"""
+def test_v7_corrupt_hist_opposite_mode_backward_compatible():
+    """默认 opposite 模式必须保持旧行为（5x 反向大转）。"""
     T = _load_g5_train()
-
-    class _A:
-        corrupt_hist_prob = 0.0
-    a = _A()
-    LEFT = G5.ACTION_START + "-55 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
-    for k in range(20):
-        hit, tmpl = T._corrupt_hist_actions(LEFT, "s", float(k), False, 0, 0, a)
-        assert hit is False and tmpl is None
-
-
-def test_v6_corrupt_hist_respects_keep_history_and_mirror():
-    """注入必须基于已生效（镜像后）的动作符号，保证 L:R 对称。"""
-    T = _load_g5_train()
-
-    class _A:
+    class A:
         corrupt_hist_prob = 1.0
-    a = _A()
-    LEFT = G5.ACTION_START + "-55 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
-    # 镜像后的生效动作是右转 -> 应注入 -160（左转历史）
-    mirrored = G5.mirror_action_text(LEFT)
-    assert T._action_x_sign(mirrored) > 0
-    hit, tmpl = T._corrupt_hist_actions(mirrored, "s", 1.0, True, 0, 0, a)
-    assert hit is True and ">-160 0 0" in tmpl, tmpl
+        corrupt_hist_mode = "opposite"
+        n_history = 5
+    a = A()
+    LEFT = G5.ACTION_START + "-265 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
+    hit, tmpl = T._corrupt_hist_actions(LEFT, "s", 1.0, False, 0, 0, a)
+    assert hit is True and isinstance(tmpl, str)
+    assert ">160 0 0" in tmpl, tmpl
 
 
-def test_v6_think_on_zerohist_only_semantics():
-    """think_on_zerohist_only=True：zh=True 保留 think，zh=False 清空。"""
-    # 该逻辑在 build_prompts 内；这里用等价表达式锁定语义
-    def apply(think, flag, zh):
-        if flag and not zh:
-            return ""
-        return think
-    t = "A glowing camp sign sits ahead."
-    assert apply(t, True, True) == t          # 0-history 首帧保留
-    assert apply(t, True, False) == ""        # 带历史续走清空
-    assert apply(t, False, False) == t        # 非 zerohist_only 的触发帧保留
-    assert apply(t, False, True) == t
+def test_v7_think_weight_and_w_weight_args():
+    """训练器必须暴露 --think-weight / --w-weight 且默认不加权。"""
+    T = _load_g5_train()
+    a = T.parse_args(["--out", "x"])
+    assert float(a.think_weight) == 1.0
+    assert float(a.w_weight) == 1.0
+    assert a.corrupt_hist_mode == "opposite"
+    assert a.x_weight_normalize is True
 
 
-def test_v6_blocked_turn_and_turn_exit_flags():
-    """blocked_turn 必须 W=0 & X!=0；turn_exit 必须 X=0 & W。"""
-    LEFT_NO_W = G5.ACTION_START + "-55 0 0 ;  ;  ;  ;  ;  ;" + G5.ACTION_END
-    ZERO_W = G5.ACTION_START + "0 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
-    V4 = _v4()
-    assert V4.has_w(LEFT_NO_W) is False and V4.x5_of(LEFT_NO_W) != 0
-    assert V4.has_w(ZERO_W) is True and V4.x5_of(ZERO_W) == 0
+def test_v7_builder_vision_no_leak():
+    """v7 视觉标注：训练侧不得含留出世界。"""
+    import json as _j
+    from pathlib import Path as _P
+    p = _P(".tmp/g5_dataset_v7/v7_vision_labels.jsonl")
+    if not p.exists():
+        pytest.skip("v7 视觉标注未生成")
+    rows = [_j.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert rows
+    assert not ({r["world"] for r in rows} & {"wrld_Soft_Sea", "wrld_paint_night"}), \
+        "训练视觉标注泄露留出世界"
+    ev = _P(".tmp/g5_dataset_v7/v7_eval_vision_labels.jsonl")
+    if ev.exists():
+        evr = [_j.loads(l) for l in ev.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert all(r["world"] in ("wrld_Soft_Sea", "wrld_paint_night") for r in evr)
 
 
-def test_v6_goto_rem_dist_none_and_abstract_filter():
-    """GOTO rem_dist 必须全 None；抽象房间地标必须被过滤。"""
-    V6 = _v6()
-    for lm in ("blue room", "the room", "dark area", "some place", "ocean", "sky",
-               "ground", "floor", "landmark", "shoreline", ""):
-        assert V6.is_abstract_landmark(lm) is True, "%r 应被过滤" % lm
-    for lm in ("camp sign", "pine trees", "red torii gate", "boat railing",
-               "glass windows", "bright window"):
-        assert V6.is_abstract_landmark(lm) is False, "%r 不应被过滤" % lm
-
-
-def test_v6_think_validator_rejects_bad_and_checks_direction():
-    """v6 think 硬校验：标签/RPG/百分比/模糊词/非 ASCII/方向矛盾/过长。"""
-    V6 = _v6()
-    LEFT = G5.ACTION_START + "-55 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
-    RIGHT = G5.ACTION_START + "55 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
-    good = "A glowing camp sign stands ahead beside a wooden cabin and pale path."
-    assert V6.think_is_valid_v6(good, LEFT)[0] is True
+def test_v7_builder_think_validator():
+    """v7 思考硬校验：8~20 词、无 ban、方向/俯仰一致。"""
+    V7 = _v7()
+    LEFT = G5.ACTION_START + "-265 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
+    RIGHT = G5.ACTION_START + "265 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
+    good = "The beige sofa is on the left and the way is clear; turn left and move forward."
+    assert V7.check_think_v7(good, LEFT)[0] is True
     # 方向矛盾
-    bad_dir = "The camp sign is on the right beside the cabin and pale path ahead."
-    ok, why = V6.think_is_valid_v6(bad_dir, LEFT)
-    assert ok is False and why == "dir_left_in_right_turn" or why == "dir_right_in_left_turn", why
-    ok2, why2 = V6.think_is_valid_v6("The camp sign is on the left.", RIGHT)
-    assert ok2 is False, why2
-    # 各类脏词
-    assert V6.think_is_valid_v6("A camp sign with 70% visibility ahead of me now.", LEFT)[0] is False
-    assert V6.think_is_valid_v6("A camp sign probably stands ahead of me right now.", LEFT)[0] is False
-    assert V6.think_is_valid_v6("A camp sign with health bar ahead of me right now.", LEFT)[0] is False
-    assert V6.think_is_valid_v6("A camp sign <|action_start|> ahead of me right now.", LEFT)[0] is False
-    assert V6.think_is_valid_v6("一个营地标志就在前方不远处等待着我的到来呢。", LEFT)[0] is False
-    # 过长
-    long_t = " ".join(["word"] * 60)
-    assert V6.think_is_valid_v6(long_t, LEFT)[0] is False
-    # 空 think 合法
-    assert V6.think_is_valid_v6("", LEFT)[0] is True
+    ok, why = V7.check_think_v7(good, RIGHT)
+    assert ok is False and "dir" in why
+    # ban
+    assert V7.check_think_v7("The ground is walkable ahead of me now please.", LEFT)[0] is False
+    # 过短
+    assert V7.check_think_v7("Left.", LEFT)[0] is False
 
 
-def test_gate7_adv_hist_opposite_direction():
-    """Gate7 注入的历史必须是 GT 的反方向大转。"""
+def test_v7_think_for_picks_fitting_length():
+    """think_for 应自动挑 <=20 词的变体（长物体名也不溢出）。"""
+    V7 = _v7()
+    import re as _re
+    W = _re.compile(r"[A-Za-z0-9_'-]+")
+    for kind in ("goto_left", "goto_right", "arrive", "blocked", "passby",
+                 "look", "stop", "explore", "pitch_up", "pitch_down"):
+        for obj in ("beige sofa", "painted supply shelving", "metal storage shelves"):
+            for v in range(7):
+                t = V7.think_for(kind, obj, "left", v)
+                n = len(W.findall(t))
+                assert n <= 20, "%s/%s v%d 有 %d 词: %s" % (kind, obj, v, n, t)
+
+
+def test_gate9_dual_target_and_gate10_autostop_exist():
+    """Gate9/Gate10 函数存在且指标字段齐全。"""
     import importlib
     EG = importlib.import_module("eval_g5_gates")
-    assert hasattr(EG, "build_gate7_pool")
-    assert hasattr(EG, "run_gate7_anticopy")
-    # GT 左转（x<0）-> 历史填 +160
-    t = EG._adv_hist_for(-160.0)
-    assert ">160 0 0" in t, t
-    assert "W ; W ; W ; W ; W ; W" in t
-    # GT 右转（x>0）-> 历史填 -160
-    t2 = EG._adv_hist_for(55.0)
-    assert ">-160 0 0" in t2, t2
+    for fn in ("build_gate9_pool", "run_gate9_dual_target",
+               "build_gate10_pool", "run_gate10_autostop",
+               "vqa_walkable_parrot_rate"):
+        assert hasattr(EG, fn), fn
 
 
-def test_gate7_pool_zero_leak():
-    """Gate7 池只能来自 2 个留出世界。"""
-    import importlib
+def test_gate9_pool_zero_leak(tmp_path):
+    """Gate9 池只能来自 2 个留出世界。"""
+    import importlib, json as _j
     EG = importlib.import_module("eval_g5_gates")
-    items = [dict(sid="a", fi=1, world="wrld_Soft_Sea", skill="GOTO",
-                  img="x", landmark="camp sign", true_x=-160.0, orig=dict(x=-160.0)),
-             dict(sid="b", fi=2, world="wrld_paint_night", skill="GOTO",
-                  img="x", landmark="tent", true_x=55.0, orig=dict(x=55.0))]
-    g1a = dict(items=items)
-    pool = EG.build_gate7_pool(g1a, n=2)
+    p = tmp_path / "v7_eval_vision_labels.jsonl"
+    rows = [dict(sid="a", fi=1, world="wrld_Soft_Sea", img="x",
+                 left_obj="beige sofa", right_obj="bright window"),
+            dict(sid="b", fi=2, world="wrld_paint_night", img="x",
+                 left_obj="rainy window", right_obj="books and lamp")]
+    p.write_text("\n".join(_j.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    pool = EG.build_gate9_pool(str(tmp_path), n_pairs=2)
     assert pool
     for r in pool:
         assert r["world"] in EG.EVAL_WORLDS
 
 
-def test_gate8_summary_fields_and_blocked_pool():
-    """Gate8：池只来自留出世界；summary 字段齐全。"""
+def test_vqa_walkable_parrot_rate():
+    """问 "What is here?" 时输出 walkable/percent 即判复读。"""
     import importlib
     EG = importlib.import_module("eval_g5_gates")
-    assert hasattr(EG, "build_gate8_pools")
-    assert hasattr(EG, "run_gate8_cond_think_and_blocked")
-    LEFT_NO_W = G5.ACTION_START + "-55 0 0 ;  ;  ;  ;  ;  ;" + G5.ACTION_END
-    ZERO_W = G5.ACTION_START + "0 0 0 ; W ; W ; W ; W ; W ; W" + G5.ACTION_END
-    rows = [
-        dict(sid="a", fi=1, world="wrld_Soft_Sea", skill="GOTO",
-             action=LEFT_NO_W, img="x", landmark="camp sign",
-             trigger="goto_onset", hist_imgs=[], hist_acts=[]),
-        dict(sid="b", fi=2, world="wrld_paint_night", skill="FOLLOW_PATH",
-             action=ZERO_W, img="x", landmark="", trigger=None,
-             hist_imgs=[], hist_acts=[]),
-        dict(sid="c", fi=3, world="wrld_Soft_Sea", skill="FOLLOW_PATH",
-             action=LEFT_NO_W, img="x", landmark="", blocked_turn=True,
-             hist_imgs=[], hist_acts=[]),
+    items = [
+        dict(kind="scene", pred="A beige sofa sits beside a bright window."),
+        dict(kind="scene", pred="The center is 90 percent walkable ahead."),
+        dict(kind="scene", pred="A rainy window above a grey brick ledge."),
+        dict(kind="scene", pred="The floor is walkable here."),
     ]
-    trig, rout, blocked = EG.build_gate8_pools(rows)
-    for r in trig + rout + blocked:
-        assert r["world"] in EG.EVAL_WORLDS
-    assert any(r["sid"] == "c" for r in blocked), "blocked 应含 W=0&X!=0 的帧"
+    r = EG.vqa_walkable_parrot_rate(items)
+    assert r == 50.0, r
 
 
-def test_eval_merge_with_gate7_gate8(tmp_path):
-    """merge_reports 兼容含 gate7/gate8 的分片。"""
+def test_eval_merge_with_gate9_gate10(tmp_path):
+    """merge_reports 兼容含 gate9/gate10 的分片。"""
     import importlib
     EG = importlib.import_module("eval_g5_gates")
 
-    def _gates(flip, g78=False):
+    def _gates(flip, g910=False):
         d = dict(
             gate1a=dict(summary=dict(action_flip_rate=flip, orig_sign_acc=70.0,
                                      mirror_sign_acc=60.0), items=[]),
@@ -1372,16 +1539,12 @@ def test_eval_merge_with_gate7_gate8(tmp_path):
                        action_in_think_rate=0.0, rpg_hallucination_rate=0.0,
                        multilingual_drift_rate=0.0),
         )
-        if g78:
-            d["gate7"] = dict(summary=dict(adv_override_acc=75.0,
-                                           adv_copied_hist_rate=12.5,
-                                           adv_w_ok_rate=100.0), items=[])
-            d["gate8"] = dict(summary=dict(trigger_think_rate=80.0,
-                                           routine_think_rate=0.0,
-                                           trigger_think_dir_agree=100.0,
-                                           blocked_no_w_rate=85.0,
-                                           blocked_turn_sign_acc=78.0,
-                                           blocked_both_ok_rate=70.0), items=[])
+        if g910:
+            d["gate9"] = dict(summary=dict(both_ok_rate=75.0, action_flip_rate=80.0,
+                                           left_turn_acc=80.0, right_turn_acc=75.0,
+                                           both_w_rate=90.0), items=[])
+            d["gate10"] = dict(summary=dict(goto_autostop_rate=85.0,
+                                            goto_no_w_rate=90.0), items=[])
         return d
 
     def _shard(temps, at):
@@ -1397,6 +1560,6 @@ def test_eval_merge_with_gate7_gate8(tmp_path):
     out = tmp_path / "m.json"
     merged = EG.merge_reports([str(pa), str(pb)], str(out))
     m = merged["models"]["g5"]["action_temps"]
-    assert "gate7" in m["T=0.0"] and "gate8" in m["T=0.0"]
-    assert m["T=0.0"]["gate7"]["summary"]["adv_override_acc"] == 75.0
-    EG.print_scorecard(merged)   # 必须打印 G7_AC / G8_CT 而不报错
+    assert "gate9" in m["T=0.0"] and "gate10" in m["T=0.0"]
+    assert m["T=0.0"]["gate9"]["summary"]["both_ok_rate"] == 75.0
+    assert m["T=0.0"]["gate10"]["summary"]["goto_autostop_rate"] == 85.0

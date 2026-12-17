@@ -91,17 +91,29 @@ HISTORY_MODES = ("append_only", "batch_evict", "sliding", "stateless")
 # 为什么会锁死：模型在训练时见过「历史动作 = 全零 NOOP」这种分布（--hist-whole-dropout），
 # 但只在**普通技能**上见过；它会把上一拍的真实动作当成「我打算继续这么做」的强先验，
 # 而 5 档 X 是**累计**偏航，连续同号会一路累加，于是「上一拍右转」被抄成「一直右转」。
-# LOOK_AT 是例外：那是原地大角扫视，保留真实历史动作才能维持「我已经转过多少」的记忆。
+# 2026-12-15（G6）：连 LOOK_AT 也取消例外 —— 原地扫视同样会开环抄历史死转，
+# auto 档下**所有技能**统一写 NATIVE_NOOP。需要真实历史做对照实验时显式传
+# hist_action_mode="real"。
 HIST_ACTION_MODES = ("auto", "noop", "real")
-# auto 档下唯一保留真实历史动作的技能。
-HIST_ACTION_REAL_SKILLS = ("LOOK_AT",)
+# auto 档下保留真实历史动作的技能（已清空：auto == 全 NOOP）。
+HIST_ACTION_REAL_SKILLS = ()
+
+# X 转向解码模式（2026-12-16 实测 5-Bin 诊断新增）：
+#   * greedy —— 原版单次贪心（类默认，保持既有契约/单测逐位不变）；
+#   * map5   —— 条件触发式精确 5-bin 联合概率 MAP 解码（面向 G6 等空 <think> 模型）。
+#               修复 Qwen3.5 BPE 把 '>' (0/+90/+265 = 72.2%) 与 '>-' (-90/-265 = 27.8%)
+#               合并造成的贪心池化右偏，并支持用 neg_x_bias 补偿镜像残余偏置（实测中位 +0.23 nats）。
+X_DECODE_MODES = ("greedy", "map5")
+DEFAULT_NEG_X_BIAS = 0.23
+EMPTY_ACTION_PREFILL = THINK_OPEN + "\n\n" + THINK_CLOSE + "\n\n" + ACTION_START[:-1]
 
 # 5 档 X（屏幕千分比）-> 累计偏航角。**右正**（X>0 = 右转）。
-# 官方档位边界是 ±2.5 / ±7.5 度，取代表值时略微收紧到 ±5 / ±12，
-# 让连续多拍累积不会一步跨过 7.5 度边界（可在 UI 里改）。
+# 200ms 口径（v5/v6 默认）：边界 ±2.5 / ±7.5 度，代表值 ±5 / ±12 度。
 DEFAULT_YAW_TABLE = {-2: -12.0, -1: -5.0, 0: 0.0, 1: 5.0, 2: 12.0}
-# 5 档 Y -> 累计俯仰角。**下正**（Y>0 = 低头），与官方 `Y>0 means move down` 同号。
 DEFAULT_PITCH_TABLE = {-2: -10.0, -1: -4.0, 0: 0.0, 1: 4.0, 2: 10.0}
+# 400ms 口径（v7）：边界 ±4 / ±16 度（X）与 ±3.5 / ±10 度（Y），代表值 ±8 / ±24 与 ±6 / ±15 度。
+V7_YAW_TABLE = {-2: -24.0, -1: -8.0, 0: 0.0, 1: 8.0, 2: 24.0}
+V7_PITCH_TABLE = {-2: -15.0, -1: -6.0, 0: 0.0, 1: 6.0, 2: 15.0}
 
 # 平视防抖：|pitch_deg| 小于它直接归零，避免模型在 0 附近来回抖出一串 ±1 档。
 DEFAULT_PITCH_DEADBAND_DEG = 0.6
@@ -280,7 +292,7 @@ def normalize_action_text(raw: str) -> str:
     return G5.NATIVE_NOOP
 
 
-def _nearest_step(mille: float) -> int:
+def _nearest_step(mille: float, *, table=None) -> int:
     """屏幕千分比 -> 5 档整数（{-2,-1,0,1,2}）。按最近代表值取，超出量程自然落到 ±2。"""
     try:
         v = float(mille)
@@ -288,8 +300,9 @@ def _nearest_step(mille: float) -> int:
         return 0
     if not math.isfinite(v):
         return 0
+    tab = G5.X5_TO_MILLE if table is None else table
     best, best_d = 0, abs(v)
-    for k, rep in G5.X5_TO_MILLE.items():
+    for k, rep in tab.items():
         d = abs(v - float(rep))
         if d < best_d:
             best, best_d = int(k), d
@@ -380,7 +393,8 @@ def _prompt_module():
     return _PROMPT_MOD_CACHE[0]
 
 
-def build_system_prompt(task, *, custom_objective=None, custom_system_prompt=None) -> str:
+def build_system_prompt(task, *, custom_objective=None, custom_system_prompt=None,
+                        cadence_ms=200) -> str:
     """三层提示词：完全自定义 > 官方骨架 + 自定义 Objective > 官方骨架 + 标准 Objective。
 
     `custom_objective` **只替换** `## Current Objective` 那一行，其余 6 段骨架逐字保留 ——
@@ -389,11 +403,15 @@ def build_system_prompt(task, *, custom_objective=None, custom_system_prompt=Non
     if custom_system_prompt:
         return str(custom_system_prompt)
     prompt_mod = _prompt_module()
-    objective = (str(custom_objective).strip() if custom_objective
-                 else G5.objective_text(task))
-    rules = G5.VRC_RULES_HEAD + "\n## Current Objective\n" + objective + "\n"
-    return prompt_mod.build_system_prompt(
-        "VRChat", rules=rules, key_bindings=G5.VRC_KEY_BINDINGS, mouse_aim=True)
+    cad = int(cadence_ms or 200)
+    if custom_objective:
+        objective = str(custom_objective).strip()
+    elif cad == 400:
+        objective = G5.objective_text_v7(task, 0)
+    else:
+        objective = G5.objective_text(task)
+    return G5.build_system_prompt(task, prompt_mod=prompt_mod,
+                                  cadence_ms=cad, objective_override=objective)
 
 
 # ---------------------------------------------------------------- 运行时
@@ -415,10 +433,11 @@ class G5Runtime:
     """
 
     def __init__(self, *, server_url="http://127.0.0.1:18100",
-                 history_mode="batch_evict", n_history=3, max_turns=8, hist_img=3,
+                 history_mode="batch_evict", n_history=3, max_turns=6, hist_img=3,
                  hist_action_mode="auto",
                  append_hist_img=True, temperature=0.0, max_tokens=160,
                  image_format="jpeg", jpeg_quality=92, timeout=15.0,
+                 cadence_ms=200,
                  yaw_table=None, pitch_table=None,
                  pitch_deadband_deg=DEFAULT_PITCH_DEADBAND_DEG,
                  pitch_soft_limit_deg=DEFAULT_PITCH_SOFT_LIMIT_DEG,
@@ -427,13 +446,20 @@ class G5Runtime:
                  vqa_presence_penalty=1.0,
                  vqa_repeat_penalty=1.1,
                  vqa_top_p=0.8,
-                 vqa_top_k=20):
+                 vqa_top_k=20,
+                 forward_scale=1.0,
+                 x_decode_mode="greedy",
+                 neg_x_bias=0.0,
+                 hard_turn_forward_scale=1.0):
         if history_mode not in HISTORY_MODES:
             raise ValueError("history_mode 必须是 %s 之一，收到 %r"
                              % (HISTORY_MODES, history_mode))
         if hist_action_mode not in HIST_ACTION_MODES:
             raise ValueError("hist_action_mode 必须是 %s 之一，收到 %r"
                              % (HIST_ACTION_MODES, hist_action_mode))
+        if x_decode_mode not in X_DECODE_MODES:
+            raise ValueError("x_decode_mode 必须是 %s 之一，收到 %r"
+                             % (X_DECODE_MODES, x_decode_mode))
         if history_mode == "batch_evict" and int(max_turns) <= int(n_history):
             raise ValueError("batch_evict 要求 max_turns (%d) > n_history (%d)"
                              % (int(max_turns), int(n_history)))
@@ -476,8 +502,27 @@ class G5Runtime:
         self.vqa_repeat_penalty = float(vqa_repeat_penalty)
         self.vqa_top_p = float(vqa_top_p)
         self.vqa_top_k = int(vqa_top_k)
-        self.yaw_table = dict(DEFAULT_YAW_TABLE if yaw_table is None else yaw_table)
-        self.pitch_table = dict(DEFAULT_PITCH_TABLE if pitch_table is None else pitch_table)
+        # 室内前进速度倍率（2026-12-15 新增）：
+        #
+        # W=6 映射 forward_axis=1.0，而 VRChat 满轴是 2.67~4 m/s；400ms 一拍
+        # 就会冲 1.1+ 米，室内极易过冲怼墙。UI 侧默认 0.55（对齐
+        # backend/navigator.py:111 的实机校准），这里**类默认必须是 1.0**，
+        # 这样纯 runtime 的既有行为/单测 100% 不变，只有 UI 显式传 0.55。
+        #
+        # 只乘 forward_axis，不动 strafe / yaw / pitch；0.0 * scale 仍为 0.0，
+        # stop 判定在乘之前就按原始按键算完，不受影响。
+        self.forward_scale = float(forward_scale)
+        # X 解码模式 + 负 X 先验校准 + 大转原地降速（2026-12-16 软参数）：
+        # 类默认 (greedy / 0.0 / 1.0) 保证既有单测 100% zero-diff；
+        # UI 侧默认 (map5 / 0.23 / 0.0) 对 G6 真机开箱即用。
+        self.x_decode_mode = str(x_decode_mode)
+        self.neg_x_bias = float(neg_x_bias)
+        self.hard_turn_forward_scale = float(hard_turn_forward_scale)
+        self.cadence_ms = int(cadence_ms or 200)
+        _def_yaw = V7_YAW_TABLE if self.cadence_ms == 400 else DEFAULT_YAW_TABLE
+        _def_pitch = V7_PITCH_TABLE if self.cadence_ms == 400 else DEFAULT_PITCH_TABLE
+        self.yaw_table = dict(_def_yaw if yaw_table is None else yaw_table)
+        self.pitch_table = dict(_def_pitch if pitch_table is None else pitch_table)
         self.pitch_deadband_deg = float(pitch_deadband_deg)
         self.pitch_soft_limit_deg = float(pitch_soft_limit_deg)
 
@@ -485,7 +530,7 @@ class G5Runtime:
         self.task = G5.Task(skill="GOTO", landmark="", rem_dist=None)
         self.custom_objective = None
         self.custom_system_prompt = None
-        self._sys_prompt = build_system_prompt(self.task)
+        self._sys_prompt = build_system_prompt(self.task, cadence_ms=self.cadence_ms)
 
         # 历史：batch_evict / append_only 自己控制淘汰时机，不用 deque maxlen
         self.hist = []
@@ -496,6 +541,8 @@ class G5Runtime:
         self.n_calls = 0
         self.n_resets = 0
         self.n_evictions = 0
+        self.n_map5_probed = 0
+        self.n_map5_flipped = 0
         self.latencies = []
         self.last_timings = {}
         self._cache_hit_tokens = 0
@@ -565,6 +612,7 @@ class G5Runtime:
             self.task,
             custom_objective=self.custom_objective,
             custom_system_prompt=self.custom_system_prompt,
+            cadence_ms=self.cadence_ms,
         )
         changed = (new_prompt != self._sys_prompt)
         self._sys_prompt = new_prompt
@@ -642,8 +690,8 @@ class G5Runtime:
         三档语义：
           * `noop`  —— 所有技能一律 `G5.NATIVE_NOOP`（留图但抹动作）；
           * `real`  —— 一律保留模型真实动作（原行为，对照实验用）；
-          * `auto`  —— 普通技能 `NOOP`（防自回归抄袭锁死），`LOOK_AT` 保留真实动作
-                       （原地大角扫视需要「我已经转过多少」的记忆）。
+          * `auto`  —— 所有技能一律 `NOOP`（2026-12-15 G6 起取消 LOOK_AT 例外：
+                       原地扫视同样会开环抄历史死转）。等价于 `noop`。
         """
         mode = self.hist_action_mode
         if mode == "real":
@@ -780,7 +828,9 @@ class G5Runtime:
                       frequency_penalty: float = 0.0,
                       repeat_penalty: float = 1.0,
                       top_p: float | None = None,
-                      top_k: int | None = None) -> dict:
+                      top_k: int | None = None,
+                      logprobs: bool = False,
+                      top_logprobs: int | None = None) -> dict:
         """组装请求体。**六条硬约定全部在这一处落地**（单测按字面核对本函数输出）。
 
         默认实参就是动作通道的硬约定取值（`presence_penalty=0.0` / `repeat_penalty=1.0`），
@@ -813,7 +863,161 @@ class G5Runtime:
         if with_stop:
             # 硬约定 6：动作模式 stop 只传 ACTION_END（绝不传 EARLY_STOP_WORDS）。
             body["stop"] = [ACTION_END]
+        if logprobs:
+            body["logprobs"] = True
+            body["top_logprobs"] = int(8 if top_logprobs is None else top_logprobs)
         return body
+
+    @staticmethod
+    def _extract_content_logprobs(payload: dict) -> list[tuple[str, dict[str, float]]]:
+        """从 OpenAI 兼容响应里抽取每个生成 token 的 `(chosen_tok, {tok: logprob})`。"""
+        choices = payload.get("choices") or []
+        if not choices:
+            return []
+        lp = choices[0].get("logprobs") or {}
+        content = lp.get("content") or []
+        out: list[tuple[str, dict[str, float]]] = []
+        for entry in content:
+            if not isinstance(entry, dict):
+                continue
+            tok = str(entry.get("token", ""))
+            mp: dict[str, float] = {}
+            val = entry.get("logprob")
+            if val is not None:
+                mp[tok] = float(val)
+            for cand in entry.get("top_logprobs") or []:
+                if not isinstance(cand, dict):
+                    continue
+                ct = str(cand.get("token", ""))
+                cv = cand.get("logprob")
+                if cv is not None and (ct not in mp or float(cv) > mp[ct]):
+                    mp[ct] = float(cv)
+            out.append((tok, mp))
+        return out
+
+    def _act_map5(self, msgs: list) -> tuple[str, dict, dict]:
+        """条件触发式精确 5-Bin 联合概率 MAP 解码（面向空 `<think>` 模型，T=0）。
+
+        算法（零近似、精确分支定界）：
+          1. Call 1：预填 `<think>\\n\\n</think>\\n\\n<|action_start|`，`logprobs=True, top_logprobs=8`，
+             直接生成完整动作。同时拿到首 token（`>` vs `>-`）与所选分支的首位数字概率。
+          2. 精确剪枝：因为所有数字 token 满足 `log P(d|sign) <= 0`，若已选分支最优 bin 的得分
+             `chosen_best >= opposite_branch_upper_bound`，则对侧分支**数学上不可能反超**，
+             直接复用 Call 1 完整结果（0 次额外请求，0ms 开销）。
+          3. 仅在有竞争时发 1 次 KV 缓存探针（`max_tokens=1`，约 35ms）查对侧分支首位数字；
+             若 5 档全局最优仍等于贪心选中的 bin，仍复用 Call 1 结果；
+             仅在真的发生反超（池化反转或偏置纠偏）时，才发 1 次短补全续写 `Y + W`（约 40ms）。
+        """
+        x_tab = G5.V7_X5_TO_MILLE if self.cadence_ms == 400 else G5.X5_TO_MILLE
+        pos_digits = {str(abs(int(v)))[0]: int(v) for v in x_tab.values() if int(v) >= 0}
+        neg_digits = {str(abs(int(v)))[0]: int(v) for v in x_tab.values() if int(v) < 0}
+        try:
+            delta = float(getattr(self, "neg_x_bias", 0.0))
+        except (TypeError, ValueError):
+            delta = 0.0
+        if not math.isfinite(delta):
+            delta = 0.0
+
+        cap1 = min(max(16, int(self.max_tokens)), 48)
+        body1 = self._request_body(
+            msgs, prefill=EMPTY_ACTION_PREFILL, max_tokens=cap1, temperature=0.0,
+            with_stop=True, presence_penalty=0.0, frequency_penalty=0.0,
+            repeat_penalty=1.0, logprobs=True, top_logprobs=8,
+        )
+        payload1 = self._post(body1)
+        choice1 = (payload1.get("choices") or [{}])[0]
+        content1 = (choice1.get("message") or {}).get("content") or ""
+        if content1.lstrip().startswith(ACTION_START):
+            raw1 = THINK_OPEN + "\n\n" + THINK_CLOSE + "\n\n" + content1
+        else:
+            raw1 = EMPTY_ACTION_PREFILL + content1
+        meta = dict(
+            x_decode_mode="map5",
+            map5_probed=False,
+            map5_flipped=False,
+            map5_greedy_x=None,
+            map5_scores=None,
+        )
+
+        lp_seq = self._extract_content_logprobs(payload1)
+        if len(lp_seq) < 2:
+            # 后端未返回 logprobs（例如老服务或 mock）：无缝退回 Call 1 结果
+            return raw1, payload1, meta
+
+        tok0, lp0 = lp_seq[0]
+        tok1, lp1 = lp_seq[1]
+        if tok0 not in (">", ">-"):
+            return raw1, payload1, meta
+
+        unseen_ub = min(lp0.values()) if lp0 else -30.0
+        lp_gt = lp0.get(">", unseen_ub)
+        lp_gtm = lp0.get(">-", unseen_ub)
+
+        scores: dict[int, float] = {}
+        if tok0 == ">":
+            for d, xv in pos_digits.items():
+                scores[xv] = lp_gt + lp1.get(d, -30.0)
+            chosen_best = max(scores.values())
+            greedy_x = pos_digits.get(tok1)
+            opp_ub = lp_gtm + delta
+            opp_branch = ">-"
+            opp_digits = neg_digits
+            opp_base = lp_gtm + delta
+        else:
+            for d, xv in neg_digits.items():
+                scores[xv] = lp_gtm + lp1.get(d, -30.0) + delta
+            chosen_best = max(scores.values())
+            greedy_x = neg_digits.get(tok1)
+            opp_ub = lp_gt
+            opp_branch = ">"
+            opp_digits = pos_digits
+            opp_base = lp_gt
+
+        meta["map5_greedy_x"] = greedy_x
+
+        # 精确分支定界剪枝：若对侧分支上界都不高于当前最优，且 Call 1 首位数字合法，0 额外开销直接返回
+        if greedy_x is not None and chosen_best >= opp_ub:
+            meta["map5_scores"] = {str(k): round(v, 3) for k, v in sorted(scores.items())}
+            return raw1, payload1, meta
+
+        # 仅在真正存在跨分支竞争时，查对侧分支首位数字（1 token，KV 缓存命中）
+        body2 = self._request_body(
+            msgs, prefill=EMPTY_ACTION_PREFILL + opp_branch, max_tokens=1,
+            temperature=0.0, with_stop=True, presence_penalty=0.0,
+            frequency_penalty=0.0, repeat_penalty=1.0, logprobs=True, top_logprobs=8,
+        )
+        payload2 = self._post(body2)
+        lp_opp_seq = self._extract_content_logprobs(payload2)
+        lp_opp = lp_opp_seq[0][1] if lp_opp_seq else {}
+        for d, xv in opp_digits.items():
+            scores[xv] = opp_base + lp_opp.get(d, -30.0)
+
+        meta["map5_probed"] = True
+        meta["map5_scores"] = {str(k): round(v, 3) for k, v in sorted(scores.items())}
+        self.n_map5_probed += 1
+
+        best_x = max(scores, key=scores.get)
+        if greedy_x is not None and best_x == greedy_x:
+            return raw1, payload1, meta
+
+        # 真的发生反超：从选定的 X 前缀续写剩余 Y + W（同样命中整段图像/历史 KV 缓存）
+        forced_prefix = EMPTY_ACTION_PREFILL + ">" + str(int(best_x))
+        cap3 = min(max(16, int(self.max_tokens)), 40)
+        body3 = self._request_body(
+            msgs, prefill=forced_prefix, max_tokens=cap3, temperature=0.0,
+            with_stop=True, presence_penalty=0.0, frequency_penalty=0.0,
+            repeat_penalty=1.0, logprobs=False,
+        )
+        payload3 = self._post(body3)
+        choice3 = (payload3.get("choices") or [{}])[0]
+        tail3 = (choice3.get("message") or {}).get("content") or ""
+        # serverz.exe 会剥掉续写段开头的空白（" 0 0 ; ..." -> "0 0 ; ..."），
+        # 直接拼接会把 -265 和 0 粘成 -2650；仅在 tail3 非空白开头时补一个空格，
+        # 同时保持 forced_prefix 不带尾空格，避免拆散负 Y 的 ' -' BPE token。
+        sep = "" if (not tail3 or tail3[0].isspace()) else " "
+        meta["map5_flipped"] = True
+        self.n_map5_flipped += 1
+        return forced_prefix + sep + tail3, payload1, meta
 
     # ------------------------------------------------------------ 解析
     @staticmethod
@@ -887,8 +1091,10 @@ class G5Runtime:
         groups = [list(g) for g in act.steps] if parsed else [[] for _ in range(G5.CHUNK_STEPS)]
         keys = sorted({k for g in groups for k in g}) if parsed else []
         w_groups = int(sum(1 for g in groups if "W" in g))
-        x5 = _nearest_step(x_mille)
-        y5 = _nearest_step(y_mille)
+        x_tab = G5.V7_X5_TO_MILLE if self.cadence_ms == 400 else G5.X5_TO_MILLE
+        y_tab = G5.V7_Y5_TO_MILLE if self.cadence_ms == 400 else G5.Y5_TO_MILLE
+        x5 = _nearest_step(x_mille, table=x_tab)
+        y5 = _nearest_step(y_mille, table=y_tab)
         reasoning, _tail, _closed = split_reasoning(text)
         return dict(
             text=text,
@@ -923,22 +1129,47 @@ class G5Runtime:
         pitch_deg = _apply_deadband(pitch_deg, self.pitch_deadband_deg)
         pitch_deg = _clamp(pitch_deg, self.pitch_soft_limit_deg)
         n_w = int(parsed["w_groups"])
-        forward_axis = float(max(0.0, min(1.0, n_w / float(G5.CHUNK_STEPS))))
+        raw_forward = float(max(0.0, min(1.0, n_w / float(G5.CHUNK_STEPS))))
+        # forward_scale 只缩放前进分量（乘完再钳回 [0,1]）；0.0 * s == 0.0 保持。
+        # 默认 s=1.0 时与旧行为逐位一致（既有单测 zero-diff）。
+        try:
+            _fs = float(getattr(self, "forward_scale", 1.0))
+        except (TypeError, ValueError):
+            _fs = 1.0
+        if not math.isfinite(_fs) or _fs < 0.0:
+            _fs = 1.0
+        forward_axis = float(max(0.0, min(1.0, raw_forward * _fs)))
+        # 大转原地降速（2026-12-16）：|x5| == 2（±24°/±12° 大幅扫视转向）时衰减前进油门，
+        # 防止边猛转边踩死 W 画大圈撞墙。类默认 1.0 保持零差异；UI 默认 0.0（原地先转正再走）。
+        try:
+            _htfs = float(getattr(self, "hard_turn_forward_scale", 1.0))
+        except (TypeError, ValueError):
+            _htfs = 1.0
+        if not math.isfinite(_htfs) or _htfs < 0.0:
+            _htfs = 1.0
+        hard_turn_damped = False
+        if abs(int(parsed["x5"])) >= 2 and _htfs < 1.0:
+            forward_axis = float(max(0.0, min(1.0, forward_axis * _htfs)))
+            hard_turn_damped = (raw_forward > 0.0)
         keys = set(parsed["keys"])
         strafe_axis = 0.0
         if "D" in keys:
             strafe_axis += 1.0
         if "A" in keys:
             strafe_axis -= 1.0
-        backward = bool("S" in keys) and forward_axis <= 0.0
+        # stop 判定用**原始**按键/原始 forward（不是缩放后的）：
+        # 否则把 forward_scale 调小会让「本来在走」的步被误判成 stop。
+        backward = bool("S" in keys) and raw_forward <= 0.0
         stop = (self.task.skill == "STOP") or (
-            not keys and abs(forward_axis) < 1e-9
+            not keys and abs(raw_forward) < 1e-9
             and abs(yaw_deg) < 1e-9 and abs(pitch_deg) < 1e-9)
         return dict(
             yaw_deg=yaw_deg,
             correction_deg=-yaw_deg,
             pitch_deg=pitch_deg,
             forward_axis=forward_axis,
+            raw_forward_axis=raw_forward,
+            hard_turn_damped=bool(hard_turn_damped),
             strafe_axis=float(max(-1.0, min(1.0, strafe_axis))),
             backward=bool(backward),
             stop=bool(stop),
@@ -986,27 +1217,39 @@ class G5Runtime:
         cur_b64 = encode_image_data_url(cur_pol, image_format=self.image_format,
                                         jpeg_quality=self.jpeg_quality)
         msgs = self.build_messages(cur_b64)
-        # 动作通道：**严守六条硬约定**，显式传死那三个惩罚项（不用默认实参兜底），
-        # 这样即使以后有人改了 `_request_body` 的默认值，动作通道也不会被静默污染。
-        body = self._request_body(msgs, prefill=THINK_OPEN,
-                                  max_tokens=self.max_tokens, temperature=temperature,
-                                  presence_penalty=0.0, frequency_penalty=0.0,
-                                  repeat_penalty=1.0)
+        eff_temp = self.temperature if temperature is None else float(temperature)
+        use_map5 = (str(getattr(self, "x_decode_mode", "greedy")) == "map5" and eff_temp <= 0.0)
+        map5_meta = dict(
+            x_decode_mode=("map5" if use_map5 else "greedy"),
+            map5_probed=False,
+            map5_flipped=False,
+            map5_greedy_x=None,
+            map5_scores=None,
+        )
         try:
-            payload = self._post(body)
+            if use_map5:
+                raw, payload, map5_meta = self._act_map5(msgs)
+            else:
+                # 动作通道：**严守六条硬约定**，显式传死那三个惩罚项（不用默认实参兜底），
+                # 这样即使以后有人改了 `_request_body` 的默认值，动作通道也不会被静默污染。
+                body = self._request_body(msgs, prefill=THINK_OPEN,
+                                          max_tokens=self.max_tokens, temperature=temperature,
+                                          presence_penalty=0.0, frequency_penalty=0.0,
+                                          repeat_penalty=1.0)
+                payload = self._post(body)
+                choice = (payload.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                content = msg.get("content") or ""
+                rc = msg.get("reasoning_content")
+                # serverz 可能把 think 拆到 reasoning_content，也可能原样塞在 content 里
+                if rc is not None and THINK_OPEN not in content and THINK_CLOSE not in content:
+                    raw = (THINK_OPEN + str(rc) + THINK_CLOSE + "\n\n" + content) if rc else content
+                else:
+                    raw = content
         except Exception as exc:  # noqa: BLE001 - 超时/断连/协议错都必须停车，不进历史
             dt = (time.perf_counter() - t0) * 1000.0
             return self._zero_action(error="%s:%s" % (type(exc).__name__, exc),
                                      latency_ms=dt)
-        choice = (payload.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        content = msg.get("content") or ""
-        rc = msg.get("reasoning_content")
-        # serverz 可能把 think 拆到 reasoning_content，也可能原样塞在 content 里
-        if rc is not None and THINK_OPEN not in content and THINK_CLOSE not in content:
-            raw = (THINK_OPEN + str(rc) + THINK_CLOSE + "\n\n" + content) if rc else content
-        else:
-            raw = content
         self._record_timings(payload.get("timings"))
         parsed = self._parse_action(raw)
         physics = self._physics(parsed)
@@ -1040,6 +1283,7 @@ class G5Runtime:
             evictions=int(self.n_evictions),
             error=None,
         )
+        out.update(map5_meta)
         out.update(physics)
         return out
 
@@ -1155,7 +1399,12 @@ class G5Runtime:
                         history_len=len(self.hist), history_mode=self.history_mode,
                         hist_action_mode=self.hist_action_mode,
                         n_history=self.effective_n_history,
-                        max_turns=self.effective_max_turns)
+                        max_turns=self.effective_max_turns,
+                        x_decode_mode=self.x_decode_mode,
+                        neg_x_bias=round(float(self.neg_x_bias), 3),
+                        hard_turn_forward_scale=round(float(self.hard_turn_forward_scale), 3),
+                        map5_probed=int(self.n_map5_probed),
+                        map5_flipped=int(self.n_map5_flipped))
         a = np.asarray(self.latencies, dtype=np.float64)
         hit = (float(self._cache_hit_tokens) / float(self._prompt_total_tokens)
                if self._prompt_total_tokens > 0 else None)
@@ -1172,6 +1421,11 @@ class G5Runtime:
             hist_action_mode=self.hist_action_mode,
             n_history=self.effective_n_history,
             max_turns=self.effective_max_turns,
+            x_decode_mode=self.x_decode_mode,
+            neg_x_bias=round(float(self.neg_x_bias), 3),
+            hard_turn_forward_scale=round(float(self.hard_turn_forward_scale), 3),
+            map5_probed=int(self.n_map5_probed),
+            map5_flipped=int(self.n_map5_flipped),
         )
 
 
@@ -1283,7 +1537,8 @@ class ServerzProcess:
 
 __all__ = [
     "G5Runtime", "ServerzProcess", "HISTORY_MODES", "HIST_ACTION_MODES",
-    "HIST_ACTION_REAL_SKILLS", "POLICY_SIZE",
+    "HIST_ACTION_REAL_SKILLS", "X_DECODE_MODES", "DEFAULT_NEG_X_BIAS",
+    "EMPTY_ACTION_PREFILL", "POLICY_SIZE",
     "DEFAULT_YAW_TABLE", "DEFAULT_PITCH_TABLE",
     "DEFAULT_MODEL_GGUF", "DEFAULT_MMPROJ_GGUF", "INFERZERO_EXE",
     "render_raw_qwen_prompt", "finalize", "normalize_action_text",

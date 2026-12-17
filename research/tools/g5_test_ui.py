@@ -15,14 +15,20 @@ r"""G5-v5 独立 Web 测试台（研究用单文件工具）。
 
 配置热更新的语义（本文件唯一的隐式契约：history 行为必须可预测）
 -------------------------------------------------------------
-POST /api/config 一律**就地改 G5Runtime 的属性**（不重建对象），参数分两类：
+POST /api/config 大多数参数**就地改 G5Runtime 的属性**，但有一类必须重建对象：
 
 * 软参数 temperature / max_tokens / timeout / top_k / image_format / jpeg_quality /
-  yaw_table / pitch_table：只改数值，**不动历史、不清前缀缓存**；
+  yaw_table / pitch_table / forward_scale / vqa_* / hz / send_hold_ms / hmd_rate_hz：
+  只改数值，**不动历史、不清前缀缓存**；
 * 结构性参数 server_url / history_mode / n_history / max_turns / hist_img /
-  append_hist_img：改完**强制清空历史**，响应里 history_reset=true 并给出 reset_reason。
-  理由：这六项都会直接改变下一步 messages 的前缀形状，旧历史必然让前缀缓存全废，
-  留着只会让后续每一步都在错的缓存上算 —— 清空比「看起来连续」更可预测。
+  append_hist_img / hist_action_mode：改完**强制清空历史**，响应里 history_reset=true
+  并给出 reset_reason。理由：这些项都会直接改变下一步 messages 的前缀形状，旧历史
+  必然让前缀缓存全废，留着只会让后续每一步都在错的缓存上算 —— 清空比「看起来连续」
+  更可预测；
+* `cadence_ms`（节拍 200/400）会改 system prompt 文本、yaw/pitch 表与动作码表，
+  setattr 改不动 —— 走 `_REBUILD_KEYS` 分支**重建 runtime** 并清历史；重建后会把
+  `old_rt.task / custom_objective / custom_system_prompt` 用 `set_task(reset_history=True)`
+  原样搬过去并按新节拍重新渲染（2026-12-15 修：此前会静默把任务板清回 GOTO landmark=''）。
 
 任务板（POST /api/task）的历史行为**不在这里重写**，直接沿用 G5Runtime.set_task 的
 智能判定：只有渲染后的 system_prompt 逐字节变化才清历史（仅改 rem_dist 不清）。
@@ -75,6 +81,7 @@ POLICY_SIZE = R.POLICY_SIZE
 SKILLS = tuple(G5.SKILLS)
 HISTORY_MODES = tuple(R.HISTORY_MODES)
 HIST_ACTION_MODES = tuple(R.HIST_ACTION_MODES)
+X_DECODE_MODES = tuple(R.X_DECODE_MODES)
 TABLE_KEYS = (-2, -1, 0, 1, 2)
 MAX_LOG = 200
 LOG_TAIL = 20
@@ -584,17 +591,34 @@ def make_bridge(cfg):
         "osc_host": str(cfg["osc_target"]),
         "osc_port": int(cfg["osc_port"]),
         "base_url": str(cfg["backend_url"]),
-        "rate_hz": float(cfg["hz"]) if float(cfg["hz"]) > 1.0 else 60.0,
+        # 2026-12-15 修：HMD 后台重发线程的频率是**独立**于推理循环的物理量。
+        # 旧代码把推理帧率 cfg["hz"]（默认 4 Hz）当 rate_hz 传给 DirectHmdOscSink，
+        # 于是 400ms 平滑插值只分到 ~1.6~2.5 个采样点，且空档里保留的是上一帧被
+        # 别的发送端改过的姿态 -> 头被顶回去。
+        #   * 推理 Hz（cfg["hz"]）    = 「多久决策一次」
+        #   * HMD rate_hz（hmd_rate_hz）= 「多久把当前插值角推给驱动一次」
+        # 两者必须彻底解耦；hmd_rate_hz 默认 60.0，范围 10~120。
+        "rate_hz": float(cfg.get("hmd_rate_hz") or 60.0),
+        # v7：让 HMD 在一拍内线性插值到位，避免 2.5Hz 下"跳一下再静止"的抽搐。
+        # ⚠️ 只有 DirectHmdOscSink 接受 smooth_ms；BackendHttpSink 没有，
+        # 故交给下面的签名过滤（sink 里多出的键不会被传）。
+        "smooth_ms": float(cfg.get("cadence_ms") or 200),
     }
+    # 只有 direct 模式才把 smooth_ms 递进去（backend sink 没有该参数）
+    if str(cfg["bridge_mode"]) != "direct":
+        sink.pop("smooth_ms", None)
     kwargs = dict(core)
+    # ⚠️ OutputBridge 签名是 (*, mode, dry_run, ..., **sink_kwargs)，含 VAR_KEYWORD。
+    # 旧逻辑「accepts_any 就一个 sink 键都不传」会让 hmd_port/rate_hz/smooth_ms 全部丢失。
+    # 改为按**实际 sink 类**（direct -> DirectHmdOscSink / backend -> BackendHttpSink）
+    # 的签名挑键，挑不到的丢弃，绝不猜。
     try:
-        signature = inspect.signature(_bridge_mod.OutputBridge)
-        names = set(signature.parameters)
-        accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD
-                          for p in signature.parameters.values())
-        if not accepts_any:
-            kwargs.update({k: v for k, v in sink.items() if k in names})
-    except (TypeError, ValueError):
+        sink_cls = (_bridge_mod.DirectHmdOscSink
+                    if str(cfg["bridge_mode"]) == "direct"
+                    else _bridge_mod.BackendHttpSink)
+        sink_names = set(inspect.signature(sink_cls).parameters)
+        kwargs.update({k: v for k, v in sink.items() if k in sink_names})
+    except (AttributeError, TypeError, ValueError):
         kwargs.update(sink)
     for attempt in (1, 2):
         try:
@@ -614,22 +638,38 @@ def make_bridge(cfg):
 DEFAULT_CONFIG = {
     "server_url": "http://127.0.0.1:18100",
     "history_mode": "batch_evict",
-    # 2026-12-14 实机调整的默认窗口：
-    #   [3, 8] = 保留连续 0.6 s 短时视觉记忆，同时把 Qwen3.5 DeltaNet 的批量淘汰
-    #   重算压在 ~245 ms 内（[5, 16] 在 A770 上会到 ~330 ms，正好跨过 200 ms 的块节拍）。
-    #   用户随时可以在 UI 改成 [5, 10] / append_only / stateless。
+    # 2026-12-15（G6）严格 3+3 最高 6 帧循环：
+    #   n_history=3 历史 + hist_img=3 历史图 + 当前帧 = 4~6 帧，max_turns=6 恰好封顶。
+    #   max_turns 必须 > n_history（batch_evict 的硬约束），6 = 3+3 是紧的上界。
+    #   Qwen3.5 DeltaNet 的批量淘汰重算仍在 ~245 ms 内（远低于 400 ms 块节拍）。
+    #   用户随时可以在 UI 改成更大窗口 / append_only / stateless。
     "n_history": 3,
-    "max_turns": 8,
+    "max_turns": 6,
     "hist_img": 3,
-    # 历史动作三档：auto（普通 NOOP / LOOK_AT 真实）/ noop（一律 NOOP）/ real（一律真实）
+    # 历史动作三档：auto（一律 NOOP，含 LOOK_AT）/ noop（一律 NOOP）/ real（一律真实，仅对照）
     "hist_action_mode": "auto",
     "append_hist_img": True,
     "temperature": 0.0,
     "max_tokens": 160,
+    # 室内前进速度倍率（2026-12-15）。W=6 -> forward_axis=1.0 时 VRChat 满轴
+    # 2.67~4 m/s，400ms 一拍冲 1.1+ 米、室内一步怼墙；0.55 对齐
+    # backend/navigator.py:111 的实机校准值（"navigator 默认 forward 0.55"）。
+    # **软参数**：只乘 forward_axis，不清历史、不影响 stop 判定。
+    "forward_scale": 0.55,
+    # X 转向解码 + 左转先验校准 + 大转原地降速（2026-12-16，全为软参数、不清历史）：
+    #   * x_decode_mode="map5"：条件触发式精确 5-bin 联合概率解码（消 BPE '>' 72.2% 池化右偏）；
+    #   * neg_x_bias=0.23：补偿镜像实测中位 +0.23 nats 残余偏置（-265: 0:12 -> 6:5，对称度 83.3%）；
+    #   * hard_turn_forward_scale=0.0：|x5|==2 (±24°/±12° 大幅扫视) 时原地转正再走，防画圈撞墙。
+    "x_decode_mode": "map5",
+    "neg_x_bias": float(R.DEFAULT_NEG_X_BIAS),
+    "hard_turn_forward_scale": 0.0,
     "image_format": "jpeg",
     "jpeg_quality": 92,
     "timeout": 15.0,
     "top_k": 40,
+    # v7：节拍 200/400ms。400 时 runtime 自动切 V7_YAW/PITCH_TABLE 与 v7 prompt，
+    # 这里给表只是让 UI 首屏显示与节拍一致（用户可再手改）。
+    "cadence_ms": 200,
     "yaw_table": dict(R.DEFAULT_YAW_TABLE),
     "pitch_table": dict(R.DEFAULT_PITCH_TABLE),
     "pitch_deadband_deg": float(R.DEFAULT_PITCH_DEADBAND_DEG),
@@ -654,17 +694,25 @@ DEFAULT_CONFIG = {
     "watchdog_timeout_s": 1.0,
     "watchdog_max_errors": 5,
     "bridge_log_size": 200,
+    # HMD 后台重发线程的频率（与推理 hz 彻底解耦，见 make_bridge 注释）。
+    # 60 是驱动期望的合成帧节奏：低于它，400ms 插值只剩几个采样点，
+    # 空档里驱动保留的姿态还可能被别的发送端（探针、AnyaDance UI）改掉。
+    "hmd_rate_hz": 60.0,
 }
 
 # 改了就要重建 bridge 的键（其余就地 setattr）
 _BRIDGE_KEYS = ("bridge_mode", "hmd_port", "osc_target", "osc_port", "backend_url",
-                "watchdog_timeout_s", "watchdog_max_errors", "bridge_log_size")
+                "watchdog_timeout_s", "watchdog_max_errors", "bridge_log_size",
+                "hmd_rate_hz")
 # 改了就必须清历史的 runtime 键（会改变 messages 前缀形状）
 # `hist_action_mode` 也在这里：它决定历史 assistant 轮写 NOOP 还是真实动作，
 # 属于**已写入轮次的内容**。中途切换会让已有历史的动作语义与新模式不一致（前缀虽
 # 逐字节稳定，但语义混杂），且无法回头重写已冻结的记录，所以按结构性参数处理。
 _STRUCT_KEYS = ("server_url", "history_mode", "n_history", "max_turns",
                 "hist_img", "append_hist_img", "hist_action_mode")
+# cadence_ms 会改 system prompt 文本（200ms/33ms <-> 400ms/66ms）与 v7 目标改写，
+# 属于"已写入轮次的内容"变化，必须清历史，故单独走结构性重建。
+_REBUILD_KEYS = ("cadence_ms",)
 # 纯软参数：只影响下一次 VQA 请求，**绝不**清动作历史。
 _VQA_SOFT_KEYS = ("vqa_temperature", "vqa_presence_penalty", "vqa_repeat_penalty",
                   "vqa_top_p", "vqa_top_k")
@@ -718,6 +766,7 @@ class App:
             jpeg_quality=int(cfg["jpeg_quality"]),
             timeout=float(cfg["timeout"]),
             top_k=int(cfg["top_k"]),
+            cadence_ms=int(cfg["cadence_ms"]),
             yaw_table={int(k): float(v) for k, v in cfg["yaw_table"].items()},
             pitch_table={int(k): float(v) for k, v in cfg["pitch_table"].items()},
             pitch_deadband_deg=float(cfg["pitch_deadband_deg"]),
@@ -727,6 +776,10 @@ class App:
             vqa_repeat_penalty=float(cfg["vqa_repeat_penalty"]),
             vqa_top_p=float(cfg["vqa_top_p"]),
             vqa_top_k=int(cfg["vqa_top_k"]),
+            forward_scale=float(cfg.get("forward_scale", 1.0)),
+            x_decode_mode=str(cfg.get("x_decode_mode", "greedy")),
+            neg_x_bias=float(cfg.get("neg_x_bias", 0.0)),
+            hard_turn_forward_scale=float(cfg.get("hard_turn_forward_scale", 1.0)),
         )
 
     def shutdown(self):
@@ -784,16 +837,33 @@ class App:
             # ---------------- 第一遍：校验 + 收集 ----------------
             for key, value in payload.items():
                 if key in ("hz", "temperature", "timeout", "pitch_deadband_deg",
-                           "pitch_soft_limit_deg"):
+                           "pitch_soft_limit_deg", "forward_scale",
+                           "neg_x_bias", "hard_turn_forward_scale"):
                     hi = {"hz": 30.0, "temperature": 2.0, "timeout": 600.0,
-                          "pitch_deadband_deg": 20.0, "pitch_soft_limit_deg": 89.0}[key]
+                          "pitch_deadband_deg": 20.0, "pitch_soft_limit_deg": 89.0,
+                          "forward_scale": 1.0,
+                          "neg_x_bias": 2.0,
+                          "hard_turn_forward_scale": 1.0}[key]
                     lo = {"hz": 0.2, "temperature": 0.0, "timeout": 1.0,
-                          "pitch_deadband_deg": 0.0, "pitch_soft_limit_deg": 0.0}[key]
+                          "pitch_deadband_deg": 0.0, "pitch_soft_limit_deg": 0.0,
+                          "forward_scale": 0.1,
+                          "neg_x_bias": -2.0,
+                          "hard_turn_forward_scale": 0.0}[key]
                     pending[key] = _as_float(value, key, lo, hi)
+                elif key == "x_decode_mode":
+                    v = _as_str(value, key, allow_empty=False).strip().lower()
+                    if v not in X_DECODE_MODES:
+                        raise BadRequest("x_decode_mode 必须是 %s 之一" % (X_DECODE_MODES,))
+                    pending[key] = v
                 elif key in ("max_tokens", "top_k", "jpeg_quality", "send_hold_ms"):
                     lo, hi = {"max_tokens": (1, 4096), "top_k": (1, 1000),
                               "jpeg_quality": (30, 100), "send_hold_ms": (0, 5000)}[key]
                     pending[key] = _as_int(value, key, lo, hi)
+                elif key == "cadence_ms":
+                    v = _as_int(value, key, 200, 400)
+                    if v not in (200, 400):
+                        raise BadRequest("cadence_ms 只能是 200 或 400")
+                    pending[key] = v
                 elif key == "image_format":
                     v = _as_str(value, key).strip().lower()
                     if v not in ("jpeg", "png"):
@@ -852,6 +922,9 @@ class App:
                         v = _as_int(value, key, 1, 1000)
                     elif key == "bridge_log_size":
                         v = _as_int(value, key, 10, 10000)
+                    elif key == "hmd_rate_hz":
+                        # 硬件重发频率：10~120 Hz（低于 10 还不如不跑线程）
+                        v = _as_float(value, key, 10.0, 120.0)
                     else:
                         v = _as_float(value, key, 0.05, 60.0)
                     pending[key] = v
@@ -879,7 +952,7 @@ class App:
                 elif key in ("hz", "send_hold_ms", "dry_run", "bridge_mode",
                              "hmd_port", "osc_port", "osc_target", "backend_url",
                              "watchdog_timeout_s", "watchdog_max_errors",
-                             "bridge_log_size"):
+                             "bridge_log_size", "hmd_rate_hz"):
                     pass  # 只进 cfg：由闭环线程 / bridge 自己读
                 elif key == "server_url":
                     self._rt.server_url = v
@@ -897,8 +970,37 @@ class App:
                 elif key in _STRUCT_KEYS:
                     setattr(self._rt, key, v)
                     struct_changed.append(key)
+                elif key in _REBUILD_KEYS:
+                    # 节拍变了：表/prompt/编码全换，最稳的是重建 runtime（历史随之清空）
+                    struct_changed.append(key)
                 else:
                     setattr(self._rt, key, v)
+
+            # 节拍变了：重建 runtime（cadence 决定表/prompt/编码，setattr 改不动）
+            if any(k in _REBUILD_KEYS for k in pending):
+                old_rt = self._rt
+                self._rt = self._make_runtime()
+                # ⚠️ 2026-12-15 修：重建后必须把**任务板与自定义提示词**原样搬过来。
+                # G5Runtime 构造出来的默认任务板是 GOTO landmark=""，直接丢会导致
+                # 「已设好 GOTO 灯柱 -> 切 400ms 节拍 -> 地标无声变空」。
+                # 用 set_task(reset_history=True) 让它按**新 cadence_ms** 重新渲染
+                # system prompt（200ms/33ms <-> 400ms/66ms 的节拍文本与 v7 目标改写
+                # 都发生在 build_system_prompt 里，不是 copy 旧 _sys_prompt）。
+                try:
+                    self._rt.set_task(
+                        old_rt.task,
+                        custom_objective=old_rt.custom_objective,
+                        custom_system_prompt=old_rt.custom_system_prompt,
+                        reset_history=True,
+                    )
+                except Exception:  # noqa: BLE001 - 任务板恢复失败不能把配置更新整条打崩
+                    pass
+                try:
+                    old_rt.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                # 节拍变了，bridge 的保持时长与平滑也要跟着变
+                bridge_changed = True
 
             if "dry_run" in pending and self._bridge is not None:
                 try:
@@ -1154,10 +1256,34 @@ class App:
             return _placeholder_jpeg()
 
     # ------------------------------------------------------------ 单步 / 闭环
+    def _effective_hold_ms(self):
+        """下发保持时长：绝不短于一个节拍，否则后半拍会被后续中性帧顶掉。
+
+        200ms 档位沿用旧的 send_hold_ms（默认 280，覆盖 ~245ms 淘汰尖峰）；
+        400ms 档位取 max(send_hold_ms, cadence+20)，默认给 420。
+        """
+        base = int(self._cfg["send_hold_ms"])
+        cad = int(self._cfg.get("cadence_ms") or 200)
+        if cad <= 200:
+            return base
+        return max(base, cad + 20)
+
     def _action_dict(self, result):
-        """推理结果 -> 桥接层要的动作字典（字段名与 runtime 的物理量同义）。"""
+        """推理结果 -> 桥接层要的动作字典（字段名与 runtime 的物理量同义）。
+
+        2026-12-15：`forward_scale`（UI 默认 0.55，对齐 navigator 实机校准）在
+        **runtime._physics() 里乘一次**，这里只做透传 + 记录 `forward_scale_applied`，
+        绝不二次相乘（双重缩放会让 0.55 变成 0.3025）。
+        `result["forward_axis"]` 已是缩放后的值；`raw_forward_axis` 是缩放前的值，
+        两者都写进 sent_action / 日志，排查时能一眼看出是不是被缩放坑了。
+        0.0 仍为 0.0；stop 判定在 runtime 里按原始按键完成，不受缩放影响。
+        """
+        scale = float(self._cfg.get("forward_scale", 1.0) or 1.0)
         return {
             "forward_axis": float(result.get("forward_axis") or 0.0),
+            "raw_forward_axis": float(result.get("raw_forward_axis",
+                                          result.get("forward_axis") or 0.0)),
+            "forward_scale_applied": scale,
             "strafe_axis": float(result.get("strafe_axis") or 0.0),
             "yaw_deg": float(result.get("yaw_deg") or 0.0),
             "correction_deg": float(result.get("correction_deg") or 0.0),
@@ -1187,7 +1313,7 @@ class App:
             if send and self._bridge is not None:
                 try:
                     send_result = self._bridge.send(
-                        action, hold_ms=int(self._cfg["send_hold_ms"]))
+                        action, hold_ms=int(self._effective_hold_ms()))
                 except Exception as exc:  # noqa: BLE001 - 桥接层异常不能打断环
                     send_result = {"ok": False,
                                    "error": "%s: %s" % (type(exc).__name__, exc)}
@@ -1211,6 +1337,14 @@ class App:
                 "correction_deg": result.get("correction_deg"),
                 "pitch_deg": result.get("pitch_deg"),
                 "forward_axis": result.get("forward_axis"),
+                "raw_forward_axis": result.get("raw_forward_axis", result.get("forward_axis")),
+                "forward_scale_applied": action.get("forward_scale_applied"),
+                "forward_axis_sent": action.get("forward_axis"),
+                "hard_turn_damped": bool(result.get("hard_turn_damped")),
+                "x_decode_mode": result.get("x_decode_mode"),
+                "map5_probed": bool(result.get("map5_probed")),
+                "map5_flipped": bool(result.get("map5_flipped")),
+                "map5_greedy_x": result.get("map5_greedy_x"),
                 "strafe_axis": result.get("strafe_axis"),
                 "stop": result.get("stop"),
                 "latency_ms": result.get("latency_ms"),
@@ -1390,31 +1524,45 @@ class App:
         if proc is None:
             _host, port, _scheme, _base = self._server_url_parts()
             return {"running": False, "pid": None, "port": port,
-                    "managed": False, "last_error": None}
+                    "managed": False, "last_error": None,
+                    "model": None, "mmproj": None}
         try:
             status = dict(proc.status() or {})
         except Exception as exc:  # noqa: BLE001
             return {"running": False, "pid": None, "managed": True,
                     "last_error": "%s: %s" % (type(exc).__name__, exc)}
         status["managed"] = True
+        # 实际使用的 mmproj（proc.status() 里已有完整路径）；再给一个短名便于前端显示
+        if not status.get("mmproj"):
+            status["mmproj"] = getattr(proc, "mmproj", None)
+        try:
+            status["mmproj_name"] = Path(str(status["mmproj"])).name if status.get("mmproj") else None
+        except Exception:  # noqa: BLE001
+            status["mmproj_name"] = None
         return status
 
     def serverz_start(self, payload):
         payload = _need_dict(payload)
         _host, port, _scheme, _base = self._server_url_parts()
         model = payload.get("model") or payload.get("gguf") or str(R.DEFAULT_MODEL_GGUF)
-        mmproj = payload.get("mmproj") or str(R.DEFAULT_MMPROJ_GGUF)
+        # 2026-12-15 修：显式给了 mmproj 就用它；没给则按所选模型前缀自动匹配
+        # 同目录的 <prefix>-mmproj-q8.gguf（g5v7-q8_0 -> g5v7-mmproj-q8），
+        # 找不到才回退 DEFAULT_MMPROJ_GGUF。回显 matched 便于排查错配。
+        mmproj, mmproj_matched = _resolve_mmproj_for_model(
+            model, payload.get("mmproj") or None)
         ctx = _as_int(payload.get("ctx", 8192), "ctx", 512, 131072)
         exe = str(payload.get("exe") or R.INFERZERO_EXE)
         with self._lock:
             if self._serverz is not None and self._serverz.running:
-                return {"ok": True, "already": True, "serverz": self.serverz_status()}
+                return {"ok": True, "already": True, "serverz": self.serverz_status(), "mmproj": self.serverz_status().get("mmproj")}
             self._serverz = R.ServerzProcess(
                 model=model, mmproj=mmproj, port=port, ctx=ctx, exe=exe,
                 log_path=self._serverz_log)
             res = self._serverz.start()
             res["serverz"] = self.serverz_status()
             res["port"] = port
+            res["mmproj"] = mmproj
+            res["mmproj_matched"] = bool(mmproj_matched)
             return res
 
     def serverz_stop(self):
@@ -1469,7 +1617,8 @@ class App:
                 "bridge_import_error": BRIDGE_IMPORT_ERROR,
                 "skills": list(SKILLS),
                 "history_modes": list(HISTORY_MODES),
-            "hist_action_modes": list(HIST_ACTION_MODES),
+                "hist_action_modes": list(HIST_ACTION_MODES),
+                "x_decode_modes": list(X_DECODE_MODES),
                 "policy_size": list(POLICY_SIZE),
                 "default_tables": {
                     "yaw": [float(R.DEFAULT_YAW_TABLE[k]) for k in TABLE_KEYS],
@@ -1496,6 +1645,63 @@ class App:
         default = Path(R.DEFAULT_MODEL_GGUF).name
         out = [name for name in out if name != default]
         return [default] + out
+
+def _model_prefix_for_mmproj(model_name):
+    """从 GGUF 文件名抽取模型前缀，供 mmproj 自动匹配用。
+
+    例：g5v7-q8_0.gguf / g5v7-pure-q4k.gguf / g5v7-q4k-outq8.gguf / g5v7-f16.gguf
+    / g5v7-mmproj-q8.gguf -> 全部是 'g5v7'。
+
+    规则：取第一个 '-' 之前的部分；没有 '-' 就去掉 '.gguf' 后整段。
+    返回小写比较用（实际匹配按文件名大小写敏感，但同一目录内一致）。
+    """
+    name = str(model_name or "")
+    base = Path(name).name
+    low = base.lower()
+    if low.endswith(".gguf"):
+        base = base[:-5]
+    for sep in ("-", "."):
+        if sep in base:
+            head = base.split(sep, 1)[0]
+            if head:
+                return head
+    return base
+
+
+def _resolve_mmproj_for_model(model_path, explicit_mmproj=None):
+    """给所选模型 GGUF 自动匹配同名 mmproj（2026-12-15 修）。
+
+    之前 serverz_start 永远回退 ``R.DEFAULT_MMPROJ_GGUF``（g5v5-mmproj-q8.gguf），
+    选了 g5v7-q8_0.gguf 也会拿 g5v5 的视觉投影去配 -> 要么加载失败要么静默错配。
+
+    解析顺序：
+      1. ``explicit_mmproj`` 非空（用户显式指定）-> **原样用它**，绝不覆盖；
+      2. 取 ``model_path`` 文件名前缀，检查同目录下 ``<prefix>-mmproj-q8.gguf``；
+      3. 同目录再退一步：``<prefix>-mmproj.gguf``（有的模型只导了非 q8 版）；
+      4. 前缀里带版本后缀（如 g5v7-f16）匹配不到时，试 ``<首段>-mmproj-q8.gguf``；
+      5. 都没有 -> 回退 ``R.DEFAULT_MMPROJ_GGUF``。
+
+    返回 ``(mmproj_path: str, matched: bool)`` —— matched=False 表示走了回退，
+    调用方应把这件事报出来（否则用户选 g5v7 却用了 g5v5 的 mmproj 都查不到）。
+    """
+    if explicit_mmproj:
+        return str(explicit_mmproj), True
+    model = Path(str(model_path or ""))
+    directory = model.parent if str(model.parent) not in ("", ".") else Path(".")
+    prefix = _model_prefix_for_mmproj(model.name)
+    candidates = []
+    if prefix:
+        candidates.append("%s-mmproj-q8.gguf" % prefix)
+        candidates.append("%s-mmproj.gguf" % prefix)
+    for cand in candidates:
+        try:
+            p = directory / cand
+            if p.is_file():
+                return str(p), True
+        except OSError:
+            continue
+    return str(R.DEFAULT_MMPROJ_GGUF), False
+
 
 def G5_urllib_parse(url):
     """server_url -> (host, port, scheme, base_path)：只改属性时用来同步连接键。"""
@@ -1554,6 +1760,7 @@ code { color: var(--cyan); }
 .row { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-bottom: 9px; }
 .row.one { grid-template-columns: 1fr; }
 .row.three { grid-template-columns: 1fr 1fr 1fr; }
+    .row.four { grid-template-columns: 1fr 1fr 1fr 1fr; }
 label.field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
 input[type=text], input[type=number], select, textarea {
   width: 100%; padding: 7px 9px; color: var(--text);
@@ -1712,7 +1919,7 @@ td.err { color: var(--danger); }
 
       <section class="panel">
         <h2>4 · 推理参数 <small>就地生效</small></h2>
-        <div class="row three">
+        <div class="row four">
           <label class="field">temperature
             <input id="inpTemp" type="number" step="0.1" min="0" max="2" value="0.0">
           </label>
@@ -1721,6 +1928,12 @@ td.err { color: var(--danger); }
           </label>
           <label class="field">Hz
             <input id="inpHz" type="number" min="0.2" max="30" step="0.5" value="4">
+          </label>
+          <label class="field">cadence_ms（节拍）
+            <select id="selCadence">
+              <option value="200">200（v1–v6 旧协议）</option>
+              <option value="400">400（v7：66.7ms×6，历史 2.0s）</option>
+            </select>
           </label>
         </div>
         <div class="row three">
@@ -1742,15 +1955,45 @@ td.err { color: var(--danger); }
             <input id="inpSendHold" type="number" min="0" max="5000" step="10" value="280">
           </label>
         </div>
+        <div class="row three">
+          <label class="field">forward_scale（前进倍率，软参数）
+            <input id="inpForwardScale" type="number" min="0.1" max="1.0" step="0.05" value="0.55">
+          </label>
+          <label class="field">hard_turn_forward_scale（大转 |x5|=2 前进倍率）
+            <input id="inpHardTurnFwdScale" type="number" min="0.0" max="1.0" step="0.05" value="0.0">
+          </label>
+          <label class="field">hmd_rate_hz（HMD 重发帧率）
+            <input id="inpHmdRateHz" type="number" min="10" max="120" step="5" value="60">
+          </label>
+        </div>
+        <div class="row">
+          <label class="field">x_decode_mode（转向解码，软参数）
+            <select id="selXDecodeMode"></select>
+          </label>
+          <label class="field">neg_x_bias（左转先验补偿 nats，软参数）
+            <input id="inpNegXBias" type="number" min="-2.0" max="2.0" step="0.01" value="0.23">
+          </label>
+        </div>
+        <div id="xDecodeNote" class="notice">
+          map5（默认，适用 G6 等空 &lt;think&gt; 模型）：条件触发式精确 5-Bin MAP，仅当 &gt;/&gt;- 竞争时发 1 次缓存探针；
+          neg_x_bias=0.23 补齐镜像实测右倾偏置；hard_turn_forward_scale=0.0 让 ±24° 大幅扫视先原地转正再走。
+          需要生成思考链时切回 greedy。三项均为软参数，修改不清历史。
+        </div>
+        <div id="forwardScaleNote" class="notice">
+          forward_scale：W=6 时 forward_axis=1.0 会按 VRChat 满轴 2.67~4 m/s 冲出去，
+          室内一步过冲怼墙。默认 0.55 对齐 navigator 实机校准。只缩放前进分量，
+          0 仍为 0、stop 判定不变、不清历史。hmd_rate_hz 是 HMD 后台重发线程频率，
+          与推理 Hz 无关（推理 hz 只决定多久决策一次）。
+        </div>
         <div id="historyModeNote" class="notice">
           history_mode：batch_evict（默认，分批淘汰，稳态前缀 100% 命中）/ append_only（到顶清空）
           / sliding（左填充窗口，仅对照）/ stateless（0 历史，每步只发 system + 当前帧）。
           下拉选项由后端 /api/state 的 history_modes 填充，因此 stateless 也在其中。
         </div>
         <div id="histActionNote" class="notice">
-          auto：普通技能历史动作写 NOOP（防自回归抄袭锁死），LOOK_AT 保留真实动作；
-          noop：一律 NOOP（留图抹动作，最抗抄袭）；
-          real：一律保留真实动作（原行为，对照实验用）。
+          auto：所有技能历史动作一律写 NOOP（防自回归抄袭锁死，含 LOOK_AT）；
+          noop：一律 NOOP（留图抹动作，最抗抄袭，与 auto 等价）；
+          real：一律保留真实动作（原行为，仅对照实验用）。
           切换属结构性改动，会清空历史。
         </div>
         <div class="row">
@@ -2000,11 +2243,22 @@ HTML_JS = r"""
       (st.hist_action_modes || ["auto", "noop", "real"]).forEach(function (m) {
         var o = document.createElement("option");
         o.value = m;
-        o.textContent = ({ auto: "auto（普通 NOOP / LOOK_AT 真实）",
+        o.textContent = ({ auto: "auto（一律 NOOP，含 LOOK_AT）",
                           noop: "noop（全留图 + 动作置 NOOP）",
                           real: "real（保留真实历史动作）" })[m] || m;
         ham.appendChild(o);
       });
+      var xdm = $("selXDecodeMode");
+      if (xdm) {
+        xdm.innerHTML = "";
+        (st.x_decode_modes || ["greedy", "map5"]).forEach(function (m) {
+          var o = document.createElement("option");
+          o.value = m;
+          o.textContent = ({ map5: "map5（条件式精确 5-Bin MAP）",
+                            greedy: "greedy（原版单次贪心）" })[m] || m;
+          xdm.appendChild(o);
+        });
+      }
       var gg = $("selGguf");
       gg.innerHTML = "";
       (st.gguf_options || []).forEach(function (g) {
@@ -2031,6 +2285,20 @@ HTML_JS = r"""
     $("selHistoryMode").value = cfg.history_mode || "batch_evict";
     $("selHistActionMode").value = cfg.hist_action_mode || "auto";
     if ($("inpSendHold") !== document.activeElement) { $("inpSendHold").value = cfg.send_hold_ms; }
+    if ($("inpForwardScale") !== document.activeElement) { $("inpForwardScale").value = cfg.forward_scale; }
+    if ($("inpHardTurnFwdScale") && $("inpHardTurnFwdScale") !== document.activeElement) {
+      $("inpHardTurnFwdScale").value = cfg.hard_turn_forward_scale;
+    }
+    if ($("selXDecodeMode") && cfg.x_decode_mode) {
+      $("selXDecodeMode").value = cfg.x_decode_mode;
+    }
+    if ($("inpNegXBias") && $("inpNegXBias") !== document.activeElement) {
+      $("inpNegXBias").value = cfg.neg_x_bias;
+    }
+    if ($("inpHmdRateHz") !== document.activeElement) { $("inpHmdRateHz").value = cfg.hmd_rate_hz; }
+    if ($("selCadence") && cfg.cadence_ms !== undefined) {
+      $("selCadence").value = String(cfg.cadence_ms);
+    }
     if ($("inpVqaTemp") !== document.activeElement) { $("inpVqaTemp").value = cfg.vqa_temperature; }
     if ($("inpVqaPresence") !== document.activeElement) { $("inpVqaPresence").value = cfg.vqa_presence_penalty; }
     if ($("inpVqaRepeat") !== document.activeElement) { $("inpVqaRepeat").value = cfg.vqa_repeat_penalty; }
@@ -2353,6 +2621,21 @@ HTML_JS = r"""
     window.__prevTimer = setTimeout(preview, 400);
   });
 
+  // 节拍切换 -> 自动填对应的 yaw/pitch 表（用户仍可再手改）
+  var CADENCE_TABLES = {
+    "200": { yaw: "-12,-5,0,5,12", pitch: "-10,-4,0,4,10" },
+    "400": { yaw: "-24,-8,0,8,24", pitch: "-15,-6,0,6,15" }
+  };
+  if ($("selCadence")) {
+    $("selCadence").addEventListener("change", function () {
+      var t = CADENCE_TABLES[$("selCadence").value];
+      if (t) {
+        $("inpYawTable").value = t.yaw;
+        $("inpPitchTable").value = t.pitch;
+      }
+    });
+  }
+
   $("btnApplyParams").addEventListener("click", function () {
     var body = {
       temperature: Number($("inpTemp").value),
@@ -2363,6 +2646,12 @@ HTML_JS = r"""
       n_history: Number($("inpNHistory").value),
       max_turns: Number($("inpMaxTurns").value),
       send_hold_ms: Number($("inpSendHold").value),
+      forward_scale: Number($("inpForwardScale").value),
+      hard_turn_forward_scale: Number($("inpHardTurnFwdScale").value),
+      x_decode_mode: $("selXDecodeMode").value,
+      neg_x_bias: Number($("inpNegXBias").value),
+      hmd_rate_hz: Number($("inpHmdRateHz").value),
+    cadence_ms: Number($("selCadence").value),
       yaw_table: $("inpYawTable").value.split(",").map(Number),
       pitch_table: $("inpPitchTable").value.split(",").map(Number)
     };

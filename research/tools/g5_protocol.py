@@ -238,13 +238,126 @@ def objective_text(task):
     raise ValueError(s)
 
 
-def build_system_prompt(task, prompt_mod=None):
-    """官方 6 段骨架 + 任务板目标（只写进 Game Rules 的 ## Current Objective）。"""
+# ---------------------------------------------------------------- v7 自然英文目标改写
+# 每技能 6~8 种变体，全英文、复数主谓一致、保留 side 以便镜像互换。
+_OBJ_V7 = {
+    "GOTO": [
+        "Head for the {lm}. Turn with Mouse X and Mouse Y until the {lm} {are} centered, then hold W to close the distance and stop once you are near.",
+        "Make your way to the {lm}. Keep it centered with Mouse X and Mouse Y, press W to approach, and halt when you get close.",
+        "Walk toward the {lm}. Use Mouse X and Mouse Y to bring the {lm} to the middle of the screen, hold W, and stop on arrival.",
+        "Approach the {lm} and stop when near. Center the {lm} with Mouse X and Mouse Y, then hold W to move in.",
+        "Go to the {lm}. Line the {lm} up with Mouse X and Mouse Y, walk forward with W, and stop once you reach {them}.",
+        "Move to the {lm}. Use Mouse X and Mouse Y to aim at the {lm}, hold W to advance, and come to a halt nearby.",
+        "Close in on the {lm}. Center it with Mouse X and Mouse Y, keep W held while approaching, and stop when you are close.",
+    ],
+    "FOLLOW_PATH": [
+        "Follow the path forward. Keep the clear ground centered with Mouse X and hold W; ease off W before turning if something blocks the way.",
+        "Keep walking along this path. Center the open ground with Mouse X, hold W to advance, and turn first when the way ahead is blocked.",
+        "Stay on the route ahead. Use Mouse X to keep the walkable ground centered, hold W, and release W before steering around an obstacle.",
+        "Walk forward along the path. Center the open floor with Mouse X and Mouse Y, hold W, and turn before pressing W again if blocked.",
+        "Continue down this path. Keep the clear ground in the middle with Mouse X, hold W to move, and stop pressing W when blocked.",
+        "Track the path ahead. Keep the open ground centered with Mouse X, hold W while it is clear, and ease off W to turn when blocked.",
+        "Move along the path. Center the walkable ground with Mouse X and Mouse Y, hold W, and loosen W before turning at an obstacle.",
+    ],
+    "PASS_BY": [
+        "The {lm} blocks the way ahead. Steer around it on its {side} side with Mouse X, keep W held to walk past, then continue forward.",
+        "A {lm} is in your path. Move around it to the {side} with Mouse X, keep W pressed to get past, and carry on.",
+        "Something blocks ahead: the {lm}. Slide around its {side} side using Mouse X, hold W to pass, then keep going.",
+        "The {lm} stands in the way. Go around it on the {side} with Mouse X, hold W to clear it, and resume forward travel.",
+        "An obstacle, the {lm}, is ahead. Pass it on the {side} side with Mouse X, keep W held, and continue once clear.",
+        "The {lm} obstructs the path. Route around its {side} side with Mouse X, keep W down to slip past, then move on.",
+        "You need to get past the {lm}. Steer to its {side} side with Mouse X, hold W while passing, and continue ahead.",
+    ],
+    "LOOK_AT": [
+        "Turn in place with Mouse X and Mouse Y until the {lm} {are} centered on screen, then stop turning and stand still.",
+        "Rotate on the spot with Mouse X and Mouse Y to bring the {lm} to the middle, then hold still without walking.",
+        "Face the {lm} by turning with Mouse X and Mouse Y, and stop turning once {them} {are} centered. Do not walk.",
+        "Pivot in place with Mouse X and Mouse Y until the {lm} {are} centered, then stay put and stop turning.",
+        "Swing your view with Mouse X and Mouse Y to center the {lm}, then stand still and stop turning.",
+        "Aim at the {lm} using Mouse X and Mouse Y, stop once {them} {are} centered, and remain motionless.",
+        "Turn your head with Mouse X and Mouse Y until the {lm} {are} in the middle, then freeze in place.",
+    ],
+    "STOP": [
+        "You have arrived. Stop moving immediately and stand still.",
+        "You are there. Release every key and stay motionless.",
+        "Arrival reached. Press nothing and remain still.",
+        "You have reached the spot. Stop all movement and hold still.",
+        "You are close enough. Let go of the keys and do not move.",
+        "Destination reached. Stop walking and keep still.",
+        "You have made it. Release W and stand motionless.",
+    ],
+    "EXPLORE": [
+        "Look around and move through the space to find somewhere interesting. Keep the open ground ahead visible and walk toward it.",
+        "Wander the area. Keep the clear ground in view with Mouse X and walk toward whatever looks open and interesting.",
+        "Explore freely. Center the open space with Mouse X and Mouse Y and head toward it at a walk.",
+        "Roam the surroundings. Keep the open ground visible and move toward it to discover something new.",
+        "Survey the space and walk into the open. Use Mouse X to keep clear ground centered and head that way.",
+        "Look about and pick a direction. Keep the walkable ground in view and stroll toward it.",
+        "Wander and take in the scene. Keep the open ground ahead visible and walk toward it.",
+    ],
+}
+
+
+def objective_text_v7(task, variant=0):
+    """6 技能 x 6~8 种自然英文目标改写（复数主谓一致；保留 side 供镜像互换）。"""
+    lm = (task.landmark or "landmark").strip()
+    s = task.skill
+    if s not in _OBJ_V7:
+        raise ValueError(s)
+    tmpl = _OBJ_V7[s]
+    t = tmpl[int(variant) % len(tmpl)]
+    pl = landmark_is_plural(lm)
+    side = task.side if task.side in ("left", "right") else "left"
+    # ⚠️ 模板里已经写了 "the {lm}" / "A {lm}"，故这里只做冠词归一：
+    #   - 若 lm 自带 the/a/an，先剥掉（模板会重新加）
+    #   - 剥完再用裸名词替换，避免出现 "the the X" / "A the X"
+    lm_bare = re.sub(r"^(?:the|a|an)\s+", "", lm, flags=re.I).strip() or "landmark"
+    return (t.replace("{lm}", lm_bare)
+             .replace("{are}", "are" if pl else "is")
+             .replace("{them}", "them" if pl else "it")
+             .replace("{side}", side))
+
+
+def objective_variant_count(skill):
+    return len(_OBJ_V7.get(skill, ()))
+
+
+def build_system_prompt(task, prompt_mod=None, cadence_ms=200,
+                        objective_override=None):
+    """官方 6 段骨架 + 任务板目标（只写进 Game Rules 的 ## Current Objective）。
+
+    cadence_ms=400 时：
+      - 官方第一句里的 "200ms" -> "400ms"、"33ms" -> "66ms"（只替换这两个数字，
+        官方 6 段 **...** 标题骨架一字不改）；
+      - 把抑制思考的那句改成鼓励简短决策思考；
+      - 目标文本改用 objective_override（通常是 objective_text_v7）。
+    """
     if prompt_mod is None:
         _, prompt_mod = load_official()
-    rules = VRC_RULES_HEAD + "\n## Current Objective\n" + objective_text(task) + "\n"
-    return prompt_mod.build_system_prompt(
+    obj = objective_override if objective_override is not None else objective_text(task)
+    rules = VRC_RULES_HEAD + "\n## Current Objective\n" + obj + "\n"
+    txt = prompt_mod.build_system_prompt(
         "VRChat", rules=rules, key_bindings=VRC_KEY_BINDINGS, mouse_aim=True)
+    if int(cadence_ms) == 400:
+        txt = txt.replace("200ms", "400ms").replace("33ms", "66ms")
+        txt = _v7_encourage_think(txt)
+    return txt
+
+
+_THINK_SUPPRESS_PAT = re.compile(
+    r"If the current situation continues the previous strategy,\s*output the action directly\.\s*"
+    r"Think only when[^.]*\.", re.I)
+
+
+def _v7_encourage_think(text):
+    """400ms 下把"抑制思考"改成"鼓励一句简短决策思考"。"""
+    repl = ("Briefly state the target or obstacle state in one short sentence before "
+            "outputting the action.")
+    new = _THINK_SUPPRESS_PAT.sub(repl, text)
+    if new == text and "output the action directly" in text:
+        # 正则没匹配上时做保守替换
+        new = text.replace("output the action directly", "briefly state the situation first")
+    return new
 
 
 def user_text_for(task):
@@ -353,6 +466,130 @@ def encode_action(act_12x3, mask_12, dpitch_rad=None, batch="auto"):
     return ACTION_START + body + ACTION_END
 
 
+# ================================================================ G5-v7 400ms 协议
+# 2026-12-14：A770 实机推理 ~330ms，400ms 节拍刚好零卡顿；
+# 5 帧历史按 stride=2 覆盖率 99.2%，时间记忆翻倍至 2.0s。
+# ⚠️ 既有 200ms 常量（CHUNK_MS/STEP_MS/X5_TO_MILLE/Y5_TO_MILLE...）一律不动。
+V7_CHUNK_MS = 400.0
+V7_CHUNK_STEPS = 6
+V7_STEP_MS = V7_CHUNK_MS / V7_CHUNK_STEPS      # 66.67 ms
+V7_HIST_STRIDE = 2                              # 5 帧历史隔帧取，覆盖 2.0s
+
+# 400ms 5 档 X（实测非零转角中位数 16.7°）：死区 4.0° / 大小档 16.0°
+V7_X5_DEAD_DEG = 4.0
+V7_X5_SMALL_MAX_DEG = 16.0
+V7_X5_TO_MILLE = {-2: -265, -1: -90, 0: 0, 1: 90, 2: 265}
+V7_MILLE_TO_X5 = {v: k for k, v in V7_X5_TO_MILLE.items()}
+
+# 400ms 5 档 Y（实测非零俯仰中位数 6.4°）：死区 3.5° / 大小档 10.0°
+V7_Y5_DEAD_DEG = 3.5
+V7_Y5_SMALL_MAX_DEG = 10.0
+V7_Y5_TO_MILLE = {-2: -165, -1: -65, 0: 0, 1: 65, 2: 165}
+V7_MILLE_TO_Y5 = {v: k for k, v in V7_Y5_TO_MILLE.items()}
+
+
+def encode_x5_v7(total_yaw_rad, dead_deg=V7_X5_DEAD_DEG,
+                 small_max_deg=V7_X5_SMALL_MAX_DEG):
+    """400ms 累计 dyaw(rad) -> 5 档（右正）。|deg|<4 -> 0；4~16 -> ±1；>=16 -> ±2。"""
+    deg = float(np.degrees(float(total_yaw_rad)))
+    a = abs(deg)
+    if a < float(dead_deg):
+        return 0
+    s = 1 if deg > 0 else -1
+    return s * (1 if a < float(small_max_deg) else 2)
+
+
+def encode_y5_v7(total_pitch_rad, dead_deg=V7_Y5_DEAD_DEG,
+                 small_max_deg=V7_Y5_SMALL_MAX_DEG):
+    """400ms 累计 dpitch(rad) -> 5 档（下正上负）。|deg|<3.5 -> 0；3.5~10 -> ±1；>=10 -> ±2。"""
+    if total_pitch_rad is None:
+        return 0
+    deg = float(np.degrees(float(total_pitch_rad)))
+    a = abs(deg)
+    if a < float(dead_deg):
+        return 0
+    s = 1 if deg > 0 else -1
+    return s * (1 if a < float(small_max_deg) else 2)
+
+
+def x5_to_mille_v7(x5):
+    return V7_X5_TO_MILLE[int(np.clip(int(x5), -2, 2))]
+
+
+def y5_to_mille_v7(y5):
+    return V7_Y5_TO_MILLE[int(np.clip(int(y5), -2, 2))]
+
+
+def w_steps_from_act400(act_12x3, mask_12, chunk_steps=V7_CHUNK_STEPS):
+    """从 act[:4]（4x100ms=400ms）按 6 个步长中心采样真实 W 步数 0..6。
+
+    ⚠️ v6 的 200ms 口径把速度二值化成"非 0 即 6"；这里按步长中心
+    （0.5/6, 1.5/6, ... 5.5/6 的 400ms 位置 = act 的 0.033/0.100/... 秒）
+    取真实 vz>0 的步数，得到 0..6 的真实占空比。
+    """
+    a = np.asarray(act_12x3, np.float64)
+    m = np.asarray(mask_12, np.float64)
+    n = int(a.shape[0])
+    if n == 0:
+        return 0
+    cnt = 0
+    for k in range(int(chunk_steps)):
+        # 第 k 个步长中心：400ms * (k+0.5)/6 -> 以 100ms 为单位的索引
+        t_ms = V7_CHUNK_MS * (k + 0.5) / float(chunk_steps)
+        idx = int(t_ms // 100.0)
+        idx = max(0, min(idx, n - 1))
+        if m.shape[0] > idx and m[idx] <= 0:
+            continue
+        if float(a[idx, 1]) > 0.1:      # vz > 0 -> 该步按 W
+            cnt += 1
+    return cnt
+
+
+def encode_action_v7(act_12x3=None, mask_12=None, dyaw_rad=None, dpitch_rad=None,
+                     w_steps=None, chunk_steps=V7_CHUNK_STEPS):
+    """400ms 官方动作串：<|action_start|>X Y 0 ; g1..g6<|action_end|>
+
+    - X 来自 dyaw_rad（显式传入优先；否则从 act[:4] 积分）
+    - Y 来自 dpitch_rad
+    - W 步数：显式 w_steps 优先；否则 w_steps_from_act400 采样真实 0..6
+      前 w_steps 组填 W，其余留空 —— 实现 7 档柔和调速。
+    """
+    if dyaw_rad is None:
+        a = np.asarray(act_12x3 if act_12x3 is not None else np.zeros((12, 3)), np.float64)
+        m = np.asarray(mask_12 if mask_12 is not None else np.ones(12), np.float64)
+        om = a[:4, 2]
+        valid = m[:4] > 0 if m.shape[0] >= 4 else np.ones(min(a.shape[0], 4), bool)
+        dyaw_rad = float(np.sum(om[valid])) * 0.1 if valid.any() else 0.0
+    x5 = encode_x5_v7(dyaw_rad)
+    x = format_mille(x5_to_mille_v7(x5))
+    y5 = encode_y5_v7(dpitch_rad)
+    y = format_mille(y5_to_mille_v7(y5))
+
+    if w_steps is None:
+        if act_12x3 is not None:
+            w_steps = w_steps_from_act400(act_12x3, mask_12 if mask_12 is not None
+                                          else np.ones(12), chunk_steps)
+        else:
+            w_steps = 0
+    w_steps = int(np.clip(int(w_steps), 0, int(chunk_steps)))
+    groups = (["W"] * w_steps) + ([""] * (int(chunk_steps) - w_steps))
+    body = "%s %s 0 ; %s" % (x, y, " ; ".join(groups))
+    return ACTION_START + body + ACTION_END
+
+
+def w_steps_of_action(action, chunk_steps=V7_CHUNK_STEPS):
+    """从动作串数出按了 W 的组数（0..6）。"""
+    m = re.match(re.escape(ACTION_START) + r"(.*?)" + re.escape(ACTION_END),
+                 action or "", re.S)
+    if not m:
+        return 0
+    parts = m.group(1).split(";")
+    if len(parts) < 2:
+        return 0
+    groups = parts[1:]
+    return int(sum(1 for g in groups[:chunk_steps] if "W" in g))
+
+
 def parse_action_strict(text):
     """官方严格解析（lenient=False）。返回 Action 对象。"""
     action, _ = load_official()
@@ -406,26 +643,104 @@ def _match_case(src, rep):
     return rep
 
 
+# 英文习语里的 "right" 不是方位词，镜像时绝不能翻成 left。
+# 例："right in front of me" -> 翻成 "left in front of me" 是错的。
+# 按最长优先匹配，避免 "right in front" 被更短的习语先吃掉。
+_LR_IDIOMS = (
+    # left 形态也要保护：否则第一次 swap 把 "left in front" 变成
+    # "right in front"，第二次就被当习语不再换回，往返恒等被破坏。
+    "left in front",
+    "left ahead",
+    "left here",
+    "left now",
+    "left there",
+    "left next",
+    "left away",
+    "left in the middle",
+    "left behind",
+    "left above",
+    "left below",
+    "right in front",
+    "right ahead",
+    "right here",
+    "right now",
+    "right there",
+    "right next",
+    "right away",
+    "right in the middle",
+    "right behind",
+    "right above",
+    "right below",
+)
+_IDIOM_PAT = re.compile(
+    r"\b(?:" + "|".join(re.escape(x) for x in sorted(_LR_IDIOMS, key=len, reverse=True))
+                      + r")\b",
+    re.I)
+
+
 def swap_left_right(text):
-    """安全互换 left/right（单遍替换，不来回改，保留原词首字母/全大写格式）。"""
+    """安全互换 left/right（单遍替换，保留原词首字母/全大写格式）。
+
+    ⚠️ 英文习语里的 right（right in front / right here / right now ...）不是方位词，
+    先整体挖掉做占位，替换完再放回，保证 swap(swap(s)) == s 仍然成立。
+    """
     if not text:
         return text
+    # 1) 把习语换成不会与 left/right 冲突的占位符
+    holes = []
+
+    def _stash(m):
+        holes.append(m.group(0))
+        return "\x00IDIOM%d\x00" % (len(holes) - 1)
+
+    masked = _IDIOM_PAT.sub(_stash, text)
+
+    # 2) 正常做单遍替换
     spans = []
     for pat, rep in _LR_PATTERNS:
-        for m in pat.finditer(text):
-            spans.append((m.start(), m.end(), _match_case(text[m.start():m.end()], rep)))
+        for m in pat.finditer(masked):
+            spans.append((m.start(), m.end(),
+                          _match_case(masked[m.start():m.end()], rep)))
     if not spans:
-        return text
-    spans.sort()
-    out, last = [], 0
-    for s, e, rep in spans:
-        if s < last:
-            continue
-        out.append(text[last:s])
-        out.append(rep)
-        last = e
-    out.append(text[last:])
-    return "".join(out)
+        out = masked
+    else:
+        spans.sort()
+        pieces, last = [], 0
+        for s, e, rep in spans:
+            if s < last:
+                continue
+            pieces.append(masked[last:s])
+            pieces.append(rep)
+            last = e
+        pieces.append(masked[last:])
+        out = "".join(pieces)
+
+    # 3) 放回习语原文
+    if holes:
+        out = re.sub(r"\x00IDIOM(\d+)\x00",
+                     lambda m: holes[int(m.group(1))], out)
+    return out
+
+
+# ---------------------------------------------------------------- G6 自然语言目标
+def normalize_g6_objective(text):
+    """G6 自然语言目标的规范化：清空白、首字母大写、句末标点。
+
+    供 build_g6_dataset 的 objective_text 与 build_system_prompt(objective_override=) 复用。
+    - 去掉首尾空白/换行、把内部连续空白压成单空格
+    - 首字母大写（已是大写则保持）
+    - 句末没有 . ! ? 时补一个句号
+    - 空输入返回 ""（调用方据此判定"无目标"）
+    """
+    if text is None:
+        return ""
+    s = " ".join(str(text).split())
+    if not s:
+        return ""
+    s = s[0].upper() + s[1:]
+    if s[-1] not in ".!?":
+        s = s + "."
+    return s
 
 
 def mirror_action_text(text):
@@ -532,11 +847,16 @@ def mirror_sample(s):
 
 # ---------------------------------------------------------------- 组 prompt
 def build_messages(s, n_history=5, epoch=0, whole_dropout=0.0, turn_dropout=0.0,
-                   prompt_mod=None):
-    """-> (messages, target_text)。user 轮绝不含 [self] 遥测。"""
+                   prompt_mod=None, cadence_ms=200, objective_override=None):
+    """-> (messages, target_text)。user 轮绝不含 [self] 遥测。
+
+    cadence_ms=400 / objective_override：v7 400ms 节拍下切 v7 目标改写与 400ms prompt。
+    """
     if prompt_mod is None:
         _, prompt_mod = load_official()
-    sys_txt = build_system_prompt(s.task, prompt_mod=prompt_mod)
+    sys_txt = build_system_prompt(s.task, prompt_mod=prompt_mod,
+                                  cadence_ms=int(cadence_ms),
+                                  objective_override=objective_override)
 
     hist_imgs = list(s.hist_imgs)[-n_history:] if n_history > 0 else []
     hist_acts = list(s.hist_acts)[-n_history:] if n_history > 0 else []

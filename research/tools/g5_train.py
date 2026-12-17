@@ -85,10 +85,24 @@ def parse_args(argv=None):
     ap.add_argument("--x-tokens", type=int, default=1)
     ap.add_argument("--x-weight-nonzero-only", action="store_true",
                     help="仅对 X!=0 的样本加权 X 段，避免 X==0 的 '>' 前缀放大右转先验")
+    ap.add_argument("--hist-len-choices", default="",
+                    help="3+3 历史长度对齐采样：逗号分隔如 3,4,5（默认空=关闭，保持旧行为）")
+    ap.add_argument("--think-weight", type=float, default=1.0,
+                    help="<think>..</think> 区间监督 token 的 CE 权重（v7 传 0.45，防思考抢动作梯度）")
+    ap.add_argument("--w-weight", type=float, default=1.0,
+                    help="首个 `;` 之后 6 步按键区 token 的 CE 权重（v7 传 2.0，强化 W=0 与 1..5 占空比）")
+    ap.add_argument("--corrupt-hist-mode", default="opposite",
+                    choices=["opposite", "random"],
+                    help="opposite=旧行为（5x 反向大转）；random=v7（每轮独立随机 X 与 W）")
     ap.add_argument("--corrupt-hist-prob", type=float, default=0.0,
                     help="在线反事实错误历史注入概率（v6 传 0.30）。仅作用于有真实历史、"
                          "非 VQA、非 keep_history、本步未走 0-history 的动作样本；"
                          "注入时把全部 hist_acts 换成相反方向大转（X==0 时按哈希 50:50）")
+    ap.add_argument("--x-weight-normalize", dest="x_weight_normalize",
+                    action="store_true", default=True,
+                    help="X 段按字段总权重归一（正负 token 数不同也严格等权，修 v6 的 +55 右偏）")
+    ap.add_argument("--no-x-weight-normalize", dest="x_weight_normalize",
+                    action="store_false")
     ap.add_argument("--y-weight", type=float, default=1.0,
                     help="Mouse Y 段（首个空格/负号起 y_tokens 个 token）CE 权重，默认 1.0 不加权")
     ap.add_argument("--y-tokens", type=int, default=2)
@@ -360,6 +374,7 @@ def _parse_xy_from_tail(tok, row_slice):
 def supervised_loss(model, enc, labels, *, sparse=True,
                     x_weight=1.0, x_tokens=2, y_weight=1.0, y_tokens=2,
                     x_weight_nonzero_only=False, y_weight_nonzero_only=False,
+                    think_weight=1.0, w_weight=1.0, x_weight_normalize=True,
                     tok=None):
     """精确位置监督损失 + **X / Y 段加权**。
 
@@ -394,7 +409,9 @@ def supervised_loss(model, enc, labels, *, sparse=True,
 
     do_x = (x_weight is not None and float(x_weight) > 1.0 and x_tokens > 0)
     do_y = (y_weight is not None and float(y_weight) > 1.0 and y_tokens > 0)
-    if (not do_x and not do_y) or tok is None:
+    do_think = (think_weight is not None and abs(float(think_weight) - 1.0) > 1e-9)
+    do_w = (w_weight is not None and float(w_weight) > 1.0)
+    if (not do_x and not do_y and not do_think and not do_w) or tok is None:
         return ce.mean()
 
     # ---- 定位每条样本的动作起点（在 label 坐标系里）----
@@ -424,49 +441,171 @@ def supervised_loss(model, enc, labels, *, sparse=True,
         apply_x = do_x and (not x_weight_nonzero_only or (x_val is not None and x_val != 0))
         apply_y = do_y and (not y_weight_nonzero_only or (y_val is not None and y_val != 0))
         x_pos_set = set()
+        x_span = _x_field_span(tok, row, hit)
         if apply_x:
-            for t in range(x_tokens):
-                p = hit + t - 1          # logits 在 t 位置预测 label[t+1]
+            # X 段真实 token 数：±265=4, ±90=3, 0=2（正负号已合并进 '>' / '>-'）。
+            # x_weight_normalize=True 时把整段总权重固定为 x_weight * x_tokens
+            # （如 2.5*2=5.0 -> ±90 每 token 1.667、±265 每 token 1.25），
+            # 既保证严格 >1.0 强化转向，又保证 +X 与 -X 总梯度完全相等。
+            span_use = x_span if x_weight_normalize else max(1, int(x_tokens))
+            _per = ((float(x_weight) * float(max(1, int(x_tokens)))) / float(max(1, span_use))
+                    if x_weight_normalize else float(x_weight))
+            for t in range(max(int(span_use), 1)):
+                p = hit + t - 1          # logits 在 p=k-1 位置预测 row[k]
                 x_pos_set.add(p)
                 sel = (rows == b) & (positions == p)
                 if sel.any():
-                    w[sel] = float(x_weight)
+                    w[sel] = _per
         if apply_y:
-            # 真实 token 布局（2026-12-12 用 GameScaling tokenizer 实测）：
-            #   "-55 160 ..." -> [..., '|-', '>-', '5', '5', ' ', '1', '6', '0', ...]
-            #   hit 指向 '>-'（X 的符号与 > 合并），X 数字紧跟其后；
-            #   Y 的起点是**第一个以空格开头**的 token（'' + 数字，或 ' -'）。
-            #   跳过 X 已覆盖的位置，避免与 X 段重叠。
+            # 真实 token 布局（GameScaling tokenizer 实测）：
+            #   hit 指向 '>' / '>-'，X 段占 [hit, hit+x_span)；
+            #   Y 的起点是 X 段之后首个以空格开头的 token（' ' 或 ' -'）。
             y_hit = -1
-            for k in range(hit + 1, min(hit + 12, len(row))):
+            y_scan_start = hit + max(1, x_span)
+            for k in range(y_scan_start, min(hit + 12, len(row))):
                 piece = tok.decode([row[k]], skip_special_tokens=False)
                 if ";" in piece:
                     break
-                if (hit - 1 + x_tokens) >= k:
-                    continue          # 仍在 X 段范围内
-                if piece.startswith(" ") or piece.startswith(" -"):
+                if piece.startswith(" "):
                     y_hit = k
                     break
             if y_hit < 0:
-                # 兜底：X 段之后的首个纯数字/带负号 token
-                for k in range(hit + 1, min(hit + 12, len(row))):
+                for k in range(y_scan_start, min(hit + 12, len(row))):
                     piece = tok.decode([row[k]], skip_special_tokens=False).strip()
                     if ";" in piece:
                         break
-                    if piece.lstrip("-").isdigit() and k > hit + 2:
+                    if piece.lstrip("-").isdigit():
                         y_hit = k
                         break
             if y_hit >= 0:
-                for t in range(y_tokens):
+                y_span = _y_field_span(tok, row, y_hit) if x_weight_normalize else max(1, int(y_tokens))
+                _y_per = ((float(y_weight) * float(max(1, int(y_tokens)))) / float(max(1, y_span))
+                          if x_weight_normalize else float(y_weight))
+                for t in range(max(int(y_span), 1)):
                     p = y_hit + t - 1
                     if p in x_pos_set:
                         continue
                     sel = (rows == b) & (positions == p)
                     if sel.any():
-                        w[sel] = float(y_weight)
+                        w[sel] = _y_per
+
+        # ---- v7：W 按键区加权（严格限于首个 `;` 之后到 `<|action_end|` 之前）----
+        if do_w:
+            w_lo, w_hi = _w_region_bounds(tok, row, hit, hi)
+            if w_lo >= 0 and w_hi > w_lo:
+                for k in range(w_lo, w_hi):
+                    p = k - 1
+                    if p in x_pos_set:
+                        continue
+                    sel = (rows == b) & (positions == p)
+                    if sel.any():
+                        w[sel] = float(w_weight)
+
+        # ---- v7：think 区间降权（只查当前被监督的最终 assistant 轮 [lo, hi]）----
+        if do_think:
+            for p in _think_span(tok, row, lab_row, lo=lo, hi=hi):
+                if p in x_pos_set:
+                    continue
+                sel = (rows == b) & (positions == p)
+                if sel.any():
+                    w[sel] = float(think_weight)
     if n_hit == 0:
         return ce.mean()
     return (ce * w).sum() / w.sum()
+
+
+def _w_region_start(tok, row, hit):
+    """-> 首个 `;` 之后的第一个按键 token 位置（row 坐标系）。找不到返回 -1。"""
+    for k in range(hit, min(hit + 20, len(row))):
+        if k < 0:
+            continue
+        if ";" in tok.decode([row[k]], skip_special_tokens=False):
+            return k + 1
+    return -1
+
+
+def _w_region_bounds(tok, row, hit, hi=None):
+    """-> (w_lo, w_hi) row 坐标系区间：首个 `;` 后到 `<|action_end|` 之前。
+
+    ⚠️ 当 W 步数 < 6 时，尾部空格会与 `<` 合并成单 token `' <'`，导致直接匹配
+    `encode('<|action_end|')` 漏检；按首个含 `<` 的 token 截断可同时覆盖 W=6 与 W<6。
+    """
+    w_lo = _w_region_start(tok, row, hit)
+    if w_lo < 0:
+        return -1, -1
+    limit = min(len(row), (hi + 1) if hi is not None else len(row))
+    w_hi = limit
+    for k in range(w_lo, limit):
+        if "<" in tok.decode([row[k]], skip_special_tokens=False):
+            w_hi = k
+            break
+    return w_lo, w_hi
+
+
+def _think_span(tok, row, lab_row, lo=0, hi=None):
+    """-> 当前最终 assistant 轮内 think 区间被监督位置（label 坐标系：logits[p] 预测 row[p+1]）。
+
+    ⚠️ 必须在 [lo, hi]（有效 label 区间）内查找，绝不能从 0 开始扫 —— 否则有历史轮时会命中
+    历史 turn 0 的 `<think>\\n\\n</think>`（已被 -100 mask）导致返回空列表、think_weight 静默失效！
+    """
+    try:
+        o = tok.encode(G5.THINK_OPEN, add_special_tokens=False)
+        c = tok.encode(G5.THINK_CLOSE, add_special_tokens=False)
+    except Exception:  # noqa: BLE001
+        return []
+    n_o, n_c = len(o), len(c)
+    if n_o == 0 or n_c == 0:
+        return []
+    start = max(0, int(lo))
+    end = min(len(row), int(hi) + 1) if hi is not None else len(row)
+    t_lo = t_hi = -1
+    for j in range(start, max(start, end - n_o + 1)):
+        if row[j:j + n_o] == o:
+            t_lo = j + n_o
+            break
+    if t_lo < 0:
+        return []
+    for j in range(t_lo, max(t_lo, end - n_c + 1)):
+        if row[j:j + n_c] == c:
+            t_hi = j
+            break
+    if t_hi < 0 or t_hi <= t_lo:
+        return []
+    # 涵盖 think 内容 [t_lo, t_hi)（不含 <think> / </think> 标签本身，保留闭合信号权重 1.0）
+    return [p for p in range(t_lo - 1, t_hi - 1)
+            if 0 <= p < len(lab_row) - 1 and lab_row[p + 1] != -100]
+
+
+def _x_field_span(tok, row, hit):
+    """从 hit（`>` 或 `>-` 那个 token）起，数出 X 字段占几个 token（含符号）。
+
+    实测（GameScaling tokenizer）：
+      -265 -> ['>-', '2', '6', '5'] = 4；265 -> ['>', '2', '6', '5'] = 4；
+      -90  -> ['>-', '9', '0'] = 3；     90  -> ['>', '9', '0'] = 3；
+       0   -> ['>', '0'] = 2。
+    """
+    n = 0
+    for k in range(hit, min(hit + 8, len(row))):
+        if k < 0:
+            continue
+        piece = tok.decode([row[k]], skip_special_tokens=False)
+        if k > hit and (piece.startswith(" ") or ";" in piece):
+            break
+        n += 1
+    return max(1, n)
+
+
+def _y_field_span(tok, row, y_hit):
+    """从 y_hit（' ' 或 ' -' 那个 token）起，数出 Y 字段占几个 token。"""
+    n = 0
+    for k in range(y_hit, min(y_hit + 8, len(row))):
+        if k < 0:
+            continue
+        piece = tok.decode([row[k]], skip_special_tokens=False)
+        if k > y_hit and (piece.startswith(" ") or ";" in piece):
+            break
+        n += 1
+    return max(1, n)
 
 
 def _action_x_sign(action_text):
@@ -495,7 +634,30 @@ def _corrupt_hist_actions(action_txt, sid, tstamp, do_mirror, copy_id, epoch,
                    % (sid, tstamp, int(bool(do_mirror)), int(copy_id), int(epoch)))
     if u >= p:
         return False, None
+    mode = str(getattr(a, "corrupt_hist_mode", "opposite") or "opposite")
     x = _action_x_sign(action_txt)
+
+    if mode == "random":
+        # v7：每一轮历史独立随机，彻底消灭"抄历史"和"反抄历史"两种捷径。
+        # X 从当前节拍 5 档 {-265,-90,0,90,265} 独立均匀采样；W ∈ {0,2,4,6}。
+        tab = getattr(G5, "V7_X5_TO_MILLE", G5.X5_TO_MILLE)
+        xs = [tab[-2], tab[-1], 0, tab[1], tab[2]]
+        n_hist = int(getattr(a, "n_history", 5) or 5)
+        out = []
+        for k in range(n_hist):
+            ux = G5._hash_u("%s|%.3f|m%d|c%d|e%d|chx%d"
+                            % (sid, tstamp, int(bool(do_mirror)), int(copy_id),
+                               int(epoch), k))
+            xv = xs[int(ux * len(xs)) % len(xs)]
+            uw = G5._hash_u("%s|%.3f|m%d|c%d|e%d|chw%d"
+                            % (sid, tstamp, int(bool(do_mirror)), int(copy_id),
+                               int(epoch), k))
+            ws = [0, 2, 4, 6][int(uw * 4) % 4]
+            groups = (["W"] * ws) + ([""] * (6 - ws))
+            out.append("%s%d 0 0 ; %s%s" % (G5.ACTION_START, int(xv),
+                                            " ; ".join(groups), G5.ACTION_END))
+        return True, out
+
     if x != 0:
         # 目标左转 -> 历史全填右转大转；目标右转 -> 历史全填左转大转
         adv = -160 if x > 0 else 160
@@ -721,7 +883,15 @@ def build_prompts(proc, samples, epoch, a, stats=None):
                 is_stop=(s.get("skill") == "STOP"),
                 is_blocked=bool(s.get("blocked_turn")))
             if corrupt_hit and _tmpl:
-                hist_acts = [_tmpl] * len(hist_acts)
+                if isinstance(_tmpl, (list, tuple)):
+                    # random 模式：每轮独立历史，按需截断/补齐到 n_hist
+                    n = len(hist_acts)
+                    seq = list(_tmpl)[:n]
+                    while len(seq) < n:
+                        seq.append(seq[-1] if seq else G5.NATIVE_NOOP)
+                    hist_acts = seq
+                else:
+                    hist_acts = [_tmpl] * len(hist_acts)
                 if stats is not None:
                     stats["n_corrupt"] += 1
 
@@ -734,12 +904,39 @@ def build_prompts(proc, samples, epoch, a, stats=None):
             hist_acts=([] if zh else hist_acts),
             dpitch=s.get("dpitch"),
         )
+        # ---- v7/v6：节拍与目标文本 ----
+        _cad = int(s.get("cadence_ms") or 200)
+        # G6：样本级自定义自然语言目标优先（镜像时同样要 swap）
+        _custom = s.get("objective_text")
+        if _custom:
+            _ov = G5.swap_left_right(_custom) if do_mirror else _custom
+            _cad = _cad or 400
+        elif _cad == 400:
+            _ov = G5.objective_text_v7(task, int(s.get("objective_variant") or 0))
+        else:
+            _ov = None
+
+        # ---- G6：3+3 历史长度对齐采样（--hist-len-choices 3,4,5）----
+        _nh = (0 if zh else a.n_history)
+        _hlc = getattr(a, "hist_len_choices", "") or ""
+        if (not zh) and _hlc and not s.get("keep_history") and not s.get("vqa"):
+            try:
+                _choices = [int(x) for x in str(_hlc).split(",") if str(x).strip()]
+            except ValueError:
+                _choices = []
+            if _choices:
+                _u = G5._hash_u("%s|%.3f|m%d|c%d|e%d|histlen"
+                                % (s["sid"], tstamp, int(do_mirror), copy_id, epoch))
+                _k = _choices[int(_u * len(_choices)) % len(_choices)]
+                _nh = min(int(_k), len(hist_imgs), int(a.n_history))
+
         msgs, _ignored = G5.build_messages(
-            smp, n_history=(0 if zh else a.n_history), epoch=epoch,
+            smp, n_history=_nh, epoch=epoch,
             whole_dropout=(0.0 if (s.get("keep_history") or corrupt_hit)
                            else a.hist_whole_dropout),
             turn_dropout=(0.0 if (s.get("keep_history") or corrupt_hit)
-                          else a.hist_turn_dropout))
+                          else a.hist_turn_dropout),
+            cadence_ms=_cad, objective_override=_ov)
         # 目标用 jsonl 里预编码好的 action 串（镜像时已取反），不重新编码
         target = action_txt
         assistant = G5.build_assistant_target(smp, target)
@@ -767,9 +964,12 @@ def main(argv=None):
     from transformers import AutoProcessor, AutoModelForImageTextToText
     from peft import LoraConfig, get_peft_model, PeftModel
 
-    print("[cfg] epochs=%d resume=%s lr=%g wd=%g warmup=%.2f accum=%d mir=%.2f"
+    print("[cfg] epochs=%d resume=%s lr=%g wd=%g warmup=%.2f accum=%d mir=%.2f "
+          "think_w=%.2f w_w=%.2f x_norm=%s corrupt=%.2f(%s)"
           % (a.epochs, a.resume, a.lr, a.weight_decay,
-             a.warmup_ratio, a.grad_accum, a.mirror_prob), flush=True)
+             a.warmup_ratio, a.grad_accum, a.mirror_prob,
+             a.think_weight, a.w_weight, a.x_weight_normalize,
+             a.corrupt_hist_prob, a.corrupt_hist_mode), flush=True)
 
     by = {}
     if a.train_jsonl:
@@ -956,6 +1156,8 @@ def main(argv=None):
                 y_weight=a.y_weight, y_tokens=a.y_tokens,
                 x_weight_nonzero_only=a.x_weight_nonzero_only,
                 y_weight_nonzero_only=a.y_weight_nonzero_only,
+                think_weight=a.think_weight, w_weight=a.w_weight,
+                x_weight_normalize=a.x_weight_normalize,
                 tok=proc.tokenizer)
             loss = raw_loss / max(1, a.grad_accum)
             loss.backward()
@@ -1033,9 +1235,13 @@ def main(argv=None):
                 cont_zero_hist_prob=a.cont_zero_hist_prob,
                 onset_zero_hist_prob=a.onset_zero_hist_prob,
                 corrupt_hist_prob=float(getattr(a, "corrupt_hist_prob", 0.0) or 0.0),
+                corrupt_hist_mode=str(getattr(a, "corrupt_hist_mode", "opposite")),
+                think_weight=float(getattr(a, "think_weight", 1.0)),
+                w_weight=float(getattr(a, "w_weight", 1.0)),
                 x_weight=a.x_weight,
                 x_tokens=a.x_tokens,
                 x_weight_nonzero_only=bool(a.x_weight_nonzero_only),
+                x_weight_normalize=bool(a.x_weight_normalize),
                 y_weight=a.y_weight,
                 y_tokens=a.y_tokens,
                 y_weight_nonzero_only=bool(a.y_weight_nonzero_only),
@@ -1044,7 +1250,7 @@ def main(argv=None):
                 vision_cache_counts=vcache_counts,
                 sparse_lm_head=a.sparse_lm_head, mem_frac=a.mem_frac, seed=a.seed,
                 steps=gstep,
-                protocol="g5_protocol native 6-section / 200ms / no telemetry")
+                protocol="g5_protocol native 6-section / 200ms|400ms / no telemetry")
     (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1),
                                     encoding="utf-8")
     print("[done] %.1fs steps=%d" % (time.time() - t_start, gstep), flush=True)

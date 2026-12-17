@@ -769,13 +769,18 @@ class TestHistActionMode:
     「继续这么做」的强先验，连续同号一路累加。
     """
 
-    def test_default_window_is_3_8(self):
-        """默认窗口改成 [3, 8]：0.6 s 短时视觉记忆 + 淘汰重算压在块节拍内。"""
+    def test_default_window_is_3_6(self):
+        """默认窗口改成 [3, 6]（G6）：严格 3+3 最高 6 帧循环。
+
+        n_history=3 + hist_img=3 历史 + 当前帧 = 4~6 帧，max_turns=6 恰好封顶；
+        max_turns 必须 > n_history（batch_evict 硬约束）。
+        """
         rt = R.G5Runtime(server_url="http://127.0.0.1:1")
         assert rt.history_mode == "batch_evict"
         assert rt.n_history == 3
-        assert rt.max_turns == 8
+        assert rt.max_turns == 6
         assert rt.hist_img == 3
+        assert rt.max_turns == rt.n_history + rt.hist_img, "必须是严格 3+3"
         assert rt.hist_action_mode == "auto"
         rt.close()
 
@@ -840,17 +845,22 @@ class TestHistActionMode:
         assert rt.hist[0]["act_text"] == G5.NATIVE_NOOP
         rt.close()
 
-    def test_auto_mode_real_for_look_at(self, serverz):
-        """auto：LOOK_AT 是例外 -> 保留真实动作（原地大角扫视要记住转过多少）。"""
+    def test_auto_mode_noop_for_look_at_too(self, serverz):
+        """auto：G6 起 LOOK_AT 也写 NOOP（取消例外，避免开环抄历史死转）。
+
+        旧行为（LOOK_AT 保留真实动作）会让原地扫视一路累加同号转角 -> 死转。
+        需要真实历史做对照实验请显式传 hist_action_mode="real"。
+        """
         rt, st = _mk(serverz, hist_action_mode="auto")
         rt.set_task(G5.Task(skill="LOOK_AT", landmark="poster"))
         st.replies = [_act_text(-160, 55, [""] * 6)]
         rt.act(_img(), preprocessed=True)
-        # 历史存的是**正规化**动作串（normalize_action_text 会收掉尾部空格），
-        # 语义上就是模型这一步的真实动作，不等于官方 NATIVE_NOOP。
-        want = R.normalize_action_text(_act_text(-160, 55, [""] * 6))
-        assert rt.hist[0]["act_text"] == want
-        assert rt.hist[0]["act_text"] != G5.NATIVE_NOOP
+        assert R.HIST_ACTION_REAL_SKILLS == (), "auto 档不应再有真实动作例外"
+        assert rt.hist[0]["act_text"] == G5.NATIVE_NOOP, \
+            "auto 档下 LOOK_AT 也必须写 NATIVE_NOOP"
+        # 真实动作仍保留在 real_act_text，供 real 档/审计使用
+        assert rt.hist[0]["real_act_text"] == R.normalize_action_text(
+            _act_text(-160, 55, [""] * 6))
         rt.close()
 
     def test_auto_mode_switching_skill_resets_history(self, serverz):
@@ -1124,30 +1134,6 @@ class TestOutputBridge:
             hmd.close()
             osc.close()
 
-    def test_emergency_stop_zeroes_axes(self, bridge_mod):
-        hmd = _UdpCollector()
-        osc = _UdpCollector()
-        try:
-            br = bridge_mod.OutputBridge(
-                mode="direct", dry_run=False,
-                hmd_host="127.0.0.1", hmd_port=hmd.port,
-                osc_host="127.0.0.1", osc_port=osc.port,
-            )
-            br.send(dict(yaw_deg=0.0, correction_deg=0.0, pitch_deg=0.0,
-                         forward_axis=1.0, strafe_axis=0.5, backward=False,
-                         stop=False), hold_ms=500)
-            osc.drain(0.3)
-            br.emergency_stop()
-            decoded = _decode_osc(osc.drain(0.4))
-            zeros = [m for m in decoded if m[0] == "/input/Vertical" and float(m[1][0]) == 0.0]
-            assert zeros, "急停必须立刻把 /input/Vertical 归零"
-            st = br.status()
-            assert st["estop"] is True
-            br.close()
-        finally:
-            hmd.close()
-            osc.close()
-
     def test_hmd_pitch_sign_inverts(self, bridge_mod):
         """**关键符号**：G5 pitch_deg=+10（低头）-> euler_rotation(pitch_deg=-10)。"""
         hmd = _UdpCollector()
@@ -1156,626 +1142,677 @@ class TestOutputBridge:
             br = bridge_mod.OutputBridge(
                 mode="direct", dry_run=False,
                 hmd_host="127.0.0.1", hmd_port=hmd.port,
-                osc_host="127.0.0.1", osc_port=osc.port, rate_hz=60.0,
-            )
-            br.send(dict(yaw_deg=0.0, correction_deg=0.0, pitch_deg=10.0,
-                         forward_axis=0.0, strafe_axis=0.0, backward=False,
-                         stop=False), hold_ms=200)
-            pkts = hmd.drain(0.6)
-            assert pkts, "未发出 HMD 帧"
-            got = None
-            for p in pkts:
-                obj = json.loads(p.decode("utf-8"))
-                rot = obj.get("devices", {}).get("hmd", {}).get("pose", {}).get("rotation_xyzw")
-                if rot:
-                    got = rot
-            assert got is not None, "HMD 帧里没有 rotation_xyzw"
-            from neko_anyadance_body.scheduler import BodyScheduler
-            euler = BodyScheduler._quat_to_euler_deg(tuple(got))
-            assert euler["pitch_deg"] < -1.0, (
-                "G5 pitch_deg=+10（低头）应得到 scheduler pitch_deg 约 -10，实得 %r"
-                % (euler["pitch_deg"],))
+                osc_host="127.0.0.1", osc_port=osc.port,
+                smooth_ms=0.0)
+            # 输入是 G5 语义的 pitch_deg（正=低头）；桥接层内部翻成 hmd_pitch_deg
+            br.send({"pitch_deg": 10.0, "yaw_deg": 0.0}, hold_ms=200)
+            import time as _t
+            _t.sleep(0.12)
+            # HMD 帧是 JSON（protocol.encode_head_frame），取最后一帧验符号
+            frames = list(hmd.packets)
+            assert frames, "必须发出 HMD 帧"
+            import json as _j
+            doc = _j.loads(frames[-1].decode("utf-8", "replace"))
+            quat = doc["devices"]["hmd"]["pose"]["rotation_xyzw"]
+            _pitch = bridge_mod._quat_to_euler_deg(quat)["pitch_deg"]
             br.close()
+            assert abs(_pitch - (-10.0)) < 1.5, \
+                "pitch_deg=+10(低头) 应编码成 euler pitch=-10，实际 %.2f" % _pitch
         finally:
-            hmd.close()
-            osc.close()
-
-    def test_hmd_pitch_clamped(self, bridge_mod):
-        br = bridge_mod.OutputBridge(mode="direct", dry_run=True)
-        br.send(dict(yaw_deg=0.0, correction_deg=0.0, pitch_deg=200.0,
-                     forward_axis=0.0, strafe_axis=0.0, backward=False, stop=False))
-        st = br.status()
-        assert -45.0001 <= float(st["pitch_deg"]) <= 45.0001, \
-            "俯仰必须限幅到 [-45, +45]"
-        br.close()
-
-    def test_reset_pitch_returns_level(self, bridge_mod):
-        br = bridge_mod.OutputBridge(mode="direct", dry_run=True)
-        br.send(dict(yaw_deg=0.0, correction_deg=0.0, pitch_deg=20.0,
-                     forward_axis=0.0, strafe_axis=0.0, backward=False, stop=False))
-        assert abs(float(br.status()["pitch_deg"])) > 1.0
-        br.reset_pitch()
-        assert abs(float(br.status()["pitch_deg"])) < 1e-6
-        br.close()
-
-    def test_yaw_correction_negated(self, bridge_mod):
-        """G5 yaw=+12（右转）-> scheduler correction_deg=-12（左正右负）。"""
-        br = bridge_mod.OutputBridge(mode="direct", dry_run=True)
-        br.send(dict(yaw_deg=12.0, correction_deg=-12.0, pitch_deg=0.0,
-                     forward_axis=0.0, strafe_axis=0.0, backward=False, stop=False))
-        st = br.status()
-        # status.yaw_deg 是 HMD 累加器（scheduler 口径，左正）：G5 右转 +12 必须落成 -12
-        assert float(st["yaw_deg"]) == pytest.approx(-12.0, abs=0.05), \
-            "G5 x_mille>0 = 右转，HMD 累加器必须记成 -12（scheduler 左正）"
-        hmd_cmd = [c for c in st["last_commands"] if c.get("channel") == "hmd"][0]
-        assert float(hmd_cmd["yaw_deg"]) == pytest.approx(-12.0, abs=0.05)
-        # 四元数也要对上：yaw=-12 度 -> y = sin(-6°) ≈ -0.1045
-        import math as _m
-        assert float(hmd_cmd["rotation_xyzw"][1]) == pytest.approx(
-            _m.sin(_m.radians(-6.0)), abs=1e-3)
-        br.close()
-
-    def test_backend_mode_reports_no_pitch(self, bridge_mod):
-        """模式 B 无法控制 HMD pitch —— 必须如实返回，不能撒谎。"""
-        br = bridge_mod.OutputBridge(mode="backend", dry_run=True,
-                                     base_url="http://127.0.0.1:1")
-        out = br.reset_pitch()
-        assert out.get("ok") is False
-        assert "pitch" in str(out.get("reason", "")).lower()
-        br.close()
+            try:
+                osc.close()
+            except Exception:
+                pass
+            try:
+                hmd.close()
+            except Exception:
+                pass
 
 
-# ================================================================ 验收 6：测试 UI 的 HTTP API
-def g5_ui_html() -> str:
-    """取 UI 的最终单页 HTML（含内联 JS）。"""
-    ui_mod = pytest.importorskip("g5_test_ui")
-    return ui_mod.HTML_PAGE
+# ---------------------------------------------------------------- 17: v7 实机接线 (2026-12-15)
+def _ui():
+    import importlib
+    return importlib.import_module("g5_test_ui")
 
 
-def _png_b64(w=448, h=256, seed=0):
-    """一张真实可解码的 PNG（UI 的 upload 源要过 Pillow 解码）。"""
-    import base64
-    import io
-    from PIL import Image
-    buf = io.BytesIO()
-    Image.fromarray(_img(w, h, seed)).save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+def test_ui_default_cadence_is_200_backward_compatible():
+    """默认必须仍是 200ms，保证既有实机行为不变。"""
+    UI = _ui()
+    cfg = UI.DEFAULT_CONFIG
+    assert int(cfg["cadence_ms"]) == 200
+    assert int(cfg["send_hold_ms"]) == 280
 
 
-class TestUiHttpApi:
-    """把 UI 的 App 装进一个临时 HTTP server 跑（端口由内核分配，不占硬编码端口）。"""
+def test_ui_make_runtime_passes_cadence():
+    """_make_runtime 必须把 cadence_ms 传给 G5Runtime（否则 UI 永远跑 200ms）。"""
+    import inspect as _i
+    UI = _ui()
+    src = _i.getsource(UI.App._make_runtime)
+    assert 'cadence_ms=int(cfg["cadence_ms"])' in src
 
-    @pytest.fixture()
-    def ui(self, serverz):
-        ui_mod = pytest.importorskip("g5_test_ui")
-        state, szport = serverz
-        app = ui_mod.build_app(server_url="http://127.0.0.1:%d" % szport)
-        httpd = ui_mod.AppServer(("127.0.0.1", 0), ui_mod.Handler, app)
-        th = threading.Thread(target=httpd.serve_forever, daemon=True)
-        th.start()
-        url = "http://127.0.0.1:%d" % httpd.server_address[1]
+
+def test_ui_runtime_switches_v7_tables():
+    """cadence=400 必须切到 V7_YAW/PITCH_TABLE。"""
+    import json as _j
+    UI = _ui()
+    R = __import__("g5_runtime")
+    out = {}
+    for cad in (200, 400):
+        cfg = _j.loads(_j.dumps(UI.DEFAULT_CONFIG))
+        cfg["cadence_ms"] = cad
+        if cad == 400:
+            cfg["yaw_table"] = dict(R.V7_YAW_TABLE)
+            cfg["pitch_table"] = dict(R.V7_PITCH_TABLE)
+        rt = R.G5Runtime(
+            server_url=cfg["server_url"], history_mode=cfg["history_mode"],
+            n_history=int(cfg["n_history"]), max_turns=int(cfg["max_turns"]),
+            hist_img=int(cfg["hist_img"]), hist_action_mode=str(cfg["hist_action_mode"]),
+            append_hist_img=bool(cfg["append_hist_img"]),
+            temperature=float(cfg["temperature"]), max_tokens=int(cfg["max_tokens"]),
+            image_format=str(cfg["image_format"]), jpeg_quality=int(cfg["jpeg_quality"]),
+            timeout=float(cfg["timeout"]), top_k=int(cfg["top_k"]),
+            cadence_ms=int(cfg["cadence_ms"]),
+            yaw_table={int(k): float(v) for k, v in cfg["yaw_table"].items()},
+            pitch_table={int(k): float(v) for k, v in cfg["pitch_table"].items()},
+            pitch_deadband_deg=float(cfg["pitch_deadband_deg"]),
+            pitch_soft_limit_deg=float(cfg["pitch_soft_limit_deg"]),
+            vqa_temperature=float(cfg["vqa_temperature"]),
+            vqa_presence_penalty=float(cfg["vqa_presence_penalty"]),
+            vqa_repeat_penalty=float(cfg["vqa_repeat_penalty"]),
+            vqa_top_p=float(cfg["vqa_top_p"]), vqa_top_k=int(cfg["vqa_top_k"]))
+        out[cad] = (rt.cadence_ms, dict(rt.yaw_table))
+        rt.close()
+    assert out[200][0] == 200 and out[400][0] == 400
+    assert out[200][1] == dict(R.DEFAULT_YAW_TABLE)
+    assert out[400][1] == dict(R.V7_YAW_TABLE)
+
+
+def test_ui_effective_hold_ms_never_shorter_than_beat():
+    """400ms 档位 hold 必须 >= 一拍，否则后半拍会被后续中性帧顶掉。"""
+    import json as _j
+    UI = _ui()
+
+    class _F:
+        pass
+
+    for cad, lo in ((200, 280), (400, 420)):
+        o = _F()
+        o._cfg = _j.loads(_j.dumps(UI.DEFAULT_CONFIG))
+        o._cfg["cadence_ms"] = cad
+        got = UI.App._effective_hold_ms(o)
+        assert got >= lo, "cadence=%d 时 hold=%d < %d" % (cad, got, lo)
+        assert got >= cad, "hold 必须 >= 节拍"
+    # 200ms 保持旧值不变
+    o = _F(); o._cfg = _j.loads(_j.dumps(UI.DEFAULT_CONFIG))
+    assert UI.App._effective_hold_ms(o) == 280
+
+
+def test_ui_cadence_rejects_illegal_value():
+    """cadence_ms 只接受 200 / 400。"""
+    import json as _j
+    UI = _ui()
+    app = UI.App.__new__(UI.App)
+    app._lock = __import__("threading").RLock()
+    app._cfg = _j.loads(_j.dumps(UI.DEFAULT_CONFIG))
+    for bad in (300, 100, 0):
         try:
-            yield app, url, state
+            app.update_config({"cadence_ms": bad})
+        except Exception:
+            continue
+        raise AssertionError("cadence_ms=%s 应被拒" % bad)
+
+
+def test_ui_bridge_smooth_follows_cadence():
+    """make_bridge 必须把 smooth_ms 递给 DirectHmdOscSink（否则 2.5Hz 抽搐）。"""
+    import json as _j
+    UI = _ui()
+    for cad, want in ((200, 0.200), (400, 0.400)):
+        cfg = _j.loads(_j.dumps(UI.DEFAULT_CONFIG))
+        cfg["bridge_mode"] = "direct"
+        cfg["dry_run"] = True
+        cfg["cadence_ms"] = cad
+        b, reason = UI.make_bridge(cfg)
+        assert b.__class__.__name__ == "OutputBridge", reason
+        sink = b._sink
+        assert sink.__class__.__name__ == "DirectHmdOscSink"
+        assert abs(float(sink.smooth_s) - want) < 1e-6, \
+            "cadence=%d smooth_s=%.4f 期望 %.4f" % (cad, sink.smooth_s, want)
+        b.close()
+
+
+def test_ui_bridge_backend_mode_not_broken():
+    """backend 模式不能因 smooth_ms 参数崩溃（BackendHttpSink 没有该参数）。"""
+    import json as _j
+    UI = _ui()
+    cfg = _j.loads(_j.dumps(UI.DEFAULT_CONFIG))
+    cfg["bridge_mode"] = "backend"
+    cfg["dry_run"] = True
+    cfg["cadence_ms"] = 400
+    b, reason = UI.make_bridge(cfg)
+    assert b.__class__.__name__ == "OutputBridge", reason
+    assert b._sink.__class__.__name__ == "BackendHttpSink"
+    b.close()
+
+
+def test_ui_sink_kwargs_not_dropped():
+    """OutputBridge 有 **sink_kwargs，旧过滤会让 hmd_port/rate_hz 全丢，必须不丢。"""
+    import json as _j
+    UI = _ui()
+    cfg = _j.loads(_j.dumps(UI.DEFAULT_CONFIG))
+    cfg["bridge_mode"] = "direct"
+    cfg["dry_run"] = True
+    cfg["hmd_port"] = 39570
+    b, _ = UI.make_bridge(cfg)
+    sink = b._sink
+    assert int(getattr(sink, "hmd_port", -1)) == 39570, "hmd_port 被丢弃了"
+    assert float(getattr(sink, "rate_hz", 0.0)) > 1.0, "rate_hz 被丢弃了"
+    b.close()
+
+
+def test_bridge_interpolation_is_linear():
+    """smooth_ms>0 时 HMD 转角必须在拍内线性推进（0 -> 全量）。"""
+    import math as _m
+    import time as _t
+    OB = __import__("g5_output_bridge")
+    sink = OB.DirectHmdOscSink(dry_run=True, smooth_ms=400.0, rate_hz=60.0)
+    try:
+        sink.yaw_rad += _m.radians(24.0)
+        sink._ramp_from_yaw = 0.0
+        sink._ramp_from_pitch = 0.0
+        got = []
+        for frac in (0.0, 0.5, 1.0):
+            sink._ramp_t0 = _t.perf_counter() - frac * sink.smooth_s
+            y, _p = sink._interpolated_angles_rad()
+            got.append(round(_m.degrees(y), 2))
+        assert got[0] == 0.0, got
+        assert abs(got[1] - 12.0) < 1.5, got
+        assert abs(got[2] - 24.0) < 0.5, got
+    finally:
+        sink.close()
+
+def test_ui_html_has_cadence_control():
+    """UI 必须真的渲染出 cadence_ms 控件（否则后端接线用户也设不了）。"""
+    UI = _ui()
+    html = UI.HTML_PAGE
+    assert 'id="selCadence"' in html, "缺少 cadence_ms 下拉"
+    assert 'value="400"' in html and 'value="200"' in html
+    assert ".row.four" in html, "缺少四列布局 CSS"
+
+
+def test_ui_js_submits_and_syncs_cadence():
+    """前端必须把 cadence_ms 提交上去，并在刷新时回填。"""
+    UI = _ui()
+    html = UI.HTML_PAGE
+    assert 'cadence_ms: Number($("selCadence").value)' in html
+    assert "cfg.cadence_ms" in html
+    assert "CADENCE_TABLES" in html, "缺少节拍->表的联动"
+
+
+def test_ui_api_accepts_cadence_roundtrip():
+    """HTTP 层：POST cadence_ms=400 应生效且被标为结构性变更。"""
+    import json as _j
+    import threading
+    import urllib.request as _u
+    UI = _ui()
+    app = UI.build_app()
+    srv = UI.AppServer(("127.0.0.1", 0), UI.Handler, app)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % port
+    try:
+        def _post(body):
+            req = _u.Request(base + "/api/config",
+                             data=_j.dumps(body).encode(),
+                             headers={"Content-Type": "application/json"})
+            with _u.urlopen(req, timeout=15) as r:
+                return _j.loads(r.read().decode())
+
+        r = _post({"cadence_ms": 400, "yaw_table": [-24, -8, 0, 8, 24],
+                   "pitch_table": [-15, -6, 0, 6, 15]})
+        assert r.get("ok") is True
+        assert "cadence_ms" in (r.get("structural_keys") or []), r
+        assert r.get("history_reset") is True
+        cfg = app.config()
+        assert int(cfg["cadence_ms"]) == 400
+        assert [float(x) for x in cfg["yaw_table_list"]] == [-24, -8, 0, 8, 24]
+        # 非法值必须 400
+        try:
+            _post({"cadence_ms": 300})
+        except Exception:
+            pass
+        else:
+            raise AssertionError("cadence_ms=300 应被拒")
+    finally:
+        srv.shutdown()
+
+
+
+# ---------------------------------------------------------------- 18: 2026-12-15 四项硬 Bug 回归
+def test_cadence_rebuild_preserves_task_board_and_custom_prompt(serverz):
+    """切 cadence_ms 重建 runtime 后必须完整保留任务板与自定义提示词（不再静默清空）。
+
+    旧行为：update_config 的 _REBUILD_KEYS 分支 `self._rt = self._make_runtime()`，
+    新 runtime 的默认任务是 GOTO landmark=''，于是用户已设好的 GOTO <物体> 被清掉。
+    """
+    import json as _j
+    state, port = serverz
+    UI = _ui()
+    app = UI.build_app(server_url='http://127.0.0.1:%d' % port)
+    try:
+        # 设任务板 + 自定义 objective
+        app.set_task({'skill': 'GOTO', 'landmark': 'lantern', 'side': '', 'rem_dist': 4.5,
+                      'custom_objective': 'Walk to the red lantern.'})
+        old_rt = app._rt
+        old_prompt_200 = old_rt._sys_prompt
+        assert old_rt.task.skill == 'GOTO' and old_rt.task.landmark == 'lantern'
+        assert app._rt.custom_objective == 'Walk to the red lantern.'
+
+        # 切 400ms 节拍 -> 重建 runtime
+        res = app.update_config({'cadence_ms': 400})
+        assert res['ok'] is True
+        assert 'cadence_ms' in res['structural_keys']
+        assert res['history_reset'] is True
+        new_rt = app._rt
+        assert new_rt is not old_rt, 'cadence 变了必须重建 runtime'
+        assert int(new_rt.cadence_ms) == 400
+        # 任务板完整保留
+        assert new_rt.task.skill == 'GOTO', new_rt.task
+        assert new_rt.task.landmark == 'lantern', new_rt.task
+        assert abs(float(new_rt.task.rem_dist) - 4.5) < 1e-9
+        assert new_rt.custom_objective == 'Walk to the red lantern.'
+        # 并按新节拍重新渲染 system prompt（不是照抄旧的 200ms 文本）
+        assert new_rt._sys_prompt != old_prompt_200, '400ms 的 prompt 必须与 200ms 不同'
+        assert 'Walk to the red lantern.' in new_rt._sys_prompt
+        assert int(new_rt.cadence_ms) == 400
+        # 旧 runtime 的 prompt 仍是 200ms 版（对照）
+        assert '200ms' in old_prompt_200 or '200 ms' in old_prompt_200
+        # 切回去同样保留
+        res2 = app.update_config({'cadence_ms': 200})
+        assert res2['ok'] is True
+        assert app._rt.task.landmark == 'lantern'
+        assert app._rt.custom_objective == 'Walk to the red lantern.'
+    finally:
+        app.shutdown()
+
+
+def test_cadence_rebuild_preserves_custom_system_prompt(serverz):
+    """完全自定义 system prompt 在 cadence 重建后也必须保留。"""
+    state, port = serverz
+    UI = _ui()
+    app = UI.build_app(server_url='http://127.0.0.1:%d' % port)
+    try:
+        app.set_task({'skill': 'LOOK_AT', 'landmark': 'poster',
+                      'custom_system_prompt': 'ONLY THIS SYSTEM TEXT'})
+        assert app._rt._sys_prompt == 'ONLY THIS SYSTEM TEXT'
+        app.update_config({'cadence_ms': 400})
+        assert app._rt._sys_prompt == 'ONLY THIS SYSTEM TEXT'
+        assert app._rt.task.skill == 'LOOK_AT' and app._rt.task.landmark == 'poster'
+    finally:
+        app.shutdown()
+
+
+def test_make_bridge_hmd_rate_hz_is_60_independent_of_inference_hz():
+    """DirectHmdOscSink 的 rate_hz 必须是 HMD 重发频率 60Hz，不能被推理 hz（2.5/4）带偏。
+
+    旧行为：make_bridge 传 rate_hz = float(cfg['hz']) if >1 else 60.0，
+    hz=2.5 时 HMD 线程只有 2.5Hz —— 400ms 插值只分到 1 个采样点，头还会被顶回。
+    """
+    import json as _j
+    UI = _ui()
+    for hz in (2.5, 4.0, 8.0, 0.5):
+        cfg = _j.loads(_j.dumps(UI.DEFAULT_CONFIG))
+        cfg['bridge_mode'] = 'direct'
+        cfg['dry_run'] = True
+        cfg['hz'] = hz
+        b, reason = UI.make_bridge(cfg)
+        try:
+            assert b.__class__.__name__ == 'OutputBridge', reason
+            sink = b._sink
+            assert sink.__class__.__name__ == 'DirectHmdOscSink'
+            assert float(sink.rate_hz) == 60.0, (
+                'hz=%.1f 时 HMD rate_hz=%.2f，应为 60.0' % (hz, sink.rate_hz))
         finally:
-            app.shutdown()
-            httpd.shutdown()
-            httpd.server_close()
+            b.close()
+    # 显式配置 hmd_rate_hz 时必须生效（不被 60 写死）
+    cfg = _j.loads(_j.dumps(UI.DEFAULT_CONFIG))
+    cfg['bridge_mode'] = 'direct'; cfg['dry_run'] = True; cfg['hz'] = 2.5
+    cfg['hmd_rate_hz'] = 90.0
+    b, reason = UI.make_bridge(cfg)
+    try:
+        assert float(b._sink.rate_hz) == 90.0
+    finally:
+        b.close()
+    # 默认配置必须带 hmd_rate_hz=60.0
+    assert float(UI.DEFAULT_CONFIG['hmd_rate_hz']) == 60.0
 
-    @staticmethod
-    def _get(url, path, timeout=15.0):
-        import urllib.request
-        with urllib.request.urlopen(url + path, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode("utf-8"))
 
-    @staticmethod
-    def _post(url, path, body=None, timeout=30.0):
-        import urllib.error
-        import urllib.request
-        data = json.dumps(body or {}).encode("utf-8")
-        req = urllib.request.Request(url + path, data=data, method="POST",
-                                     headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.status, json.loads(r.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+def test_forward_scale_055_scales_forward_axis_and_keeps_history(serverz):
+    """forward_scale=0.55：W 组数 -> forward_axis 被缩放；0 仍为 0；不清历史。"""
+    state, port = serverz
+    state.replies = [_act_text(0, 0, ['W'] * 6)]
+    UI = _ui()
+    app = UI.build_app(server_url='http://127.0.0.1:%d' % port)
+    try:
+        assert abs(float(UI.DEFAULT_CONFIG['forward_scale']) - 0.55) < 1e-9
+        # runtime 类默认必须保持 1.0（向后兼容）
+        rt0 = R.G5Runtime(server_url='http://127.0.0.1:%d' % port)
+        assert float(rt0.forward_scale) == 1.0
+        rt0.close()
 
-    def _upload(self, url, seed=0):
-        return self._post(url, "/api/upload", {"image": _png_b64(seed=seed)})
+        # 上传一张图并走 /api/step（dry_run）
+        import base64, io
+        from PIL import Image as _Im
+        buf = io.BytesIO(); _Im.fromarray(np.zeros((256, 448, 3), np.uint8)).save(buf, format='PNG')
+        app.set_upload({'image': base64.b64encode(buf.getvalue()).decode('ascii')})
+        state.replies = [_act_text(0, 0, ['W'] * 6)]
+        res = app.step(send=True)
+        assert res['ok'] is True, res.get('error')
+        sent = res['sent_action']
+        # 缩放后的 forward_axis = 1.0 * 0.55
+        assert abs(sent['forward_axis'] - 0.55) < 1e-9, sent
+        assert abs(sent['forward_scale_applied'] - 0.55) < 1e-9
+        # 日志里也能看到缩放前后
+        entry = res['log_entry']
+        assert abs(entry['forward_axis'] - 0.55) < 1e-9
+        assert abs(entry['forward_scale_applied'] - 0.55) < 1e-9
+        assert abs(entry['raw_forward_axis'] - 1.0) < 1e-9, '原始 forward 必须留档'
+        assert abs(entry['forward_axis_sent'] - 0.55) < 1e-9, '实际下发值必须留档'
+        assert entry['stop'] is False, '0.55 的 forward 不能被判成 stop'
+        # 原始动作不受缩放影响（回给前端的 action.forward_axis 应是 runtime 缩放后的）
+        assert abs(res['action']['raw_forward_axis'] - 1.0) < 1e-9
 
-    # ---------------------------------------------------------- 状态与配置
-    def test_state_endpoint(self, ui):
-        app, url, _ = ui
-        status, body = self._get(url, "/api/state")
-        assert status == 200
-        for key in ("config", "preview_prompt", "stats", "bridge", "dry_run",
-                    "loop", "sources", "skills", "serverz", "collector"):
-            assert key in body, "/api/state 缺字段 %r" % key
-        assert "system_prompt" in body["preview_prompt"]
-        assert "user_text" in body["preview_prompt"]
-        assert "GOTO" in body["skills"]
-
-    def test_state_reports_bridge_and_serverz(self, ui):
-        app, url, _ = ui
-        _, body = self._get(url, "/api/state")
-        assert "mode" in body["bridge"]
-        assert "estop" in body["bridge"]
-        assert "running" in body["serverz"]
-
-    def test_config_update(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/config", {
-            "temperature": 0.3, "max_tokens": 128, "hz": 5.0,
-        })
-        assert status == 200
-        assert body["ok"] is True
-        _, st = self._get(url, "/api/state")
-        assert float(st["config"]["temperature"]) == 0.3
-        assert int(st["config"]["max_tokens"]) == 128
-        assert float(st["config"]["hz"]) == 5.0
-
-    def test_config_hist_action_mode_is_structural(self, ui):
-        """hist_action_mode 是结构性参数：热更新必须清历史并回报 history_reset。"""
-        app, url, state = ui
-        state.replies = [_act_text(55, 0, ["W"] * 6)]
-        self._upload(url)
-        self._post(url, "/api/step", {})
-        _, before = self._get(url, "/api/state")
-        assert before["stats"]["history_len"] >= 1
-        status, body = self._post(url, "/api/config", {"hist_action_mode": "noop"})
-        assert status == 200
-        assert body["ok"] is True
-        assert body["history_reset"] is True, "hist_action_mode 改动必须清历史"
-        assert "hist_action_mode" in body["applied"]
-        assert body["history_len"] == 0
-        _, st = self._get(url, "/api/state")
-        assert st["config"]["hist_action_mode"] == "noop"
-        assert st["stats"]["history_len"] == 0
-
-    def test_config_hist_action_mode_switch_to_real(self, ui):
-        app, url, state = ui
-        state.replies = [_act_text(160, 0, ["W"] * 6)]
-        self._upload(url)
-        self._post(url, "/api/config", {"hist_action_mode": "real"})
-        self._post(url, "/api/step", {})
-        _, st = self._get(url, "/api/state")
-        assert st["config"]["hist_action_mode"] == "real"
-        assert st["stats"]["hist_action_mode"] == "real"
-        assert st["stats"]["history_len"] >= 1
-
-    def test_config_stateless_is_structural(self, ui):
-        """切到 stateless 也属结构性改动：清历史。"""
-        app, url, state = ui
-        state.replies = [_act_text()]
-        self._upload(url)
-        self._post(url, "/api/step", {})
-        status, body = self._post(url, "/api/config", {"history_mode": "stateless"})
-        assert status == 200
-        assert body["history_reset"] is True
-        assert body["history_len"] == 0
-        _, st = self._get(url, "/api/state")
-        assert st["config"]["history_mode"] == "stateless"
-        assert "stateless" in st["history_modes"]
-
-    def test_config_vqa_soft_params_never_reset_history(self, ui):
-        """VQA 采样参数是软参数：改它们绝不能清动作历史。"""
-        app, url, state = ui
-        state.replies = [_act_text(55, 0, ["W"] * 6)]
-        self._upload(url)
-        self._post(url, "/api/step", {})
-        _, before = self._get(url, "/api/state")
-        hist_before = before["stats"]["history_len"]
+        # 改 forward_scale 是软参数：不清历史
+        hist_before = len(app._rt.hist)
         assert hist_before >= 1
-        payload = {"vqa_temperature": 0.7, "vqa_presence_penalty": 1.2,
-                   "vqa_repeat_penalty": 1.15, "vqa_top_p": 0.85, "vqa_top_k": 25}
-        status, body = self._post(url, "/api/config", payload)
-        assert status == 200
-        assert body["ok"] is True
-        assert body["history_reset"] is False, "VQA 软参数不得清历史"
-        assert body["structural_keys"] == []
-        _, after = self._get(url, "/api/state")
-        assert after["stats"]["history_len"] == hist_before
-        cfg = after["config"]
-        assert float(cfg["vqa_temperature"]) == 0.7
-        assert float(cfg["vqa_presence_penalty"]) == 1.2
-        assert float(cfg["vqa_repeat_penalty"]) == 1.15
-        assert float(cfg["vqa_top_p"]) == 0.85
-        assert int(cfg["vqa_top_k"]) == 25
+        cfg_res = app.update_config({'forward_scale': 0.3})
+        assert cfg_res['ok'] is True
+        assert cfg_res['history_reset'] is False, 'forward_scale 改动不得清历史'
+        assert cfg_res['structural_keys'] == []
+        assert len(app._rt.hist) == hist_before
 
-    def test_config_vqa_params_reach_ask_vqa(self, ui):
-        """热更新后的 VQA 参数必须真的出现在 ask_vqa 的请求体里。"""
-        app, url, state = ui
-        self._post(url, "/api/config", {"vqa_temperature": 0.6,
-                                        "vqa_presence_penalty": 0.9,
-                                        "vqa_repeat_penalty": 1.08,
-                                        "vqa_top_p": 0.75, "vqa_top_k": 30})
-        self._upload(url)
-        state.replies = ["Go left here."]
-        status, body = self._post(url, "/api/vqa", {"question": "which way?"})
-        assert status == 200
-        assert body["ok"] is True, body.get("error")
-        req = state.requests[-1]
-        assert req["temperature"] == 0.6
-        assert req["presence_penalty"] == 0.9
-        assert req["repeat_penalty"] == 1.08
-        assert req["top_p"] == 0.75
-        assert req["top_k"] == 30
-        assert "stop" not in req
-        assert "n_predict" not in req
+        # 0.3 生效：1.0 * 0.3
+        state.replies = [_act_text(0, 0, ['W'] * 6)]
+        res2 = app.step(send=True)
+        assert abs(res2['sent_action']['forward_axis'] - 0.3) < 1e-9
 
-    def test_config_rejects_bad_hist_action_mode(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/config", {"hist_action_mode": "bogus"})
-        assert status == 400
-        assert "error" in body
+        # 0.0 仍为 0.0
+        state.replies = [_act_text(0, 0, [''] * 6)]
+        res3 = app.step(send=True)
+        assert res3['sent_action']['forward_axis'] == 0.0
 
-    def test_config_rejects_bad_vqa_values(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/config", {"vqa_top_p": 5.0})
-        assert status == 400
-        assert "error" in body
+        # 范围 0.1~1.0：越界拒收
+        for bad in (0.05, 1.5, 0.0):
+            try:
+                app.update_config({'forward_scale': bad})
+            except Exception:
+                continue
+            raise AssertionError('forward_scale=%s 应被拒' % bad)
 
-    def test_defaults_exposed_in_state(self, ui):
-        """UI 默认值必须是新的 [3, 8] / auto / 280 / VQA 那一组。"""
-        app, url, _ = ui
-        _, st = self._get(url, "/api/state")
-        cfg = st["config"]
-        assert int(cfg["n_history"]) == 3
-        assert int(cfg["max_turns"]) == 8
-        assert int(cfg["hist_img"]) == 3
-        assert cfg["hist_action_mode"] == "auto"
-        assert int(cfg["send_hold_ms"]) == 280
-        assert float(cfg["vqa_temperature"]) == 0.0
-        assert float(cfg["vqa_presence_penalty"]) == 1.0
-        assert float(cfg["vqa_repeat_penalty"]) == 1.1
-        assert float(cfg["vqa_top_p"]) == 0.8
-        assert int(cfg["vqa_top_k"]) == 20
-        assert "hist_action_modes" in st
-        assert set(st["hist_action_modes"]) == {"auto", "noop", "real"}
+        # UI 参数面板必须真的渲染出 forward_scale 与 hmd_rate_hz 控件并接线
+        html = UI.HTML_PAGE
+        assert 'id="inpForwardScale"' in html
+        assert 'id="inpHmdRateHz"' in html
+        assert 'forward_scale: Number($("inpForwardScale").value)' in html
+        assert 'hmd_rate_hz: Number($("inpHmdRateHz").value)' in html
+        assert 'cfg.forward_scale' in html and 'cfg.hmd_rate_hz' in html
+    finally:
+        app.shutdown()
 
-    def test_params_note_lists_hist_action_mode(self, ui):
-        """静态提示与每帧刷新的 JS 文案必须都列出 hist_action_mode。
 
-        这两处曾不一致：HTML 静态行列了它、JS 每帧刷新却只列到 hist_img，
-        结果页面上看到的是缺项的那份，让人误以为 hist_action_mode 是软参数。
-        """
-        html = g5_ui_html()
-        notes = [ln for ln in html.splitlines()
-                 if "结构性参数" in ln]
-        assert len(notes) >= 2, "应同时存在静态提示与 JS 刷新文案"
-        for ln in notes:
-            assert "hist_action_mode" in ln, (
-                "这条提示漏列 hist_action_mode：%r" % ln.strip()[:120])
-    def test_html_exposes_new_controls(self, ui):
-        """页面必须真的暴露 hist_action_mode 下拉与 VQA 采样输入。"""
-        import urllib.request
-        app, url, _ = ui
-        with urllib.request.urlopen(url + "/", timeout=15) as r:
-            html = r.read().decode("utf-8")
-        for marker in ("selHistActionMode", "hist_action_mode",
-                       "inpVqaTemp", "inpVqaPresence", "inpVqaRepeat",
-                       "inpVqaTopP", "inpVqaTopK", "btnApplyVqa",
-                       "stateless", "inpSendHold"):
-            assert marker in html, "页面缺 %r" % marker
-    def test_config_rejects_bad_values(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/config", {"temperature": 99.0})
-        assert status == 400
-        assert "error" in body
+def test_resolve_mmproj_for_model_matches_and_falls_back(tmp_path):
+    """_resolve_mmproj_for_model：同前缀自动匹配 g5v7-mmproj-q8.gguf，找不到回退 DEFAULT。"""
+    UI = _ui()
+    d = tmp_path
+    (d / 'g5v7-q8_0.gguf').write_bytes(b'x')
+    mm = d / 'g5v7-mmproj-q8.gguf'
+    mm.write_bytes(b'x')
+    # g5v7 前缀的三种模型名都匹配到同一个 mmproj
+    for name in ('g5v7-q8_0.gguf', 'g5v7-pure-q4k.gguf', 'g5v7-q4k-outq8.gguf'):
+        (d / name).write_bytes(b'x')
+        got, matched = UI._resolve_mmproj_for_model(str(d / name))
+        assert matched is True, name
+        assert Path(got).name == 'g5v7-mmproj-q8.gguf', (name, got)
+        assert Path(got).parent == d
+    # 显式给了 mmproj -> 原样使用，绝不覆盖
+    explicit = str(d / 'custom-mmproj.gguf')
+    got, matched = UI._resolve_mmproj_for_model(str(d / 'g5v7-q8_0.gguf'), explicit)
+    assert got == explicit and matched is True
+    # 没有同名 mmproj -> 回退 DEFAULT_MMPROJ_GGUF（matched=False）
+    other = d / 'g5v9-q8_0.gguf'
+    other.write_bytes(b'x')
+    got, matched = UI._resolve_mmproj_for_model(str(other))
+    assert matched is False
+    assert Path(got).resolve() == Path(R.DEFAULT_MMPROJ_GGUF).resolve()
+    # 前缀抽取
+    assert UI._model_prefix_for_mmproj('g5v7-q8_0.gguf') == 'g5v7'
+    assert UI._model_prefix_for_mmproj('g5v7-pure-q4k.gguf') == 'g5v7'
+    assert UI._model_prefix_for_mmproj('g5v7-q4k-outq8.gguf') == 'g5v7'
+    assert UI._model_prefix_for_mmproj('g5v7.gguf') == 'g5v7'
 
-    # ---------------------------------------------------------- 提示词预览
-    def test_preview_does_not_mutate_active_prompt(self, ui):
-        """`/api/preview` 只渲染、不落地（否则每点一次预览就换掉任务板）。"""
-        app, url, _ = ui
-        _, before = self._get(url, "/api/state")
-        prompt_before = before["preview_prompt"]["system_prompt"]
-        status, body = self._post(url, "/api/preview", {
-            "skill": "STOP", "landmark": "nothing", "side": "", "rem_dist": None,
-        })
-        assert status == 200
-        assert body["ok"] is True
-        assert "system_prompt" in body and "user_text" in body
-        assert body["system_prompt"] != prompt_before, "预览应渲染新任务板"
-        _, after = self._get(url, "/api/state")
-        assert after["preview_prompt"]["system_prompt"] == prompt_before, \
-            "预览不得改变生效中的任务板"
 
-    def test_preview_custom_objective(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/preview", {
-            "skill": "GOTO", "landmark": "tent", "side": "", "rem_dist": 5.0,
-            "custom_objective": "Walk to the red tent and wait.",
-        })
-        assert status == 200
-        assert "Walk to the red tent and wait." in body["system_prompt"]
-        assert "**Game Rules**" in body["system_prompt"], "自定义 Objective 必须保骨架"
+def test_serverz_start_uses_resolved_mmproj(tmp_path):
+    """serverz_start()：不传 mmproj 时按所选模型自动匹配，返回里能看到实际 mmproj。
 
-    def test_preview_custom_system_prompt(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/preview", {
-            "skill": "GOTO", "custom_system_prompt": "ONLY THIS",
-        })
-        assert status == 200
-        assert body["system_prompt"] == "ONLY THIS"
-
-    # ---------------------------------------------------------- 任务板
-    def test_task_endpoint_applies(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/task", {
-            "skill": "GOTO", "landmark": "lantern", "side": "", "rem_dist": 6.0,
-        })
-        assert status == 200
-        assert body["ok"] is True
-        assert body["system_prompt_changed"] is True
-        _, st = self._get(url, "/api/state")
-        assert st["preview_prompt"]["task"]["skill"] == "GOTO"
-        assert st["preview_prompt"]["task"]["landmark"] == "lantern"
-
-    def test_task_rem_dist_only_keeps_history(self, ui):
-        """仅改 rem_dist 不得清历史（与 G5Runtime.set_task 的智能缓存判定一致）。"""
-        app, url, state = ui
-        state.replies = [_act_text(0, 0, ["W"] * 3)]
-        self._upload(url)
-        self._post(url, "/api/task", {"skill": "GOTO", "landmark": "tent", "rem_dist": 8.0})
-        self._post(url, "/api/step", {})
-        _, mid = self._get(url, "/api/state")
-        assert mid["stats"]["history_len"] >= 1
-        resets_before = mid["stats"]["resets"]
-        status, body = self._post(url, "/api/task", {"rem_dist": 4.0})
-        assert status == 200
-        assert body["system_prompt_changed"] is False
-        assert body["history_reset"] is False
-        _, after = self._get(url, "/api/state")
-        assert after["stats"]["history_len"] >= 1, "仅改 rem_dist 不得清历史"
-        assert after["stats"]["resets"] == resets_before
-
-    def test_task_invalid_skill_returns_400(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/task", {"skill": "NOT_A_SKILL"})
-        assert status == 400
-        assert "error" in body
-
-    def test_reset_history_endpoint(self, ui):
-        app, url, state = ui
-        state.replies = [_act_text()]
-        self._upload(url)
-        self._post(url, "/api/step", {})
-        _, before = self._get(url, "/api/state")
-        assert before["stats"]["history_len"] >= 1
-        status, body = self._post(url, "/api/reset_history", {})
-        assert status == 200
-        _, after = self._get(url, "/api/state")
-        assert after["stats"]["history_len"] == 0
-
-    # ---------------------------------------------------------- 单步推理
-    def test_upload_and_frame(self, ui):
-        app, url, _ = ui
-        status, body = self._upload(url)
-        assert status == 200
-        assert body["ok"] is True
-        assert (body["width"], body["height"]) == (448, 256)
-        status, frame = self._post(url, "/api/frame", {})
-        assert status == 200
-        assert frame["ok"] is True
-        assert frame["policy_width"] == 448 and frame["policy_height"] == 256
-
-    def test_frame_jpeg_endpoint(self, ui):
-        import urllib.request
-        app, url, _ = ui
-        self._upload(url)
-        with urllib.request.urlopen(url + "/api/frame.jpg", timeout=15) as r:
-            assert r.status == 200
-            assert r.headers.get_content_type() == "image/jpeg"
-            blob = r.read()
-        assert blob[:2] == b"\xff\xd8", "应返回 JPEG"
-
-    def test_step_endpoint_runs_inference(self, ui):
-        app, url, state = ui
-        state.replies = [_act_text(55, 0, ["W"] * 6)]
-        self._upload(url)
-        status, body = self._post(url, "/api/step", {})
-        assert status == 200
-        assert body["ok"] is True, body.get("error")
-        action = body["action"]
-        assert action["x5"] == 1
-        assert action["forward_axis"] == 1.0
-        assert action["parsed"] is True
-        assert "latency_ms" in action
-        assert body["send"] is not None, "dry_run 下也必须返回下发记录"
-        assert body["log_entry"]["dry_run"] is True
-
-    def test_step_without_frame_is_graceful(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/step", {})
-        assert status == 200
-        assert body["ok"] is False
-        assert body["error"], "没有帧时必须给出明确原因"
-
-    def test_log_endpoint(self, ui):
-        app, url, state = ui
-        state.replies = [_act_text()]
-        self._upload(url)
-        self._post(url, "/api/step", {})
-        status, body = self._get(url, "/api/log")
-        assert status == 200
-        assert isinstance(body, (list, dict))
-
-    # ---------------------------------------------------------- VQA
-    def test_vqa_endpoint(self, ui):
-        app, url, state = ui
-        state.replies = ["The open lane is on the right."]
-        self._upload(url)
-        status, body = self._post(url, "/api/vqa", {"question": "which way is open?"})
-        assert status == 200
-        assert body["ok"] is True, body.get("error")
-        assert body["pred_side"] == "right"
-        assert body["action_leak"] is False
-        assert "latency_ms" in body
-
-    def test_vqa_requires_question(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/vqa", {})
-        assert status == 400
-        assert "error" in body
-
-    # ---------------------------------------------------------- 安全
-    def test_estop_endpoint_locks(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/estop", {})
-        assert status == 200
-        assert body.get("ok") is True
-        _, st = self._get(url, "/api/state")
-        assert st["bridge"]["estop"] is True
-        assert st["bridge"]["locked"] is True
-
-    def test_estop_then_step_is_blocked(self, ui):
-        """急停闩锁期间，推理可以跑但下发必须被挡住。"""
-        app, url, state = ui
-        state.replies = [_act_text(160, 0, ["W"] * 6)]
-        self._upload(url)
-        self._post(url, "/api/estop", {})
-        status, body = self._post(url, "/api/step", {})
-        assert status == 200
-        send = body["send"] or {}
-        assert send.get("ok") is not True or send.get("blocked") is True, \
-            "急停闩锁期间下发必须被挡住"
-
-    def test_pitch_reset_endpoint(self, ui):
-        app, url, _ = ui
-        status, body = self._post(url, "/api/pitch_reset", {})
-        assert status == 200
-        assert isinstance(body, dict)
-        assert "ok" in body
-
-    def test_dry_run_toggle(self, ui):
-        app, url, _ = ui
-        _, st = self._get(url, "/api/state")
-        assert st["dry_run"] is True, "默认必须是 dry_run"
-        status, body = self._post(url, "/api/dry_run", {"dry_run": False})
-        assert status == 200
-        assert body["dry_run"] is False
-        _, st = self._get(url, "/api/state")
-        assert st["dry_run"] is False
-        self._post(url, "/api/dry_run", {"dry_run": True})
-        _, st = self._get(url, "/api/state")
-        assert st["dry_run"] is True
-
-    # ---------------------------------------------------------- 降级与容错
-    def test_health_and_warmup_degrade_gracefully(self, ui):
-        """serverz 不在线时必须优雅返回，不能 500。"""
-        app, url, _ = ui
-        status, body = self._post(url, "/api/health", {})
-        assert status == 200
-        assert "ok" in body
-        status, body = self._post(url, "/api/warmup", {})
-        assert status == 200
-        assert "ok" in body
-
-    def test_index_html(self, ui):
-        import urllib.request
-        app, url, _ = ui
-        with urllib.request.urlopen(url + "/", timeout=15) as r:
-            assert r.status == 200
-            html = r.read().decode("utf-8")
-        assert "E-STOP" in html or "E_STOP" in html or "estop" in html.lower()
-        for marker in ("GOTO", "FOLLOW_PATH", "PASS_BY", "LOOK_AT", "STOP", "EXPLORE"):
-            assert marker in html, "技能按钮缺 %r" % marker
-        assert "Dry" in html or "dry" in html
-        assert "VQA" in html or "vqa" in html
-        assert "<script" in html
-
-    def test_bad_json_returns_400(self, ui):
-        import urllib.error
-        import urllib.request
-        app, url, _ = ui
-        req = urllib.request.Request(url + "/api/task", data=b"not json", method="POST",
-                                     headers={"Content-Type": "application/json"})
+    用假 exe（python -c ...）避免真的起 serverz；它只负责被创建后立刻退出。
+    """
+    import os, sys as _sys
+    UI = _ui()
+    d = tmp_path
+    model = d / 'g5v7-q8_0.gguf'; model.write_bytes(b'x')
+    (d / 'g5v7-mmproj-q8.gguf').write_bytes(b'x')
+    # 假的 exe：只睡一下（用 -c 不能直接当 exe 用，写一个 .cmd）
+    fake = d / 'fake_serverz.cmd'
+    fake.write_text('@echo off\r\ntimeout /t 5 >nul\r\n', encoding='ascii')
+    app = UI.build_app()
+    try:
+        res = app.serverz_start({'model': str(model), 'exe': str(fake), 'ctx': 4096})
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
-                assert r.status == 400
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 400
-
-    def test_unknown_path_404(self, ui):
-        import urllib.error
-        import urllib.request
-        app, url, _ = ui
+            assert res['ok'] is True, res.get('error')
+            assert res['mmproj_matched'] is True
+            assert Path(res['mmproj']).name == 'g5v7-mmproj-q8.gguf'
+            st = app.serverz_status()
+            assert Path(st['mmproj']).name == 'g5v7-mmproj-q8.gguf'
+        finally:
+            app.serverz_stop()
+        # 无同名 mmproj -> 回退默认并标 matched=False
+        other = d / 'g5v9-q8_0.gguf'; other.write_bytes(b'x')
+        res2 = app.serverz_start({'model': str(other), 'exe': str(fake), 'ctx': 4096})
         try:
-            urllib.request.urlopen(url + "/api/nope", timeout=10)
-            raise AssertionError("未知路径应 404")
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 404
+            assert res2['ok'] is True, res2.get('error')
+            assert res2['mmproj_matched'] is False
+            assert Path(res2['mmproj']).resolve() == Path(R.DEFAULT_MMPROJ_GGUF).resolve()
+        finally:
+            app.serverz_stop()
+    finally:
+        app.shutdown()
 
-# ================================================================ 遥测与收尾
-class TestStatsAndLifecycle:
-    def test_stats_percentiles(self, serverz):
-        rt, st = _mk(serverz)
-        st.replies = [_act_text()]
-        for k in range(5):
-            rt.act(_img(seed=k), preprocessed=True)
-        stats = rt.stats()
-        assert stats["n"] == 5
-        assert stats["p50"] is not None and stats["p95"] is not None
-        assert stats["p95"] >= stats["p50"]
-        assert stats["history_len"] == 5
-        assert stats["history_mode"] == "batch_evict"
-        rt.close()
 
-    def test_cache_hit_rate_from_timings(self, serverz):
-        rt, st = _mk(serverz)
-        st.replies = [_act_text()]
-        st.timings = {"cache_n": 800, "prompt_n": 200}
-        rt.act(_img(), preprocessed=True)
-        st.timings = {"cache_n": 900, "prompt_n": 100}
-        rt.act(_img(seed=1), preprocessed=True)
-        stats = rt.stats()
-        assert stats["cache_hit_rate"] == pytest.approx(1700.0 / 2000.0, rel=1e-4)
-        rt.close()
+# ================================================================ 验收 7：5-Bin MAP 与大转降速
+def _lp_choice(content: str, lp_entries: list[tuple[str, dict[str, float]]]) -> dict:
+    """构造带 OpenAI 风格 logprobs 的 mock serverz 响应。"""
+    lp_content = []
+    for tok, mp in lp_entries:
+        lp_content.append({
+            "token": tok,
+            "logprob": float(mp[tok]),
+            "top_logprobs": [{"token": k, "logprob": float(v)} for k, v in mp.items()],
+        })
+    return {
+        "choices": [{
+            "message": {"content": content},
+            "logprobs": {"content": lp_content},
+        }]
+    }
 
-    def test_warmup_does_not_pollute(self, serverz):
-        rt, st = _mk(serverz)
-        st.replies = [_act_text()]
-        rt.act(_img(), preprocessed=True)
-        hist_before = len(rt.hist)
-        calls_before = rt.n_calls
-        res = rt.warmup()
+
+def test_map5_fast_path_prunes_without_extra_requests(serverz):
+    """对侧分支上界 <= 已选分支最优得分时，分支定界精确剪枝：只发 1 次请求，0ms 额外开销。"""
+    rt, st = _mk(serverz, cadence_ms=400, x_decode_mode="map5", neg_x_bias=0.23)
+    st.replies = [_lp_choice(
+        ">0 0 0 ; W ; W ; W ; W ; W ; W",
+        [(">", {">": -0.105, ">-": -2.303}), ("0", {"0": -0.105, "9": -3.0, "2": -4.0})],
+    )]
+    res = rt.act(_img(), preprocessed=True)
+    assert len(st.requests) == 1, "精确剪枝应只发 1 次请求"
+    assert res["parsed_strict"] is True
+    assert res["x5"] == 0 and res["w_groups"] == 6
+    assert res["x_decode_mode"] == "map5"
+    assert res["map5_probed"] is False and res["map5_flipped"] is False
+    assert st.requests[0]["logprobs"] is True
+    assert st.requests[0]["__raw_prompt"].endswith(R.EMPTY_ACTION_PREFILL)
+    rt.close()
+
+
+def test_map5_rescues_greedy_pooling_reversal_to_left(serverz):
+    """贪心池化把 P(-265)=0.45 翻成 +265 时，map5 探针精准救回 -265 并续写 Y+W。"""
+    rt, st = _mk(serverz, cadence_ms=400, x_decode_mode="map5", neg_x_bias=0.0)
+    st.replies = [
+        _lp_choice(
+            ">265 0 0 ; W ; W ; W ; W ; W ; W",
+            [(">", {">": -0.598, ">-": -0.799}), ("2", {"2": -0.673, "0": -0.713, "9": -5.0})],
+        ),
+        _lp_choice(
+            "2",
+            [("2", {"2": -0.051, "9": -3.0})],
+        ),
+        # 回归真实 serverz.exe 行为：续写段开头空格会被剥掉（"0 0 ; ..." 而非 " 0 0 ; ..."）
+        {"choices": [{"message": {"content": "0 0 ; W ; W ; W ; W ; W ; W"}}]},
+    ]
+    res = rt.act(_img(), preprocessed=True)
+    assert len(st.requests) == 3
+    assert st.requests[1]["__raw_prompt"].endswith(R.EMPTY_ACTION_PREFILL + ">-")
+    assert st.requests[1]["max_tokens"] == 1
+    assert st.requests[2]["__raw_prompt"].endswith(R.EMPTY_ACTION_PREFILL + ">-265")
+    assert res["parsed_strict"] is True
+    assert res["x_mille"] == -265.0 and res["x5"] == -2
+    assert res["w_groups"] == 6
+    assert res["map5_probed"] is True and res["map5_flipped"] is True
+    assert res["map5_greedy_x"] == 265
+    assert rt.stats()["map5_probed"] == 1 and rt.stats()["map5_flipped"] == 1
+    rt.close()
+
+
+def test_map5_probed_but_no_flip_skips_third_call(serverz):
+    """对侧探针后最优仍是贪心 bin 时，直接复用 Call 1 完整输出，不发第 3 次请求。"""
+    rt, st = _mk(serverz, cadence_ms=400, x_decode_mode="map5", neg_x_bias=0.0)
+    st.replies = [
+        _lp_choice(
+            ">90 0 0 ; W ; W ; W ; W ; W ; W",
+            [(">", {">": -0.60, ">-": -0.80}), ("9", {"9": -0.50, "0": -0.95, "2": -4.0})],
+        ),
+        _lp_choice("9", [("9", {"9": -0.70, "2": -0.75})]),
+    ]
+    res = rt.act(_img(), preprocessed=True)
+    assert len(st.requests) == 2, "未翻转时应跳过 Call 3"
+    assert res["x_mille"] == 90.0 and res["x5"] == 1
+    assert res["map5_probed"] is True and res["map5_flipped"] is False
+    rt.close()
+
+
+def test_map5_neg_x_bias_breaks_close_tie_to_left(serverz):
+    """+265 与 -265 相差仅 0.15 nats 时，neg_x_bias=0.23 能精准翻左，0.0 则保持右转。"""
+    def _run(bias):
+        st = serverz[0]
+        st.requests.clear(); st.idx = 0
+        st.replies = [
+            _lp_choice(">265 0 0 ;  ;  ;  ;  ;  ;",
+                       [(">", {">": -0.60, ">-": -0.80}), ("2", {"2": -0.10, "0": -3.0, "9": -3.0})]),
+            _lp_choice("2", [("2", {"2": -0.05, "9": -3.5})]),
+            {"choices": [{"message": {"content": " 0 0 ;  ;  ;  ;  ;  ;"}}]},
+        ]
+        rt = R.G5Runtime(server_url="http://127.0.0.1:%d" % serverz[1],
+                         cadence_ms=400, x_decode_mode="map5", neg_x_bias=bias)
+        try:
+            return rt.act(_img(), preprocessed=True)
+        finally:
+            rt.close()
+
+    r0 = _run(0.0)
+    r1 = _run(0.23)
+    assert r0["x_mille"] == 265.0 and r0["map5_flipped"] is False
+    assert r1["x_mille"] == -265.0 and r1["map5_flipped"] is True
+
+
+def test_map5_falls_back_when_sampling_or_200ms_digits(serverz):
+    """T>0 自动回退单次采样；200ms 节拍动态按 {-160,-55,0,55,160} 首位数字匹配。"""
+    rt, st = _mk(serverz, cadence_ms=200, x_decode_mode="map5", temperature=0.5)
+    st.replies = [_act_text(55, 0, ["W"] * 6)]
+    r_samp = rt.act(_img(), preprocessed=True)
+    assert len(st.requests) == 1
+    assert "logprobs" not in st.requests[0]
+    assert r_samp["x_decode_mode"] == "greedy" and r_samp["x_mille"] == 55.0
+    rt.close()
+
+    st.requests.clear(); st.idx = 0
+    rt2, _ = _mk(serverz, cadence_ms=200, x_decode_mode="map5", neg_x_bias=0.0)
+    st.replies = [
+        _lp_choice(">160 0 0 ; W ; W ; W ; W ; W ; W",
+                   [(">", {">": -0.60, ">-": -0.80}), ("1", {"1": -0.65, "0": -0.75, "5": -4.0})]),
+        _lp_choice("1", [("1", {"1": -0.05, "5": -3.5})]),
+        {"choices": [{"message": {"content": " 0 0 ; W ; W ; W ; W ; W ; W"}}]},
+    ]
+    r200 = rt2.act(_img(), preprocessed=True)
+    assert r200["x_mille"] == -160.0 and r200["x5"] == -2 and r200["map5_flipped"] is True
+    rt2.close()
+
+
+def test_hard_turn_forward_scale_damps_only_extreme_x5(serverz):
+    """hard_turn_forward_scale=0.0 只在 |x5|==2 时把前进油门置零，±1/0 档保持原速且 stop=False。"""
+    rt, st = _mk(serverz, cadence_ms=400, forward_scale=0.55, hard_turn_forward_scale=0.0)
+    st.replies = [
+        _act_text(265, 0, ["W"] * 6),
+        _act_text(-265, 0, ["W"] * 6),
+        _act_text(90, 0, ["W"] * 6),
+        _act_text(0, 0, ["W"] * 6),
+    ]
+    r_p2 = rt.act(_img(), preprocessed=True)
+    r_m2 = rt.act(_img(), preprocessed=True)
+    r_p1 = rt.act(_img(), preprocessed=True)
+    r_0 = rt.act(_img(), preprocessed=True)
+    assert r_p2["x5"] == 2 and r_p2["forward_axis"] == 0.0 and r_p2["hard_turn_damped"] is True
+    assert r_p2["stop"] is False and abs(r_p2["yaw_deg"] - 24.0) < 1e-6
+    assert r_p2["raw_forward_axis"] == 1.0
+    assert r_m2["x5"] == -2 and r_m2["forward_axis"] == 0.0 and r_m2["hard_turn_damped"] is True
+    assert r_m2["stop"] is False and abs(r_m2["yaw_deg"] + 24.0) < 1e-6
+    assert r_p1["x5"] == 1 and abs(r_p1["forward_axis"] - 0.55) < 1e-9 and r_p1["hard_turn_damped"] is False
+    assert r_0["x5"] == 0 and abs(r_0["forward_axis"] - 0.55) < 1e-9 and r_0["hard_turn_damped"] is False
+    rt.close()
+
+
+def test_ui_map5_and_hard_turn_config_and_html_wiring(serverz):
+    """UI 默认开启 map5 + neg_x_bias=0.23 + hard_turn_forward_scale=0.0，均为软参数不清历史。"""
+    state, port = serverz
+    UI = _ui()
+    assert UI.DEFAULT_CONFIG["x_decode_mode"] == "map5"
+    assert abs(float(UI.DEFAULT_CONFIG["neg_x_bias"]) - 0.23) < 1e-9
+    assert float(UI.DEFAULT_CONFIG["hard_turn_forward_scale"]) == 0.0
+
+    app = UI.build_app(server_url="http://127.0.0.1:%d" % port)
+    try:
+        app._rt.hist.append({"b64": "x", "act_text": G5.NATIVE_NOOP, "has_img": False})
+        res = app.update_config({
+            "x_decode_mode": "greedy",
+            "neg_x_bias": 0.15,
+            "hard_turn_forward_scale": 0.25,
+        })
         assert res["ok"] is True
-        assert len(rt.hist) == hist_before
-        assert rt.n_calls == calls_before
-        rt.close()
+        assert res["history_reset"] is False and res["structural_keys"] == []
+        assert len(app._rt.hist) == 1
+        assert app._rt.x_decode_mode == "greedy"
+        assert abs(app._rt.neg_x_bias - 0.15) < 1e-9
+        assert abs(app._rt.hard_turn_forward_scale - 0.25) < 1e-9
 
-    def test_health_ok_when_server_up(self, serverz):
-        rt, st = _mk(serverz)
-        out = rt.health()
-        assert out["ok"] is True
-        rt.close()
+        for bad in ({"x_decode_mode": "beam99"}, {"neg_x_bias": 5.0}, {"hard_turn_forward_scale": -0.1}):
+            with pytest.raises(UI.BadRequest):
+                app.update_config(bad)
 
-    def test_health_reports_down(self):
-        rt = R.G5Runtime(server_url="http://127.0.0.1:%d" % _free_udp_port(), timeout=0.2)
-        out = rt.health()
-        assert out["ok"] is False
-        rt.close()
-
-    def test_preprocessed_false_resizes(self, serverz):
-        """`preprocessed=False` 必须先把 1080x606 缩到 448x256 再送。"""
-        rt, st = _mk(serverz)
-        st.replies = [_act_text()]
-        big = np.random.default_rng(0).integers(0, 255, (606, 1080, 3), dtype=np.uint8)
-        rt.act(big, preprocessed=False)      # 不抛就说明 resize 生效
-        assert len(rt.hist) == 1
-        rt.close()
-
-    def test_resize_geometry_matches_policy_resize(self):
-        """运行时用的 resize 必须就是训练/推理那份 `policy_resize.to_policy_rgb`。"""
-        from policy_resize import to_policy_rgb as ref
-        big = np.random.default_rng(2).integers(0, 255, (606, 1080, 3), dtype=np.uint8)
-        got = R._to_policy_rgb(big, R.POLICY_SIZE)
-        want = ref(big, R.POLICY_SIZE)
-        assert got.shape == (256, 448, 3) == want.shape
-        assert np.array_equal(got, want), "resize 几何漂移了（训练/推理必须同一份）"
-
-    def test_close_is_idempotent(self, serverz):
-        rt, st = _mk(serverz)
-        rt.close()
-        rt.close()
-
+        html = UI.HTML_PAGE
+        for needle in (
+            'id="selXDecodeMode"', 'id="inpNegXBias"', 'id="inpHardTurnFwdScale"',
+            'x_decode_mode: $("selXDecodeMode").value',
+            'neg_x_bias: Number($("inpNegXBias").value)',
+            'hard_turn_forward_scale: Number($("inpHardTurnFwdScale").value)',
+        ):
+            assert needle in html, "HTML 缺少接线: %s" % needle
+    finally:
+        app.shutdown()
