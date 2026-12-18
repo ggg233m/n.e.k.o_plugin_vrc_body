@@ -31,7 +31,6 @@ from collections import deque
 from dataclasses import dataclass, field
 import json
 import math
-import os
 from pathlib import Path
 import re
 import threading
@@ -42,6 +41,7 @@ import cv2
 import numpy as np
 
 from .nav_grid import OCC, NavGrid, TerrainClass
+from .nav_memory import _write_atomic
 from .nav_obb import (
     IntrinsicsLike,
     _angle_diff_mod90_deg,
@@ -65,9 +65,24 @@ _PIT_LABEL_RE = re.compile(r"\b(?:pool|water|cliff|void|pit|lava)\b", re.IGNOREC
 
 def _pose_yaw_pitch_deg(T: np.ndarray) -> tuple[float, float]:
     R = np.asarray(T[:3, :3], dtype=np.float64)
-    yaw = math.degrees(math.atan2(float(R[1, 0]), float(R[0, 0])))
-    pitch = math.degrees(math.asin(max(-1.0, min(1.0, float(R[2, 0])))))
+    r00, r10, r20 = float(R[0, 0]), float(R[1, 0]), float(R[2, 0])
+    yaw = math.degrees(math.atan2(r10, r00)) if (math.isfinite(r00) and math.isfinite(r10)) else float("nan")
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, r20)))) if math.isfinite(r20) else float("nan")
     return yaw, pitch
+
+
+def _pose_yaw_pitch_roll_deg(T: np.ndarray) -> tuple[float, float, float]:
+    """提取 ``(yaw_deg, pitch_deg, roll_deg)``，与 ``nav_obb.depitch_points`` 符号/顺序一致。"""
+    yaw, pitch = _pose_yaw_pitch_deg(T)
+    R = np.asarray(T[:3, :3], dtype=np.float64)
+    if not bool(np.all(np.isfinite(R))):
+        return yaw, pitch, float("nan")
+    if math.isfinite(pitch) and abs(math.cos(math.radians(pitch))) < 1e-9:
+        yaw = math.degrees(math.atan2(-float(R[0, 1]), float(R[1, 1])))
+        roll = 0.0
+    else:
+        roll = math.degrees(math.atan2(float(R[2, 1]), float(R[2, 2])))
+    return yaw, pitch, roll
 
 
 def _wrap_deg(a: float) -> float:
@@ -96,11 +111,12 @@ def _extract_local_cov_voxels(
     pitch_up_deg: float,
     floor_z: float,
     *,
+    roll_ccw_deg: float = 0.0,
     cell_m: float = 0.50,
-    max_range_m: float = 4.8,
+    max_range_m: float = 3.575,
     max_voxels: int = 220,
 ) -> np.ndarray:
-    """提取当前帧有效障碍表面（离地 ``>= 0.20 m``）的轻量相机系 2D 采样点（追踪米，``(M, 2)``）。"""
+    """提取当前帧有效障碍表面（离地 ``>= 0.20 m``）的轻量水平系 2D 采样点（追踪米，``(M, 2)``）。"""
     if len(pts_cam_track) == 0:
         return np.zeros((0, 2), dtype=np.float32)
     pts_w = np.asarray(pts_cam_track[::4], dtype=np.float32) * float(world_scale)
@@ -109,14 +125,14 @@ def _extract_local_cov_voxels(
     if not np.any(ok):
         return np.zeros((0, 2), dtype=np.float32)
     sub_cam_w = pts_w[ok]
-    sub_lvl = depitch_points(sub_cam_w, pitch_up_deg)
+    sub_lvl = depitch_points(sub_cam_w, pitch_up_deg, roll_ccw_deg)
     obs = (sub_lvl[:, 2] - floor_z) >= 0.20
     if not np.any(obs):
         return np.zeros((0, 2), dtype=np.float32)
-    xy_w = sub_cam_w[obs, :2]
+    xy_w = sub_lvl[obs, :2]
     q = np.floor(xy_w / cell_m).astype(np.int32)
     _, idx = np.unique(q, axis=0, return_index=True)
-    # 存相机追踪米，回环后直接与最新 T_map[:2,:2] 变换
+    # 存水平车体系追踪米，回环后直接与最新 yaw 旋转矩阵变换
     xy_tr = xy_w[idx] / max(1e-6, float(world_scale))
     if len(xy_tr) > max_voxels:
         pick = np.linspace(0, len(xy_tr) - 1, max_voxels).round().astype(int)
@@ -130,11 +146,15 @@ def _cov_keys_in_map(
     world_scale: float,
     cell_m: float = 0.50,
 ) -> set[tuple[int, int, int]]:
-    """将相机局部覆盖点变到地图世界米并编码为 ``(gx, gy, dir_bin_0_7)``（8 朝向桶，区分墙体正背面）。"""
+    """将水平车体系局部覆盖点变到地图世界米并编码为 ``(gx, gy, dir_bin_0_7)``（8 朝向桶，区分墙体正背面）。"""
     if len(local_xy_tr) == 0:
         return set()
-    R2 = np.asarray(T_map[:2, :2], dtype=np.float64)
+    yaw_deg, _ = _pose_yaw_pitch_deg(T_map)
     t2 = np.asarray(T_map[:2, 3], dtype=np.float64)
+    if not (math.isfinite(yaw_deg) and bool(np.all(np.isfinite(t2)))):
+        return set()
+    cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+    R2 = np.array([[cy, -sy], [sy, cy]], dtype=np.float64)
     cam_w = t2 * float(world_scale)
     pts_w = (local_xy_tr.astype(np.float64) @ R2.T + t2[None, :]) * float(world_scale)
     gx = np.floor(pts_w[:, 0] / cell_m).astype(np.int32)
@@ -153,7 +173,7 @@ class SemanticConfig:
     enabled: bool = False
     world_scale: float = 0.755
     default_eye_height_m: float = 1.26
-    max_range_world_m: float = 5.0
+    max_range_world_m: float = 3.775
 
     # 云端 VLM 派发与预处理（并发硬上限 <= 10）
     max_landmarks: int = 15
@@ -161,7 +181,7 @@ class SemanticConfig:
     min_luma: float = 10.0
     img_width: int = 720
     img_height: int = 405
-    vlm_timeout_s: float = 75.0
+    vlm_timeout_s: float = 60.0
     stamp_hazards: bool = True
     hazard_min_kfs: int = 2   # 至少被 N 个独立关键帧观测到的危险区才参与刷写，防单帧误判
     hazard_hard_block: bool = False  # 默认 False：VLM 文本无权直接写硬墙 OCC，只写软代价 WATER
@@ -173,6 +193,7 @@ class SemanticConfig:
 
     # 入口过滤（防废帧与重复扫）
     max_abs_pitch_deg: float = 22.0
+    max_abs_roll_deg: float = 20.0
     max_yaw_rate_dps: float = 40.0
     min_points_for_vlm: int = 12000
     min_dist_world_m: float = 1.25
@@ -203,7 +224,7 @@ class SemanticConfig:
     carve_drift_radius_m: float = 0.30
     carve_miss_threshold: int = 3
     carve_miss_kf_gap: int = 10
-    carve_max_range_m: float = 4.2
+    carve_max_range_m: float = 3.5
 
 
 @dataclass(frozen=True)
@@ -219,6 +240,7 @@ class CoverageTicket:
     pitch_up_deg: float = 0.0
     yaw_ccw_deg: float = 0.0
     floor_z: float = -1.26
+    roll_ccw_deg: float = 0.0
 
 
 @dataclass
@@ -253,6 +275,7 @@ class LocalObservation:
     local_pts_lvl_world: list[list[float]]   # <= 64 下采样水平系世界米点（用于主轴更新后即时重拟合）
     local_z_lvl_range: list[float]           # [z_lo, z_hi]
     miss_kfs: list[int] = field(default_factory=list)
+    roll_ccw_deg: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -260,6 +283,7 @@ class LocalObservation:
             "kf_id": self.kf_id,
             "frame_yaw_deg": self.frame_yaw_deg,
             "pitch_up_deg": self.pitch_up_deg,
+            "roll_ccw_deg": self.roll_ccw_deg,
             "floor_z": self.floor_z,
             "label": self.label,
             "canonical_family": self.canonical_family,
@@ -301,6 +325,7 @@ class LocalObservation:
             local_size_lwh=[float(v) for v in d["local_size_lwh"]],
             local_pts_lvl_world=d.get("local_pts_lvl_world") or [],
             local_z_lvl_range=[float(v) for v in d.get("local_z_lvl_range") or [-1.0, 0.0]],
+            roll_ccw_deg=float(d.get("roll_ccw_deg") or 0.0),
         )
 
 
@@ -328,6 +353,7 @@ class SemanticEntity:
     last_seen_t: float
     is_overhead: bool = False
     min_height_m: float = 0.0
+    hard_kf_ids: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -343,6 +369,7 @@ class SemanticEntity:
             "best_obs_id": self.best_obs_id,
             "obs_ids": self.obs_ids,
             "kf_ids": self.kf_ids,
+            "hard_kf_ids": self.hard_kf_ids,
             "center_map_world": self.center_map_world,
             "size_lwh": self.size_lwh,
             "footprint_map_world": self.footprint_map_world,
@@ -381,6 +408,7 @@ class IncrementalSemanticMap:
         self._prev_eid_size: dict[str, int] = {}
         self._merged_into: dict[str, str] = {}
         self._walked_cleared_obs: set[str] = set()
+        self._co_exclude: set[tuple[str, str]] = set()
         self._next_eid: int = 1
         self._revision: int = 0
 
@@ -426,11 +454,12 @@ class IncrementalSemanticMap:
             self._prev_eid_size.clear()
             self._merged_into.clear()
             self._walked_cleared_obs.clear()
+            self._co_exclude.clear()
             self._next_eid = 1
             self._revision += 1
 
     def close_session(self) -> None:
-        """结束当前会话（停止接收迟到的在途 VLM 回包），但保留已建实体供 UI 只读查看。"""
+        """结束当前会话（停止接收迟到的在途 VLM 回包），但保留已建实体与互斥表供 UI 只读查看与落盘。"""
         with self._lock:
             self._session_id = f"{self._session_id}__closed"
             self._tickets = {k: st for k, st in self._tickets.items() if st.status == "completed"}
@@ -563,7 +592,7 @@ class IncrementalSemanticMap:
         t_now = time.monotonic() if now_s is None else float(now_s)
         c = self.cfg
         T_copy = np.asarray(T_map, dtype=np.float64).copy()
-        yaw_deg, pitch_deg = _pose_yaw_pitch_deg(T_copy)
+        yaw_deg, pitch_deg, roll_deg = _pose_yaw_pitch_roll_deg(T_copy)
 
         with self._lock:
             self._poses[int(kf_id)] = T_copy
@@ -574,6 +603,9 @@ class IncrementalSemanticMap:
             if not (abs(float(pitch_deg)) <= c.max_abs_pitch_deg):
                 self._inc_skip("pitch")
                 return None
+            if not (abs(float(roll_deg)) <= c.max_abs_roll_deg):
+                self._inc_skip("roll")
+                return None
             if not (abs(float(yaw_rate_dps)) <= c.max_yaw_rate_dps):
                 self._inc_skip("fast_turn")
                 return None
@@ -583,7 +615,7 @@ class IncrementalSemanticMap:
                 return None
 
             # 1/4 抽稀检测 L/R 异步撕裂（快速且准确）
-            sub_lvl = depitch_points(pts[::4] * c.world_scale, pitch_deg)
+            sub_lvl = depitch_points(pts[::4] * c.world_scale, pitch_deg, roll_deg)
             torn, floor_z, _ = detect_stereo_tear(sub_lvl, c.default_eye_height_m)
             if torn:
                 self._inc_skip("stereo_tear")
@@ -645,7 +677,13 @@ class IncrementalSemanticMap:
 
             # 门控 B：2D 朝向视锥新颖度（防止换个站位重复拍同一面已被标满的墙）
             local_cov = _extract_local_cov_voxels(
-                pts, c.world_scale, pitch_deg, floor_z, cell_m=c.cov_cell_world_m, max_range_m=c.max_range_world_m - 0.2
+                pts,
+                c.world_scale,
+                pitch_deg,
+                floor_z,
+                roll_ccw_deg=roll_deg,
+                cell_m=c.cov_cell_world_m,
+                max_range_m=c.max_range_world_m - 0.2,
             )
             if len(local_cov) < c.min_cov_voxels:
                 self._inc_skip("empty_view")
@@ -669,6 +707,7 @@ class IncrementalSemanticMap:
                 pitch_up_deg=pitch_deg,
                 yaw_ccw_deg=yaw_deg,
                 floor_z=floor_z,
+                roll_ccw_deg=roll_deg,
             )
             self._tickets[int(kf_id)] = _TicketState(ticket=ticket, status="in_flight")
             self._cov_grid.update(keys)
@@ -725,6 +764,7 @@ class IncrementalSemanticMap:
             intrinsics,
             world_scale=c.world_scale,
             pitch_up_deg=ticket.pitch_up_deg,
+            roll_ccw_deg=ticket.roll_ccw_deg,
             default_eye_height_m=c.default_eye_height_m,
             max_range_world_m=c.max_range_world_m,
             global_manhattan_yaw_rad=g_local_yaw,
@@ -779,6 +819,7 @@ class IncrementalSemanticMap:
                     local_size_lwh=list(obb.size_lwh),
                     local_pts_lvl_world=_downsample_pts(cl_pts, max_n=96),
                     local_z_lvl_range=[round(float(min(zs)), 4), round(float(max(zs)), 4)],
+                    roll_ccw_deg=ticket.roll_ccw_deg,
                 )
                 added += 1
 
@@ -835,9 +876,21 @@ class IncrementalSemanticMap:
             T = self._poses.get(obs.kf_id)
             if T is None:
                 continue
-            c8_map = _lvl_to_map_points(np.asarray(obs.local_corners_lvl_world, dtype=np.float32), T, ws, obs.pitch_up_deg)
+            c8_map = _lvl_to_map_points(
+                np.asarray(obs.local_corners_lvl_world, dtype=np.float32),
+                T,
+                ws,
+                obs.pitch_up_deg,
+                roll_ccw_deg=obs.roll_ccw_deg,
+            )
             pts_map = (
-                _lvl_to_map_points(np.asarray(obs.local_pts_lvl_world, dtype=np.float32), T, ws, obs.pitch_up_deg)
+                _lvl_to_map_points(
+                    np.asarray(obs.local_pts_lvl_world, dtype=np.float32),
+                    T,
+                    ws,
+                    obs.pitch_up_deg,
+                    roll_ccw_deg=obs.roll_ccw_deg,
+                )
                 if obs.local_pts_lvl_world
                 else None
             )
@@ -863,7 +916,18 @@ class IncrementalSemanticMap:
                 }
             )
 
-        merged_raw = merge_map_obbs(items, map_manh_rad=self._applied_manh_rad, map_manh_conf=self._applied_manh_conf)
+        active_item_ids = {it["obs_id"] for it in items}
+        co_excl = {
+            (oa, ob) if oa < ob else (ob, oa)
+            for oa, ob in self._co_exclude
+            if oa in active_item_ids and ob in active_item_ids and oa != ob
+        }
+        merged_raw = merge_map_obbs(
+            items,
+            map_manh_rad=self._applied_manh_rad,
+            map_manh_conf=self._applied_manh_conf,
+            co_exclude=co_excl,
+        )
 
         # 稳定 entity_id 继承：先按观测数降序分配，防止一个旧 ID 被两个分裂簇同时抢走
         claimed_eids: set[str] = set()
@@ -876,9 +940,14 @@ class IncrementalSemanticMap:
 
         merged_raw.sort(key=lambda m: (-len(m.get("obs_ids") or []), m["best_kf_id"], m["label"]))
         evict_ids: list[str] = []
+        oid_to_ci: dict[str, int] = {}
+        kf_to_cis: dict[int, list[int]] = {}
+        cluster_meta: list[tuple[str, list[str], str, str]] = []
 
         for m in merged_raw:
-            oids = list(m.get("obs_ids") or [])
+            all_oids = list(m.get("obs_ids") or [])
+            oids = list(all_oids)
+            all_kfs = {self._observations[oid].kf_id for oid in all_oids if oid in self._observations}
             best_oid = str(m.get("best_obs_id") or (oids[0] if oids else ""))
             # Top-K 观测剪枝：长会话下单个实体最多保留 K 条最高质量观测（始终保住 best_obs）
             k_cap = self.cfg.max_obs_per_entity
@@ -945,6 +1014,20 @@ class IncrementalSemanticMap:
             haz_lvl = "soft" if walked_ok else str(m["hazard_level"])
             blk_flag = False if walked_ok else bool(m["blocks_nav"])
             nav_flag = False if is_ov else (True if walked_ok else bool(m["navigable"]))
+            kf_set = set(kf_ids)
+            if walked_ok or not blk_flag:
+                hard_kf_ids: list[int] = []
+            else:
+                raw_hard_kfs = m.get("hard_hazard_kf_ids")
+                if raw_hard_kfs is not None:
+                    hard_kf_ids = sorted({int(k) for k in raw_hard_kfs if int(k) in kf_set})
+                else:
+                    hard_kf_ids = sorted({
+                        self._observations[oid].kf_id
+                        for oid in oids
+                        if oid in self._observations
+                        and classify_hazard_level(self._observations[oid].label, self._observations[oid].category)[1]
+                    })
 
             ent = SemanticEntity(
                 entity_id=chosen_eid,
@@ -967,7 +1050,14 @@ class IncrementalSemanticMap:
                 last_seen_t=last_t,
                 is_overhead=is_ov,
                 min_height_m=h_min,
+                hard_kf_ids=hard_kf_ids,
             )
+            ci = len(cluster_meta)
+            cluster_meta.append((best_oid, oids, str(m["canonical_family"]), str(m["category"])))
+            for oid in all_oids:
+                oid_to_ci[oid] = ci
+            for kf in all_kfs:
+                kf_to_cis.setdefault(kf, []).append(ci)
             new_entities[chosen_eid] = ent
             new_eid_size[chosen_eid] = len(oids)
             for oid in oids:
@@ -995,6 +1085,59 @@ class IncrementalSemanticMap:
             if self._observations.pop(oid, None) is not None:
                 self._obs_evicted_topk += 1
 
+        # 维护 SM-4 同帧互斥对：跨 Top-K 淘汰传播到存活观测，防止丢弃共现帧后独立同类物体误合并
+        active_obs = set(self._observations.keys())
+        excl_cluster_pairs: set[tuple[int, int]] = set()
+        for oa, ob in co_excl:
+            ci = oid_to_ci.get(oa)
+            cj = oid_to_ci.get(ob)
+            if ci is not None and cj is not None and ci != cj:
+                excl_cluster_pairs.add((ci, cj) if ci < cj else (cj, ci))
+        for cis in kf_to_cis.values():
+            if len(cis) < 2:
+                continue
+            for idx_a in range(len(cis)):
+                ci = cis[idx_a]
+                fam_i, cat_i = cluster_meta[ci][2], cluster_meta[ci][3]
+                for idx_b in range(idx_a + 1, len(cis)):
+                    cj = cis[idx_b]
+                    fam_j, cat_j = cluster_meta[cj][2], cluster_meta[cj][3]
+                    if fam_i == fam_j or cat_i == cat_j:
+                        excl_cluster_pairs.add((ci, cj) if ci < cj else (cj, ci))
+        max_co_exclude = 8192
+        new_co: set[tuple[str, str]] = set()
+        sorted_pairs = sorted(excl_cluster_pairs)
+        anchors: list[str] = [
+            best if best in active_obs else next((o for o in oids_k if o in active_obs), "")
+            for best, oids_k, _, _ in cluster_meta
+        ]
+        for ci, cj in sorted_pairs:
+            ba, bb = anchors[ci], anchors[cj]
+            if ba and bb and ba != bb:
+                new_co.add((ba, bb) if ba < bb else (bb, ba))
+                if len(new_co) >= max_co_exclude:
+                    break
+        if len(new_co) < max_co_exclude:
+            for ci, cj in sorted_pairs:
+                ba, bb = anchors[ci], anchors[cj]
+                if not ba or not bb or ba == bb:
+                    continue
+                for oa in cluster_meta[ci][1]:
+                    if oa != ba and oa != bb and oa in active_obs:
+                        new_co.add((oa, bb) if oa < bb else (bb, oa))
+                        if len(new_co) >= max_co_exclude:
+                            break
+                if len(new_co) >= max_co_exclude:
+                    break
+                for ob in cluster_meta[cj][1]:
+                    if ob != bb and ob != ba and ob in active_obs:
+                        new_co.add((ba, ob) if ba < ob else (ob, ba))
+                        if len(new_co) >= max_co_exclude:
+                            break
+                if len(new_co) >= max_co_exclude:
+                    break
+        self._co_exclude = new_co
+
         self._entities = new_entities
         self._prev_obs_to_eid = new_obs_to_eid
         self._prev_eid_size = new_eid_size
@@ -1012,21 +1155,79 @@ class IncrementalSemanticMap:
         intrinsics: IntrinsicsLike,
         *,
         now_s: float | None = None,
+        fast_turn: bool = False,
+        is_dark: bool = False,
+        max_points: int = 8000,
     ) -> int:
         """动态小道具（仅 ``category == "prop"``）射线穿透清理：连续穿透旧框中心达阈值则移除幽灵道具。"""
-        t_now = time.monotonic() if now_s is None else float(now_s)
-        c = self.cfg
-        pts = np.asarray(pts_cam_track, dtype=np.float32)
-        if len(pts) < 500:
+        if fast_turn or is_dark:
             return 0
-        _, pitch_deg = _pose_yaw_pitch_deg(T_map)
-        torn, _, _ = detect_stereo_tear(depitch_points(pts[::4] * c.world_scale, pitch_deg), c.default_eye_height_m)
+        t_now = time.monotonic() if now_s is None else float(now_s)
+        kf_i = int(kf_id)
+        T_copy = np.asarray(T_map, dtype=np.float64)
+        _, pitch_deg, roll_deg = _pose_yaw_pitch_roll_deg(T_copy)
+        pts_raw = np.asarray(pts_cam_track, dtype=np.float32)
+        if pts_raw.ndim != 2 or pts_raw.shape[1] < 3 or len(pts_raw) < 500:
+            return 0
+
+        # 1) 在锁内做门控与候选 prop 快照（重投影与撕裂检测全部移出 self._lock）
+        with self._lock:
+            c = self.cfg
+            if not (abs(float(pitch_deg)) <= c.max_abs_pitch_deg and abs(float(roll_deg)) <= c.max_abs_roll_deg):
+                return 0
+            snap_sid = self._session_id
+            ws = float(c.world_scale)
+            eye_h = float(c.default_eye_height_m)
+            carve_max_range = float(c.carve_max_range_m)
+            drift_r = float(c.carve_drift_radius_m)
+            clear_margin = float(c.carve_clear_margin_m)
+            grace_s = float(c.carve_grace_s)
+            grace_kfs = int(c.carve_grace_kfs)
+            miss_gap = int(c.carve_miss_kf_gap)
+            miss_thr = int(c.carve_miss_threshold)
+            cands: list[tuple[str, np.ndarray, np.ndarray, float, float, float]] = []
+            for oid, obs in self._observations.items():
+                if obs.category != "prop" or obs.fit_mode != "solid_obb" or obs.blocks_nav:
+                    continue
+                if (t_now - obs.created_t) < grace_s:
+                    continue
+                if abs(kf_i - obs.kf_id) < grace_kfs:
+                    continue
+                if kf_i in obs.miss_kfs:
+                    continue
+                To = self._poses.get(obs.kf_id)
+                if To is None:
+                    continue
+                cands.append((
+                    oid,
+                    np.asarray(obs.local_corners_lvl_world, dtype=np.float32).copy(),
+                    To.copy(),
+                    float(obs.pitch_up_deg),
+                    float(obs.roll_ccw_deg),
+                    float(obs.local_size_lwh[0]),
+                ))
+        if not cands:
+            return 0
+
+        # 2) 在锁外执行单次抽稀、撕裂检测与 O(N_props * N_pts) 投影（避免双重 ::4 削弱地面峰）
+        pts_xyz = pts_raw[:, :3]
+        cap = int(max_points)
+        if cap > 0 and len(pts_xyz) > cap:
+            stride = max(1, (len(pts_xyz) + cap - 1) // cap)
+            pts = pts_xyz[::stride]
+        else:
+            pts = pts_xyz
+        pts_w = pts * ws
+        torn, _, _ = detect_stereo_tear(depitch_points(pts_w, pitch_deg, roll_deg), eye_h)
         if torn:
             return 0
 
-        # 构造轻量 1/4 深度投影索引
-        pts_w = pts * c.world_scale
-        ok = pts_w[:, 0] >= 0.35
+        ok = (
+            (pts_w[:, 0] >= 0.35)
+            & np.isfinite(pts_w[:, 0])
+            & np.isfinite(pts_w[:, 1])
+            & np.isfinite(pts_w[:, 2])
+        )
         if not np.any(ok):
             return 0
         pw = pts_w[ok]
@@ -1034,53 +1235,65 @@ class IncrementalSemanticMap:
         v = intrinsics.fy * (-pw[:, 2] / pw[:, 0]) + intrinsics.cy
         x_d = pw[:, 0]
 
-        R = np.asarray(T_map[:3, :3], dtype=np.float64)
-        t = np.asarray(T_map[:3, 3], dtype=np.float64)
+        R = T_copy[:3, :3]
+        t = T_copy[:3, 3]
+        if not (bool(np.all(np.isfinite(R))) and bool(np.all(np.isfinite(t)))):
+            return 0
+        ws_safe = max(1e-6, ws)
 
+        hits: list[str] = []
+        misses: list[str] = []
+        for oid, c8_lvl, To, obs_pitch, obs_roll, size_l in cands:
+            c8_map = _lvl_to_map_points(c8_lvl, To, ws, obs_pitch, roll_ccw_deg=obs_roll)
+            ctr_map = c8_map.mean(axis=0)
+            ctr_cam = ((ctr_map / ws_safe) - t) @ R * ws
+            px_cam = float(ctr_cam[0])
+            if not (0.65 <= px_cam <= carve_max_range):
+                continue
+            uc = intrinsics.fx * (-float(ctr_cam[1]) / px_cam) + intrinsics.cx
+            vc = intrinsics.fy * (-float(ctr_cam[2]) / px_cam) + intrinsics.cy
+            # 按 SLAM 漂移容差半径自适应投影锥（避免近距 10px = 4cm 细射线因 15cm 漂移擦过花瓶）
+            r_px = max(12.0, min(70.0, intrinsics.fx * drift_r / px_cam))
+            margin_px = max(16.0, min(40.0, r_px * 0.5))
+            if not (margin_px <= uc < intrinsics.width - margin_px and margin_px <= vc < intrinsics.height - margin_px):
+                continue
+            patch = (np.abs(u - uc) <= r_px) & (np.abs(v - vc) <= r_px)
+            if int(np.count_nonzero(patch)) < 12:
+                continue
+            half_l = 0.5 * size_l
+            d_front = px_cam - half_l - 0.35
+            d_back = px_cam + half_l + clear_margin
+            d_near = float(np.percentile(x_d[patch], 5.0))
+            if d_front <= d_near <= d_back:
+                hits.append(oid)
+            elif d_near > d_back:
+                misses.append(oid)
+
+        if not hits and not misses:
+            return 0
+
+        # 3) 重获锁校验 _session_id 后原子提交命中清零/穿透累加/移除
         removed = 0
         with self._lock:
+            if self._session_id != snap_sid:
+                return 0
+            for oid in hits:
+                obs = self._observations.get(oid)
+                if obs is not None and obs.miss_kfs:
+                    obs.miss_kfs.clear()
             to_drop: list[str] = []
-            for oid, obs in self._observations.items():
+            for oid in misses:
+                obs = self._observations.get(oid)
+                if obs is None:
+                    continue
                 if obs.category != "prop" or obs.fit_mode != "solid_obb" or obs.blocks_nav:
                     continue
-                if (t_now - obs.created_t) < c.carve_grace_s:
+                if kf_i in obs.miss_kfs:
                     continue
-                if abs(int(kf_id) - obs.kf_id) < c.carve_grace_kfs:
-                    continue
-                if int(kf_id) in obs.miss_kfs:
-                    continue
-                To = self._poses.get(obs.kf_id)
-                if To is None:
-                    continue
-                c8_map = _lvl_to_map_points(np.asarray(obs.local_corners_lvl_world, dtype=np.float32), To, c.world_scale, obs.pitch_up_deg)
-                ctr_map = c8_map.mean(axis=0)
-                ctr_cam = ((ctr_map / c.world_scale) - t) @ R * c.world_scale
-                px_cam = float(ctr_cam[0])
-                if px_cam < 0.65 or px_cam > c.carve_max_range_m:
-                    continue
-                uc = intrinsics.fx * (-float(ctr_cam[1]) / px_cam) + intrinsics.cx
-                vc = intrinsics.fy * (-float(ctr_cam[2]) / px_cam) + intrinsics.cy
-                # 按 SLAM 漂移容差半径自适应投影锥（避免近距 10px = 4cm 细射线因 15cm 漂移擦过花瓶）
-                r_px = max(12.0, min(70.0, intrinsics.fx * c.carve_drift_radius_m / px_cam))
-                margin_px = max(16.0, min(40.0, r_px * 0.5))
-                if uc < margin_px or uc >= intrinsics.width - margin_px or vc < margin_px or vc >= intrinsics.height - margin_px:
-                    continue
-                patch = (np.abs(u - uc) <= r_px) & (np.abs(v - vc) <= r_px)
-                if int(np.count_nonzero(patch)) < 12:
-                    continue
-                half_l = 0.5 * float(obs.local_size_lwh[0])
-                d_front = px_cam - half_l - 0.35
-                d_back = px_cam + half_l + c.carve_clear_margin_m
-                d_near = float(np.percentile(x_d[patch], 5.0))
-                if d_front <= d_near <= d_back:
-                    # 再次命中该道具（或其漂移容差锥内表面）→ 清零历史 miss 计数，防偶发单帧噪声累积误删
-                    if obs.miss_kfs:
-                        obs.miss_kfs.clear()
-                elif d_near > d_back:
-                    if (not obs.miss_kfs) or abs(int(kf_id) - obs.miss_kfs[-1]) >= c.carve_miss_kf_gap:
-                        obs.miss_kfs.append(int(kf_id))
-                        if len(obs.miss_kfs) >= c.carve_miss_threshold:
-                            to_drop.append(oid)
+                if (not obs.miss_kfs) or abs(kf_i - obs.miss_kfs[-1]) >= miss_gap:
+                    obs.miss_kfs.append(kf_i)
+                    if len(obs.miss_kfs) >= miss_thr:
+                        to_drop.append(oid)
             for oid in to_drop:
                 if self._observations.pop(oid, None) is not None:
                     removed += 1
@@ -1217,6 +1430,33 @@ class IncrementalSemanticMap:
                 self._attach_neighbors_locked(out)
             return out
 
+    def hazard_fingerprint(self) -> tuple[Any, ...]:
+        """返回当前可参与刷写的硬危险实体几何/状态确定性指纹（不可变、可哈希，用于 SM-10 脏检测）。"""
+        def _r3(v: float) -> float | str:
+            fv = float(v)
+            return round(fv, 3) if math.isfinite(fv) else str(fv)
+
+        with self._lock:
+            req_kfs = max(1, int(self.cfg.hazard_min_kfs))
+            out: list[tuple[Any, ...]] = []
+            for e in sorted(self._entities.values(), key=lambda x: x.entity_id):
+                if not (e.blocks_nav and not e.is_overhead and len(e.hard_kf_ids) >= req_kfs):
+                    continue
+                out.append((
+                    e.entity_id,
+                    e.label,
+                    e.hazard_level,
+                    bool(e.blocks_nav),
+                    bool(e.is_overhead),
+                    True,
+                    _r3(e.min_height_m),
+                    tuple(_r3(v) for v in e.center_map_world),
+                    tuple(_r3(v) for v in e.size_lwh),
+                    tuple((_r3(p[0]), _r3(p[1])) for p in e.footprint_map_world),
+                    tuple((_r3(p[0]), _r3(p[1]), _r3(p[2])) for p in e.corners_8_map_world),
+                ))
+            return tuple(out)
+
     def stamp_hard_hazards(
         self,
         grid: NavGrid,
@@ -1240,7 +1480,11 @@ class IncrementalSemanticMap:
         raw_half = float(walked_half_m)
         half_m = max(0.0, raw_half) if math.isfinite(raw_half) else 0.20
         with self._lock:
-            hazards = [e for e in self._entities.values() if e.blocks_nav and not e.is_overhead and len(e.kf_ids) >= req_kfs]
+            snap_sid = self._session_id
+            hazards = [
+                e for e in self._entities.values()
+                if e.blocks_nav and not e.is_overhead and len(e.hard_kf_ids) >= req_kfs
+            ]
         if not hazards:
             return 0
         h, w = grid.grid.shape
@@ -1293,14 +1537,16 @@ class IncrementalSemanticMap:
                     stamped += int(np.count_nonzero(soft_m))
         if cleared_eids:
             with self._lock:
-                for e in cleared_eids:
-                    self._walked_cleared_obs.update(e.obs_ids)
-                    live = self._entities.get(e.entity_id)
-                    if live is not None:
-                        live.blocks_nav = False
-                        live.hazard_level = "soft"
-                        live.navigable = not live.is_overhead
-                self._revision += 1
+                if self._session_id == snap_sid:
+                    for e in cleared_eids:
+                        self._walked_cleared_obs.update(e.obs_ids)
+                        live = self._entities.get(e.entity_id)
+                        if live is not None:
+                            live.blocks_nav = False
+                            live.hazard_level = "soft"
+                            live.navigable = not live.is_overhead
+                            live.hard_kf_ids = []
+                    self._revision += 1
         return stamped
 
     def status(self) -> dict[str, Any]:
@@ -1318,7 +1564,7 @@ class IncrementalSemanticMap:
                 "multi_view_fused": sum(1 for e in self._entities.values() if len(e.kf_ids) >= 2),
                 "hard_hazards": sum(
                     1 for e in self._entities.values()
-                    if e.blocks_nav and not e.is_overhead and len(e.kf_ids) >= self.cfg.hazard_min_kfs
+                    if e.blocks_nav and not e.is_overhead and len(e.hard_kf_ids) >= max(1, int(self.cfg.hazard_min_kfs))
                 ),
                 "observations": len(self._observations),
                 "poses": len(self._poses),
@@ -1343,11 +1589,11 @@ class IncrementalSemanticMap:
                 "merged_aliases": len(self._merged_into),
             }
 
-    def save(self, path: str | Path) -> None:
-        """持久化关键帧局部观测、位姿与实体别名表（兼容 ``nav_memory.py`` 会话目录落盘）。"""
+    def save(self, path: str | Path) -> int:
+        """持久化关键帧局部观测、位姿与实体别名表，返回本次快照对应的精确 ``revision``。"""
         p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
+            saved_rev = int(self._revision)
             anchored_kfs = {o.kf_id for o in self._observations.values()} | {
                 k for k, st in self._tickets.items() if st.status == "completed"
             }
@@ -1364,6 +1610,7 @@ class IncrementalSemanticMap:
                 "manh_samples": {str(k): list(v) for k, v in self._manh_samples.items()},
                 "merged_into": dict(self._merged_into),
                 "walked_cleared_obs": sorted(self._walked_cleared_obs),
+                "co_exclude": [list(pair) for pair in sorted(self._co_exclude)],
                 "prev_obs_to_eid": dict(self._prev_obs_to_eid),
                 "prev_eid_size": dict(self._prev_eid_size),
                 "completed_tickets": [
@@ -1371,6 +1618,7 @@ class IncrementalSemanticMap:
                         "kf_id": k,
                         "completed_t": st.completed_t,
                         "pitch_up_deg": st.ticket.pitch_up_deg,
+                        "roll_ccw_deg": st.ticket.roll_ccw_deg,
                         "yaw_ccw_deg": st.ticket.yaw_ccw_deg,
                         "floor_z": st.ticket.floor_z,
                         "local_cov_xy_tr": [[round(float(x), 3), round(float(y), 3)] for x, y in st.ticket.local_cov_xy_tr],
@@ -1382,19 +1630,9 @@ class IncrementalSemanticMap:
                 "observations": [o.to_dict() for o in self._observations.values()],
                 "entities": [e.to_dict() for e in self._entities.values()],
             }
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        # Windows 偶发 WinError 5（杀软/索引器短暂占用目标文件），与 nav_memory._write_atomic 同口径重试
-        last_exc: OSError | None = None
-        for attempt in range(5):
-            try:
-                os.replace(tmp, p)
-                return
-            except PermissionError as exc:
-                last_exc = exc
-                time.sleep(0.01 * (attempt + 1))
-        assert last_exc is not None
-        raise last_exc
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _write_atomic(p, raw)
+        return saved_rev
 
     @classmethod
     def load(cls, path: str | Path, cfg: SemanticConfig | None = None) -> "IncrementalSemanticMap":
@@ -1415,6 +1653,11 @@ class IncrementalSemanticMap:
         sm._manh_samples = {int(k): (float(v[0]), float(v[1])) for k, v in (data.get("manh_samples") or {}).items()}
         sm._merged_into = {str(k): str(v) for k, v in (data.get("merged_into") or {}).items()}
         sm._walked_cleared_obs = {str(x) for x in (data.get("walked_cleared_obs") or [])}
+        for pair in data.get("co_exclude") or []:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                oa, ob = str(pair[0]), str(pair[1])
+                if oa and ob and oa != ob:
+                    sm._co_exclude.add((oa, ob) if oa < ob else (ob, oa))
         sm._prev_obs_to_eid = {str(k): str(v) for k, v in (data.get("prev_obs_to_eid") or {}).items()}
         sm._prev_eid_size = {str(k): int(v) for k, v in (data.get("prev_eid_size") or {}).items()}
         sm._poses = {int(k): np.asarray(v, dtype=np.float64) for k, v in (data.get("poses") or {}).items()}
@@ -1430,6 +1673,7 @@ class IncrementalSemanticMap:
                 pitch_up_deg=float(td.get("pitch_up_deg") or 0.0),
                 yaw_ccw_deg=float(td.get("yaw_ccw_deg") or 0.0),
                 floor_z=float(td.get("floor_z") or -c.default_eye_height_m),
+                roll_ccw_deg=float(td.get("roll_ccw_deg") or 0.0),
             )
             sm._tickets[tk.kf_id] = _TicketState(ticket=tk, status="completed", completed_t=tk.reserved_t)
         for od in data.get("observations") or []:

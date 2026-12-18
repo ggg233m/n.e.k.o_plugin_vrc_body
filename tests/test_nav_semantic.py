@@ -18,14 +18,23 @@ from backend.nav_obb import PinholeIntrinsics, _project_lvl_points_to_image
 from backend.nav_semantic import IncrementalSemanticMap, SemanticConfig
 
 
-def _pose(x: float = 0.0, y: float = 0.0, z: float = 0.0, yaw_deg: float = 0.0, pitch_deg: float = 0.0) -> np.ndarray:
+def _pose(
+    x: float = 0.0,
+    y: float = 0.0,
+    z: float = 0.0,
+    yaw_deg: float = 0.0,
+    pitch_deg: float = 0.0,
+    roll_deg: float = 0.0,
+) -> np.ndarray:
     cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
     cp, sp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    cr, sr = math.cos(math.radians(roll_deg)), math.sin(math.radians(roll_deg))
     Rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
     # pitch_up > 0 令相机 +x 抬向 +z（绕 -y）
     Ry = np.array([[cp, 0.0, -sp], [0.0, 1.0, 0.0], [sp, 0.0, cp]])
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
     T = np.eye(4, dtype=np.float64)
-    T[:3, :3] = Rz @ Ry
+    T[:3, :3] = Rz @ Ry @ Rx
     T[:3, 3] = [x, y, z]
     return T
 
@@ -37,7 +46,7 @@ def _make_scene_pts(
     box_xyz: tuple[float, float, float, float, float, float] | None = (2.0, 2.4, -0.25, 0.25, -1.0, -0.4),
     n_floor: int = 8000,
     n_wall: int = 8000,
-    wall_x: float = 3.6,
+    wall_x: float = 3.0,
 ) -> np.ndarray:
     floor = np.column_stack([
         rng.uniform(0.6, 3.8, n_floor),
@@ -121,7 +130,7 @@ def test_gates_in_flight_rollback_refresh_tear_and_ttl() -> None:
 def test_frustum_novelty_distinguishes_same_face_vs_opposite_face() -> None:
     rng = np.random.default_rng(2)
     cfg = SemanticConfig(
-        world_scale=1.0, min_points_for_vlm=2000,
+        world_scale=1.0, max_range_world_m=5.0, min_points_for_vlm=2000,
         min_dist_world_m=0.8, min_yaw_deg=25.0, min_novel_ratio=0.35, revisit_ttl_s=None,
     )
     sm = IncrementalSemanticMap(cfg)
@@ -214,14 +223,14 @@ def test_loop_closure_snapback_stable_eid_topk_carve_saveload_and_hazards(tmp_pa
 
     # 4) 动态小道具射线穿透清理：加入一个桌上瓶子（prop），用拿走瓶子的空场景连续扫 2 帧 → 瓶子被移除，家具木凳绝不被删
     bottle_box = (1.6, 1.8, -0.1, 0.1, -0.7, -0.45)
-    pts_b = _make_scene_pts(rng, box_xyz=bottle_box, wall_x=3.8)
+    pts_b = _make_scene_pts(rng, box_xyz=bottle_box, wall_x=3.2)
     b_pts = np.column_stack([rng.uniform(1.6, 1.8, 100), rng.uniform(-0.1, 0.1, 100), rng.uniform(-0.7, -0.45, 100)]).astype(np.float32)
     tk_b = sm2.try_reserve_keyframe(100, pts_b, _pose(0.0, 0.0, yaw_deg=90.0), now_s=50.0, skip_novelty_gate=True)
     assert tk_b is not None
     sm2.commit_vlm_result(tk_b, [{"label": "green bottle", "category": "prop", "bbox_2d": _bbox_for_pts(b_pts, intr)}], pts_b, intr, now_s=51.0)
     assert len(sm2.query_landmark("green bottle")) == 1
 
-    pts_empty = _make_scene_pts(rng, box_xyz=None, wall_x=3.8)
+    pts_empty = _make_scene_pts(rng, box_xyz=None, wall_x=3.2)
     assert sm2.carve_free_space(120, pts_empty, _pose(0.0, 0.0, yaw_deg=90.0), intr, now_s=80.0) == 0  # 第 1 次未达阈值 2
     assert sm2.carve_free_space(121, pts_empty, _pose(0.0, 0.0, yaw_deg=90.0), intr, now_s=80.2) == 0  # 紧邻帧不重复计数
     # 中途重新看到瓶子（HIT）应清零 miss 计数
@@ -540,9 +549,9 @@ def test_audit_bugfixes_align_landmark_and_loop_off() -> None:
     th = threading.Thread(target=lambda: (time.sleep(0.05), done.set()), daemon=True)
     th.start()
     nav._semantic_reproj_thread = th
-    nav._semantic_last_hazards = 3
+    nav._semantic_last_hazards = (("ent_1",),)
     nav._end_semantic()
-    assert done.is_set() and nav._semantic_reproj_thread is None and nav._semantic_last_hazards == 0
+    assert done.is_set() and nav._semantic_reproj_thread is None and nav._semantic_last_hazards is None
 
 
 def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
@@ -1627,7 +1636,8 @@ def test_mapping_loop_semantic_payload_and_refresh_skip() -> None:
             return {"rebuilt": False}
 
     class _FakeVlm:
-        def submit(self, tk, s_rgb, pts, intr_obj, sm, on_committed=None):
+        def submit(self, tk, s_rgb, pts, intr_obj, sm, on_committed=None, should_abort=None):
+            del should_abort
             submitted.append(int(tk[1]))
             return True
 
@@ -1745,6 +1755,7 @@ def _make_hazard_entity(
     min_height_m: float = -0.60,
     obs_ids: list[str] | None = None,
     kf_ids: list[int] | None = None,
+    hard_kf_ids: list[int] | None = None,
 ) -> "SemanticEntity":
     from backend.nav_semantic import SemanticEntity
 
@@ -1752,6 +1763,7 @@ def _make_hazard_entity(
     c8 = [[x, y, -1.86] for x, y in fp] + [[x, y, -1.26] for x, y in fp]
     oids = list(obs_ids) if obs_ids is not None else ["obs_0_1"]
     kids = list(kf_ids) if kf_ids is not None else [0]
+    hkids = list(hard_kf_ids) if hard_kf_ids is not None else list(kids)
     return SemanticEntity(
         entity_id=entity_id,
         label=label,
@@ -1773,6 +1785,7 @@ def _make_hazard_entity(
         last_seen_t=1.0,
         is_overhead=False,
         min_height_m=min_height_m,
+        hard_kf_ids=hkids,
     )
 
 
@@ -1978,4 +1991,504 @@ def test_try_reserve_keyframe_rejects_nan_yaw_rate_and_pitch(monkeypatch: pytest
 
     # 同一帧在合法转速与姿态下应正常放行
     assert sm.try_reserve_keyframe(20, pts_ok, _pose(), yaw_rate_dps=0.0, now_s=21.0) is not None
+
+
+def _make_box_obs(
+    obs_id: str,
+    kf_id: int,
+    *,
+    label: str = "wooden stool",
+    family: str = "stool",
+    category: str = "furniture",
+    fit_mode: str = "solid_obb",
+    hazard_level: str = "none",
+    blocks_nav: bool = False,
+    x0: float = 1.6,
+    x1: float = 2.0,
+    y0: float = -0.2,
+    y1: float = 0.2,
+    z0: float = -1.20,
+    z1: float = -0.70,
+    quality_score: float = 0.8,
+    created_t: float | None = None,
+    pitch_up_deg: float = 0.0,
+    roll_ccw_deg: float = 0.0,
+) -> "LocalObservation":
+    from backend.nav_semantic import LocalObservation
+
+    fp = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    c8 = [[x, y, z0] for x, y in fp] + [[x, y, z1] for x, y in fp]
+    return LocalObservation(
+        obs_id=obs_id,
+        kf_id=kf_id,
+        frame_yaw_deg=0.0,
+        pitch_up_deg=pitch_up_deg,
+        floor_z=-1.26,
+        label=label,
+        canonical_family=family,
+        category=category,
+        fit_mode=fit_mode,
+        hazard_level=hazard_level,
+        blocks_nav=blocks_nav,
+        coverage=0.8,
+        quality_score=quality_score,
+        clipped=False,
+        cam_dist_m=max(0.6, math.hypot(0.5 * (x0 + x1), 0.5 * (y0 + y1))),
+        created_t=float(kf_id + 1) if created_t is None else created_t,
+        local_corners_lvl_world=c8,
+        local_size_lwh=[max(0.06, x1 - x0), max(0.06, y1 - y0), max(0.06, z1 - z0)],
+        local_pts_lvl_world=[],
+        local_z_lvl_range=[z0, z1],
+        roll_ccw_deg=roll_ccw_deg,
+    )
+
+
+def test_sm1_hard_kf_count_vs_cluster_taint_and_session_race(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM-1：按硬危险观测本身计数（防 1 帧传染），保留 any()，且 stamp_hard_hazards 校验 _session_id。"""
+    import backend.nav_semantic as nav_sem
+
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0, hazard_min_kfs=2), session_id="s1")
+    for k in range(4):
+        sm._poses[k] = _pose()
+    # 3 帧良性（grass patch）+ 1 帧硬危险（blue pool）合并到同一簇
+    sm._observations["obs_0"] = _make_box_obs(
+        "obs_0", 0, label="blue pool", family="pool", category="hazard_zone",
+        fit_mode="floor_patch", hazard_level="hard", blocks_nav=True,
+        x0=1.0, x1=2.0, y0=-0.5, y1=0.5, z0=-1.86, z1=-1.26,
+    )
+    for k in (1, 2, 3):
+        sm._observations[f"obs_{k}"] = _make_box_obs(
+            f"obs_{k}", k, label="grass patch", family="pool", category="hazard_zone",
+            fit_mode="floor_patch", hazard_level="soft", blocks_nav=False,
+            x0=1.0, x1=2.0, y0=-0.5, y1=0.5, z0=-1.86, z1=-1.26,
+        )
+    sm.update_poses({k: _pose() for k in range(4)}, force_rebuild=True)
+    ents = sm.list_landmarks()
+    assert len(ents) == 1
+    assert len(ents[0]["kf_ids"]) == 4
+    assert ents[0]["hard_kf_ids"] == [0]
+    assert sm.status()["hard_hazards"] == 0
+    assert sm.hazard_fingerprint() == ()
+    grid0 = _make_flat_grid(res_m=0.1, origin=(-1.0, -2.0), size=60)
+    assert sm.stamp_hard_hazards(grid0, into_grid=True) == 0
+
+    # 加入第 2 帧真正的硬危险观测 -> hard_kf_ids=[0, 4]，通过 hazard_min_kfs=2
+    sm._poses[4] = _pose()
+    sm._observations["obs_4"] = _make_box_obs(
+        "obs_4", 4, label="blue pool", family="pool", category="hazard_zone",
+        fit_mode="floor_patch", hazard_level="hard", blocks_nav=True,
+        x0=1.0, x1=2.0, y0=-0.5, y1=0.5, z0=-1.86, z1=-1.26,
+    )
+    sm.update_poses({4: _pose()}, force_rebuild=True)
+    ents2 = sm.list_landmarks()
+    assert len(ents2) == 1 and ents2[0]["hard_kf_ids"] == [0, 4]
+    assert sm.status()["hard_hazards"] == 1
+    assert len(sm.hazard_fingerprint()) == 1
+    grid1 = _make_flat_grid(res_m=0.1, origin=(-1.0, -2.0), size=60)
+    assert sm.stamp_hard_hazards(grid1, into_grid=True) > 0
+
+    # 回退路径：若 merge_map_obbs 未返回 hard_hazard_kf_ids，仍通过 classify_hazard_level 计算
+    orig_merge = nav_sem.merge_map_obbs
+
+    def _merge_no_hkf(*args, **kwargs):
+        res = orig_merge(*args, **kwargs)
+        for m in res:
+            m.pop("hard_hazard_kf_ids", None)
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(nav_sem, "merge_map_obbs", _merge_no_hkf)
+        sm.update_poses({}, force_rebuild=True)
+    assert sm.list_landmarks()[0]["hard_kf_ids"] == [0, 4]
+
+    # 显式返回空 hard_hazard_kf_ids 时不误回退
+    def _merge_empty_hkf(*args, **kwargs):
+        res = orig_merge(*args, **kwargs)
+        for m in res:
+            m["hard_hazard_kf_ids"] = []
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(nav_sem, "merge_map_obbs", _merge_empty_hkf)
+        sm.update_poses({}, force_rebuild=True)
+    assert sm.list_landmarks()[0]["hard_kf_ids"] == []
+    assert sm.status()["hard_hazards"] == 0
+
+    # 恢复并在 walked 踩过后验证 any() 一票否决 + hard_kf_ids 清空
+    sm.update_poses({}, force_rebuild=True)
+    grid_w = _make_flat_grid(res_m=0.1, origin=(-1.0, -2.0), size=60)
+    assert sm.stamp_hard_hazards(grid_w, into_grid=True, walked=[np.array([[1.5, 0.0], [1.6, 0.0]])]) == 0
+    ent_cleared = sm.list_landmarks()[0]
+    assert ent_cleared["blocks_nav"] is False and ent_cleared["hard_kf_ids"] == []
+
+    # stamp_hard_hazards 两次加锁之间若 _session_id 变化，绝不污染新会话
+    sm_r = IncrementalSemanticMap(SemanticConfig(world_scale=1.0, hazard_min_kfs=1), session_id="old")
+    sm_r._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", x0=0.0, x1=0.6, y0=-0.3, y1=0.3, obs_ids=["old_obs"], kf_ids=[0])
+    grid_r = _make_flat_grid(res_m=0.05)
+    orig_wm = grid_r.walked_mask
+
+    def _race_wm(paths, half_m=0.2):
+        mask = orig_wm(paths, half_m=half_m)
+        sm_r.reset_session("new")
+        sm_r._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", x0=0.0, x1=0.6, y0=-0.3, y1=0.3, obs_ids=["new_obs"], kf_ids=[0])
+        return mask
+
+    monkeypatch.setattr(grid_r, "walked_mask", _race_wm)
+    rev_before = None
+
+    def _wrap_reset(new_sid: str) -> None:
+        nonlocal rev_before
+        IncrementalSemanticMap.reset_session(sm_r, new_sid)
+        rev_before = sm_r.revision
+
+    monkeypatch.setattr(sm_r, "reset_session", _wrap_reset)
+    assert sm_r.stamp_hard_hazards(grid_r, into_grid=True, walked=[np.array([[0.2, 0.0], [0.3, 0.0]])]) == 0
+    assert sm_r.session_id == "new"
+    assert sm_r._walked_cleared_obs == set()
+    assert sm_r._entities["ent_1"].blocks_nav is True
+    assert sm_r.revision == rev_before
+
+
+def test_sm4_co_exclude_survives_topk_eviction_and_resets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM-4：同帧互斥对在 Top-K 淘汰共现观测后仍保留并传给 merge_map_obbs；close 保留供落盘，reset 清空。"""
+    import backend.nav_semantic as nav_sem
+
+    seen_co: list[set[tuple[str, str]]] = []
+    orig_merge = nav_sem.merge_map_obbs
+
+    def _spy_merge(*args, **kwargs):
+        co = kwargs.get("co_exclude")
+        seen_co.append(set(co) if co is not None else set())
+        return orig_merge(*args, **kwargs)
+
+    monkeypatch.setattr(nav_sem, "merge_map_obbs", _spy_merge)
+
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0, max_obs_per_entity=1), session_id="s_co")
+    sm._poses[10] = _pose()
+    sm._poses[20] = _pose()
+    # 同帧 kf=10 两个独立木凳（无重叠）
+    sm._observations["obs_10_a"] = _make_box_obs(
+        "obs_10_a", 10, x0=1.6, x1=2.0, y0=-0.65, y1=-0.25, quality_score=0.5,
+    )
+    sm._observations["obs_10_b"] = _make_box_obs(
+        "obs_10_b", 10, x0=1.6, x1=2.0, y0=0.25, y1=0.65, quality_score=0.9,
+    )
+    sm.update_poses({}, force_rebuild=True)
+    assert len(sm.list_landmarks()) == 2
+    assert ("obs_10_a", "obs_10_b") in sm._co_exclude
+
+    # 在 kf=20 对凳子 A 加入更高质量观测 obs_20_a -> Top-K=1 淘汰 obs_10_a，互斥关系须传播到 obs_20_a
+    sm._observations["obs_20_a"] = _make_box_obs(
+        "obs_20_a", 20, x0=1.62, x1=2.02, y0=-0.62, y1=-0.22, quality_score=1.5,
+    )
+    sm.update_poses({}, force_rebuild=True)
+    assert "obs_10_a" not in sm._observations
+    assert "obs_20_a" in sm._observations and "obs_10_b" in sm._observations
+    assert len(sm.list_landmarks()) == 2
+    assert ("obs_10_b", "obs_20_a") in sm._co_exclude
+    # 已淘汰的 obs_10_a 不得残留在 _co_exclude 中
+    assert all("obs_10_a" not in pair for pair in sm._co_exclude)
+
+    # 再次重建（把 obs_20_a 移到 obs_10_b 的 gap_xy <= 0.55m 内）-> 仍传给 merge_map_obbs 且保持 2 个实体
+    sm._observations["obs_20_a"] = _make_box_obs(
+        "obs_20_a", 20, x0=1.6, x1=2.0, y0=-0.35, y1=0.05, quality_score=1.5,
+    )
+    sm.update_poses({}, force_rebuild=True)
+    assert ("obs_10_b", "obs_20_a") in seen_co[-1]
+    assert all(oa < ob for oa, ob in seen_co[-1])
+    assert len(sm.list_landmarks()) == 2
+
+    # save/load 保留 co_exclude
+    sp = tmp_path / "co.json"
+    sm.save(sp)
+    sm2 = IncrementalSemanticMap.load(sp, sm.cfg)
+    assert ("obs_10_b", "obs_20_a") in sm2._co_exclude
+    assert len(sm2.list_landmarks()) == 2
+
+    # close_session 保留 _co_exclude 供 close-then-save 落盘，reset_session 清空
+    sm2.close_session()
+    assert ("obs_10_b", "obs_20_a") in sm2._co_exclude
+    assert len(sm2.list_landmarks()) == 2
+    sp_closed = tmp_path / "co_closed.json"
+    sm2.save(sp_closed)
+    sm3 = IncrementalSemanticMap.load(sp_closed, sm.cfg)
+    assert ("obs_10_b", "obs_20_a") in sm3._co_exclude
+    assert len(sm3.list_landmarks()) == 2
+    sm.reset_session("s_co2")
+    assert sm._co_exclude == set()
+
+
+def test_sm8_roll_extraction_passthrough_gate_and_range_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM-8 与测距对齐：roll 数值提取/零残差、NaN 安全、门控、全链路透传与默认阈值。"""
+    import inspect
+    import backend.nav_semantic as nav_sem
+    from backend.nav_obb import depitch_points
+    from neko_anyadance_body.backend.nav_online import hmd_to_base_rotation
+
+    # 1) 默认值对齐
+    cfg_def = SemanticConfig()
+    assert cfg_def.max_range_world_m == pytest.approx(3.775)
+    assert cfg_def.carve_max_range_m == pytest.approx(3.5)
+    assert cfg_def.max_abs_roll_deg == pytest.approx(20.0)
+    assert cfg_def.vlm_timeout_s == pytest.approx(60.0)
+    cov_sig = inspect.signature(nav_sem._extract_local_cov_voxels)
+    assert cov_sig.parameters["max_range_m"].default == pytest.approx(3.575)
+
+    # 2) 随机 SO(3) 旋转下重力对齐与世界系重构零残差
+    rng = np.random.default_rng(123)
+    for _ in range(100):
+        mat = rng.normal(size=(3, 3))
+        q, _ = np.linalg.qr(mat)
+        if np.linalg.det(q) < 0:
+            q[:, 0] *= -1
+        R = hmd_to_base_rotation(q)
+        if abs(R[2, 0]) > 0.999:
+            continue
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = R
+        yaw, pitch, roll = nav_sem._pose_yaw_pitch_roll_deg(T)
+        g_cam = (R.T @ np.array([0.0, 0.0, 1.0])).reshape(1, 3)
+        g_lvl = depitch_points(g_cam, pitch, roll)[0]
+        assert np.allclose(g_lvl, [0.0, 0.0, 1.0], atol=1e-5)
+        pc = rng.normal(size=(5, 3))
+        pl = depitch_points(pc, pitch, roll)
+        cy, sy = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+        Rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+        assert np.allclose(pl @ Rz.T, pc @ R.T, atol=1e-5)
+
+    # NaN 不被 min(1.0, nan) 静默夹成 90°
+    T_nan_p = np.eye(4)
+    T_nan_p[2, 0] = float("nan")
+    assert math.isnan(nav_sem._pose_yaw_pitch_deg(T_nan_p)[1])
+    T_nan_r = np.eye(4)
+    T_nan_r[2, 1] = float("nan")
+    assert math.isnan(nav_sem._pose_yaw_pitch_roll_deg(T_nan_r)[2])
+
+    # 3) try_reserve_keyframe 拦截超限 roll 与 NaN roll，放行合法 roll=15° 并透传
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0, min_points_for_vlm=2000), session_id="s_roll")
+    pts_lvl = _make_scene_pts(rng)
+    assert sm.try_reserve_keyframe(0, pts_lvl, _pose(roll_deg=25.0), now_s=1.0) is None
+    assert sm.try_reserve_keyframe(1, pts_lvl, _pose(roll_deg=-25.0), now_s=2.0) is None
+    assert sm.try_reserve_keyframe(2, pts_lvl, T_nan_r, now_s=3.0) is None
+    assert sm.status()["skip_counts"]["roll"] == 3
+
+    # 将水平点云旋入 roll=15° 相机系 -> 去滚转后地面水平，不被误判为 stereo_tear
+    T_r15 = _pose(roll_deg=15.0)
+    pts_cam_r15 = (pts_lvl @ T_r15[:3, :3]).astype(np.float32)  # R.T @ p_world = p_world @ R
+    tk = sm.try_reserve_keyframe(3, pts_cam_r15, T_r15, now_s=4.0)
+    assert tk is not None
+    assert tk.roll_ccw_deg == pytest.approx(15.0, abs=1e-4)
+
+    # commit_vlm_result 透传 roll_ccw_deg 到 extract_frame_obbs、LocalObservation 与 save/load
+    seen_roll: list[float] = []
+    orig_ext = nav_sem.extract_frame_obbs
+
+    def _spy_ext(*args, **kwargs):
+        seen_roll.append(float(kwargs.get("roll_ccw_deg", 0.0)))
+        return orig_ext(*args, **kwargs)
+
+    monkeypatch.setattr(nav_sem, "extract_frame_obbs", _spy_ext)
+    intr = PinholeIntrinsics(1080, 606, 303.75, 303.75, 540.0, 303.0)
+    stool_lvl = np.column_stack([rng.uniform(2.0, 2.4, 200), rng.uniform(-0.2, 0.2, 200), rng.uniform(-1.0, -0.4, 200)]).astype(np.float32)
+    stool_cam = (stool_lvl @ T_r15[:3, :3]).astype(np.float32)
+    b_stool = _bbox_for_pts(stool_cam, intr)
+    res = sm.commit_vlm_result(tk, [{"label": "wooden stool", "category": "furniture", "bbox_2d": b_stool}], pts_cam_r15, intr, now_s=5.0)
+    assert res["accepted"] is True and res["added"] == 1
+    assert seen_roll and seen_roll[-1] == pytest.approx(15.0, abs=1e-4)
+    obs = next(iter(sm._observations.values()))
+    assert obs.roll_ccw_deg == pytest.approx(15.0, abs=1e-4)
+
+    sp = tmp_path / "roll.json"
+    sm.save(sp)
+    sm2 = IncrementalSemanticMap.load(sp, sm.cfg)
+    assert sm2._tickets[3].ticket.roll_ccw_deg == pytest.approx(15.0, abs=1e-4)
+    assert next(iter(sm2._observations.values())).roll_ccw_deg == pytest.approx(15.0, abs=1e-4)
+
+
+def test_sm9_carve_gates_single_decimation_lock_release_and_session_race(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM-9：fast_turn/is_dark/pitch/roll 拦截、单次抽稀、锁外计算与 _session_id 校验。"""
+    import threading
+    import backend.nav_semantic as nav_sem
+
+    rng = np.random.default_rng(77)
+    intr = PinholeIntrinsics(1080, 606, 303.75, 303.75, 540.0, 303.0)
+    cfg = SemanticConfig(
+        world_scale=1.0,
+        carve_grace_s=1.0,
+        carve_grace_kfs=1,
+        carve_miss_threshold=2,
+        carve_miss_kf_gap=1,
+    )
+    sm = IncrementalSemanticMap(cfg, session_id="s_carve")
+    sm._poses[0] = _pose()
+    sm._observations["prop_1"] = _make_box_obs(
+        "prop_1", 0, label="green bottle", family="bottle", category="prop",
+        x0=1.6, x1=1.8, y0=-0.1, y1=0.1, z0=-0.7, z1=-0.45, created_t=1.0,
+    )
+    sm.update_poses({}, force_rebuild=True)
+
+    pts_empty_6k = _make_scene_pts(rng, box_xyz=None, n_floor=3000, n_wall=3000, wall_x=3.2)
+    pts_empty_20k = _make_scene_pts(rng, box_xyz=None, n_floor=10000, n_wall=10000, wall_x=3.2)
+
+    tear_lens: list[int] = []
+    lock_free_in_tear: list[bool] = []
+    lock_free_in_proj: list[bool] = []
+    orig_tear = nav_sem.detect_stereo_tear
+    orig_l2m = nav_sem._lvl_to_map_points
+
+    def _probe_unlocked() -> bool:
+        got = [False]
+
+        def _t() -> None:
+            if sm._lock.acquire(blocking=False):
+                got[0] = True
+                sm._lock.release()
+
+        th = threading.Thread(target=_t)
+        th.start()
+        th.join(timeout=2.0)
+        return got[0]
+
+    def _spy_tear(pts_lvl, eye_h, *a, **kw):
+        tear_lens.append(len(pts_lvl))
+        lock_free_in_tear.append(_probe_unlocked())
+        return orig_tear(pts_lvl, eye_h, *a, **kw)
+
+    def _spy_l2m(*a, **kw):
+        lock_free_in_proj.append(_probe_unlocked())
+        return orig_l2m(*a, **kw)
+
+    monkeypatch.setattr(nav_sem, "detect_stereo_tear", _spy_tear)
+    monkeypatch.setattr(nav_sem, "_lvl_to_map_points", _spy_l2m)
+
+    # 1) 门控直接跳过（不调 detect_stereo_tear，不累加 miss_kfs）
+    T_nan_r = np.eye(4)
+    T_nan_r[2, 1] = float("nan")
+    assert sm.carve_free_space(10, pts_empty_6k, _pose(), intr, now_s=50.0, fast_turn=True) == 0
+    assert sm.carve_free_space(11, pts_empty_6k, _pose(), intr, now_s=50.0, is_dark=True) == 0
+    assert sm.carve_free_space(12, pts_empty_6k, _pose(pitch_deg=30.0), intr, now_s=50.0) == 0
+    assert sm.carve_free_space(13, pts_empty_6k, _pose(roll_deg=25.0), intr, now_s=50.0) == 0
+    assert sm.carve_free_space(14, pts_empty_6k, T_nan_r, intr, now_s=50.0) == 0
+    assert tear_lens == [] and sm._observations["prop_1"].miss_kfs == []
+
+    # 2) 单次抽稀：6000 <= 8000 不再 ::4；20000 > 8000 仅抽稀一次至 <= 8000（6667）
+    assert sm.carve_free_space(20, pts_empty_6k, _pose(), intr, now_s=60.0, max_points=8000) == 0
+    assert tear_lens == [6000]
+    assert lock_free_in_tear == [True] and lock_free_in_proj and all(lock_free_in_proj)
+
+    # 20000 点触发第 2 次穿透 -> 删除 prop_1，且抽稀后长度为 6667（非 1250）
+    assert sm.carve_free_space(25, pts_empty_20k, _pose(), intr, now_s=65.0, max_points=8000) == 1
+    assert tear_lens[-1] == 6667
+    assert "prop_1" not in sm._observations
+
+    # 3) 锁外期间 _session_id 切换 -> 不修改新会话同名 obs
+    sm._observations["prop_2"] = _make_box_obs(
+        "prop_2", 0, label="green bottle", family="bottle", category="prop",
+        x0=1.6, x1=1.8, y0=-0.1, y1=0.1, z0=-0.7, z1=-0.45, created_t=1.0,
+    )
+    sm.update_poses({0: _pose()}, force_rebuild=True)
+
+    def _race_tear(pts_lvl, eye_h, *a, **kw):
+        sm.reset_session("s_carve_new")
+        sm._poses[0] = _pose()
+        sm._observations["prop_2"] = _make_box_obs(
+            "prop_2", 0, label="green bottle", family="bottle", category="prop",
+            x0=1.6, x1=1.8, y0=-0.1, y1=0.1, z0=-0.7, z1=-0.45, created_t=1.0,
+        )
+        return orig_tear(pts_lvl, eye_h, *a, **kw)
+
+    monkeypatch.setattr(nav_sem, "detect_stereo_tear", _race_tear)
+    assert sm.carve_free_space(30, pts_empty_6k, _pose(), intr, now_s=70.0) == 0
+    assert sm.session_id == "s_carve_new" and sm._observations["prop_2"].miss_kfs == []
+
+
+def test_save_returns_snapshot_revision_and_works_after_close_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """save() 返回快照锁内精确 revision，在 close_session() 后仍可落盘并清理临时文件。"""
+    import json
+    import backend.nav_semantic as nav_sem
+
+    rng = np.random.default_rng(19)
+    intr = PinholeIntrinsics(1080, 606, 303.75, 303.75, 540.0, 303.0)
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0, min_points_for_vlm=1000), session_id="s_save")
+    sm._poses[0] = _pose()
+    sm._observations["obs_0"] = _make_box_obs("obs_0", 0)
+    sm.update_poses({}, force_rebuild=True)
+    snap_expected = sm.revision
+
+    orig_write = nav_sem._write_atomic
+
+    def _bump_during_write(path: Path, data: bytes) -> None:
+        # 模拟锁外写盘期间并发提交推进了 revision
+        with sm._lock:
+            sm._revision += 5
+        orig_write(path, data)
+
+    p = tmp_path / "semantic_obbs.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(nav_sem, "_write_atomic", _bump_during_write)
+        saved_rev = sm.save(p)
+    assert saved_rev == snap_expected
+    assert sm.revision == snap_expected + 5
+    assert [f.name for f in tmp_path.iterdir()] == ["semantic_obbs.json"]
+
+    # close_session() 后拦截迟到 commit，但保留实体供 save() 落盘
+    pts = _make_scene_pts(rng)
+    tk = sm.try_reserve_keyframe(1, pts, _pose(2.0, 0.0), now_s=10.0, skip_novelty_gate=True)
+    assert tk is not None
+    sm.close_session()
+    late = sm.commit_vlm_result(tk, [{"label": "stool", "category": "furniture", "bbox_2d": [400, 400, 600, 700]}], pts, intr, now_s=12.0)
+    assert late["accepted"] is False and late["reason"] == "stale_session"
+    assert len(sm.list_landmarks()) == 1
+    p_closed = tmp_path / "closed.json"
+    rev_closed = sm.save(p_closed)
+    assert rev_closed == sm.revision
+    data = json.loads(p_closed.read_text(encoding="utf-8"))
+    assert len(data["entities"]) == 1 and data["session_id"].endswith("__closed")
+    assert all(".tmp" not in f.name for f in tmp_path.iterdir())
+
+
+def test_hazard_fingerprint_deterministic_and_sensitive() -> None:
+    """SM-10：hazard_fingerprint() 不可变、确定性，对几何/高度/标签/blocks_nav/overhead 敏感，忽略普通家具。"""
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0, hazard_min_kfs=2))
+    assert sm.hazard_fingerprint() == ()
+    assert isinstance(sm.hazard_fingerprint(), tuple)
+
+    # 单帧硬危险不入指纹
+    sm._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", kf_ids=[0, 1], hard_kf_ids=[0])
+    assert sm.hazard_fingerprint() == ()
+
+    # 满足 2 帧硬危险 -> 稳定且可哈希
+    sm._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", kf_ids=[0, 1], hard_kf_ids=[0, 1])
+    fp0 = sm.hazard_fingerprint()
+    assert fp0 != () and fp0 == sm.hazard_fingerprint()
+    assert isinstance(hash(fp0), int)
+
+    # 添加非危险家具不改变指纹
+    sm._entities["ent_2"] = _make_hazard_entity(entity_id="ent_2", label="wooden stool", kf_ids=[0, 1], hard_kf_ids=[0, 1])
+    sm._entities["ent_2"].blocks_nav = False
+    sm._entities["ent_2"].hazard_level = "none"
+    assert sm.hazard_fingerprint() == fp0
+
+    # 任意几何/标签/高度/开关变更均改变指纹
+    for mut in (
+        lambda e: e.center_map_world.__setitem__(0, e.center_map_world[0] + 0.05),
+        lambda e: e.size_lwh.__setitem__(1, e.size_lwh[1] + 0.05),
+        lambda e: e.footprint_map_world[0].__setitem__(0, e.footprint_map_world[0][0] + 0.05),
+        lambda e: e.corners_8_map_world[0].__setitem__(2, e.corners_8_map_world[0][2] - 0.05),
+        lambda e: setattr(e, "min_height_m", -0.20),
+        lambda e: setattr(e, "label", "glass barrier"),
+        lambda e: setattr(e, "blocks_nav", False),
+        lambda e: setattr(e, "is_overhead", True),
+    ):
+        sm_m = IncrementalSemanticMap(SemanticConfig(world_scale=1.0, hazard_min_kfs=2))
+        e = _make_hazard_entity(entity_id="ent_1", kf_ids=[0, 1], hard_kf_ids=[0, 1])
+        mut(e)
+        sm_m._entities["ent_1"] = e
+        assert sm_m.hazard_fingerprint() != fp0
+
+    # NaN 值仍可哈希且自反相等
+    sm._entities["ent_1"].min_height_m = float("nan")
+    fp_nan = sm.hazard_fingerprint()
+    assert fp_nan == sm.hazard_fingerprint()
+    assert isinstance(hash(fp_nan), int)
 
