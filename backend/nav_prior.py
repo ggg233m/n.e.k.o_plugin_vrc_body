@@ -464,7 +464,9 @@ class PriorConsumer:
         # 池里有约束、但没一条与先验同根 ⇒ 坐标系对不上：如实报，不做任何估算（绝不混 gauge）。
         mismatch = self._table_base is not None and bool(self._cons) and not cons
         aligned = self._aligned(cons)
-        g = None if mismatch else self._estimate(aligned)
+        # TODO(LX-8, Batch 3): 暂传 strict_tol=False 以保留 pos_med > pos_tol_m 的粗全局解
+        # （供 _gate 报 gauge_pos_residual 与 _tiles_fallback 做粗归属）；待 project_prior_tiles 脱离全局 g 后移除。
+        g = None if mismatch else self._estimate(aligned, strict_tol=False)
         self._gauge = g
         self._split = None
         core = self._set_core(aligned, g)
@@ -566,7 +568,7 @@ class PriorConsumer:
             out.append(c)
         return out
 
-    def _estimate(self, cons: list[dict[str, Any]]) -> dict[str, Any] | None:
+    def _estimate(self, cons: list[dict[str, Any]], *, strict_tol: bool = True) -> dict[str, Any] | None:
         """约束池 + 当前位姿 → gauge（``estimate_gauge``，口径与会话末采纳一致）。
 
         ``cons`` 必须是 ``_aligned`` 过的那份（每条都能查到两侧位姿）。
@@ -590,7 +592,8 @@ class PriorConsumer:
         if len(p_new) < 3:
             return None
         return estimate_gauge(np.array(R_old), np.array(p_old), np.array(R_ab), np.array(t_ab),
-                              np.array(R_new), np.array(p_new), np.array(w))
+                              np.array(R_new), np.array(p_new), np.array(w),
+                              strict_tol=strict_tol)
 
     def _set_core(self, aligned: list[dict[str, Any]], g: dict[str, Any] | None) -> list[dict[str, Any]]:
         """把这次估计的**内点核心**（= 真正参与 gauge 的那批约束）记下来给闸门/status 用。"""
@@ -703,7 +706,9 @@ class PriorConsumer:
             if len(sub) < int(c.tile_min_constraints):
                 why["few"] = why.get("few", 0) + 1
                 continue
-            g = self._estimate(sub)
+            # TODO(LX-8, Batch 3): 暂传 strict_tol=False 以保留 pos_residual 门与旧分片行为
+            # （_tile_gauges 尚缺 min_inlier_frac，strict_tol=True 在对称簇上会锁半数点）；待 LX-8 一并拆除。
+            g = self._estimate(sub, strict_tol=False)
             if g is None:
                 why["degenerate"] = why.get("degenerate", 0) + 1
                 continue

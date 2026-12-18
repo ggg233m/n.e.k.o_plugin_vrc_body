@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import numpy as np
 
@@ -337,6 +340,58 @@ class TestEstimateGauge(unittest.TestCase):
         out = estimate_gauge(*list(self._synth(10, seed=3))[:6])
         self.assertIsNotNone(out)
 
+    def test_all_outliers_and_rot_outliers_return_none(self) -> None:
+        # 全离群点（位置）→ 严禁返回初始全 True 的脏解
+        args = list(self._synth(20, seed=10, noise_pos=15.0))
+        self.assertIsNone(estimate_gauge(*args[:6]))
+        # 仅 2 条真内点 + 14 条大外点（<3 有效内点）→ None
+        args2 = list(self._synth(16, seed=11, noise_pos=0.01))
+        rng = np.random.default_rng(12)
+        for i in range(2, 16):
+            args2[3][i] += rng.uniform(5.0, 20.0, 3) * rng.choice([-1.0, 1.0], 3)
+        self.assertIsNone(estimate_gauge(*args2[:6]))
+        # 旋转全部错 25°（>5° 阈值）：首轮全拒 → 必须返回 None，而非初始全 True
+        args3 = list(self._synth(12, seed=13, noise_pos=0.0))
+        dR = _rz(25.0)
+        args3[4] = np.einsum("ij,njk->nik", dR, args3[4])  # 全体给同样 25° 会被 R_G 吸收，改半数 +25° 半数 -25°
+        args3[4][6:] = np.einsum("ij,njk->nik", _rz(-50.0), args3[4][6:])
+        self.assertIsNone(estimate_gauge(*args3[:6]))
+
+    def test_tol_tightens_and_rejects_moderate_outliers(self) -> None:
+        # 10 条干净内点 + 4 条中度外点（+1.0 m，刚好跨过 60 分位）+ 6 条大外点（+12 m）：
+        # 旧实现 max(0.5, pct60) 永远卡在 ~1.0 m 把中度外点留在内点集；收紧后必须只留干净内点。
+        args = list(self._synth(20, seed=14, noise_pos=0.01))
+        for i in range(10, 14):
+            args[3][i] += np.array([1.0, 0.0, 0.0])
+        for i in range(14, 20):
+            args[3][i] += np.array([12.0, 0.0, 0.0])
+        out = estimate_gauge(*args[:6], iters=4, pos_tol_m=0.5)
+        self.assertIsNotNone(out)
+        self.assertLessEqual(out["pos_max"], 0.5)
+        self.assertEqual(out["n_inlier"], 10)
+        self.assertTrue(np.all(out["inlier"][:10]))
+        self.assertTrue(np.all(~out["inlier"][10:]))
+
+    def test_non_finite_and_svd_error_return_none(self) -> None:
+        base = self._synth(10, seed=15)[:6]
+        for idx, val in ((0, np.nan), (3, np.nan), (5, np.inf), (1, 1e308)):
+            bad = [a.copy() for a in base]
+            bad[idx].ravel()[0] = val
+            self.assertIsNone(estimate_gauge(*bad), f"idx={idx}, val={val}")
+        bad_w = np.ones(10)
+        bad_w[0] = np.nan
+        self.assertIsNone(estimate_gauge(*base, weights=bad_w))
+        with mock.patch("numpy.linalg.svd", side_effect=np.linalg.LinAlgError("svd failed")):
+            self.assertIsNone(estimate_gauge(*base))
+        # strict_tol=False：仍拦 NaN 与全拒（<3），仅保留 pct60 粗解
+        bad_nan = [a.copy() for a in base]
+        bad_nan[3][0, 0] = np.nan
+        self.assertIsNone(estimate_gauge(*bad_nan, strict_tol=False))
+        bad_rot = list(self._synth(12, seed=16, noise_pos=0.0))
+        bad_rot[4][:6] = np.einsum("ij,njk->nik", _rz(25.0), bad_rot[4][:6])
+        bad_rot[4][6:] = np.einsum("ij,njk->nik", _rz(-25.0), bad_rot[4][6:])
+        self.assertIsNone(estimate_gauge(*bad_rot[:6], strict_tol=False))
+
 
 def _rz(deg: float) -> np.ndarray:
     t = np.radians(deg)
@@ -428,15 +483,172 @@ class TestAlignInto(unittest.TestCase):
         self.assertEqual(out["reason"], "too_few_constraints")
         self.assertEqual(out["best_old_sid"], "OLD")
         # 两组候选（5 vs 12 条）→ 选多的那组（OLD），并走到真对齐
+        # 12 条约束最大 dist=5.5 m，调低 align_tail_m=2.0 让尾段有 ≥2 留出锚以通过 LX-2 质量闸
         cons = ([{"new_sid": "NEW", "old_sid": "OTHER", "new_kf": r, "old_kf": r, "inliers": 100,
                   "R_ab": np.eye(3).tolist(), "t_ab": [0, 0, 0]} for r in range(5)]
                 + [{"new_sid": "NEW", "old_sid": "OLD", "new_kf": r, "old_kf": r, "inliers": 100,
                     "R_ab": np.eye(3).tolist(), "t_ab": [0, 0, 0]} for r in range(12)])
         (self.wdir / "xsession" / "constraints.jsonl").write_text(
             "\n".join(json.dumps(c) for c in cons) + "\n", encoding="utf-8")
-        out = align_into_auto(self.wdir, "NEW", cfg)
+        cfg_ok = XSessionConfig(align_min_constraints=8, align_tail_m=2.0)
+        out = align_into_auto(self.wdir, "NEW", cfg_ok)
         self.assertTrue(out["ok"], out)
+        self.assertTrue(out["written"], out)
         self.assertEqual(out["old_sid"], "OLD")
+
+    def test_align_preserves_pitch_roll_and_so3(self) -> None:
+        def rx(deg: float) -> np.ndarray:
+            t = np.radians(deg)
+            return np.array([[1.0, 0.0, 0.0], [0.0, np.cos(t), -np.sin(t)], [0.0, np.sin(t), np.cos(t)]])
+
+        def ry(deg: float) -> np.ndarray:
+            t = np.radians(deg)
+            return np.array([[np.cos(t), 0.0, np.sin(t)], [0.0, 1.0, 0.0], [-np.sin(t), 0.0, np.cos(t)]])
+
+        with tempfile.TemporaryDirectory() as td:
+            wdir = Path(td) / "wrld_tilt"
+            n = 24
+            R_G = _rz(12.0)
+            t_G = np.array([0.8, -0.5, 0.0])
+            tilt = ry(20.0) @ rx(15.0)
+            yaws = np.linspace(-40.0, 110.0, n)
+            R_old = np.stack([_rz(float(a)) @ tilt for a in yaws])
+            p_old = np.column_stack([0.6 * np.arange(n), 0.1 * np.sin(np.arange(n)), np.full(n, 1.5)])
+            R_new = np.einsum("ij,njk->nik", R_G.T, R_old)
+            p_new = (p_old - t_G) @ R_G
+            rng = np.random.default_rng(77)
+            des = rng.integers(1, 255, (n, 4, 32), dtype=np.uint8)
+            kfs = [(r, np.zeros((1, 3), np.float32), np.zeros((1, 2), np.float32), des[r]) for r in range(n)]
+            dists = [0.6 * r for r in range(n)]
+            write_session(wdir, "OLD", kfs, [_t4(R_old[r], p_old[r]) for r in range(n)], dists)
+            write_session(wdir, "NEW", kfs, [_t4(R_new[r], p_new[r]) for r in range(n)], dists)
+            (wdir / "xsession").mkdir(parents=True, exist_ok=True)
+            cons = [{"new_sid": "NEW", "new_kf": r, "old_sid": "OLD", "old_kf": r,
+                     "inliers": 120, "R_ab": np.eye(3).tolist(), "t_ab": [0.0, 0.0, 0.0]}
+                    for r in range(n)]
+            (wdir / "xsession" / "constraints.jsonl").write_text(
+                "\n".join(json.dumps(c) for c in cons) + "\n", encoding="utf-8")
+            out = align_into(wdir, "NEW", "OLD", tail_m=6.0, write=True)
+            self.assertTrue(out["ok"] and out["written"] and out["sol_success"] and out["finite"], out)
+            with np.load(wdir / "sessions" / "NEW" / "poses.npz") as z:
+                T_orig = np.asarray(z["T_map"], np.float64)
+            with np.load(Path(out["merged"])) as z:
+                T_out = np.asarray(z["T_map"], np.float64)
+            for r in range(n):
+                R_o = T_out[r, :3, :3]
+                R_in = T_orig[r, :3, :3]
+                self.assertTrue(np.allclose(R_o.T @ R_o, np.eye(3), atol=1e-5))
+                self.assertAlmostEqual(float(np.linalg.det(R_o)), 1.0, places=5)
+                yaw_new = math.atan2(R_o[1, 0], R_o[0, 0])
+                yaw_in = math.atan2(R_in[1, 0], R_in[0, 0])
+                yaw_tgt = math.atan2(R_old[r, 1, 0], R_old[r, 0, 0])
+                # 局部 pitch/roll 与原始 T 保持一致
+                tilt_out = _rz(-math.degrees(yaw_new)) @ R_o
+                tilt_in = _rz(-math.degrees(yaw_in)) @ R_in
+                self.assertTrue(np.allclose(tilt_out, tilt_in, atol=1e-5))
+                # yaw 对齐目标（wrap 到 [-pi, pi]）
+                dy = (yaw_new - yaw_tgt + math.pi) % (2 * math.pi) - math.pi
+                self.assertLess(abs(dy), 1e-4)
+                # 完整 3D 姿态未丢失俯仰/滚转
+                self.assertTrue(np.allclose(R_o, R_old[r], atol=1e-4))
+
+    def test_elastic_merge_no_cos_shrink_under_pitch_30deg(self) -> None:
+        n = 15
+        p_rad = math.radians(30.0)
+        Ry = np.array([[math.cos(p_rad), 0.0, math.sin(p_rad)],
+                       [0.0, 1.0, 0.0],
+                       [-math.sin(p_rad), 0.0, math.cos(p_rad)]])
+        yaw_deg = 25.0
+        R_frame = _rz(yaw_deg) @ Ry
+        step_vec = R_frame[:2, 0] / np.linalg.norm(R_frame[:2, 0])  # 单位水平步长 1.0 m
+        T = np.stack([np.eye(4) for _ in range(n)])
+        for r in range(n):
+            T[r, :3, :3] = R_frame
+            T[r, :2, 3] = r * step_vec
+        dist = np.arange(n, dtype=np.float64)
+        # 带 30° 俯仰的 R_G，同时校验 R_G[:2,:2] 正交化为 SO(2)
+        R_G = _rz(10.0) @ Ry
+        t_G = np.array([1.2, -0.7, 0.0])
+        anchors = [{"row": 0, "ax": 1.2, "ay": -0.7,
+                    "ayaw": math.radians(yaw_deg + 10.0), "w": 100.0, "dist": 0.0}]
+        m = XS._elastic_merge(T, dist, anchors, R_G, t_G, elastic=0.15, tail_m=100.0,
+                              holdout_frac=0.0, seed=7, irls_rounds=2)
+        self.assertTrue(m["sol_success"] and m["x_finite"])
+        steps0 = np.linalg.norm(np.diff(m["xy0"], axis=0), axis=1)
+        steps = np.linalg.norm(np.diff(m["xy"], axis=0), axis=1)
+        self.assertLess(float(np.max(np.abs(steps0 - 1.0))), 1e-3)
+        self.assertLess(float(np.max(np.abs(steps - 1.0))), 1e-3)
+
+    def test_align_into_auto_quality_gate_and_non_finite(self) -> None:
+        xdir = self.wdir / "xsession"
+        merged = xdir / "merged_NEW_into_OLD.npz"
+        aj = xdir / "align_NEW_into_OLD.json"
+        # 1) holdout.n == 0（默认 align_tail_m=100 > 14.5）→ 拒绝且不写盘
+        out0 = align_into_auto(self.wdir, "NEW", XSessionConfig(align_min_constraints=8))
+        self.assertFalse(out0["ok"])
+        self.assertFalse(out0["written"])
+        self.assertTrue(out0.get("skipped"))
+        self.assertIn("holdout_too_few", out0.get("gate_reason", ""))
+        self.assertFalse(merged.exists())
+        self.assertFalse(aj.exists())
+        # 2) sol.success == False → 拒绝且不写盘
+        cfg_ok = XSessionConfig(align_min_constraints=8, align_tail_m=8.0)
+        with mock.patch("scipy.optimize.least_squares",
+                        side_effect=lambda fn, x0, **kw: SimpleNamespace(success=False, x=x0.copy())):
+            out_s = align_into_auto(self.wdir, "NEW", cfg_ok)
+        self.assertFalse(out_s["ok"])
+        self.assertFalse(out_s["written"])
+        self.assertEqual(out_s.get("gate_reason"), "solver_failed")
+        self.assertFalse(merged.exists())
+        # 3) align_into 直接遇到非有限解 → 绝不写盘
+        with mock.patch("scipy.optimize.least_squares",
+                        side_effect=lambda fn, x0, **kw: SimpleNamespace(
+                            success=True, x=np.full_like(x0, np.nan))):
+            out_nan = align_into(self.wdir, "NEW", "OLD", tail_m=8.0, write=True)
+        self.assertFalse(out_nan["ok"])
+        self.assertFalse(out_nan["written"])
+        self.assertEqual(out_nan["reason"], "non_finite_solution")
+        self.assertFalse(merged.exists())
+        self.assertFalse(aj.exists())
+        # 4) 高留出误差（保留足够干净头部使 gauge 通过，仅污染尾段锚）→ 拒绝且不写盘
+        with tempfile.TemporaryDirectory() as td:
+            wb = Path(td) / "wrld_bad_ho"
+            _chain_fixture(wb)
+            cons = [json.loads(l) for l in (wb / "xsession" / "constraints.jsonl").read_text(
+                encoding="utf-8").splitlines() if l.strip()]
+            for k, c in enumerate(cons):
+                if c["new_sid"] == "B" and c["new_kf"] >= 22:
+                    c["t_ab"] = [0.0, 5.0 if k % 2 else -5.0, 0.0]
+            (wb / "xsession" / "constraints.jsonl").write_text(
+                "\n".join(json.dumps(c) for c in cons) + "\n", encoding="utf-8")
+            out_b = align_into_auto(wb, "B", XSessionConfig(align_min_constraints=8, align_tail_m=10.5))
+            self.assertFalse(out_b["ok"])
+            self.assertFalse(out_b["written"])
+            self.assertTrue(out_b.get("gate_reason", "").startswith("holdout_med:"), out_b)
+            self.assertFalse((wb / "xsession" / "merged_B_into_A.npz").exists())
+            self.assertFalse((wb / "xsession" / "align_B_into_A.json").exists())
+        # 5) 合格数据 → 正常写入，并包含 sol_success / finite / rot_med_deg
+        out_ok = align_into_auto(self.wdir, "NEW", cfg_ok)
+        self.assertTrue(out_ok["ok"] and out_ok["written"], out_ok)
+        self.assertTrue(out_ok["sol_success"] and out_ok["finite"])
+        self.assertIn("rot_med_deg", out_ok["gauge"])
+        self.assertTrue(merged.is_file() and aj.is_file())
+        rec = json.loads(aj.read_text(encoding="utf-8"))
+        self.assertTrue(rec["sol_success"] and rec["finite"])
+        self.assertIn("rot_med_deg", rec["gauge"])
+        # 6) 最优候选失败时回退次优合格候选
+        with tempfile.TemporaryDirectory() as td:
+            wf = Path(td) / "wrld_fb"
+            build_align_fixture(wf)
+            good = [json.loads(l) for l in (wf / "xsession" / "constraints.jsonl").read_text(
+                encoding="utf-8").splitlines() if l.strip()]
+            # 缺席会话 GHOST 约束更多（30 > 25），应跳过并采纳 OLD
+            ghost = [{**good[0], "old_sid": "GHOST"} for _ in range(30)]
+            (wf / "xsession" / "constraints.jsonl").write_text(
+                "\n".join(json.dumps(c) for c in (ghost + good)) + "\n", encoding="utf-8")
+            out_fb = align_into_auto(wf, "NEW", cfg_ok)
+            self.assertTrue(out_fb["ok"] and out_fb["written"], out_fb)
+            self.assertEqual(out_fb["old_sid"], "OLD")
 
     def test_align_missing_constraints(self) -> None:
         (self.wdir / "xsession" / "constraints.jsonl").unlink()
@@ -686,6 +898,56 @@ class TestWorldTree(unittest.TestCase):
         self.assertEqual(st, ["would_align", "planned"])
         self.assertFalse((self.wdir / "xsession" / "merged_B_into_A.npz").exists())
         self.assertFalse((self.wdir / "xsession" / "merged_C_into_B.npz").exists())
+
+    def test_already_rechecks_align_json_gate_and_legacy_compat(self) -> None:
+        _chain_fixture(self.wdir)
+        out = align_world_tree(self.wdir, self.cfg, write=True)
+        self.assertTrue(out["ok"], out)
+        xdir = self.wdir / "xsession"
+        aj_b = xdir / "align_B_into_A.json"
+        aj_c = xdir / "align_C_into_B.json"
+        # 1) B 的 align_*.json 留出中位超闸 → B 不得标 already，且下游 C 随 B 更新一起重对齐
+        rec_b = json.loads(aj_b.read_text(encoding="utf-8"))
+        rec_b["holdout"]["med_m"] = 5.0
+        aj_b.write_text(json.dumps(rec_b), encoding="utf-8")
+        out2 = align_world_tree(self.wdir, self.cfg, write=True)
+        ops2 = {o["sid"]: o for o in out2["components"][0]["ops"]}
+        self.assertEqual(ops2["B"]["status"], "aligned")
+        self.assertIn("holdout_med", ops2["B"].get("prev_invalid", ""))
+        self.assertNotEqual(ops2["C"]["status"], "already")
+        # 2) C 的 align_*.json 缺失 → 干跑不标 already（would_align），B 仍 already
+        aj_c.unlink()
+        out3 = align_world_tree(self.wdir, self.cfg, write=False)
+        ops3 = {o["sid"]: o for o in out3["components"][0]["ops"]}
+        self.assertEqual(ops3["B"]["status"], "already")
+        self.assertEqual(ops3["C"]["status"], "would_align")
+        self.assertEqual(ops3["C"].get("prev_invalid"), "align_json_missing")
+        # 3) 补齐 C 后，把 B 改写为旧版 JSON（不含 sol_success/finite/rot_med_deg）→ 兼容仍标 already
+        align_world_tree(self.wdir, self.cfg, write=True)
+        leg_b = json.loads(aj_b.read_text(encoding="utf-8"))
+        for k in ("sol_success", "finite", "x_finite", "T_out_finite"):
+            leg_b.pop(k, None)
+        leg_b["gauge"].pop("rot_med_deg", None)
+        aj_b.write_text(json.dumps(leg_b), encoding="utf-8")
+        out4 = align_world_tree(self.wdir, self.cfg, write=False)
+        ops4 = {o["sid"]: o for o in out4["components"][0]["ops"]}
+        self.assertEqual(ops4["B"]["status"], "already")
+        self.assertEqual(ops4["C"]["status"], "already")
+        # 4) sol_success 显式为 False → 不得标 already
+        leg_b["sol_success"] = False
+        aj_b.write_text(json.dumps(leg_b), encoding="utf-8")
+        out5 = align_world_tree(self.wdir, self.cfg, write=False)
+        ops5 = {o["sid"]: o for o in out5["components"][0]["ops"]}
+        self.assertEqual(ops5["B"]["status"], "would_align")
+        self.assertIn("solver_failed", ops5["B"].get("prev_invalid", ""))
+        # 5) 若重对齐仍不通过质量闸，记录 refused_gate 且下游 C 不得标 already
+        with mock.patch("scipy.optimize.least_squares",
+                        side_effect=lambda fn, x0, **kw: SimpleNamespace(success=False, x=x0.copy())):
+            out6 = align_world_tree(self.wdir, self.cfg, write=True)
+        ops6 = {o["sid"]: o for o in out6["components"][0]["ops"]}
+        self.assertEqual(ops6["B"]["status"], "refused_gate")
+        self.assertEqual(ops6["B"].get("gate"), "solver_failed")
+        self.assertEqual(ops6["C"]["status"], "blocked_parent")
 
 
 class TestYawConsensusGate(XSessionTestBase):

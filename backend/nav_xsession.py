@@ -468,7 +468,8 @@ def load_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
 
 def estimate_gauge(R_old: np.ndarray, p_old: np.ndarray, R_ab: np.ndarray, t_ab: np.ndarray,
                    R_new: np.ndarray, p_new: np.ndarray, weights: np.ndarray | None = None, *,
-                   iters: int = 3, pos_tol_m: float = 0.5, rot_tol_deg: float = 5.0
+                   iters: int = 3, pos_tol_m: float = 0.5, rot_tol_deg: float = 5.0,
+                   strict_tol: bool = True
                    ) -> dict[str, Any] | None:
     """从跨会话约束估计新会话 → 旧会话 map 系的 gauge 变换（旋转 R_G + 平移 t_G，无尺度）。
 
@@ -488,46 +489,113 @@ def estimate_gauge(R_old: np.ndarray, p_old: np.ndarray, R_ab: np.ndarray, t_ab:
     n = len(p_new)
     if n < 3 or not (len(R_old) == len(p_old) == len(R_ab) == len(t_ab) == len(R_new) == n):
         return None
+    if (R_old.shape != (n, 3, 3) or R_ab.shape != (n, 3, 3) or R_new.shape != (n, 3, 3)
+            or p_old.shape != (n, 3) or t_ab.shape != (n, 3) or p_new.shape != (n, 3)):
+        return None
+    pos_tol = float(pos_tol_m)
+    rot_tol = float(rot_tol_deg)
+    if not (math.isfinite(pos_tol) and math.isfinite(rot_tol)) or pos_tol < 0.0 or rot_tol < 0.0:
+        return None
     if weights is None:
-        weights = np.ones(n)
-    w = np.maximum(np.asarray(weights, np.float64), 1e-6)
+        w_raw = np.ones(n, np.float64)
+    else:
+        w_raw = np.asarray(weights, np.float64)
+    if w_raw.shape != (n,):
+        return None
+    if not (np.all(np.isfinite(R_old)) and np.all(np.isfinite(p_old))
+            and np.all(np.isfinite(R_ab)) and np.all(np.isfinite(t_ab))
+            and np.all(np.isfinite(R_new)) and np.all(np.isfinite(p_new))
+            and np.all(np.isfinite(w_raw))):
+        return None
+    w = np.maximum(w_raw, 1e-6)
     # 约束给出的"新帧头部在旧 map 系"观测
-    p_pred = np.einsum("nij,nj->ni", R_old, t_ab) + p_old
-    R_pred = np.einsum("nij,njk->nik", R_old, R_ab)
+    with np.errstate(over="ignore", invalid="ignore"):
+        p_pred = np.einsum("nij,nj->ni", R_old, t_ab) + p_old
+        R_pred = np.einsum("nij,njk->nik", R_old, R_ab)
+    if not (np.all(np.isfinite(p_pred)) and np.all(np.isfinite(R_pred))):
+        return None
+
+    def _fit(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        wk = w[mask]
+        wsum = float(wk.sum())
+        if not math.isfinite(wsum) or wsum <= 0.0:
+            return None
+        # 旋转：加权 SVD 投影平均 of R_pred @ R_new^T
+        with np.errstate(over="ignore", invalid="ignore"):
+            Msum = np.einsum("n,nij,nkj->ik", wk / wsum, R_pred[mask], R_new[mask])
+        if not np.all(np.isfinite(Msum)):
+            return None
+        try:
+            U, _s, Vt = np.linalg.svd(Msum)
+        except np.linalg.LinAlgError:
+            return None
+        R = U @ Vt
+        if not np.all(np.isfinite(R)):
+            return None
+        if np.linalg.det(R) < 0:                    # 反射退化：镜像修正
+            U[:, -1] *= -1.0
+            R = U @ Vt
+        with np.errstate(over="ignore", invalid="ignore"):
+            t = np.average(p_pred[mask] - np.einsum("ij,nj->ni", R, p_new[mask]),
+                           axis=0, weights=wk)
+        if not (np.all(np.isfinite(R)) and np.all(np.isfinite(t))):
+            return None
+        return R, t
+
+    def _errors(R: np.ndarray, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        with np.errstate(over="ignore", invalid="ignore"):
+            ep = np.linalg.norm(p_pred - (p_new @ R.T + t), axis=1)
+            # 逐条旋转残差：angle( R_pred_i, R_G @ R_new_i )
+            d = np.einsum("ij,njk->nik", R, R_new)
+            cross = np.einsum("nij,nij->n", R_pred, d)     # trace(R_pred^T d)
+            er = np.degrees(np.arccos(np.clip((cross - 1.0) / 2.0, -1.0, 1.0)))
+        return ep, er
+
     keep = np.ones(n, bool)
     R_G = np.eye(3)
     t_G = np.zeros(3)
-    for _ in range(max(1, iters)):
-        # 旋转：加权 SVD 投影平均 of R_pred @ R_new^T
-        Msum = np.einsum("n,nij,nkj->ik", w[keep] / w[keep].sum(), R_pred[keep], R_new[keep])
-        U, _s, Vt = np.linalg.svd(Msum)
-        R_G = U @ Vt
-        if np.linalg.det(R_G) < 0:                    # 反射退化：镜像修正
-            U[:, -1] *= -1.0
-            R_G = U @ Vt
-        t_G = np.average(p_pred[keep] - np.einsum("ij,nj->ni", R_G, p_new[keep]),
-                         axis=0, weights=w[keep])
-        e_pos = np.linalg.norm(p_pred - (p_new @ R_G.T + t_G), axis=1)
-        # 逐条旋转残差：angle( R_pred_i, R_G @ R_new_i )
-        d = np.einsum("ij,njk->nik", R_G, R_new)
-        cross = np.einsum("nij,nij->n", R_pred, d)     # trace(R_pred^T d)
-        e_rot = np.degrees(np.arccos(np.clip((cross - 1.0) / 2.0, -1.0, 1.0)))
-        # 剔除阈值渐进收紧：首轮外点重污染会把内点残差也抬过 pos_tol（全员被剔→放弃），
-        # 先保住残差较小的多数派（60 分位），后续轮再收到目标阈值。
-        tol = max(pos_tol_m, float(np.percentile(e_pos, 60)))
-        new_keep = (e_pos <= tol) & (e_rot <= rot_tol_deg)
-        if new_keep.sum() < 3:
-            break
-        if np.array_equal(new_keep, keep):
+    nit = max(1, int(iters))
+    prev_tol = float("inf")
+    converged = False
+    for it in range(nit):
+        fit = _fit(keep)
+        if fit is None:
+            return None
+        R_G, t_G = fit
+        e_pos, e_rot = _errors(R_G, t_G)
+        fin_pos = e_pos[np.isfinite(e_pos)]
+        if len(fin_pos) < 3:
+            return None
+        # 剔除阈值单调渐进收紧：首轮外点重污染时先借 60 分位保住多数派，
+        # 后续轮次单调不增，末轮严格收到 pos_tol_m（strict_tol=False 仅留给 nav_prior 粗全局归属）。
+        pct60 = float(np.percentile(fin_pos, 60))
+        if strict_tol:
+            tol = pos_tol if it == nit - 1 else max(pos_tol, min(prev_tol, pct60))
+            prev_tol = tol
+        else:
+            tol = max(pos_tol, pct60)
+        new_keep = np.isfinite(e_pos) & (e_pos <= tol) & np.isfinite(e_rot) & (e_rot <= rot_tol)
+        if int(new_keep.sum()) < 3:
+            return None
+        if np.array_equal(new_keep, keep) and (not strict_tol or tol <= pos_tol):
             keep = new_keep
+            converged = True
             break
         keep = new_keep
-    if keep.sum() < 3:
+    if strict_tol and not converged:
+        fit = _fit(keep)
+        if fit is None:
+            return None
+        R_G, t_G = fit
+    if not (np.all(np.isfinite(R_G)) and np.all(np.isfinite(t_G))):
         return None
-    e_pos = np.linalg.norm(p_pred - (p_new @ R_G.T + t_G), axis=1)
-    d = np.einsum("ij,njk->nik", R_G, R_new)
-    cross = np.einsum("nij,nij->n", R_pred, d)
-    e_rot = np.degrees(np.arccos(np.clip((cross - 1.0) / 2.0, -1.0, 1.0)))
+    e_pos, e_rot = _errors(R_G, t_G)
+    if strict_tol:
+        keep = np.isfinite(e_pos) & (e_pos <= pos_tol) & np.isfinite(e_rot) & (e_rot <= rot_tol)
+    else:
+        keep = keep & np.isfinite(e_pos) & np.isfinite(e_rot)
+    if int(keep.sum()) < 3:
+        return None
     yaw_dev = math.degrees(math.atan2(R_G[1, 0], R_G[0, 0]))
     return {"R_G": R_G, "t_G": t_G, "n": n, "n_inlier": int(keep.sum()),
             "inlier": keep,
@@ -552,16 +620,32 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
 
     N = len(T)
     NE = N - 1
-    step = np.linalg.norm(T[1:, :2, 3] - T[:-1, :2, 3], axis=1)
+    if N < 1 or not (np.all(np.isfinite(T)) and np.all(np.isfinite(dist))
+                     and np.all(np.isfinite(R_G)) and np.all(np.isfinite(t_G))):
+        empty_xy = np.full((N, 2), np.nan, dtype=np.float64)
+        empty_yaw = np.full(N, np.nan, dtype=np.float64)
+        return {"xy": empty_xy, "yaw": empty_yaw, "xy0": empty_xy, "head_u": empty_yaw,
+                "n_train": 0, "n_holdout": 0,
+                "train_med": None, "train_p90": None,
+                "holdout_med": None, "holdout_p90": None,
+                "e_train": np.zeros(0), "moved": np.full(N, np.nan, dtype=np.float64),
+                "sol_success": False, "x_finite": False}
+    dp = T[1:, :2, 3] - T[:-1, :2, 3]
+    step = np.linalg.norm(dp, axis=1)
     sig_od = np.column_stack([0.05 + elastic * step, 0.05 + elastic * step,
                               0.01 + 0.2 * elastic * step])
     sig_an = np.array([0.35, 0.35, 0.05])
-    d_meas = np.einsum("rij,rj->ri", np.array([T[r][:2, :2].T for r in range(NE)]),
-                       T[1:, :2, 3] - T[:-1, :2, 3])
+    # 里程边与 gauge 初值均构造严格 2×2 正交 SO(2) 旋转矩阵，避免 HMD pitch/roll 把 T[:2,:2] 缩成 cos θ。
     head_u = np.unwrap(np.arctan2(T[:, 1, 0], T[:, 0, 0]))
+    ch, sh = np.cos(head_u[:NE]), np.sin(head_u[:NE])
+    d_meas = np.column_stack([ch * dp[:, 0] + sh * dp[:, 1],
+                              -sh * dp[:, 0] + ch * dp[:, 1]])
     dyaw_meas = np.diff(head_u)
-    xy0 = T[:, :2, 3] @ R_G[:2, :2].T + t_G[:2]
-    yaw0 = head_u + math.atan2(R_G[1, 0], R_G[0, 0])
+    yg = math.atan2(float(R_G[1, 0]), float(R_G[0, 0]))
+    cg, sg = math.cos(yg), math.sin(yg)
+    R_G2 = np.array([[cg, -sg], [sg, cg]], dtype=np.float64)
+    xy0 = T[:, :2, 3] @ R_G2.T + t_G[:2]
+    yaw0 = head_u + yg
     for a in anchors:                                 # 锚 yaw 分支对齐（无缠绕）
         d = a["ayaw"] - yaw0[a["row"]]
         a["ayaw_adj"] = yaw0[a["row"]] + (d + math.pi) % (2 * math.pi) - math.pi
@@ -600,34 +684,55 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
         r[base + 2::3] = (th[rows] - np.array([a["ayaw_adj"] for a in an_list])) / sig_an[2] * aw
         return r
 
-    xy, yaw = xy0.copy(), yaw0.copy()
-    ws = np.array([a["w"] for a in tr_an])
-    aw = np.sqrt(ws / ws.mean())
-    cau = np.ones(len(tr_an))
-    for _ in range(max(1, irls_rounds)):
-        sol = least_squares(residuals, np.column_stack([xy, yaw]).ravel(),
-                            args=(tr_an, aw * cau), jac_sparsity=sparsity(tr_an),
-                            method="trf", max_nfev=200)
-        X = sol.x.reshape(N, 3)
-        xy, yaw = X[:, :2].copy(), X[:, 2].copy()
-        e = np.hypot(xy[[a["row"] for a in tr_an], 0] - [a["ax"] for a in tr_an],
-                     xy[[a["row"] for a in tr_an], 1] - [a["ay"] for a in tr_an])
-        cau = 1.0 / (1.0 + (e / 0.8) ** 2)            # Cauchy IRLS 抗坏锚
-
     def residuals_of(alist, xy_, yaw_):
         return np.array([math.hypot(xy_[a["row"], 0] - a["ax"], xy_[a["row"], 1] - a["ay"])
                          for a in alist])
 
-    e_tr = residuals_of(tr_an, xy, yaw)
+    xy, yaw = xy0.copy(), yaw0.copy()
+    x_finite = bool(np.all(np.isfinite(xy)) and np.all(np.isfinite(yaw)))
+    sol_success = False
+    if tr_an:
+        ws = np.maximum(np.array([a["w"] for a in tr_an], dtype=np.float64), 1e-6)
+        aw = np.sqrt(ws / ws.mean())
+        cau = np.ones(len(tr_an))
+        for _ in range(max(1, irls_rounds)):
+            x_init = np.column_stack([xy, yaw]).ravel()
+            if not np.all(np.isfinite(x_init)):
+                sol_success = False
+                x_finite = False
+                break
+            try:
+                sol = least_squares(residuals, x_init,
+                                    args=(tr_an, aw * cau), jac_sparsity=sparsity(tr_an),
+                                    method="trf", max_nfev=200)
+            except (ValueError, np.linalg.LinAlgError):
+                sol_success = False
+                x_finite = False
+                break
+            x_arr = np.asarray(sol.x, dtype=np.float64)
+            if x_arr.shape != (3 * N,) or not np.all(np.isfinite(x_arr)):
+                sol_success = False
+                x_finite = False
+                break
+            sol_success = bool(getattr(sol, "success", False))
+            X = x_arr.reshape(N, 3)
+            xy, yaw = X[:, :2].copy(), X[:, 2].copy()
+            e = np.hypot(xy[[a["row"] for a in tr_an], 0] - [a["ax"] for a in tr_an],
+                         xy[[a["row"] for a in tr_an], 1] - [a["ay"] for a in tr_an])
+            cau = 1.0 / (1.0 + (e / 0.8) ** 2)            # Cauchy IRLS 抗坏锚
+
+    e_tr = residuals_of(tr_an, xy, yaw) if tr_an else np.zeros(0)
     e_te = residuals_of(te_an, xy, yaw) if te_an else np.zeros(0)
-    return {"xy": xy, "yaw": yaw, "xy0": xy0,
+    return {"xy": xy, "yaw": yaw, "xy0": xy0, "head_u": head_u,
             "n_train": len(tr_an), "n_holdout": len(te_an),
             "train_med": float(np.median(e_tr)) if len(e_tr) else None,
             "train_p90": float(np.percentile(e_tr, 90)) if len(e_tr) else None,
             "holdout_med": float(np.median(e_te)) if len(e_te) else None,
             "holdout_p90": float(np.percentile(e_te, 90)) if len(e_te) else None,
             "e_train": e_tr,
-            "moved": np.linalg.norm(xy - xy0, axis=1)}
+            "moved": np.linalg.norm(xy - xy0, axis=1),
+            "sol_success": bool(sol_success and x_finite),
+            "x_finite": bool(x_finite)}
 
 
 def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 100.0,
@@ -651,24 +756,26 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
             T = np.asarray(z["T_map"], np.float64)
             dist = np.asarray(z["dist_m"], np.float64)
     except (OSError, KeyError, ValueError) as exc:
-        return {"ok": False, "reason": f"poses_unreadable:{type(exc).__name__}"}
+        return {"ok": False, "written": False, "reason": f"poses_unreadable:{type(exc).__name__}"}
+    if not (np.all(np.isfinite(T)) and np.all(np.isfinite(dist))):
+        return {"ok": False, "written": False, "reason": "non_finite_poses"}
     # 旧会话（基准）：优先已采纳的 merged 表 ⇒ 链式采纳（C→B、B→A）时 C 落在最终基准系，
     # base_sid 随之往上传（写出的 merged 记录的是**最终**基准而不是中间会话）。
     old_tab = session_pose_table(world_dir, old_sid)
     if old_tab is None:
-        return {"ok": False, "reason": "poses_unreadable:OSError"}
+        return {"ok": False, "written": False, "reason": "poses_unreadable:OSError"}
     T_old = {int(k): Tm for k, Tm in zip(old_tab["ids"], old_tab["T_map"])}
     base_sid = old_tab.get("base_sid") or old_sid
     cpath = world_dir / "xsession" / "constraints.jsonl"
     if not cpath.is_file():
-        return {"ok": False, "reason": "no_constraints"}
+        return {"ok": False, "written": False, "reason": "no_constraints"}
     try:
-        cons = [json.loads(l) for l in cpath.read_text(encoding="utf-8").strip().splitlines()]
+        cons = [json.loads(l) for l in cpath.read_text(encoding="utf-8").strip().splitlines() if l.strip()]
     except (OSError, ValueError) as exc:
-        return {"ok": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}
+        return {"ok": False, "written": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}
     cons = [c for c in cons if c.get("new_sid") == new_sid and c.get("old_sid") == old_sid]
     if len(cons) < int(min_constraints):
-        return {"ok": False, "reason": "too_few_constraints", "n": len(cons),
+        return {"ok": False, "written": False, "reason": "too_few_constraints", "n": len(cons),
                 "threshold": int(min_constraints)}
 
     # 锚：约束 → 旧 map 系绝对观测（p_pred/yaw_pred）
@@ -689,7 +796,7 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
                         "w": float(c["inliers"]), "dist": float(dist[r])})
         sel.append(c)
     if len(anchors) < int(min_constraints):
-        return {"ok": False, "reason": "too_few_valid_anchors", "n": len(anchors),
+        return {"ok": False, "written": False, "reason": "too_few_valid_anchors", "n": len(anchors),
                 "threshold": int(min_constraints)}
 
     # P0.1 gauge 初值
@@ -702,43 +809,75 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
     wts = np.array([float(c["inliers"]) for c in sel])
     g = estimate_gauge(R_old, p_old, R_ab, t_ab, R_new, p_new, wts)
     if g is None:
-        return {"ok": False, "reason": "gauge_degenerate"}
+        return {"ok": False, "written": False, "reason": "gauge_degenerate"}
 
     m = _elastic_merge(T, dist, anchors, g["R_G"], g["t_G"], elastic=elastic, tail_m=tail_m,
                        holdout_frac=holdout_frac, seed=seed, irls_rounds=irls_rounds)
 
+    def _rfin(val: Any, nd: int) -> float | None:
+        fv = _finite_float(val)
+        return round(fv, nd) if fv is not None else None
+
+    T_out = T.copy()
+    x_finite = bool(m.get("x_finite", np.all(np.isfinite(m["xy"])) and np.all(np.isfinite(m["yaw"]))))
+    if x_finite:
+        # 仅绕世界 z 轴旋转 (yaw_new - yaw_old)，完整保留 HMD 原始 pitch/roll（同 pose_graph4.py）。
+        with np.errstate(over="ignore", invalid="ignore"):
+            T_out[:, :2, 3] = m["xy"]
+            head_u = m.get("head_u")
+            if head_u is None:
+                head_u = np.unwrap(np.arctan2(T[:, 1, 0], T[:, 0, 0]))
+            dyaw = np.asarray(m["yaw"], np.float64) - np.asarray(head_u, np.float64)
+            c_dy, s_dy = np.cos(dyaw), np.sin(dyaw)
+            Rz = np.zeros((len(dyaw), 3, 3), dtype=np.float64)
+            Rz[:, 0, 0] = c_dy
+            Rz[:, 0, 1] = -s_dy
+            Rz[:, 1, 0] = s_dy
+            Rz[:, 1, 1] = c_dy
+            Rz[:, 2, 2] = 1.0
+            T_out[:, :3, :3] = Rz @ T[:, :3, :3]
+    T_out_finite = bool(np.all(np.isfinite(T_out)))
+    finite = bool(x_finite and T_out_finite)
+    sol_success = bool(m.get("sol_success", False)) and finite
+    moved = np.asarray(m["moved"], np.float64)
+
     out: dict[str, Any] = {
-        "ok": True, "new_sid": new_sid, "old_sid": old_sid,
+        "ok": finite, "written": False,
+        "new_sid": new_sid, "old_sid": old_sid,
         "n_constraints": len(cons), "n_anchors": len(anchors),
-        "gauge": {"R_dev_deg": round(g["R_dev_deg"], 2), "pos_med_m": round(g["pos_med"], 3),
-                  "n_inlier": g["n_inlier"], "n": g["n"],
+        "sol_success": sol_success, "finite": finite,
+        "x_finite": x_finite, "T_out_finite": T_out_finite,
+        "gauge": {"R_dev_deg": _rfin(g["R_dev_deg"], 2),
+                  "pos_med_m": _rfin(g["pos_med"], 3),
+                  "rot_med_deg": _rfin(g["rot_med"], 2),
+                  "n_inlier": int(g["n_inlier"]), "n": int(g["n"]),
                   "t_G": [round(float(v), 4) for v in g["t_G"]]},
-        "train": {"n": m["n_train"], "med_m": round(m["train_med"], 3) if m["train_med"] else None,
-                  "p90_m": round(m["train_p90"], 3) if m["train_p90"] else None},
-        "holdout": {"n": m["n_holdout"],
-                    "med_m": round(m["holdout_med"], 3) if m["holdout_med"] is not None else None,
-                    "p90_m": round(m["holdout_p90"], 3) if m["holdout_p90"] is not None else None},
-        "moved_m": {"head_med": round(float(np.median(m["moved"][dist <= tail_m])), 3),
-                    "tail_med": round(float(np.median(m["moved"][dist > tail_m])), 3)
+        "train": {"n": int(m["n_train"]),
+                  "med_m": _rfin(m["train_med"], 3),
+                  "p90_m": _rfin(m["train_p90"], 3)},
+        "holdout": {"n": int(m["n_holdout"]),
+                    "med_m": _rfin(m["holdout_med"], 3),
+                    "p90_m": _rfin(m["holdout_p90"], 3)},
+        "moved_m": {"head_med": _rfin(np.median(moved[dist <= tail_m]), 3)
+                    if (dist <= tail_m).any() else None,
+                    "tail_med": _rfin(np.median(moved[dist > tail_m]), 3)
                     if (dist > tail_m).any() else None,
-                    "max": round(float(m["moved"].max()), 3)}}
+                    "max": _rfin(moved.max(), 3) if len(moved) else None}}
+    if not finite:
+        out["reason"] = "non_finite_solution"
+        return out
 
     if write:
-        N = len(ids)
-        T_out = T.copy()
-        T_out[:, :2, 3] = m["xy"]
-        T_out[:, :3, :3] = np.stack([np.array([[math.cos(t), -math.sin(t), 0],
-                                               [math.sin(t), math.cos(t), 0], [0, 0, 1]])
-                                     for t in m["yaw"]])
         xdir = world_dir / "xsession"
         xdir.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(xdir / f"merged_{new_sid}_into_{old_sid}.npz",
                             ids=ids, T_map=T_out, dist_m=dist,
                             base_sid=base_sid, method="anchored_pose_graph_v1")
-        thr = max(2.0 * (m["train_med"] or 1.0), 1.0)   # 内外点掩码（供证据加权参考）
+        tr_med_val = m["train_med"] if m["train_med"] is not None else 1.0
+        thr = max(2.0 * float(tr_med_val), 1.0)       # 内外点掩码（供证据加权参考）
         rec = {"wall": round(time.time(), 1), "method": "anchored_pose_graph_v1",
                "new_sid": new_sid, "old_sid": old_sid, "base_sid": base_sid,
-               **{k: v for k, v in out.items() if k not in ("ok",)},
+               **{k: v for k, v in out.items() if k not in ("ok", "written")},
                "gauge_R_G": [[round(float(v), 5) for v in row] for row in g["R_G"]],
                # 掩码只对训练锚（len = train.n）；留出锚不参与优化故无残差
                "inlier_note": "per TRAIN anchor, len==train.n; holdout anchors excluded",
@@ -747,35 +886,75 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
         tmp = jp.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(jp)                               # 原子写
+        out["written"] = True
         out["merged"] = str(xdir / f"merged_{new_sid}_into_{old_sid}.npz")
         out["align"] = str(jp)
     return out
 
 
 def align_into_auto(world_dir: Path, new_sid: str, cfg: XSessionConfig) -> dict[str, Any]:
-    """会话末自动采纳入口：约束里挑确认最多的旧会话作基准，够门槛才对齐。不抛异常。"""
+    """会话末自动采纳入口：按约束数降序挑选旧会话，先预演过严格质量闸再落盘。不抛异常。"""
     try:
         cpath = Path(world_dir) / "xsession" / "constraints.jsonl"
         if not cpath.is_file():
-            return {"ok": False, "reason": "no_constraints"}
-        cons = [json.loads(l) for l in cpath.read_text(encoding="utf-8").strip().splitlines()]
+            return {"ok": False, "written": False, "reason": "no_constraints"}
+        cons = [json.loads(l) for l in cpath.read_text(encoding="utf-8").strip().splitlines() if l.strip()]
     except (OSError, ValueError) as exc:
-        return {"ok": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}
+        return {"ok": False, "written": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}
     per: dict[str, int] = {}
     for c in cons:
-        if c.get("new_sid") == new_sid:
-            per[c["old_sid"]] = per.get(c["old_sid"], 0) + 1
+        if c.get("new_sid") == new_sid and c.get("old_sid") is not None:
+            sid_o = str(c["old_sid"])
+            per[sid_o] = per.get(sid_o, 0) + 1
     if not per:
-        return {"ok": False, "reason": "no_constraints_for_session"}
-    old_sid, n = max(per.items(), key=lambda kv: kv[1])
-    if n < int(cfg.align_min_constraints):
-        return {"ok": False, "reason": "too_few_constraints",
-                "best_old_sid": old_sid, "n": n,
-                "threshold": int(cfg.align_min_constraints)}
-    return align_into(world_dir, new_sid, old_sid,
-                      tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
-                      elastic=cfg.align_elastic,
-                      min_constraints=int(cfg.align_min_constraints))
+        return {"ok": False, "written": False, "reason": "no_constraints_for_session"}
+    ranked = sorted(per.items(), key=lambda kv: (-kv[1], kv[0]))
+    best_sid, best_n = ranked[0]
+    min_c = int(cfg.align_min_constraints)
+    if best_n < min_c:
+        return {"ok": False, "written": False, "reason": "too_few_constraints",
+                "best_old_sid": best_sid, "n": best_n,
+                "threshold": min_c}
+    attempts: list[dict[str, Any]] = []
+    first_prev: dict[str, Any] | None = None
+    first_why: str | None = None
+    for old_sid, n in ranked:
+        if n < min_c:
+            break
+        prev = align_into(world_dir, new_sid, old_sid,
+                          tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
+                          elastic=cfg.align_elastic,
+                          min_constraints=min_c, write=False)
+        if not prev.get("ok"):
+            attempts.append({"old_sid": old_sid, "n": n, "reason": prev.get("reason")})
+            if first_prev is None:
+                first_prev = prev
+            continue
+        gate_ok, gate_why = _align_gate(prev)
+        if not gate_ok:
+            attempts.append({"old_sid": old_sid, "n": n, "reason": "gate_rejected",
+                             "gate_reason": gate_why})
+            if first_prev is None:
+                first_prev, first_why = prev, gate_why
+            continue
+        real = align_into(world_dir, new_sid, old_sid,
+                          tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
+                          elastic=cfg.align_elastic,
+                          min_constraints=min_c, write=True)
+        if real.get("ok") and real.get("written"):
+            return real
+        attempts.append({"old_sid": old_sid, "n": n, "reason": real.get("reason", "write_failed")})
+        if first_prev is None:
+            first_prev = real
+    if first_prev is not None and first_why is not None:
+        return {**{k: v for k, v in first_prev.items() if k not in ("ok", "merged", "align")},
+                "ok": False, "written": False, "skipped": True,
+                "reason": f"gate_rejected:{first_why}", "gate_reason": first_why,
+                "best_old_sid": best_sid, "attempts": attempts}
+    base_fail = first_prev or {"reason": "align_failed"}
+    return {**{k: v for k, v in base_fail.items() if k not in ("ok", "merged", "align")},
+            "ok": False, "written": False, "skipped": True,
+            "best_old_sid": best_sid, "attempts": attempts}
 
 
 # ---- 世界树 pass（P0 §洞4：spanning tree —— 把多棵树并进同一坐标系）------------
@@ -786,6 +965,13 @@ def align_into_auto(world_dir: Path, new_sid: str, cfg: XSessionConfig) -> dict[
 # ——v1 铁律：宁可只报告，也不伪造修正。
 
 _TREE_WRITE_GATE = {"min_holdout": 2, "holdout_med_max": 1.0}   # 落盘前质量闸（force 可关）
+_ALIGN_WRITE_GATE = {
+    **_TREE_WRITE_GATE,
+    "min_inlier": 3,         # 同 estimate_gauge 硬下限
+    "pos_med_max": 0.5,      # 同 estimate_gauge.pos_tol_m / PriorConfig.max_pos_med_m
+    "rot_med_max": 5.0,      # 同 estimate_gauge.rot_tol_deg / PriorConfig.max_rot_med_deg
+    "train_med_max": 1.0,    # 与 holdout_med_max 同量级（m）
+}
 
 
 def _effective_table_path(world_dir: Path, sid: str) -> Path | None:
@@ -947,20 +1133,143 @@ def _component_bridge(members: list[str], edges: dict[tuple[str, str], int],
     return best
 
 
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _tree_gate(out: dict[str, Any]) -> tuple[bool, str]:
     """落盘质量闸：预览够格吗（留出锚 ≥2 且留出中位 ≤1 m）。不够 ⇒ 只报告不落盘。"""
-    ho = out.get("holdout") or {}
-    n, med = int(ho.get("n") or 0), ho.get("med_m")
+    if not isinstance(out, dict):
+        return False, "invalid_record"
+    ho = out.get("holdout")
+    if not isinstance(ho, dict):
+        return False, "holdout_missing"
+    raw_n = ho.get("n")
+    if isinstance(raw_n, bool):
+        return False, f"holdout_bad_n:{raw_n}"
+    try:
+        n = int(raw_n or 0)
+    except (TypeError, ValueError):
+        return False, f"holdout_bad_n:{raw_n}"
+    med = ho.get("med_m")
     if n < int(_TREE_WRITE_GATE["min_holdout"]):
         return False, f"holdout_too_few:{n}"
-    if med is None or float(med) > float(_TREE_WRITE_GATE["holdout_med_max"]):
+    med_f = _finite_float(med)
+    if med_f is None or med_f < 0.0 or med_f > float(_TREE_WRITE_GATE["holdout_med_max"]):
         return False, f"holdout_med:{med}"
     return True, "ok"
+
+
+def _align_gate(out: dict[str, Any], *, legacy_ok: bool = False) -> tuple[bool, str]:
+    """严格落盘质量闸：复用 ``_tree_gate``，叠加求解成功、有限性与 gauge/train 残差校验。
+
+    ``legacy_ok=True`` 仅用于 ``align_world_tree`` 核验历史 ``align_*.json``：
+    旧版未写入的 ``sol_success`` / ``finite`` / ``gauge.rot_med_deg`` 缺省时放行，
+    只要字段存在就严格校验（非真、非有限或超阈值仍拒）。
+    """
+    if not isinstance(out, dict):
+        return False, "invalid_record"
+    if "sol_success" in out or not legacy_ok:
+        if out.get("sol_success") is not True:
+            return False, "solver_failed"
+    if "finite" in out or not legacy_ok:
+        if out.get("finite") is not True:
+            return False, "non_finite"
+    for fk in ("x_finite", "T_out_finite"):
+        if fk in out and out.get(fk) is not True:
+            return False, "non_finite"
+    g = out.get("gauge")
+    if not isinstance(g, dict):
+        return False, "gauge_missing"
+    raw_in = g.get("n_inlier")
+    if isinstance(raw_in, bool):
+        return False, f"gauge_inliers_bad:{raw_in}"
+    try:
+        n_in = int(raw_in or 0)
+    except (TypeError, ValueError):
+        return False, f"gauge_inliers_bad:{raw_in}"
+    if n_in < int(_ALIGN_WRITE_GATE["min_inlier"]):
+        return False, f"gauge_inliers_too_few:{n_in}"
+    pos_med = _finite_float(g.get("pos_med_m"))
+    if pos_med is None or pos_med < 0.0 or pos_med > float(_ALIGN_WRITE_GATE["pos_med_max"]):
+        return False, f"gauge_pos_med:{g.get('pos_med_m')}"
+    if "rot_med_deg" in g or not legacy_ok:
+        rot_med = _finite_float(g.get("rot_med_deg"))
+        if rot_med is None or rot_med < 0.0 or rot_med > float(_ALIGN_WRITE_GATE["rot_med_max"]):
+            return False, f"gauge_rot_med:{g.get('rot_med_deg')}"
+    t_G = g.get("t_G")
+    if t_G is not None and (not isinstance(t_G, (list, tuple))
+                            or any(_finite_float(v) is None for v in t_G)):
+        return False, "non_finite"
+    tr = out.get("train")
+    if not isinstance(tr, dict):
+        return False, "train_missing"
+    raw_trn = tr.get("n")
+    if isinstance(raw_trn, bool):
+        return False, f"train_bad_n:{raw_trn}"
+    try:
+        tr_n = int(raw_trn or 0)
+    except (TypeError, ValueError):
+        return False, f"train_bad_n:{raw_trn}"
+    if tr_n < 1:
+        return False, f"train_too_few:{tr_n}"
+    tr_med = _finite_float(tr.get("med_m"))
+    if tr_med is None or tr_med < 0.0 or tr_med > float(_ALIGN_WRITE_GATE["train_med_max"]):
+        return False, f"train_med:{tr.get('med_m')}"
+    for sec in (tr, out.get("holdout")):
+        if isinstance(sec, dict) and sec.get("p90_m") is not None and _finite_float(sec.get("p90_m")) is None:
+            return False, "non_finite"
+    mv = out.get("moved_m")
+    if isinstance(mv, dict):
+        for v in mv.values():
+            if v is not None and _finite_float(v) is None:
+                return False, "non_finite"
+    return _tree_gate(out)
+
+
+def _merged_target(mp: Path, sid: str) -> str | None:
+    prefix = f"merged_{sid}_into_"
+    if mp.suffix == ".npz" and mp.name.startswith(prefix):
+        return mp.stem[len(prefix):]
+    return None
+
+
+def _verify_existing_align(world_dir: Path, sid: str) -> tuple[bool, str, str | None]:
+    """核验 ``sid`` 当前生效的 ``merged_*.npz`` 与对应 ``align_*.json`` 是否有效且过质量闸。"""
+    mp = _merged_table_path(world_dir, sid)
+    if mp is None:
+        return False, "merged_missing", None
+    target = _merged_target(mp, sid)
+    tab = session_pose_table(world_dir, sid)
+    if tab is None or tab.get("source") != "merged":
+        return False, "merged_invalid", target
+    if not (np.all(np.isfinite(tab["T_map"])) and np.all(np.isfinite(tab["dist_m"]))):
+        return False, "merged_non_finite", target
+    jp = mp.with_name(f"align_{mp.stem[len('merged_'):]}.json")
+    if not jp.is_file():
+        return False, "align_json_missing", target
+    try:
+        rec = json.loads(jp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, "align_json_corrupt", target
+    if not isinstance(rec, dict) or rec.get("new_sid") not in (None, sid):
+        return False, "align_json_corrupt", target
+    gate_ok, why = _align_gate(rec, legacy_ok=True)
+    if not gate_ok:
+        return False, f"align_gate:{why}", target
+    return True, "ok", target
 
 
 def _brief_align(o: dict[str, Any]) -> dict[str, Any]:
     """align_into 结果的精简证据（报告里每条操作留这些）。"""
     return {"ok": bool(o.get("ok")), "reason": o.get("reason"),
+            "sol_success": o.get("sol_success"), "finite": o.get("finite"),
             "n_constraints": o.get("n_constraints"), "n_anchors": o.get("n_anchors"),
             "gauge": o.get("gauge"), "train": o.get("train"),
             "holdout": o.get("holdout"), "moved_m": o.get("moved_m")}
@@ -1015,8 +1324,14 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                     seen.add(v)
                     stack.append(v)
         comps.append(sorted(comp))
-    # 每个会话的"已采纳链"（新鲜性/成环由 _chain_sids 判；None = 过期，按无链处理）
-    chains: dict[str, list[str] | None] = {s: _chain_sids(world_dir, s) for s in nodes}
+    # 每个会话的"已采纳链"（新鲜性/成环由 _chain_sids 判，且已采纳者须对应 align_*.json 过闸；
+    # 缺失/损坏/未过闸一律视为无链，重新参与规划与对齐）。
+    chains: dict[str, list[str] | None] = {}
+    for s in nodes:
+        ch_s = _chain_sids(world_dir, s)
+        if ch_s is not None and len(ch_s) >= 2 and not _verify_existing_align(world_dir, s)[0]:
+            ch_s = None
+        chains[s] = ch_s
 
     report: dict[str, Any] = {
         "wall": round(time.time(), 1), "world": str(world_dir), "bridge_min": bmin,
@@ -1035,21 +1350,38 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                 best_sc, best_plan = sc, plan
         assert best_plan is not None
         root_sid = str(best_plan["root"])
-        ch = _chain_sids(world_dir, root_sid)
+        ch = chains.get(root_sid)
         root_gauge = ch[-1] if ch else root_sid        # 根的"坐标系终点"
+        comp_set = set(comp)
         ops: list[dict[str, Any]] = []
         ok_sids = {root_sid}                       # 执行后（干跑=计划里）应在根系的会话
         previewable = {root_sid}                   # **此刻**真在根系的会话（预演只对它们成立）
+        realigned: set[str] = set()                # 本轮刚重算落盘的会话（下游不得直接 already）
         for u in best_plan["order"][1:]:
             p, cnt = best_plan["parent"][u]
             op: dict[str, Any] = {"sid": u, "parent": p, "count": cnt}
             chu = _chain_sids(world_dir, u)
             if chu is not None and chu[-1] == root_gauge:
-                op["status"] = "already"              # 链新鲜且已在该系：不重复算
-                ok_sids.add(u)
-                previewable.add(u)
-                ops.append(op)
-                continue
+                if len(chu) == 1:
+                    op["status"] = "already"              # 链新鲜且已在该系：不重复算
+                    ok_sids.add(u)
+                    previewable.add(u)
+                    ops.append(op)
+                    continue
+                ex_ok, ex_why, target = _verify_existing_align(world_dir, u)
+                if ex_ok:
+                    target_ok = (target == root_gauge or target in previewable
+                                 or (target is not None and target not in comp_set
+                                     and _verify_existing_align(world_dir, target)[0]))
+                    if target_ok and target not in realigned:
+                        op["status"] = "already"          # 链新鲜、align 报告过闸且已在该系：不重复算
+                        ok_sids.add(u)
+                        previewable.add(u)
+                        ops.append(op)
+                        continue
+                    op["prev_invalid"] = "parent_updated"
+                else:
+                    op["prev_invalid"] = ex_why
             if p not in ok_sids:
                 op["status"] = "blocked_parent"       # 父这轮没落位，链断在这里
                 ops.append(op)
@@ -1067,7 +1399,7 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                 op["status"] = "align_failed"
                 ops.append(op)
                 continue
-            gate_ok, why = _tree_gate(prev)
+            gate_ok, why = _align_gate(prev)
             if not write:
                 if gate_ok or force:
                     op["status"] = "would_align"
@@ -1084,6 +1416,7 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                 if real.get("ok"):
                     ok_sids.add(u)
                     previewable.add(u)
+                    realigned.add(u)
             else:
                 op["status"] = "refused_gate"
                 op["gate"] = why
@@ -1239,14 +1572,16 @@ class XSessionTracker:
     # ---- 每关键帧（建图线程）----
     def on_keyframe(self, k: int, feat: Any, dist_m: float, R_map: np.ndarray, refresh: bool) -> list[dict[str, Any]]:
         """收集本会话写回数据 + 跨会话查询验证。返回本帧确认的约束（通常 0 或 1 条）。"""
-        if refresh and (k - 1) in self._words:        # 原地补帧：与 SessionWriter/mapper 同口径
-            del self._words[k - 1]
-        if self._vocab is None or feat is None or len(feat.des3d) == 0:
+        has_new = self._vocab is not None and feat is not None and len(feat.des3d) > 0
+        if not has_new:
             return []
         try:
-            self._words[int(k)] = self._vocab.transform(feat.des3d).astype(np.int16)
+            words = self._vocab.transform(feat.des3d).astype(np.int16)
         except Exception:                             # pragma: no cover
             return []
+        if refresh and (k - 1) in self._words:        # 原地补帧：有新有效特征且量化成功后才替换（与 SessionWriter 同口径）
+            del self._words[k - 1]
+        self._words[int(k)] = words
         if not self.ready:
             return []
         t0 = time.perf_counter()
