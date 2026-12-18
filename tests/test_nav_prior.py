@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import tempfile
 import unittest
+import zipfile
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -155,6 +158,128 @@ class TestWriteLoad(unittest.TestCase):
             write_prior(self.wdir, np.zeros((3, 3), np.uint8), (0, 0), 0.0, world_scale=1.0, base_sid="B")
         with self.assertRaises(ValueError):
             write_prior(self.wdir, np.zeros((3,), np.uint8), (0, 0), 0.1, world_scale=1.0, base_sid="B")
+
+    def test_write_prior_unique_tmp_fsync_retry_and_commit_order(self) -> None:
+        lab0 = np.full((2, 2), L_FREE, np.uint8)
+        lab1 = np.full((2, 2), L_OCC, np.uint8)
+        write_prior(self.wdir, lab0, (0.0, 0.0), 0.1, world_scale=0.755, base_sid="OLD")
+
+        real_replace = os.replace
+        seen: list[tuple[Path, Path]] = []
+        committed: list[str] = []
+        failures_left = {"prior.npz": 2, "prior.json": 1}
+
+        def flaky_replace(src, dst):
+            sp, dp = Path(src), Path(dst)
+            seen.append((sp, dp))
+            if failures_left.get(dp.name, 0) > 0:
+                failures_left[dp.name] -= 1
+                raise PermissionError(5, "Access is denied")
+            real_replace(src, dst)
+            committed.append(dp.name)
+
+        with (mock.patch("neko_anyadance_body.backend.nav_memory.os.fsync") as m_fsync,
+              mock.patch("neko_anyadance_body.backend.nav_memory.os.replace", side_effect=flaky_replace),
+              mock.patch("neko_anyadance_body.backend.nav_memory.time.sleep")):
+            write_prior(self.wdir, lab1, (1.0, 2.0), 0.1, world_scale=0.755, base_sid="NEW")
+
+        self.assertGreaterEqual(m_fsync.call_count, 2)
+        self.assertEqual(committed, ["prior.npz", "prior.json"])
+        for sp, dp in seen:
+            self.assertNotEqual(sp.name, dp.name + ".tmp")
+            self.assertIn(f".tmp.{os.getpid()}.", sp.name)
+        self.assertEqual(list(prior_dir(self.wdir).glob("*.tmp*")), [])
+        p, why = load_prior(self.wdir)
+        self.assertEqual(why, "")
+        assert p is not None
+        self.assertEqual(p.base_sid, "NEW")
+        self.assertTrue(np.array_equal(p.labels, lab1))
+
+    def test_write_prior_cleans_up_tmp_and_preserves_old_on_failure(self) -> None:
+        lab0 = np.full((2, 2), L_FREE, np.uint8)
+        lab1 = np.full((2, 2), L_OCC, np.uint8)
+        write_prior(self.wdir, lab0, (0.0, 0.0), 0.1, world_scale=0.755, base_sid="OLD")
+
+        # 1) meta 不可序列化：在替换 prior.npz 之前即失败，旧先验完好无损
+        with self.assertRaises(TypeError):
+            write_prior(self.wdir, lab1, (0.0, 0.0), 0.1, world_scale=0.755, base_sid="NEW",
+                        meta={"bad": object()})
+        p, why = load_prior(self.wdir)
+        self.assertEqual(why, "")
+        assert p is not None
+        self.assertEqual(p.base_sid, "OLD")
+        self.assertEqual(list(prior_dir(self.wdir).glob("*.tmp*")), [])
+
+        # 2) prior.npz 持续 PermissionError：清理唯一 tmp 且保留旧配对
+        with (mock.patch("neko_anyadance_body.backend.nav_memory.os.replace",
+                         side_effect=PermissionError(5, "locked")),
+              mock.patch("neko_anyadance_body.backend.nav_memory.time.sleep")):
+            with self.assertRaises(PermissionError):
+                write_prior(self.wdir, lab1, (0.0, 0.0), 0.1, world_scale=0.755, base_sid="NEW")
+        self.assertEqual(list(prior_dir(self.wdir).glob("*.tmp*")), [])
+        p, why = load_prior(self.wdir)
+        self.assertEqual(why, "")
+        assert p is not None
+        self.assertEqual(p.base_sid, "OLD")
+
+        # 3) 写出中途 BaseException：清理唯一 tmp 且保留旧配对
+        with mock.patch("neko_anyadance_body.backend.nav_memory.np.savez_compressed",
+                        side_effect=KeyboardInterrupt("abort")):
+            with self.assertRaises(KeyboardInterrupt):
+                write_prior(self.wdir, lab1, (0.0, 0.0), 0.1, world_scale=0.755, base_sid="NEW")
+        self.assertEqual(list(prior_dir(self.wdir).glob("*.tmp*")), [])
+        p, why = load_prior(self.wdir)
+        self.assertEqual(why, "")
+        assert p is not None
+        self.assertEqual(p.base_sid, "OLD")
+
+        # 4) prior.json replace 失败（prior.npz 已落新代）：清理 tmp 且 built_wall 拦下错代
+        real_replace = os.replace
+
+        def fail_json(src, dst):
+            if Path(dst).name == "prior.json":
+                raise PermissionError(5, "json locked")
+            return real_replace(src, dst)
+
+        with (mock.patch("neko_anyadance_body.backend.nav_memory.os.replace", side_effect=fail_json),
+              mock.patch("neko_anyadance_body.backend.nav_memory.time.sleep"),
+              mock.patch.object(nav_prior.time, "time", return_value=float(p.meta["built_wall"]) + 10.0)):
+            with self.assertRaises(PermissionError):
+                write_prior(self.wdir, lab1, (0.0, 0.0), 0.1, world_scale=0.755, base_sid="NEW")
+        self.assertEqual(list(prior_dir(self.wdir).glob("*.tmp*")), [])
+        self.assertEqual(load_prior(self.wdir), (None, "pair_mismatch"))
+
+    def test_load_prior_and_meta_handle_corrupt_npz_and_non_dict_json(self) -> None:
+        write_prior(self.wdir, np.full((2, 2), L_OCC, np.uint8), (0.0, 0.0), 0.1,
+                    world_scale=0.755, base_sid="ROOT")
+        jp = prior_dir(self.wdir) / "prior.json"
+        npz_p = prior_dir(self.wdir) / "prior.npz"
+        valid_json = jp.read_text(encoding="utf-8")
+
+        for bad_json in ("null", "[]", "123", '"str"', "{bad", '{"schema": null}'):
+            jp.write_text(bad_json, encoding="utf-8")
+            p, why = load_prior(self.wdir)
+            self.assertIsNone(p, bad_json)
+            self.assertTrue(why.startswith("unreadable:"), (bad_json, why))
+            self.assertIsNone(prior_meta(self.wdir), bad_json)
+
+        jp.write_text('{"schema": 1, "built_wall": null}', encoding="utf-8")
+        p, why = load_prior(self.wdir)
+        self.assertIsNone(p)
+        self.assertEqual(why, "unreadable:TypeError")
+
+        jp.write_text(valid_json, encoding="utf-8")
+        for raw in (b"PK\x03\x04truncated", b""):
+            npz_p.write_bytes(raw)
+            p, why = load_prior(self.wdir)
+            self.assertIsNone(p, raw)
+            self.assertTrue(why.startswith("unreadable:"), (raw, why))
+
+        for exc_type in (zipfile.BadZipFile, zlib.error, EOFError):
+            with mock.patch.object(nav_prior.np, "load", side_effect=exc_type("corrupt")):
+                p, why = load_prior(self.wdir)
+            self.assertIsNone(p, exc_type)
+            self.assertEqual(why, f"unreadable:{exc_type.__name__}")
 
 
 class TestProjectOverlay(unittest.TestCase):

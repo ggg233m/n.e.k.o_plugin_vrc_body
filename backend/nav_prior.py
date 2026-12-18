@@ -39,8 +39,15 @@ from typing import Any, Callable, Iterable
 
 import numpy as np
 
-from .nav_grid import FREE, OCC, UNK, NavGrid
-from .nav_xsession import _same_scale, estimate_gauge
+try:
+    from .nav_grid import FREE, OCC, UNK, NavGrid
+    from .nav_memory import _NPZ_LOAD_ERRORS, _write_atomic, _write_npz_atomic
+    from .nav_xsession import _same_scale, estimate_gauge
+except ImportError:                                          # pragma: no cover - 离线脚本单文件加载
+    from nav_grid import FREE, OCC, UNK, NavGrid             # type: ignore[no-redef]
+    from nav_memory import (_NPZ_LOAD_ERRORS, _write_atomic,  # type: ignore[no-redef]
+                            _write_npz_atomic)
+    from nav_xsession import _same_scale, estimate_gauge     # type: ignore[no-redef]
 
 __all__ = ["PriorConfig", "PriorMap", "PriorOverlay", "PriorConsumer",
            "write_prior", "load_prior", "prior_meta", "project_prior", "PRIOR_DIR"]
@@ -139,8 +146,9 @@ def write_prior(world_dir: str | Path, labels: np.ndarray, origin_xy: Iterable[f
                 *, world_scale: float, base_sid: str, meta: dict[str, Any] | None = None) -> Path:
     """原子写世界先验（npz + json **成对**）。写完返回 npz 路径。
 
-    顺序：两份都先写 ``.tmp``，再先 replace npz、后 replace json（json 最后落 = 提交点）。
-    读到"新 npz + 旧 json"的窗口由 ``built_wall`` 成对校验挡掉（见 ``load_prior``）。
+    顺序：复用 ``nav_memory`` 原子写（唯一 ``.tmp.<pid>.<tid>...`` + ``fsync`` + Windows
+    ``PermissionError`` 重试），先序列化 JSON，再先落 ``prior.npz``、后落 ``prior.json``
+    （json 最后落 = 提交点）。读到"新 npz + 旧 json"的窗口由 ``built_wall`` 成对校验挡掉（见 ``load_prior``）。
     """
     lab = np.asarray(labels, np.uint8)
     if lab.ndim != 2 or lab.size == 0:
@@ -159,24 +167,23 @@ def write_prior(world_dir: str | Path, labels: np.ndarray, origin_xy: Iterable[f
         raise ValueError(f"world_scale 必须为正，收到 {world_scale!r}")
 
     built = float(time.time())
-    d = prior_dir(world_dir)
-    d.mkdir(parents=True, exist_ok=True)
-    npz_tmp, json_tmp = d / (PRIOR_NPZ + ".tmp"), d / (PRIOR_JSON + ".tmp")
-    # np.savez 会给自己加 .npz 后缀（"prior.npz.tmp" → "prior.npz.tmp.npz"）⇒ 用文件句柄写。
-    with open(npz_tmp, "wb") as f:
-        np.savez_compressed(f, labels=lab, origin_xy=origin, res_m=np.float64(res),
-                            world_scale=np.float64(ws), base_sid=str(base_sid),
-                            built_wall=np.float64(built))
     doc = {"schema": PRIOR_SCHEMA, "built_wall": built, "base_sid": str(base_sid),
            "res_m": res, "origin_xy": [float(v) for v in origin], "world_scale": ws,
            "frame": "world_map_track_m", "shape": [int(lab.shape[0]), int(lab.shape[1])],
            "counts": {"free": int((lab == L_FREE).sum()), "occ": int((lab == L_OCC).sum()),
                       "unknown": int((lab == L_UNK).sum())},
            **dict(meta or {})}
-    json_tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
-    npz_tmp.replace(d / PRIOR_NPZ)
-    json_tmp.replace(d / PRIOR_JSON)
-    return d / PRIOR_NPZ
+    doc_bytes = json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8")
+    d = prior_dir(world_dir)
+    npz_p = d / PRIOR_NPZ
+    _write_npz_atomic(
+        npz_p,
+        labels=lab, origin_xy=origin, res_m=np.float64(res),
+        world_scale=np.float64(ws), base_sid=str(base_sid),
+        built_wall=np.float64(built),
+    )
+    _write_atomic(d / PRIOR_JSON, doc_bytes)
+    return npz_p
 
 
 def prior_meta(world_dir: str | Path) -> dict[str, Any] | None:
@@ -187,6 +194,8 @@ def prior_meta(world_dir: str | Path) -> dict[str, Any] | None:
     """
     try:
         doc = json.loads((prior_dir(world_dir) / PRIOR_JSON).read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            return None
         if int(doc.get("schema", 0)) != PRIOR_SCHEMA:
             return None
         counts = dict(doc.get("counts") or {})
@@ -212,6 +221,8 @@ def load_prior(world_dir: str | Path) -> tuple[PriorMap | None, str]:
         return None, "no_prior"
     try:
         doc = json.loads(js_p.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError("prior.json top-level must be an object")
         if int(doc.get("schema", 0)) != PRIOR_SCHEMA:
             return None, "schema_mismatch"
         with np.load(npz_p) as z:
@@ -221,9 +232,10 @@ def load_prior(world_dir: str | Path) -> tuple[PriorMap | None, str]:
             ws = float(z["world_scale"])
             base = str(z["base_sid"])
             built = float(z["built_wall"])
-    except (OSError, KeyError, ValueError) as exc:
+        doc_built = float(doc.get("built_wall", -1.0))
+    except (*_NPZ_LOAD_ERRORS, TypeError) as exc:
         return None, f"unreadable:{type(exc).__name__}"
-    if abs(built - float(doc.get("built_wall", -1.0))) > 1e-6:
+    if not (math.isfinite(built) and math.isfinite(doc_built) and abs(built - doc_built) <= 1e-6):
         return None, "pair_mismatch"          # 写入中途被读到：npz/json 不是同一代
     if labels.ndim != 2 or labels.size == 0:
         return None, "bad_labels"

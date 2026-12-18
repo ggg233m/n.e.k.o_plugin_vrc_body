@@ -34,6 +34,9 @@ import numpy as np
 
 # 列 = 光学系（x 右 y 下 z 前）的轴在 base（x 前 y 左 z 上）中的坐标。
 M_OPT = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+# Cauchy IRLS 权重阈值（1 / (1 + (r / (robust_k * sigma))²) 在 r == robust_k * sigma 时为 0.5）：
+# 低于此值的回环边视为被降权，不计入 _loop_anchored，并计入 status()["loops_downweighted"]。
+_ANCHOR_MIN_WEIGHT = 0.5
 
 
 @dataclass
@@ -355,7 +358,7 @@ class LoopCloser:
         # 为什么需要它：20261029_060258（890 m）末段 **423 m（48%）无任何回环**，
         # 而 20261029_024332（405 m）只有 1 m —— 差异巨大却没有任何在线信号。
         # 下游（点云导出、导航）必须能知道「这段轨迹是纯航位推算，漂移可能 5–19 m」。
-        # 口径：一个关键帧算「被回环锚定」当且仅当它出现在某条接受回环的 a 或 b 上。
+        # 口径：一个关键帧算「被回环锚定」当且仅当它出现在某条有效回环（weight >= _ANCHOR_MIN_WEIGHT）的 a 或 b 上。
         # 不用「距上次回环多少米」是因为那只看得见尾部，看不见中间的空洞。
         self._loop_anchored: set[int] = set()
         # PnP 过了、再比 HMD 朝向的每个候选：(b, a, 带符号 yaw 差°, 是否接受)。VRChat 自己转/传送了人
@@ -501,7 +504,7 @@ class LoopCloser:
                 self.rejects[why] = self.rejects.get(why, 0) + 1
                 continue
             self.loops.append(loop)
-            # 覆盖统计：a、b 两个端点都算「被回环锚定」（回环边约束的是这两个位姿）。
+            # 覆盖统计：暂记两端点，待 optimize() 成功后按有效权重（>= _ANCHOR_MIN_WEIGHT）重算。
             self._loop_anchored.add(int(a))
             self._loop_anchored.add(int(k))
             accepted.append({"a": a, "b": k, **loop.info})
@@ -741,11 +744,30 @@ class LoopCloser:
             return False
         for L, w in zip(self.loops, lw):
             L.weight = float(w)
+        self._loop_anchored = {
+            kid for L in self.loops if L.weight >= _ANCHOR_MIN_WEIGHT
+            for kid in (int(L.a), int(L.b))
+        }
         for k, i in idx.items():
             self._x[k] = x[i]
         # ⚠️ 不能用 `np.hypot(*v)`：它只接受 2 个参数，三维时会 TypeError。
         # 用 `np.linalg.norm` 对任意维都对（D=2 时与 hypot 逐位同值）。
         return delta
+
+    def _segment_cum(self) -> tuple[list[float], int]:
+        """仅累加各段内有限正路程增量（跳过断段跳变/归零），返回 ``(cum, seg_start_idx)``。"""
+        order = self._order
+        cum = [0.0] * len(order)
+        seg_start = 0
+        for i in range(1, len(order)):
+            k = order[i]
+            if k in self._segment_starts:
+                cum[i] = cum[i - 1]
+                seg_start = i
+            else:
+                step = self._nodes[k].dist_m - self._nodes[order[i - 1]].dist_m
+                cum[i] = cum[i - 1] + (step if math.isfinite(step) and step > 0.0 else 0.0)
+        return cum, seg_start
 
     def coverage(self) -> dict[str, Any]:
         """回环锚定情况：哪些帧没被任何回环约束过（> 直接决定该段位姿可信度）。
@@ -754,14 +776,13 @@ class LoopCloser:
         而 `20261029_024332`（405 m）只有 **1 m**。差异巨大，却没有任何在线信号 ——
         下游（点云导出、导航）拿到一张图时无从判断哪段是纯航位推算。
 
-        口径：关键帧「被锚定」⟺ 它出现在某条**接受**回环的 a 或 b 上（回环边约束两端位姿）。
+        口径：关键帧「被锚定」⟺ 它出现在某条有效回环（``weight >= _ANCHOR_MIN_WEIGHT``）的 a 或 b 上（回环边约束两端位姿）。
 
         ⚠️ **主指标是 uncovered_m（末段未锚定路程），不是 anchored_frac。**
         一条回环只约束两个端点，所以实测 anchored_frac 只有 **4–5%**（060258 60/1496、
         024332 39/772）—— 这是正常的，不是缺陷。anchored_frac 只作「到底有没有回环」的
         粗略参考，别拿它当覆盖率。
         """
-        c = self.cfg
         order = self._order
         if not order:
             return {"anchored_kf": 0, "anchored_frac": None,
@@ -770,16 +791,7 @@ class LoopCloser:
         pos = {k: i for i, k in enumerate(order)}
         anchored = [k for k in self._loop_anchored if k in pos]
         if self._segment_starts:
-            cum = [0.0] * len(order)
-            seg_start = 0
-            for i in range(1, len(order)):
-                k = order[i]
-                if k in self._segment_starts:
-                    cum[i] = cum[i - 1]
-                    seg_start = i
-                else:
-                    step = self._nodes[k].dist_m - self._nodes[order[i - 1]].dist_m
-                    cum[i] = cum[i - 1] + (step if math.isfinite(step) and step > 0.0 else 0.0)
+            cum, seg_start = self._segment_cum()
             total_m = cum[-1]
             if anchored:
                 last = max(pos[k] for k in anchored)
@@ -807,28 +819,44 @@ class LoopCloser:
         return {
             "anchored_kf": int(len(anchored)),
             "anchored_frac": round(len(anchored) / len(order), 4),
-            "uncovered_m": round(tail_m * c.world_scale, 1),
+            "uncovered_m": round(tail_m, 1),  # dist_m 已是世界米，不再重复乘 world_scale
             "uncovered_frac": round(tail_m / total_m, 4) if total_m > 0 else None,
             "uncovered_since_kf": tail_k,
         }
 
     def status(self) -> dict[str, Any]:
         s = self.cfg.world_scale
+        order = self._order
         # 健康度：还没出过回环时，"距上次回环"= 从起点到现在（一样是单调增长、能报警）。
-        if not self._order:
+        # 与 coverage() 共用断段累计口径，避免 break_segment() 后 dist_m 归零/回退产生负值。
+        if not order:
             kf_since, path_since = 0, 0.0
         elif self._last_loop_idx is None:
-            kf_since = len(self._order)
-            path_since = self._nodes[self._order[-1]].dist_m - self._nodes[self._order[0]].dist_m
+            kf_since = len(order)
+            if self._segment_starts:
+                cum, _ = self._segment_cum()
+                path_since = max(0.0, cum[-1])
+            else:
+                raw = self._nodes[order[-1]].dist_m - self._nodes[order[0]].dist_m
+                path_since = raw if math.isfinite(raw) and raw > 0.0 else 0.0
         else:
-            kf_since = len(self._order) - 1 - self._last_loop_idx
-            path_since = self._nodes[self._order[-1]].dist_m - (self._last_loop_dist_m or 0.0)
-        return {"keyframes": len(self._order), "loops": len(self.loops),
-                "segments": (len(self._segment_starts & set(self._order)) + 1) if self._order else 0,
+            kf_since = len(order) - 1 - self._last_loop_idx
+            last_idx = max(0, min(int(self._last_loop_idx), len(order) - 1))
+            if self._segment_starts:
+                cum, seg_start = self._segment_cum()
+                ref_idx = max(seg_start, last_idx)
+                path_since = max(0.0, cum[-1] - cum[ref_idx])
+            else:
+                last_dist = (self._nodes[order[last_idx]].dist_m
+                             if self._last_loop_dist_m is None else float(self._last_loop_dist_m))
+                raw = self._nodes[order[-1]].dist_m - last_dist
+                path_since = raw if math.isfinite(raw) and raw > 0.0 else 0.0
+        return {"keyframes": len(order), "loops": len(self.loops),
+                "segments": (len(self._segment_starts & set(order)) + 1) if order else 0,
                 "last_loop_keyframe": self._last_loop_kf,
                 "kf_since_last_loop": kf_since,
                 "path_since_last_loop_m": round(path_since, 1),
-                "loops_downweighted": sum(1 for L in self.loops if L.weight < 0.5),
+                "loops_downweighted": sum(1 for L in self.loops if L.weight < _ANCHOR_MIN_WEIGHT),
                 # 外观候选的状态必须外显：默认关，但一旦开了却没词汇树，最容易变成
                 # "以为在跑其实没跑"。bow_reason 直接说原因（ok / vocab_missing / ...）。
                 "bow_ready": bool(self._bow_ready),

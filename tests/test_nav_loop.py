@@ -839,7 +839,8 @@ class Lx4LoopHardeningTest(unittest.TestCase):
         lc.add_keyframe(3, pose(51.0, 0.0), 15.0, None)
         cv = lc.coverage()
         self.assertEqual(cv["uncovered_since_kf"], 2)
-        self.assertEqual(cv["uncovered_m"], round(3.0 * S, 1))
+        # LX-12：dist_m 已是世界米（12.0 -> 15.0 = 3.0 m），不再重复乘 world_scale
+        self.assertEqual(cv["uncovered_m"], 3.0)
         self.assertAlmostEqual(cv["uncovered_frac"], 3.0 / 13.0, places=4)
 
         # 断段后 dist_m 归零也不得把 uncovered_m 误钳为 0
@@ -852,7 +853,8 @@ class Lx4LoopHardeningTest(unittest.TestCase):
         lc_rst.add_keyframe(3, pose(1.0, 0.0), 5.0, None)
         cv_rst = lc_rst.coverage()
         self.assertEqual(cv_rst["uncovered_since_kf"], 2)
-        self.assertEqual(cv_rst["uncovered_m"], round(5.0 * S, 1))
+        # LX-12：dist_m 已是世界米（0.0 -> 5.0 = 5.0 m），不再重复乘 world_scale
+        self.assertEqual(cv_rst["uncovered_m"], 5.0)
         self.assertAlmostEqual(cv_rst["uncovered_frac"], 5.0 / 15.0, places=4)
 
         # 段 1 末帧被锚定后 uncovered_m 归零
@@ -930,6 +932,187 @@ class Lx13BowShortFrameTest(unittest.TestCase):
             lc.add_keyframe(41, pose(0.2, 0.0, 3.0), 25.0, q_only)
             self.assertEqual(lc.status()["bow_docs"], 1)
             self.assertIn(0, lc._bow_candidates(41, lc._nodes[41]))
+
+
+class Lx12CoverageAndStatusTest(unittest.TestCase):
+    """LX-12：uncovered_m 不重复乘 world_scale、降权边剔出 _loop_anchored、dict 查找一致性与 path_since 非负守卫。"""
+
+    def test_uncovered_m_not_double_scaled_by_world_scale(self) -> None:
+        for ws in (0.5, S, 1.0, 1.25):
+            lc = LoopCloser(LoopConfig(world_scale=ws, bow_candidates=0))
+            for k, d in enumerate((0.0, 10.0, 20.0)):
+                lc.add_keyframe(k, pose(float(k), 0.0), d, None)
+            cv0 = lc.coverage()
+            self.assertEqual(cv0["uncovered_m"], 20.0, f"ws={ws}")
+            self.assertAlmostEqual(cv0["uncovered_frac"], 1.0, places=6)
+            lc._loop_anchored.update({0, 1})
+            cv1 = lc.coverage()
+            self.assertEqual(cv1["uncovered_since_kf"], 1)
+            self.assertEqual(cv1["uncovered_m"], 10.0, f"ws={ws}")
+            self.assertAlmostEqual(cv1["uncovered_frac"], 0.5, places=6)
+
+    def test_downweighted_loop_excluded_and_restored_on_rollback_or_recovery(self) -> None:
+        from neko_anyadance_body.backend.nav_loop import _ANCHOR_MIN_WEIGHT, _Loop
+
+        cfg = LoopConfig(world_scale=S, bow_candidates=0, odo_sigma0_m=0.02, odo_sigma_frac=0.02,
+                         loop_sigma_m=0.05, loop_sigma_frac=0.0, max_offset_m=8.0, max_candidates=20)
+        lc = LoopCloser(cfg)
+        feats: list[KeyframeFeatures] = []
+        for k in range(11):
+            f = feat()
+            feats.append(f)
+            with mock.patch.object(nav_loop, "relative_pose", return_value=(None, "few_matches")):
+                lc.add_keyframe(k, pose(k * 0.5, 0.0), float(k) * 1.0, f)
+        # 两条一致强回环锚定 (0, 8)；首轮优化后 _loop_anchored == {0, 8}，末段未覆盖 2.0 m
+        lc.loops = [
+            _Loop(0, 8, np.array([4.0, 0.0]), 0.05, {"inliers": 80}, weight=0.01),
+            _Loop(0, 8, np.array([4.0, 0.0]), 0.05, {"inliers": 80}, weight=0.01),
+        ]
+        self.assertIsNot(lc.optimize(), False)
+        self.assertTrue(all(L.weight >= _ANCHOR_MIN_WEIGHT for L in lc.loops))
+        self.assertEqual(lc._loop_anchored, {0, 8})
+        self.assertEqual(lc.coverage()["uncovered_since_kf"], 8)
+        self.assertEqual(lc.coverage()["uncovered_m"], 2.0)
+
+        # add_keyframe 加入一条与里程/主链强烈矛盾的 (2, 11) 回环（残差在漂移半径内但被 Cauchy 降权）
+        f11 = feat()
+        f2 = feats[2]
+        # kf 2 在 (1.0, 0.0)，kf 11 在 (5.5, 0.0)，偏移 +1.8 追踪米（≈1.36 世界米 <= drift_radius≈1.78 m）
+        def rel_outlier(map_kf, query, _cfg):
+            if map_kf is f2 and query is f11:
+                return {"R_ab": np.eye(3), "t_ab": np.array([4.5, 1.8, 0.0]), **OK_REL}, "ok"
+            return None, "few_matches"
+
+        with mock.patch.object(nav_loop, "relative_pose", side_effect=rel_outlier):
+            acc = lc.add_keyframe(11, pose(5.5, 0.0), 15.0, f11)
+        self.assertEqual(len(acc), 1)
+        self.assertLess(lc.loops[-1].weight, _ANCHOR_MIN_WEIGHT)
+        self.assertEqual(lc.status()["loops_downweighted"], 1)
+        self.assertEqual(lc._loop_anchored, {0, 8})
+        cv = lc.coverage()
+        self.assertEqual(cv["anchored_kf"], 2)
+        self.assertEqual(cv["uncovered_since_kf"], 8)
+        self.assertEqual(cv["uncovered_m"], 7.0)
+
+        # 直接 optimize() 失败不得改写 _loop_anchored 或回环权重
+        w_before = [L.weight for L in lc.loops]
+        with mock.patch.object(nav_loop, "_solve_laplacian", side_effect=RuntimeError("singular")):
+            self.assertIs(lc.optimize(), False)
+        self.assertEqual(lc._loop_anchored, {0, 8})
+        self.assertEqual([L.weight for L in lc.loops], w_before)
+
+        # add_keyframe() 触发 optimize() 失败时完整回滚 _loop_anchored（不泄漏新帧也不复活降权帧）
+        f12 = feat()
+
+        def rel_fail(map_kf, query, _cfg):
+            if map_kf is f2 and query is f12:
+                return {"R_ab": np.eye(3), "t_ab": np.array([5.0, 0.0, 0.0]), **OK_REL}, "ok"
+            return None, "few_matches"
+
+        with (mock.patch.object(nav_loop, "relative_pose", side_effect=rel_fail),
+              mock.patch.object(nav_loop, "_solve_laplacian", side_effect=RuntimeError("singular"))):
+            acc_fail = lc.add_keyframe(12, pose(6.0, 0.0), 16.0, f12)
+        self.assertEqual(acc_fail, [])
+        self.assertEqual(lc._loop_anchored, {0, 8})
+        self.assertEqual(len(lc.loops), 3)
+        self.assertEqual([L.weight for L in lc.loops], w_before)
+
+        # 当与 (2, 11) 一致的多条强边加入后，冷启动恢复权重并重新纳入 _loop_anchored
+        lc.loops.extend([
+            _Loop(2, 11, np.array([4.5, 1.8]), 0.05, {"inliers": 80}, weight=0.01),
+            _Loop(2, 11, np.array([4.5, 1.8]), 0.05, {"inliers": 80}, weight=0.01),
+            _Loop(2, 11, np.array([4.5, 1.8]), 0.05, {"inliers": 80}, weight=0.01),
+            _Loop(2, 11, np.array([4.5, 1.8]), 0.05, {"inliers": 80}, weight=0.01),
+        ])
+        self.assertIsNot(lc.optimize(), False)
+        self.assertGreaterEqual(lc.loops[2].weight, _ANCHOR_MIN_WEIGHT)
+        self.assertIn(2, lc._loop_anchored)
+        self.assertIn(11, lc._loop_anchored)
+
+    def test_coverage_dict_lookup_parity_large_graph(self) -> None:
+        from neko_anyadance_body.backend.nav_loop import _Node
+
+        lc = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        n = 2000
+        for i in range(n):
+            kid = i * 3 + 7
+            lc._nodes[kid] = _Node(np.eye(3), np.array([float(i) * 0.5, 0.0]), float(i) * 0.5, None)
+            lc._order.append(kid)
+            lc._x[kid] = np.array([float(i) * 0.5, 0.0])
+        anchored_ids = {i * 3 + 7 for i in range(0, 1501, 5)}
+        lc._loop_anchored.update(anchored_ids)
+        lc._loop_anchored.add(999999)  # 不存在的 id 必须被忽略
+        cv = lc.coverage()
+        valid_ref = [k for k in lc._loop_anchored if k in lc._nodes]
+        last_ref = max(lc._order.index(k) for k in valid_ref)
+        tail_k_ref = lc._order[last_ref]
+        tail_m_ref = lc._nodes[lc._order[-1]].dist_m - lc._nodes[tail_k_ref].dist_m
+        total_m_ref = lc._nodes[lc._order[-1]].dist_m - lc._nodes[lc._order[0]].dist_m
+        self.assertEqual(cv["anchored_kf"], len(anchored_ids))
+        self.assertEqual(cv["uncovered_since_kf"], tail_k_ref)
+        self.assertEqual(cv["uncovered_m"], round(tail_m_ref, 1))
+        self.assertAlmostEqual(cv["uncovered_frac"], round(tail_m_ref / total_m_ref, 4), places=6)
+
+    def test_status_path_since_last_loop_non_negative_across_break_segment(self) -> None:
+        # 1) 空图
+        lc = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        self.assertEqual(lc.status()["path_since_last_loop_m"], 0.0)
+
+        # 2) 无回环且断段后 dist_m 归零（不得为 5.0 - 20.0 = -15.0）
+        lc.add_keyframe(0, pose(0.0, 0.0), 20.0, None)
+        lc.add_keyframe(1, pose(1.0, 0.0), 30.0, None)
+        lc.break_segment()
+        lc.add_keyframe(2, pose(0.0, 0.0), 0.0, None)
+        lc.add_keyframe(3, pose(1.0, 0.0), 5.0, None)
+        st_none = lc.status()
+        self.assertEqual(st_none["path_since_last_loop_m"], 15.0)
+        self.assertEqual(st_none["path_since_last_loop_m"], st_none["uncovered_m"])
+
+        # 3) 真实 add_keyframe 接受回环后 break_segment() + dist_m 归零
+        lc2 = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        f0, f1 = feat(), feat()
+        lc2.add_keyframe(0, pose(0.0, 0.0), 0.0, f0)
+        with mock.patch.object(nav_loop, "relative_pose",
+                               return_value=({"R_ab": np.eye(3), "t_ab": np.zeros(3), **OK_REL}, "ok")):
+            acc = lc2.add_keyframe(1, pose(0.0, 0.0), 10.0, f1)
+        self.assertEqual(len(acc), 1)
+        self.assertEqual(lc2.status()["path_since_last_loop_m"], 0.0)
+        lc2.break_segment()
+        lc2.add_keyframe(2, pose(0.0, 0.0), 0.0, None)
+        self.assertEqual(lc2.status()["path_since_last_loop_m"], 0.0)
+        lc2.add_keyframe(3, pose(1.0, 0.0), 4.5, None)
+        st2 = lc2.status()
+        self.assertEqual(st2["path_since_last_loop_m"], 4.5)
+        self.assertEqual(st2["path_since_last_loop_m"], st2["uncovered_m"])
+        # 最新段内再次发生回环后，只计该回环之后增量
+        lc2._last_loop_kf = 3
+        lc2._last_loop_idx = 3
+        lc2._last_loop_dist_m = 4.5
+        lc2.add_keyframe(4, pose(2.0, 0.0), 7.0, None)
+        self.assertEqual(lc2.status()["path_since_last_loop_m"], 2.5)
+
+        # 4) 断段后 dist_m 跳升：跳过跨段跳变，与 coverage() 一致
+        lc_jmp = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        lc_jmp.add_keyframe(0, pose(0.0, 0.0), 0.0, None)
+        lc_jmp.add_keyframe(1, pose(1.0, 0.0), 10.0, None)
+        lc_jmp._last_loop_kf, lc_jmp._last_loop_idx, lc_jmp._last_loop_dist_m = 1, 1, 10.0
+        lc_jmp._loop_anchored.update({0, 1})
+        lc_jmp.break_segment()
+        lc_jmp.add_keyframe(2, pose(2.0, 0.0), 50.0, None)
+        lc_jmp.add_keyframe(3, pose(3.0, 0.0), 53.0, None)
+        st_jmp = lc_jmp.status()
+        self.assertEqual(st_jmp["path_since_last_loop_m"], 3.0)
+        self.assertEqual(st_jmp["uncovered_m"], 3.0)
+
+        # 5) 单段内 dist_m 回退或 NaN：钳位为 0.0（有限非负）
+        lc_drop = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        lc_drop.add_keyframe(0, pose(0.0, 0.0), 0.0, None)
+        lc_drop.add_keyframe(1, pose(1.0, 0.0), 10.0, None)
+        lc_drop._last_loop_kf, lc_drop._last_loop_idx, lc_drop._last_loop_dist_m = 1, 1, 10.0
+        lc_drop.add_keyframe(2, pose(2.0, 0.0), 2.0, None)
+        self.assertEqual(lc_drop.status()["path_since_last_loop_m"], 0.0)
+        lc_drop.add_keyframe(3, pose(3.0, 0.0), float("nan"), None)
+        self.assertEqual(lc_drop.status()["path_since_last_loop_m"], 0.0)
 
 
 if __name__ == "__main__":
