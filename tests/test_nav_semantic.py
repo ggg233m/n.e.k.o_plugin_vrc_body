@@ -3250,3 +3250,81 @@ def test_events_and_meta_final_record_img_age_and_lr_mismatch(tmp_path: Path) ->
     nav._reset()
     assert nav.status()["kf_lr_mismatch_skipped"] == 0
 
+
+def test_semantic_decor_prop_co_exclude_and_q_score_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同帧 decor 与 prop 写入 _co_exclude；q_score 1.6m 内不额外加分并加重裁切惩罚，且透传 clipped。"""
+    import backend.nav_semantic as nav_sem
+    from backend.nav_obb import OBB3D
+    from backend.nav_semantic import CoverageTicket, LocalObservation
+
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0, max_obs_per_entity=1))
+    sm._poses[10] = _pose(0.0, 0.0)
+    sm._poses[20] = _pose(0.0, 0.0)
+    sm._poses[30] = _pose(0.0, 0.0)
+
+    def _box(x0: float, x1: float, y0: float, y1: float) -> list[list[float]]:
+        return [
+            [x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0],
+            [x0, y0, 0.8], [x1, y0, 0.8], [x1, y1, 0.8], [x0, y1, 0.8],
+        ]
+
+    def _add(oid: str, kf: int, lbl: str, cat: str, x0: float, y0: float, q: float = 0.5) -> None:
+        sm._observations[oid] = LocalObservation(
+            obs_id=oid, kf_id=kf, frame_yaw_deg=0.0, pitch_up_deg=0.0, floor_z=0.0,
+            label=lbl, canonical_family=lbl, category=cat, fit_mode="solid_obb",
+            hazard_level="none", blocks_nav=False, coverage=0.8, quality_score=q,
+            clipped=False, cam_dist_m=2.0, created_t=float(kf),
+            local_corners_lvl_world=_box(x0, x0 + 0.8, y0, y0 + 0.8),
+            local_size_lwh=[0.8, 0.8, 0.8], local_pts_lvl_world=[], local_z_lvl_range=[0.0, 0.8],
+        )
+
+    _add("d10", 10, "star decor", "decor", 0.0, 0.0, q=0.4)
+    _add("p10", 10, "crate prop", "prop", 1.5, 0.0, q=0.8)
+    sm._rebuild_entities_locked()
+    assert ("d10", "p10") in sm._co_exclude
+
+    # 淘汰 d10 后互斥关系传播到 d20
+    _add("d20", 20, "star decor", "decor", 0.02, 0.0, q=1.2)
+    sm._rebuild_entities_locked()
+    assert ("d20", "p10") in sm._co_exclude
+    # 即便把 d20 拖到 p10 正上方也不得合并
+    sm._observations["d20"].local_corners_lvl_world = _box(1.5, 2.3, 0.0, 0.8)
+    sm._rebuild_entities_locked()
+    assert len(sm._entities) == 2
+
+    # q_score：2.5m 完整框应高于 0.9m 贴脸裁切框；且 _rebuild_entities_locked 透传 clipped
+    intr = PinholeIntrinsics(720, 405, 300.0, 300.0, 360.0, 202.5)
+    pts = np.zeros((10, 3), np.float32)
+
+    def _fake_extract(landmarks, *_a, **_kw):
+        lm = landmarks[0]
+        dist = float(lm["_dist"])
+        obb = OBB3D(
+            center_xyz=(dist, 0.0, 0.4), size_lwh=(1.0, 1.0, 0.8), yaw_rad=0.0,
+            corners_8=_box(dist - 0.5, dist + 0.5, -0.5, 0.5),
+            footprint_4=[[dist - 0.5, -0.5], [dist + 0.5, -0.5], [dist + 0.5, 0.5], [dist - 0.5, 0.5]],
+            height_above_floor_range=(0.0, 0.8), point_count=50, coverage_ratio=0.9, fit_mode="solid_obb",
+        )
+        return [(lm, obb, np.zeros((5, 3), np.float32))], [], {"floor_z": 0.0}
+
+    seen_clipped: dict[str, bool] = {}
+    orig_merge = nav_sem.merge_map_obbs
+
+    def _spy_merge(items, **kw):
+        for it in items:
+            seen_clipped[it["obs_id"]] = it["clipped"]
+        return orig_merge(items, **kw)
+
+    monkeypatch.setattr(nav_sem, "extract_frame_obbs", _fake_extract)
+    monkeypatch.setattr(nav_sem, "merge_map_obbs", _spy_merge)
+    sm2 = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+    sm2._poses[1] = _pose(0.0, 0.0)
+    sm2._poses[2] = _pose(0.0, 0.0)
+    tk1 = CoverageTicket(sm2._session_id, 1, 1.0, False, 0.9, np.zeros((1, 2), np.float32))
+    tk2 = CoverageTicket(sm2._session_id, 2, 2.0, False, 0.9, np.zeros((1, 2), np.float32))
+    sm2.commit_vlm_result(tk1, [{"label": "coffee table", "category": "furniture", "bbox_2d": [0, 100, 300, 500], "_dist": 0.9}], pts, intr, now_s=1.0)
+    sm2.commit_vlm_result(tk2, [{"label": "coffee table", "category": "furniture", "bbox_2d": [300, 200, 600, 500], "_dist": 2.5}], pts, intr, now_s=2.0)
+    by_kf = {o.kf_id: o for o in sm2._observations.values()}
+    assert by_kf[1].clipped is True and by_kf[2].clipped is False
+    assert by_kf[2].quality_score > by_kf[1].quality_score
+    assert seen_clipped[by_kf[1].obs_id] is True and seen_clipped[by_kf[2].obs_id] is False

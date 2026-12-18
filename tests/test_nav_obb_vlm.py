@@ -1002,3 +1002,115 @@ def test_semantic_range_prompt_and_defaults_aligned() -> None:
     assert inspect.signature(apply_near_depth_dimming).parameters["max_range_world_m"].default == pytest.approx(3.775)
     assert inspect.signature(extract_obb_3d_for_frame).parameters["max_range_world_m"].default == pytest.approx(3.775)
     assert inspect.signature(extract_frame_obbs).parameters["max_range_world_m"].default == pytest.approx(3.775)
+
+
+# ---------------------------------------------------------------------------
+# Semantic OBB dedup: family rules, non-parallel wall_plane, decor<->prop, sliver
+# ---------------------------------------------------------------------------
+
+
+def test_canonical_label_family_rules_and_table_boundary() -> None:
+    from neko_anyadance_body.backend.nav_obb import canonical_label_family
+
+    # table 否定前瞻：不把桌上摆件误归为 table
+    assert canonical_label_family("wooden coffee table") == "table"
+    assert canonical_label_family("service counter") == "table"
+    assert canonical_label_family("table ornament") != "table"
+    assert canonical_label_family("table lamp") != "table"
+    assert canonical_label_family("tabletop prop") != "table"
+
+    # 新增同义族
+    for lbl in ("ottoman", "cream pouf", "round ottoman", "footstool"):
+        assert canonical_label_family(lbl) == "ottoman", lbl
+    for lbl in ("illuminated poster display", "illuminated signboard", "illuminated display", "signpost", "menu board"):
+        assert canonical_label_family(lbl) == "signboard", lbl
+    assert canonical_label_family("anime poster") == "painting"
+    assert canonical_label_family("framed painting") == "painting"
+    assert canonical_label_family("display plinth") != "signboard"
+    assert canonical_label_family("display pedestal") != "signboard"
+
+    assert canonical_label_family("glowing mushroom") == "mushroom"
+    assert canonical_label_family("glowing blue mushroom") == "mushroom"
+    for lbl in ("large boulder", "rock formation", "stone outcrop"):
+        assert canonical_label_family(lbl) == "rock", lbl
+    assert canonical_label_family("rocking chair") == "chair"
+    assert canonical_label_family("leafy planting bed") == "planting_bed"
+    assert canonical_label_family("planting bed") == "planting_bed"
+
+
+def test_merge_map_obbs_wall_plane_nonparallel_close_vs_corner() -> None:
+    # 垂直交叉且极近（cd=0.45m, gap_xy=0, gap_z=0）的同族 wall_plane -> 合并
+    a = _mk_map_obs(1, "signboard", 0.0, 0.0, lx=1.20, ly=0.14, z0=0.0, z1=1.6, category="prop", fit_mode="wall_plane", obs_id="s1")
+    b = _mk_map_obs(2, "signboard", 0.35, 0.25, lx=0.14, ly=1.20, z0=0.0, z1=1.6, category="prop", fit_mode="wall_plane", obs_id="s2")
+    assert len(merge_map_obbs([a, b])) == 1
+
+    # 拐角两扇独立窗（cd = hypot(0.5, 0.5) = 0.707m > 0.65m）-> 保持分开
+    w1 = _mk_map_obs(1, "large window", 0.50, 0.0, lx=1.00, ly=0.14, z0=0.0, z1=1.0, category="decor", fit_mode="wall_plane", obs_id="w1")
+    w2 = _mk_map_obs(2, "large window", 0.0, 0.50, lx=0.14, ly=1.00, z0=0.0, z1=1.0, category="decor", fit_mode="wall_plane", obs_id="w2")
+    assert len(merge_map_obbs([w1, w2])) == 2
+
+    # 高度错开 gap_z = 0.45m > 0.35m 或同帧或互斥 -> 保持分开
+    b_hi = _mk_map_obs(2, "signboard", 0.20, 0.0, lx=0.14, ly=1.20, z0=2.05, z1=3.0, category="prop", fit_mode="wall_plane", obs_id="s3")
+    assert len(merge_map_obbs([a, b_hi])) == 2
+    b_same_kf = _mk_map_obs(1, "signboard", 0.20, 0.0, lx=0.14, ly=1.20, z0=0.0, z1=1.6, category="prop", fit_mode="wall_plane", obs_id="s4")
+    assert len(merge_map_obbs([a, b_same_kf])) == 2
+    assert len(merge_map_obbs([a, b], co_exclude={("s1", "s2")})) == 2
+
+
+def test_merge_map_obbs_cross_cat_decor_prop_and_thin_plane_padding() -> None:
+    # 同一发光海报屏（decor wall_plane + prop wall_plane + prop solid_obb）-> 合并为 1
+    p1 = _mk_map_obs(1, "illuminated poster display", 0.0, 0.0, lx=1.70, ly=0.14, z0=0.0, z1=2.0, category="decor", fit_mode="wall_plane", obs_id="p1")
+    p2 = _mk_map_obs(2, "illuminated signboard", 0.40, 0.05, lx=1.80, ly=0.14, z0=0.1, z1=2.1, category="prop", fit_mode="wall_plane", obs_id="p2")
+    p3 = _mk_map_obs(3, "illuminated display", 0.02, 0.02, lx=1.46, ly=0.54, z0=0.0, z1=1.9, category="prop", fit_mode="solid_obb", obs_id="p3")
+    res = merge_map_obbs([p1, p2, p3])
+    assert len(res) == 1 and res[0]["canonical_family"] == "signboard"
+
+    # 异族 decor <-> prop 薄片极近平行（gap_xy=0.06m）-> 临时外扩 0.20m 后合并
+    a1 = _mk_map_obs(1, "anime poster", 0.0, 0.0, lx=1.20, ly=0.14, z0=0.2, z1=1.6, category="decor", fit_mode="wall_plane", obs_id="a1")
+    a2 = _mk_map_obs(2, "signboard", 0.05, 0.20, lx=1.20, ly=0.14, z0=0.2, z1=1.6, category="prop", fit_mode="wall_plane", obs_id="a2")
+    assert len(merge_map_obbs([a1, a2])) == 1
+
+    # 禁止跨 mirror <-> decor（薄墙两侧镜子与窗）与 hazard_zone <-> decor
+    m1 = _mk_map_obs(1, "avatar mirror", 0.0, 0.0, lx=1.20, ly=0.14, z0=0.0, z1=1.5, category="mirror", fit_mode="wall_plane", obs_id="m1")
+    w1 = _mk_map_obs(2, "large window", 0.0, 0.05, lx=1.20, ly=0.14, z0=0.0, z1=1.5, category="decor", fit_mode="wall_plane", obs_id="w1")
+    assert len(merge_map_obbs([m1, w1])) == 2
+    h1 = _mk_map_obs(1, "glowing blue pool", 0.0, 0.0, lx=2.0, ly=2.0, z0=-0.1, z1=0.1, category="hazard_zone", fit_mode="floor_patch", obs_id="h1")
+    r1 = _mk_map_obs(2, "blue rug", 0.0, 0.0, lx=2.0, ly=2.0, z0=-0.1, z1=0.1, category="decor", fit_mode="floor_patch", obs_id="r1")
+    assert len(merge_map_obbs([h1, r1])) == 2
+
+    # 同 furniture 异族（sofa vs curved bench，ios_3d ≈ 0.69 >= 0.65）-> 合并
+    sf = _mk_map_obs(1, "sofa", 0.0, 0.0, lx=1.60, ly=1.00, z0=0.0, z1=0.50, category="furniture", fit_mode="solid_obb", obs_id="sf")
+    cb = _mk_map_obs(2, "curved bench", 0.45, 0.0, lx=1.00, ly=0.80, z0=0.0, z1=0.50, category="furniture", fit_mode="solid_obb", obs_id="cb")
+    assert len(merge_map_obbs([sf, cb])) == 1
+
+    # decor <-> prop 中心距 > 0.65m -> 拒绝合并
+    d_far = _mk_map_obs(1, "statue base", 0.0, 0.0, lx=2.0, ly=2.0, z0=0.0, z1=1.0, category="decor", fit_mode="solid_obb", obs_id="df")
+    p_far = _mk_map_obs(2, "crate stack", 0.80, 0.0, lx=2.0, ly=2.0, z0=0.0, z1=1.0, category="prop", fit_mode="solid_obb", obs_id="pf")
+    assert len(merge_map_obbs([d_far, p_far])) == 2
+
+
+def test_merge_map_obbs_refreshes_family_and_suppresses_clipped_sliver() -> None:
+    # 合并后刷新 canonical_family，消除输入顺序敏感
+    o1 = _mk_map_obs(1, "alpha widget", 0.0, 0.0, lx=1.0, ly=1.0, z0=0.0, z1=1.0, q=0.2, category="furniture", obs_id="o1")
+    o2 = _mk_map_obs(2, "beta gadget", 0.05, 0.0, lx=1.0, ly=1.0, z0=0.0, z1=1.0, q=0.9, category="furniture", obs_id="o2")
+    o3 = _mk_map_obs(3, "beta gadget", 1.25, 0.0, lx=1.0, ly=1.0, z0=0.0, z1=1.0, q=0.8, category="furniture", obs_id="o3")
+    res_fwd = merge_map_obbs([o1, o2, o3])
+    res_rev = merge_map_obbs([o3, o2, o1])
+    assert len(res_fwd) == 1 and res_fwd[0]["canonical_family"] == "beta gadget"
+    assert len(res_rev) == 1 and res_rev[0]["canonical_family"] == "beta gadget"
+
+    # solid_obb 全裁切时抑制面积 < 25% 中位数的贴脸细条
+    s1 = _mk_map_obs(1, "sofa", 0.0, 0.0, lx=1.80, ly=1.20, z0=0.0, z1=0.70, q=0.40, obs_id="s1")
+    s2 = _mk_map_obs(2, "sofa", 0.05, 0.0, lx=1.60, ly=1.10, z0=0.0, z1=0.70, q=0.35, obs_id="s2")
+    s3 = _mk_map_obs(3, "sofa", 0.0, 0.0, lx=0.30, ly=0.12, z0=0.0, z1=0.70, q=0.90, obs_id="s3")
+    for it in (s1, s2, s3):
+        it["clipped"] = True
+    ms = merge_map_obbs([s1, s2, s3])
+    assert len(ms) == 1 and ms[0]["best_obs_id"] == "s1"
+
+    # wall_plane 抑制宽度 < 45% 最大宽度的裁切细条
+    w1 = _mk_map_obs(1, "large window", 0.0, 0.0, lx=0.95, ly=0.14, z0=0.0, z1=0.90, q=0.20, category="decor", fit_mode="wall_plane", obs_id="w1")
+    w2 = _mk_map_obs(2, "large window", 0.10, 0.0, lx=0.32, ly=0.14, z0=0.0, z1=0.90, q=0.50, category="decor", fit_mode="wall_plane", obs_id="w2")
+    w2["clipped"] = True
+    mw = merge_map_obbs([w1, w2])
+    assert len(mw) == 1 and mw[0]["best_obs_id"] == "w1"

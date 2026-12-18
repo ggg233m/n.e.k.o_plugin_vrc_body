@@ -793,7 +793,9 @@ class IncrementalSemanticMap:
                 bx1, by1, bx2, by2 = (float(v) for v in lm["bbox_2d"])
                 clipped = (bx1 <= 12.0) or (bx2 >= 988.0) or (by1 <= 12.0) or (by2 >= 988.0)
                 cam_dist = max(0.6, math.hypot(obb.center_xyz[0], obb.center_xyz[1]))
-                q_score = float(obb.coverage_ratio) * (0.72 if clipped else 1.25) / cam_dist
+                # 1.6 m 以内贴脸视角不再额外加分，并加重裁切惩罚，避免扶手/桌角裁切帧盖过完整视角
+                eff_dist = max(1.6, cam_dist)
+                q_score = float(obb.coverage_ratio) * (0.50 if clipped else 1.25) / (eff_dist ** 0.7)
 
                 self._obs_seq += 1
                 obs_id = f"obs_{ticket.kf_id}_{self._obs_seq}"
@@ -909,6 +911,7 @@ class IncrementalSemanticMap:
                     "size_lwh": obs.local_size_lwh,
                     "coverage": obs.coverage,
                     "quality_score": obs.quality_score,
+                    "clipped": bool(obs.clipped),
                     "center_map_world": [round(float(v), 3) for v in c8_map.mean(axis=0)],
                     "footprint_map_world": [[round(float(x), 3), round(float(y), 3)] for x, y in fp_map],
                     "corners_8_map_world": [[round(float(x), 4), round(float(y), 4), round(float(z), 4)] for x, y, z in c8_map],
@@ -1102,7 +1105,11 @@ class IncrementalSemanticMap:
                 for idx_b in range(idx_a + 1, len(cis)):
                     cj = cis[idx_b]
                     fam_j, cat_j = cluster_meta[cj][2], cluster_meta[cj][3]
-                    if fam_i == fam_j or cat_i == cat_j:
+                    if (
+                        fam_i == fam_j
+                        or cat_i == cat_j
+                        or (cat_i in ("decor", "prop") and cat_j in ("decor", "prop"))
+                    ):
                         excl_cluster_pairs.add((ci, cj) if ci < cj else (cj, ci))
         max_co_exclude = 8192
         new_co: set[tuple[str, str]] = set()

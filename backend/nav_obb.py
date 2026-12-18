@@ -232,8 +232,9 @@ _CANONICAL_FAMILY_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bwindow\b"), "window"),
     (re.compile(r"\bmirror\b"), "mirror"),
     (re.compile(r"\bportal\b"), "portal"),
-    (re.compile(r"\b(worktable|side table|coffee table|dining table|table|desk|counter)\b"), "table"),
+    (re.compile(r"\b(worktable|side table|coffee table|dining table|table(?!\s+(?:ornament|lamp|cloth|ware|runner|prop|mat|setting|sign|decor|mirror|clock|vase|plant|top))|desk|counter)\b"), "table"),
     (re.compile(r"\bstool\b"), "stool"),
+    (re.compile(r"\b(ottoman|pouf|pouffe|footstool|beanbag|bean bag)\b"), "ottoman"),
     (re.compile(r"\bchair\b"), "chair"),
     (re.compile(r"\bbench\b"), "bench"),
     (re.compile(r"\bsofa|couch\b"), "sofa"),
@@ -241,14 +242,17 @@ _CANONICAL_FAMILY_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(shelving|shelf|bookshelf|bookcase)\b"), "shelving"),
     (re.compile(r"\b(cabinet|sideboard|cupboard|wardrobe|dresser|console)\b"), "cabinet"),
     (re.compile(r"\b(clock)\b"), "clock"),
+    (re.compile(r"\b(signboard|signpost|sign|poster display|illuminated display|display board|display screen|display panel|bulletin board|billboard|menu board)\b"), "signboard"),
     (re.compile(r"\b(painting|canvas|poster|mural|artwork)\b"), "painting"),
     (re.compile(r"\b(grass|overgrown|moss)\b"), "grass"),
     (re.compile(r"\b(pool|pond|water)\b"), "pool"),
     (re.compile(r"\bhanging plant\b"), "hanging_plant"),
+    (re.compile(r"\bplanting bed\b"), "planting_bed"),
     (re.compile(r"\b(potted plant|plant|planter)\b"), "potted_plant"),
     (re.compile(r"\b(hanging lamp|pendant|chandelier)\b"), "hanging_lamp"),
     (re.compile(r"\b(art supplies|paint supplies|paint palette|paint buckets|supplies)\b"), "art_supplies"),
-    (re.compile(r"\b(signboard|sign)\b"), "signboard"),
+    (re.compile(r"\b(mushroom|mushrooms|toadstool)\b"), "mushroom"),
+    (re.compile(r"\b(boulder|boulders|rock formation|stone outcrop|rock outcrop|rock|rocks)\b"), "rock"),
     (re.compile(r"\blantern\b"), "lantern"),
     (re.compile(r"\bvase\b"), "vase"),
     (re.compile(r"\btree trunk|tree\b"), "tree"),
@@ -1396,6 +1400,34 @@ def _fp_long_dir(fp: Any) -> np.ndarray:
     return v / n
 
 
+_CROSS_CAT_DECOR_PROP = frozenset({"decor", "prop"})
+
+
+def _cats_merge_compat(cat_a: str, cat_b: str) -> bool:
+    if cat_a == cat_b:
+        return True
+    return cat_a in _CROSS_CAT_DECOR_PROP and cat_b in _CROSS_CAT_DECOR_PROP
+
+
+def _pad_thin_fp(fp: Any, pad_m: float = 0.20, min_short_m: float = 0.30) -> list[list[float]]:
+    """仅当薄片 ``wall_plane`` 短边小于 ``min_short_m`` 时沿短轴外扩 ``pad_m``，供 3D 重叠判据使用（不改输出框）。"""
+    p = np.asarray(fp, dtype=np.float64).reshape(-1, 2)
+    if len(p) != 4:
+        return [[float(x), float(y)] for x, y in p]
+    e0 = p[1] - p[0]
+    e1 = p[2] - p[1]
+    l0 = float(np.hypot(e0[0], e0[1]))
+    l1 = float(np.hypot(e1[0], e1[1]))
+    short_len, sv = (l0, e0) if l0 <= l1 else (l1, e1)
+    if short_len >= min_short_m or short_len < 1e-6:
+        return [[float(x), float(y)] for x, y in p]
+    u = sv / short_len
+    ctr = p.mean(axis=0)
+    signs = np.where((p - ctr) @ u >= 0.0, 1.0, -1.0)[:, None]
+    out = p + signs * u[None, :] * float(pad_m)
+    return [[float(x), float(y)] for x, y in out]
+
+
 def _translate_corners(c8: list[list[float]], dx: float, dy: float) -> tuple[list[list[float]], list[list[float]], list[float]]:
     out = [[round(float(x + dx), 4), round(float(y + dy), 4), round(float(z), 4)] for x, y, z in c8]
     fp = [[round(float(x), 3), round(float(y), 3)] for x, y, _ in out[:4]]
@@ -1470,11 +1502,18 @@ def merge_map_obbs(
     def _pair_score(a: dict[str, Any], b: dict[str, Any]) -> float:
         """返回合并匹配分（越小越优先；>= 1e6 表示不可合并）。"""
         same_fam = a["family"] == b["family"]
-        if not same_fam and a["category"] != b["category"]:
+        same_cat = a["category"] == b["category"]
+        if not same_fam and not _cats_merge_compat(a["category"], b["category"]):
             return 1e9
         fm_a = a["fit_mode"]
         fm_b = b["fit_mode"]
-        if fm_a != fm_b and not (same_fam and (fm_a in ("solid_obb", "wall_plane")) and (fm_b in ("solid_obb", "wall_plane"))):
+        both_wall = fm_a == "wall_plane" and fm_b == "wall_plane"
+        mixed_ws = (
+            fm_a != fm_b
+            and fm_a in ("solid_obb", "wall_plane")
+            and fm_b in ("solid_obb", "wall_plane")
+        )
+        if fm_a != fm_b and not mixed_ws:
             return 1e9
 
         za0, za1 = a["z_rng"]
@@ -1502,7 +1541,9 @@ def merge_map_obbs(
             return 1e9
 
         disjoint_kf = a["kf_set"].isdisjoint(b["kf_set"])
-        # 同帧非相交（仅 grass 允许 <= 0.35m）或跨帧不同族（仅 3D 重叠）→ 可在 AABB 层直接剪枝
+        wall_parallel = True
+        has_wall = fm_a == "wall_plane" or fm_b == "wall_plane"
+        # 同帧非相交（仅 grass 允许 <= 0.35m）或跨帧不同族（仅 3D 重叠/薄片近接触）→ 可在 AABB 层直接剪枝
         if not disjoint_kf:
             if not same_fam:
                 return 1e9
@@ -1512,13 +1553,20 @@ def merge_map_obbs(
         elif not same_fam:
             if gap_z > 0.0:
                 return 1e9
-            mg = 0.0
-        elif fm_a == "wall_plane":
+            if (not same_cat or has_wall) and cdist > 0.65:
+                return 1e9
+            mg = 0.15 if has_wall else 0.0
+        elif both_wall:
             va = a["ldir"] if a["ldir"] is not None else _fp_long_dir(a["fp"])
             vb = b["ldir"] if b["ldir"] is not None else _fp_long_dir(b["fp"])
-            if abs(float(va[0] * vb[0] + va[1] * vb[1])) < _cos25:
-                return 1e9
-            mg = 1.15 if (la >= 2.0 or lb >= 2.0) else 0.55
+            wall_parallel = abs(float(va[0] * vb[0] + va[1] * vb[1])) >= _cos25
+            if wall_parallel:
+                mg = 1.15 if (la >= 2.0 or lb >= 2.0) else 0.55
+            else:
+                # 斜视角/弧形墙导致 RANSAC 法线翻偏 ~80-90° 时，仅放行极近且交叉/紧贴的同族薄片
+                if cdist > 0.65 or gap_z > 0.35:
+                    return 1e9
+                mg = 0.15
         elif fm_a == "floor_patch":
             if gap_z > 0.45:
                 return 1e9
@@ -1543,22 +1591,37 @@ def merge_map_obbs(
                 return 0.05 + (1.0 - iou_3d) * 0.2
             return 1e9
 
-        # 2) 跨帧不同族但同类别：仅当 3D 体积高度重合才去重（如同一物被标成 easel / draped furniture）
+        # 2) 跨帧不同族但同/兼容类别（decor <-> prop，不含 mirror <-> window / hazard_zone）：
+        #    仅当 3D 体积高度重合才去重；含 0.14m 薄片 wall_plane 且极近接触时临时沿短轴外扩 0.20m 再算重合。
         if not same_fam:
-            if (iou_3d >= 0.35) or (ios_3d >= 0.72 and size_ratio <= 1.85):
-                return 0.30 + (1.0 - iou_3d) * 0.5
+            if not same_cat and cdist > 0.65:
+                return 1e9
+            if has_wall:
+                if cdist > 0.65 or gap_xy > 0.15:
+                    return 1e9
+                p_fa = _pad_thin_fp(a["fp"]) if fm_a == "wall_plane" else a["fp"]
+                p_fb = _pad_thin_fp(b["fp"]) if fm_b == "wall_plane" else b["fp"]
+                _, _, _, _, p_iou3, p_ios3 = _obb_pair_3d_metrics(
+                    p_fa, a["z_rng"], p_fb, b["z_rng"], max_gap=0.05
+                )
+                if p_iou3 >= 0.35 or (p_ios3 >= 0.65 and size_ratio <= 2.0):
+                    return 0.35 + (1.0 - p_iou3) * 0.5
+                return 1e9
+            if (iou_3d >= 0.35) or (ios_3d >= 0.65 and size_ratio <= 2.0):
+                return (0.30 if same_cat else 0.40) + (1.0 - iou_3d) * 0.5
             return 1e9
 
         # 3) 跨帧同族：按几何类别用精准判据
-        if a["fit_mode"] == "wall_plane":
-            va, vb = _fp_long_dir(a["fp"]), _fp_long_dir(b["fp"])
-            if abs(float(va @ vb)) < math.cos(math.radians(25.0)):
+        if both_wall:
+            if wall_parallel:
+                if gap_z > 0.70:
+                    return 1e9
+                max_gap = 1.15 if max(la, lb) >= 2.0 else 0.55
+                if gap_xy <= max_gap:
+                    return gap_xy + 0.2 * gap_z
                 return 1e9
-            if gap_z > 0.70:
-                return 1e9
-            max_gap = 1.15 if max(la, lb) >= 2.0 else 0.55
-            if gap_xy <= max_gap:
-                return gap_xy + 0.2 * gap_z
+            if cdist <= 0.65 and gap_z <= 0.35 and gap_xy <= 0.15:
+                return 0.35 + cdist * 0.4 + gap_xy
             return 1e9
 
         if a["fit_mode"] == "floor_patch":
@@ -1586,12 +1649,35 @@ def merge_map_obbs(
 
     def _rebuild_cluster(cl: dict[str, Any]) -> None:
         items = cl["items"]
-        # 挑出质量最高的锚点观测（大窗优先最宽非掠射版本，其余优先高 q）
-        if cl["fit_mode"] == "wall_plane" and max(float(it["size_lwh"][0]) for it in items) >= 2.0:
-            best = max(items, key=lambda it: (float(it["size_lwh"][0]) * (0.65 + 0.35 * it["_q"]), it["_q"]))
-        else:
-            best = max(items, key=lambda it: it["_q"])
+        # 挑出质量最高的锚点观测：q_score 已在提交时施加裁切与近距上限惩罚，这里不再重复折减；
+        # 大墙面优先最宽版本；当多个观测均为裁切帧时，抑制面积不足中位数 25% 的贴脸细条（如 0.34m 沙发扶手）。
+        max_l = max(float(it["size_lwh"][0]) for it in items)
+        areas = sorted(float(it["size_lwh"][0]) * float(it["size_lwh"][1]) for it in items)
+        med_area = areas[len(areas) // 2] if areas else 0.0
+        has_wall_item = any(it["fit_mode"] == "wall_plane" for it in items) and not any(it["fit_mode"] == "floor_patch" for it in items)
+
+        def _best_key(it: dict[str, Any]) -> tuple[float, float]:
+            q = float(it["_q"])
+            clipped = bool(it.get("clipped"))
+            area = float(it["size_lwh"][0]) * float(it["size_lwh"][1])
+            if has_wall_item and it["fit_mode"] == "wall_plane" and max_l >= 1.5:
+                return (float(it["size_lwh"][0]) * (0.65 + 0.35 * q), q)
+            if it["fit_mode"] == "solid_obb" and clipped and len(items) >= 3 and med_area > 0.0 and area < 0.25 * med_area:
+                return (q * 0.25, area)
+            if it["fit_mode"] == "wall_plane" and clipped and len(items) >= 2 and max_l > 0.0 and float(it["size_lwh"][0]) < 0.45 * max_l:
+                return (q * 0.25, float(it["size_lwh"][0]))
+            return (q, area)
+
+        best = max(items, key=_best_key)
         cl["best"] = best
+        # 按族频次（平局取 best）同步刷新 family，并同步 category/fit_mode，消除合并顺序敏感
+        fam_counts: dict[str, int] = {}
+        for it in items:
+            fk = str(it["_family"])
+            fam_counts[fk] = fam_counts.get(fk, 0) + 1
+        cl["family"] = max(fam_counts.keys(), key=lambda fk: (fam_counts[fk], fk == str(best["_family"])))
+        cl["category"] = str(best["category"])
+        cl["fit_mode"] = str(best["fit_mode"])
         cl["kf_set"] = {int(it["kf_id"]) for it in items}
         cl["obs_set"] = {it["_oid"] for it in items if it.get("_oid")}
         cl["blocks_nav"] = any(it["_blk"] for it in items)
@@ -1634,6 +1720,7 @@ def merge_map_obbs(
                 c8, fp4, ctr, lwh, _ = _box_corners_from_rect(rect4, z0, z1)
                 cl["c8"], cl["fp"], cl["ctr"], cl["lwh"], cl["z_rng"] = c8, fp4, list(ctr), list(lwh), (z0, z1)
                 cl["poly"] = _build_poly_cache(fp4)
+                cl["ldir"] = None
                 return
 
         # 默认策略（跨圈或非膨胀）：保留最优单视角紧凑尺寸，仅将中心温和移向加权均值（限幅 <= 0.45m，杜绝拉胖成拖影）
