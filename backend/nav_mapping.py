@@ -694,6 +694,7 @@ class KeyframeGridMapper:
         # o_mid, g_near_mid, o_mid_kf, 四高度带, 头顶矩 n/h/h2, 障碍带矩 h/h2, 重访替换否决格)——下标见 _ACC_SLOTS 与 :743。
         self._rot: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
         self._base: dict[int, tuple[Any, ...]] = {}
+        self._gcorr: dict[int, tuple[Any, float, np.ndarray | float, float]] = {}
         self._hist: dict[int, np.ndarray] = {}
         lo, hi = self.cfg.cam_h_band
         self._hist_sum = np.zeros(int(round((hi - lo) / 0.01)), np.int64)
@@ -865,6 +866,7 @@ class KeyframeGridMapper:
     def _drop_cache(self, k: int) -> None:
         self._rot.pop(k, None)
         self._base.pop(k, None)
+        self._gcorr.pop(k, None)
         self._ray.pop(k, None)
         self._repl_vox.pop(k, None)
         h = self._hist.pop(k, None)
@@ -932,6 +934,18 @@ class KeyframeGridMapper:
         self.cam_h = est
         self._cam_h_at = len(self._pts)
 
+    def _get_ground_model(self, k: int, rot: tuple[Any, ...], h: np.ndarray) -> tuple[np.ndarray | float, float]:
+        """缓存同一 (rot, cam_h) 的地面拟合结果，避免 _kf_base 与 _kf_ray 各跑一次加权最小二乘。"""
+        hit = self._gcorr.get(k)
+        if hit is not None and hit[0] is rot and hit[1] == self.cam_h:
+            return hit[2], hit[3]
+        c = self.cfg
+        rxy, _rel, cnt, _R = rot
+        corr, under = _ground_model(h, cnt, rxy, c.ground_offset_max_m, c.ground_offset_min_range_m,
+                                    c.ground_plane_max_deg, c.ground_plane_band_m)
+        self._gcorr[k] = (rot, self.cam_h, corr, under)
+        return corr, under
+
     def _kf_base(self, k: int) -> tuple[np.ndarray, ...]:
         """关键帧 k 在"算它那一刻的平移 t0"下的格计数
         (ix, iy, n_ground, n_obst, t0, cam_h, n_near, n_far, o_near, o_mid, g_near_mid, o_mid_kf,
@@ -953,11 +967,12 @@ class KeyframeGridMapper:
         t = self._pose[k][:2, 3].copy()
         if not (_pose_xy_ok(t, c.res_m) and math.isfinite(self.cam_h)):
             return self._empty_base(t)
-        rxy, rel, cnt, _R = self._rot[k]
+        rot = self._rot[k]
+        rxy, rel, cnt, _R = rot
         with np.errstate(over="ignore", invalid="ignore"):
             h = rel + np.float32(self.cam_h)
-            h = h - np.float32(_ground_correction(h, cnt, rxy, c.ground_offset_max_m, c.ground_offset_min_range_m,
-                                                  c.ground_plane_max_deg, c.ground_plane_band_m))
+            corr, _under = self._get_ground_model(k, rot, h)
+            h = h - np.float32(corr)
         g = np.abs(h) <= c.ground_tol_m
         o_all = (h > c.ground_tol_m) & (h < c.obst_top_m)
         # 重访替换作废的体素只去掉障碍票；sel 仍按未作废的口径取，没有作废时与改动前逐格相同。
@@ -1046,10 +1061,13 @@ class KeyframeGridMapper:
             zf = np.zeros(size)
             bands = (zf, zf, zf, zf)
             sbn = sbh = sbh2 = zf
-        # 障碍带内的两个矩。与头顶矩同一批点、同一套 bincount，只是掩码换成 so。
-        # **无条件算**（不进 hi_bands 分支）：看穿豁免要的恰恰是被清零之后仍然存在的那部分证据。
-        obh = np.bincount(flat, w * so * hh, minlength=size)
-        obh2 = np.bincount(flat, w * so * hh * hh, minlength=size)
+        # 障碍带内的两个矩（仅 ray_near_exempt 启用时消费；关闭时填零免去 2 次无用 bincount）。
+        if c.ray_near_exempt:
+            obh = np.bincount(flat, w * so * hh, minlength=size)
+            obh2 = np.bincount(flat, w * so * hh * hh, minlength=size)
+        else:
+            zf_ob = np.zeros(size)
+            obh = obh2 = zf_ob
         nz = np.flatnonzero((ng > 0) | (no > 0)
                             | (bands[0] > 0) | (bands[1] > 0) | (bands[2] > 0) | (bands[3] > 0)
                             | (sbn > 0))
@@ -1264,21 +1282,31 @@ class KeyframeGridMapper:
             return keys
         if add_box is not None and not self._grow_acc(*add_box):
             return keys
+        cfg = self.cfg
+        active_slots = tuple(
+            (slot, name) for slot, name in _ACC_SLOTS
+            if (cfg.q_tiers or slot not in (8, 9, 10, 11))
+            and (cfg.hi_bands or slot not in (12, 13, 14, 15, 16, 17, 18))
+            and (cfg.ray_near_exempt or slot not in (19, 20))
+        )
+        if fast and len(work) > len(self._applied):
+            # 超过半数关键帧整格挪动（大回环）：清零后单遍累加，比逐帧"减旧加新"省近半写入（同 _sync_ray）。
+            for _slot, name in active_slots:
+                getattr(self, name)[...] = 0.0
+            work = [(*v, 1.0) for v in self._applied.values() if len(v[0][0])]
+            if not work:
+                return keys
         ix = np.concatenate([b[0] + sx for b, sx, _sy, _g in work])
         iy = np.concatenate([b[1] + sy for b, _sx, sy, _g in work])
-        (x0, y0), (H, W) = self._acc_lo, self._acc_g.shape
-        flat = (iy - y0) * W + (ix - x0)
-        # 🔴 2026-10-29：权重**写进预分配缓冲**，不再每槽 concatenate 1216 个临时数组。
-        # 回环重建（所有关键帧整格平移）是唯一走大 work 的路径。单变量基准，
-        # 700 帧 / 1216 work 项 / 2.75 M 点 / 图 0.54 M 格（min of 7 次）：
-        #   仅 concat  17 槽: 312 ms  ⇒  仅 copyto/negative: 133 ms（2.3×）
-        #   仅 bincount 17 槽: 242 ms（不变）
-        #   整条 563 → 364 ms（1.55×）。结果**逐位一致**（17 个累加器 array_equal 全过）。
-        # sg 只有 ±1，所以正贡献用 copyto、负贡献用 negative(out=)，连乘法也省了。
-        # 顺序必须与 work 一致：buffer 的第 i 段对应 work[i]，flat 也是按 work 顺序拼的。
+        x0, y0 = self._acc_lo
+        # 仅对本次脏点的紧致包围盒做 bincount，避免 1–4 帧增量在大图上每次分配/清零 17 份整图缓冲。
+        bx0, bx1 = int(ix.min()) - x0, int(ix.max()) - x0 + 1
+        by0, by1 = int(iy.min()) - y0, int(iy.max()) - y0 + 1
+        bH, bW = by1 - by0, bx1 - bx0
+        flat = (iy - (y0 + by0)) * bW + (ix - (x0 + bx0))
         _lens = [len(b[0]) for b, _sx, _sy, _g in work]
         _buf = np.empty(len(flat), np.float64)
-        for slot, name in _ACC_SLOTS:
+        for slot, name in active_slots:
             off = 0
             for (b, _sx, _sy, sg), n in zip(work, _lens):
                 col = b[slot]
@@ -1288,7 +1316,7 @@ class KeyframeGridMapper:
                     np.negative(col, out=_buf[off:off + n])
                 off += n
             acc = getattr(self, name)
-            acc += np.bincount(flat, _buf, minlength=H * W).reshape(H, W)
+            acc[by0:by1, bx0:bx1] += np.bincount(flat, _buf, minlength=bH * bW).reshape(bH, bW)
         return keys
 
     def _ray_z(self) -> int:
@@ -1341,7 +1369,8 @@ class KeyframeGridMapper:
             return [rot, t, None, empty, empty, None, self.cam_h]
         rxy, rel, cnt, _R = rot
         finite = np.isfinite(rxy[:, 0]) & np.isfinite(rxy[:, 1]) & np.isfinite(rel) & np.isfinite(cnt)
-        if not bool(finite.all()):
+        all_finite = bool(finite.all())
+        if not all_finite:
             rxy, rel, cnt = rxy[finite], rel[finite], cnt[finite]
         if not len(rxy):
             c = [rot, t, None, empty, empty, None, self.cam_h]
@@ -1349,8 +1378,11 @@ class KeyframeGridMapper:
             return c
         with np.errstate(over="ignore", invalid="ignore"):
             h = rel + np.float32(self.cam_h)
-            corr, under = _ground_model(h, cnt, rxy, cfg.ground_offset_max_m, cfg.ground_offset_min_range_m,
-                                        cfg.ground_plane_max_deg, cfg.ground_plane_band_m)
+            if all_finite:
+                corr, under = self._get_ground_model(k, rot, h)
+            else:
+                corr, under = _ground_model(h, cnt, rxy, cfg.ground_offset_max_m, cfg.ground_offset_min_range_m,
+                                            cfg.ground_plane_max_deg, cfg.ground_plane_band_m)
             h = h - np.float32(corr)
         finite_h = np.isfinite(h)
         if not bool(finite_h.all()):
@@ -1713,16 +1745,39 @@ class KeyframeGridMapper:
                 if not bool(np.all(np.isfinite(T))):
                     self.skipped_poses += 1
                     continue
-                if np.array_equal(T, self._pose[k]):
+                prev_T = self._pose[k]
+                if np.array_equal(T, prev_T):
                     continue
                 with np.errstate(over="ignore", invalid="ignore"):
-                    step = float(np.linalg.norm(T[:3, 3] - self._pose[k][:3, 3]))
+                    step = float(np.linalg.norm(T[:3, 3] - prev_T[:3, 3]))
                 if math.isfinite(step):
                     moved = max(moved, step)
                 self._pose[k] = T
-                self._outlier_keys.discard(k)
-                self._dirty.add(k)
+                was_outlier = k in self._outlier_keys
+                if was_outlier:
+                    self._outlier_keys.discard(k)
                 self._ver += 1
+                if k in self._pts:
+                    res = self.cfg.res_m
+                    need_dirty = (
+                        was_outlier
+                        or not np.array_equal(T[:3, :3], prev_T[:3, :3])
+                        or not _pose_xy_ok(T[:2, 3], res)
+                    )
+                    if not need_dirty:
+                        prev_app = self._applied.get(k)
+                        if prev_app is None or self._shift(k, prev_app[0]) != (prev_app[1], prev_app[2]):
+                            need_dirty = True
+                        elif self.cfg.ray_clear:
+                            prev_ray = self._ray_applied.get(k)
+                            if prev_ray is None or not _pose_xy_ok(prev_ray[0][1], res):
+                                need_dirty = True
+                            else:
+                                dr = (T[:2, 3] - prev_ray[0][1]) / res
+                                if (int(round(float(dr[0]))), int(round(float(dr[1])))) != (prev_ray[1], prev_ray[2]):
+                                    need_dirty = True
+                    if need_dirty:
+                        self._dirty.add(k)
         return moved
 
     def pose(self, node_id: int) -> np.ndarray | None:

@@ -87,7 +87,7 @@ _SCIPY_PREWARM_STARTED = False
 
 
 def _prewarm_scipy_sparse_async() -> None:
-    """进程内仅触发一次后台导入 scipy.sparse/csgraph，消除首次 n>1 frontiers/大图 A* 的 ~0.6 s 抖动。"""
+    """进程内仅触发一次后台导入 scipy.sparse/csgraph/splu，消除首次 frontiers/大图 A*/回环优化抖动。"""
     global _SCIPY_PREWARM_STARTED
     with _SCIPY_PREWARM_LOCK:
         if _SCIPY_PREWARM_STARTED:
@@ -96,9 +96,10 @@ def _prewarm_scipy_sparse_async() -> None:
 
     def _load() -> None:
         try:
-            from scipy.sparse import csr_matrix  # noqa: F401
+            from scipy.sparse import csc_matrix, csr_matrix  # noqa: F401
             from scipy.sparse.csgraph import dijkstra  # noqa: F401
-        except Exception:  # noqa: BLE001 - 无 scipy 时各调用点自有 heapq 回退
+            from scipy.sparse.linalg import splu  # noqa: F401
+        except Exception:  # noqa: BLE001 - 无 scipy 时各调用点自有回退
             pass
 
     threading.Thread(target=_load, name="navmesh-scipy-prewarm", daemon=True).start()
@@ -2123,10 +2124,22 @@ class OnlineNavigator:
                 mp_upd["cam_h_freeze_n"] = 32
             if mp_upd:
                 mp = replace(mp, **mp_upd)
-        if factor == 1.0 and mp is user.mapper:
+        lp = user.loop
+        def_lp = LoopConfig()
+        lp_upd: dict[str, Any] = {}
+        # 在线回环早停与短冷却（LoopConfig 默认 0/0.0 不动，确保离线 mapping_gate 零漂移）：
+        # s6 实录（122 m）实测 max_accept_per_kf=2, loop_cooldown_m=0.8 可消掉连发冗余回环
+        # （k=251..255 连环闭合 k=137），位姿中位仅差 0.8 cm / 最大 3.4 cm，减少反复 lp=True 重栅格化。
+        if lp.max_accept_per_kf == def_lp.max_accept_per_kf:
+            lp_upd["max_accept_per_kf"] = 2
+        if lp.loop_cooldown_m == def_lp.loop_cooldown_m:
+            lp_upd["loop_cooldown_m"] = 0.8
+        if lp_upd:
+            lp = replace(lp, **lp_upd)
+        if factor == 1.0 and mp is user.mapper and lp is user.loop:
             eff = user
         else:
-            eff = replace(user, world_scale=user.world_scale * factor, mapper=mp)
+            eff = replace(user, world_scale=user.world_scale * factor, mapper=mp, loop=lp)
         self._cfg_user, self._cfg_eff, self.cfg = user, eff, eff
         self._scale_view = self._scale_pending = None
         self._avatar_scale = {"factor": round(factor, 4), "source": source,
@@ -4786,6 +4799,7 @@ class OnlineNavigator:
                                                 "rot_src": str(rot_src),
                                                 "img_age_s": None if kf_img_age_s is None else round(kf_img_age_s, 4),
                                                 "ft_ts": None if kf_ft_ts is None else round(kf_ft_ts, 4)})
+                        _tkf_up0 = time.perf_counter()
                         if found:
                             moved = self.mapper.update_poses(self.loops.poses())
                             self._last_loop = {"keyframe": k, "loops": found,
@@ -4798,7 +4812,8 @@ class OnlineNavigator:
                         _tkf_sem0 = time.perf_counter()
                         with self._state_lock:
                             sm = self._semantic if not self._is_stale(gen, stop_ev) else None
-                        if sm is not None:
+                            sm_reproj_busy = bool(self._semantic_reproj_busy) if sm is not None else False
+                        if sm is not None and not sm_reproj_busy:
                             try:
                                 T_sem = T if self.loops is None else self.loops.pose(k)
                                 if sem_payload is not None and not refresh:
@@ -4876,7 +4891,8 @@ class OnlineNavigator:
                                         "mapper": round((_tkf_m1 - _tkf_l1) * 1000.0, 1),
                                         "mem": round((_tkf_xs0 - _tkf_mem0) * 1000.0, 1),
                                         "xs": round((_tkf_rec0 - _tkf_xs0) * 1000.0, 1),
-                                        "rec": round((_tkf_sem0 - _tkf_rec0) * 1000.0, 1),
+                                        "rec": round((_tkf_up0 - _tkf_rec0) * 1000.0, 1),
+                                        "up": round((_tkf_sem0 - _tkf_up0) * 1000.0, 1),
                                         "sem": round((_tkf_end - _tkf_sem0) * 1000.0, 1),
                                     },
                                 })

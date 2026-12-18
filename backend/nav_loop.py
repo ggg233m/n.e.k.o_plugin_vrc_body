@@ -124,6 +124,8 @@ class LoopConfig:
     # 我们朝向全由 HMD 给定，却连 z 一起砍了。
     enable_z: bool = False
     world_scale: float = 0.755        # 由 OnlineNavConfig.world_scale 覆盖，别在这里改
+    max_accept_per_kf: int = 0        # >0 时单帧命中该数量的有效回环后提前结束候选验证（0 = 不限）
+    loop_cooldown_m: float = 0.0      # >0 时同段内距上次回环 OSC 路程不足该值（世界米）跳过候选验证
 
 
 @dataclass
@@ -678,7 +680,15 @@ class LoopCloser:
         n_loops_prev = len(self.loops)
         anchored_prev = self._loop_anchored.copy()
         accepted = []
-        for a in self._candidates(k):
+        in_cooldown = False
+        cd_m = float(self.cfg.loop_cooldown_m)
+        if (cd_m > 0.0 and self._last_loop_kf is not None and self._last_loop_dist_m is not None
+                and not any(sk > self._last_loop_kf for sk in self._segment_starts)):
+            delta_d = float(node.dist_m) - float(self._last_loop_dist_m)
+            if math.isfinite(delta_d) and 0.0 <= delta_d < cd_m:
+                in_cooldown = True
+        max_acc = int(self.cfg.max_accept_per_kf)
+        for a in (() if in_cooldown else self._candidates(k)):
             loop, why = self._verify(a, k)
             if loop is None:
                 self.rejects[why] = self.rejects.get(why, 0) + 1
@@ -688,6 +698,8 @@ class LoopCloser:
             self._loop_anchored.add(int(a))
             self._loop_anchored.add(int(k))
             accepted.append({"a": a, "b": k, **loop.info})
+            if max_acc > 0 and len(accepted) >= max_acc:
+                break
         # 索引**必须在 query 之后**才收当前帧：先 add 再 query 会检索到自己，
         # 产生 a==b 的自回环（z≈0、内点≈1000，所有门都过），实测回环数 623→949、覆盖帧 19→36 全是假的。
         # des3d < min_inliers 的短帧永远过不了 relative_pose 地图侧验证门，不入 BoW，

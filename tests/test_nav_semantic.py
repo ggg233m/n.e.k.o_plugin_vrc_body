@@ -4715,7 +4715,7 @@ def test_schedule_semantic_save_and_kf_slow_event(tmp_path: Path, monkeypatch: p
     nav2._mapping_loop()
     slow = [e for e in events if e.get("kind") == "kf_slow"]
     assert len(slow) == 1 and slow[0]["k"] == 4 and slow[0]["ms"] >= 250.0
-    assert set(slow[0]["seg"].keys()) == {"loop", "mapper", "mem", "xs", "rec", "sem"}
+    assert set(slow[0]["seg"].keys()) == {"loop", "mapper", "mem", "xs", "rec", "up", "sem"}
     assert slow[0]["seg"]["xs"] >= 200.0
 
 
@@ -4836,3 +4836,109 @@ def test_blind_spot_exit_wait_map_and_dsh_ctl_grace(monkeypatch: pytest.MonkeyPa
         (5.5, _st("explore", "blocked", "start_unknown", 0.0)),
     ])
     assert res_scan["ok"] is False and res_scan["done_reason"] == "blocked:start_unknown" and n_c3 == 1
+
+
+def test_mapper_perf_ground_cache_subcell_dirty_and_tight_sync_acc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_get_ground_model 跨 _kf_base/_kf_ray 仅算一次；亚格平移不标脏；紧致包围盒与清零单遍重建逐格一致。"""
+    from neko_anyadance_body.backend import nav_mapping
+    from neko_anyadance_body.backend.nav_mapping import KeyframeGridMapper, MapperConfig
+
+    calls = {"n": 0}
+    orig_gm = nav_mapping._ground_model
+    def _cnt_gm(*a, **kw):
+        calls["n"] += 1
+        return orig_gm(*a, **kw)
+    monkeypatch.setattr(nav_mapping, "_ground_model", _cnt_gm)
+
+    rng = np.random.default_rng(7)
+    gnd = np.column_stack([rng.uniform(1.0, 4.0, 600), rng.uniform(-1.5, 1.5, 600), np.full(600, -1.6, np.float32)]).astype(np.float32)
+    wall = np.column_stack([np.full(200, 3.0, np.float32), rng.uniform(-0.8, 0.8, 200), rng.uniform(-1.1, 0.0, 200)]).astype(np.float32)
+    pts = np.vstack([gnd, wall])
+    cfg = MapperConfig(res_m=0.1, world_scale=1.0, ray_clear=True, hi_bands=True, ray_near_exempt=False)
+    m = KeyframeGridMapper(cfg)
+    for k in range(3):
+        T = np.eye(4); T[0, 3] = float(k) * 0.5
+        m.add_keyframe(k, pts, T)
+    m.rasterize()
+    assert calls["n"] == 3  # 每帧 _kf_base 与 _kf_ray 复用同一次 _ground_model（非 6 次）
+
+    # 亚格纯平移（0.01 m << 0.1 m）：不标脏
+    sub_poses = {k: m._pose[k].copy() for k in range(3)}
+    for k in range(3):
+        sub_poses[k][0, 3] += 0.01
+    m.update_poses(sub_poses)
+    assert m._dirty == set()
+
+    # 全部帧跨格平移（触发 fast & len(work) > len(_applied) 清零单遍重建 + 紧致包围盒 bincount）：与全新重建逐格一致
+    big_poses = {k: m._pose[k].copy() for k in range(3)}
+    for k in range(3):
+        big_poses[k][0, 3] += 1.3
+        big_poses[k][1, 3] -= 0.7
+    m.update_poses(big_poses)
+    assert m._dirty == {0, 1, 2}
+    ng_inc = m.rasterize()
+
+    m_fresh = KeyframeGridMapper(cfg)
+    for k in range(3):
+        m_fresh.add_keyframe(k, pts, big_poses[k])
+    ng_fresh = m_fresh.rasterize()
+    assert ng_inc.grid.shape == ng_fresh.grid.shape
+    assert np.array_equal(ng_inc.grid, ng_fresh.grid)
+
+
+def test_loop_closer_early_stop_cooldown_and_reproj_busy_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LoopCloser 支持 max_accept_per_kf 早停与同段 loop_cooldown_m（break_segment 后清除）；语义重投影忙碌时跳过建图侧抢锁。"""
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend.nav_loop import LoopCloser, LoopConfig, _Loop
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    cfg = LoopConfig(bow_candidates=0, max_candidates=6, min_path_m=1.0, max_accept_per_kf=2, loop_cooldown_m=0.8)
+    lc = LoopCloser(cfg)
+    feat = SimpleNamespace(des=np.zeros((60, 32), np.uint8), des3d=np.zeros((60, 32), np.uint8))
+    ver_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(lc, "_candidates", lambda b: [0, 1, 2, 3] if b >= 4 else [])
+    def _fake_ver(a, b):
+        ver_calls.append((a, b))
+        return _Loop(a, b, np.array([0.0, 0.0]), 0.1, {"inliers": 80}), ""
+    monkeypatch.setattr(lc, "_verify", _fake_ver)
+    monkeypatch.setattr(lc, "optimize", lambda *a, **kw: 0.0)
+
+    for k in range(4):
+        lc.add_keyframe(k, np.eye(4), float(k), feat)  # type: ignore[arg-type]
+    # k=4 命中 2 条即早停（不验证 2, 3）
+    f4 = lc.add_keyframe(4, np.eye(4), 4.0, feat)  # type: ignore[arg-type]
+    assert len(f4) == 2 and ver_calls == [(0, 4), (1, 4)]
+    # k=5 仅前进了 0.4 m < 0.8 m -> 冷却跳过验证
+    ver_calls.clear()
+    f5 = lc.add_keyframe(5, np.eye(4), 4.4, feat)  # type: ignore[arg-type]
+    assert f5 == [] and ver_calls == []
+    # break_segment 后新段不受旧段冷却限制
+    lc.break_segment()
+    f6 = lc.add_keyframe(6, np.eye(4), 4.5, feat)  # type: ignore[arg-type]
+    assert len(f6) == 2 and len(ver_calls) == 2
+
+    # 语义重投影忙碌时跳过 try_reserve_keyframe（不抢 sm._lock），空闲后恢复
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None,
+        send_turn=lambda _r: None, stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False),
+    )
+    reserved: list[int] = []
+    nav._semantic = SimpleNamespace(  # type: ignore[assignment]
+        cfg=SimpleNamespace(min_luma=0.0, enable_carve=False, auto_save=False),
+        try_reserve_keyframe=lambda k, *a, **kw: (reserved.append(k), None)[1],
+        update_poses=lambda *a, **kw: {"rebuilt": False},
+    )
+    nav._semantic_reproj_busy = True
+    nav._mem_flushed_at = nav._clock()
+    rgb = np.full((8, 8, 3), 120, np.uint8)
+    pts = np.zeros((2, 3), np.float32)
+    nav._pending.append(("kf", (0, pts, np.eye(4), 0.0, None, 1.0, False, None, None, (rgb, (100.0, 4.0, 4.0, 8, 8), 0.0))))
+    class _StopRec:
+        images = False; img_max_w = 0
+        def keyframe(self, *a, **kw): pass
+        def line(self, *a, **kw): pass
+        def flush(self): nav._stop.set()
+    nav.recorder = _StopRec()  # type: ignore[assignment]
+    nav._mapping_loop()
+    assert reserved == []
