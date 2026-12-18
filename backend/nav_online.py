@@ -1148,13 +1148,24 @@ class OpenVRSensors:
             if callable(check) and check():
                 _dev_removed_cls, desc_changed_cls = _mirror_error_types()
                 raise desc_changed_cls(f"mirror texture descriptor changed (eye={idx})")
-        # 与 openvr_mirror.read_stereo 相同：两眼 CopyResource 连着入队、flush 冲刷后再统一 Map；
-        # 在 right.copy() + flush 后立刻采样合成器最近一帧的 m_HmdPose（不把 Map 阻塞算进来），
+        # 与 openvr_mirror.read_stereo 相同：两眼先连续 snapshot 再 downsample（无拆分接口的旧桩退回
+        # copy），flush 冲刷后再统一 Map；避免左眼 GenerateMips 插在右眼抓拍前拉大跨眼时差（ST-9）。
+        # 在 right + flush 后立刻采样合成器最近一帧的 m_HmdPose（不把 Map 阻塞算进来），
         # 以匹配镜像纹理的实际渲染时刻（实测空闲滞后 ~18 ms、LAS2 负载 ~64 ms，
         # FrameTiming(0).m_HmdPose 与画面锁帧到 ~0.1–0.5°）。
         try:
-            left_eye.copy()
-            right_eye.copy()
+            l_snap = getattr(left_eye, "snapshot", None)
+            r_snap = getattr(right_eye, "snapshot", None)
+            l_down = getattr(left_eye, "downsample", None)
+            r_down = getattr(right_eye, "downsample", None)
+            if callable(l_snap) and callable(r_snap) and callable(l_down) and callable(r_down):
+                l_snap()
+                r_snap()
+                l_down()
+                r_down()
+            else:
+                left_eye.copy()
+                right_eye.copy()
             flush = getattr(right_eye, "flush", None)
             if callable(flush):
                 flush()
@@ -3632,6 +3643,7 @@ class OnlineNavigator:
         rec = self.recorder
         pending_offset: np.ndarray | None = None
         loop_updated = False
+        batch_kf = 0
         while not self._is_stale(gen, stop_ev):
             map_ev.wait(timeout=timeout)
             map_ev.clear()
@@ -3720,6 +3732,7 @@ class OnlineNavigator:
                             found = self.loops.add_keyframe(k, T, dist, loop_feat)
                             # 关键帧按修正后的位姿入图；回环后所有关键帧整体换位姿。
                             self.mapper.add_keyframe(k, pts, self.loops.pose(k), osc_dist_m=dist, t_s=t_kf)
+                        batch_kf += 1
                         if refresh:
                             # 原地补帧：上一帧的点云让给这帧；它的位姿、轨迹、回环节点都留着。
                             self.mapper.drop_points(k - 1)
@@ -3968,6 +3981,7 @@ class OnlineNavigator:
                                         return
                                     self._offset = pending_offset
                         pending_offset = None
+                        was_loop_updated = bool(loop_updated)
                         loop_updated = False
                         t_apply = time.perf_counter()
                         if self._is_stale(gen, stop_ev):
@@ -3983,11 +3997,33 @@ class OnlineNavigator:
                         seg["unaccounted"] = max(0.0, _total - _measured
                                                  - seg["wait_snap"] - seg["est"] - seg["apply"])
                         self._cam_h = self.mapper.cam_h
-                        self._map_ms = (time.perf_counter() - t0) * 1000.0
+                        map_ms = (time.perf_counter() - t0) * 1000.0
+                        self._map_ms = map_ms
                         self._map_segments = seg
-                        self._map_updates += 1
                         last_update = self._clock()
+                        if rec is not None and math.isfinite(map_ms) and map_ms >= 500.0:
+                            try:
+                                seg_out = {
+                                    str(sk): round(float(sv), 1)
+                                    for sk, sv in seg.items()
+                                    if isinstance(sv, (int, float)) and not isinstance(sv, bool) and math.isfinite(sv)
+                                }
+                                comp_ms = (t_comp - t_est) * 1000.0
+                                if math.isfinite(comp_ms):
+                                    seg_out.setdefault("comp_ms", round(max(0.0, comp_ms), 1))
+                                rec.line("events", {
+                                    "kind": "map_slow",
+                                    "t": last_update,
+                                    "ms": round(map_ms, 1),
+                                    "batch_kf": int(batch_kf),
+                                    "loop_updated": was_loop_updated,
+                                    "seg": seg_out,
+                                })
+                            except Exception:  # noqa: BLE001 - 诊断日志不得拖垮建图线程
+                                pass
+                        batch_kf = 0
                         dirty = False
+                        self._map_updates += 1
                         # 2026-10-29 修：判据原来是「因 map_max_kf_per_batch 上限被截断的 kf 数」，
                         # 而 20261029_060258 实测每批平均只有 3.23 帧 < 上限 4 ⇒ **永不触发**，
                         # map_throttle_skips 全程 0。真实积压信号是「这一轮处理完后队列里还有」。
@@ -4229,12 +4265,16 @@ class OnlineNavigator:
                     slow = float(np.clip((dc - dyn_stop) / max(0.45, 2.2 - dyn_stop), 0.25, 1.0))
                     forward *= slow
                     step_info["avoid_slow"] = round(slow, 2)
-                # 窄通道（两侧都在 1.2 m 内）：主动限速 <=0.45，避免加速触发动态急停反复停-走
-                narrow = (dl < 1.2 and dr < 1.2)
-                if narrow and forward > 0.45:
-                    forward = 0.45
-                    step_info["avoid_narrow"] = True
+                # 窄通道限速（两侧余隙最大值 1.5 -> 0.8 m 线性过渡到 0.45，避免硬阶跃与反复停-走）
+                side_max = max(dl, dr) if (math.isfinite(dl) and math.isfinite(dr)) else math.inf
+                if side_max < 1.5:
+                    frac = float(np.clip((side_max - 0.8) / (1.5 - 0.8), 0.0, 1.0))
+                    narrow_cap = 0.45 + (1.0 - 0.45) * frac
+                    if forward > narrow_cap:
+                        forward = narrow_cap
+                        step_info["avoid_narrow"] = True
                 # 2.0 m 内或窄通道内：用 EMA 平滑后的左右余隙差轻柔居中，避免深度噪声引发摆头
+                narrow = (dl < 1.2 and dr < 1.2)
                 side_min = min(dl, dr)
                 diff_thr = 0.22 if narrow else 0.30
                 if (dc < 2.0 or side_min < 0.95) and abs(dl - dr) > diff_thr:
@@ -4242,18 +4282,19 @@ class OnlineNavigator:
                     raw_bias = float(np.clip((dl - dr) / 1.00, -1.0, 1.0)) * closeness
                     self._avoid_bias_ema = 0.55 * self._avoid_bias_ema + 0.45 * raw_bias
                     max_tr = math.radians(95.0)
-                    turn_rate = float(np.clip(turn_rate + self._avoid_bias_ema * 0.65, -max_tr, max_tr))
+                    turn_rate = float(np.clip(turn_rate + self._avoid_bias_ema * 0.95, -max_tr, max_tr))
                     step_info["avoid_turn"] = round(turn_rate, 3)
                 else:
                     self._avoid_bias_ema *= 0.5
             elif (near_eff and out.get("state") == "stopped" and out.get("reason") == "local_obstacle"
-                  and turn_rate == 0.0 and v_cur < 0.9 and (near or dc < c.stop_ahead_m + 0.05)
+                  and turn_rate == 0.0 and v_cur < 1.5 and (near or dc < dyn_stop + 0.05)
                   and tick >= self._avoid_osc_cooldown_until
                   and (tick - self._avoid_pivot_since) <= 2.2):
                 # 使用上升沿已锁死的 _avoid_pivot_sign 单向旋转最多 2.2 s，绝不在 U 型角落左右反悔；
                 # 超过 2.2 s 仍未脱困或进入拉锯冷却期，则交回 _stall_scan + A* 重规划。
                 if self._avoid_pivot_used or max(dl, dr) > 1.25 or (abs(dl - dr) > 0.15 and max(dl, dr) > 0.85):
                     self._avoid_pivot_used = True
+                    forward = 0.0
                     turn_rate = self._avoid_pivot_sign * math.radians(45.0)
                     step_info["avoid_pivot"] = round(turn_rate, 3)
             if len(step_info) != step_base_len:

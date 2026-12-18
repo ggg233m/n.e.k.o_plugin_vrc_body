@@ -4864,5 +4864,211 @@ class Batch4SemanticOnlineTests(unittest.TestCase):
             self.assertEqual(closed_sm, [True])
 
 
+class Batch5AOnlineFixesTest(unittest.TestCase):
+    """Batch 5A：events.jsonl 轻量 map_slow 日志（阈值、节流累计 batch_kf、loop_updated 与异常隔离）。"""
+
+    def test_map_slow_event_threshold_batch_kf_and_loop_updated(self) -> None:
+        from types import SimpleNamespace
+
+        pts = ground_and_wall(None)
+        g = np.zeros((4, 4), np.uint8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp) / "sess_slow"
+            clk = [10.0]
+            perf = [100.0]
+            fake_time = SimpleNamespace(
+                perf_counter=lambda: perf[0],
+                monotonic=time.monotonic,
+                sleep=time.sleep,
+                thread_time=time.thread_time,
+            )
+
+            class _StubLoops:
+                def __init__(self) -> None:
+                    self._poses: dict[int, np.ndarray] = {}
+                    self._off = np.zeros(2, dtype=float)
+
+                def add_keyframe(self, k: int, T: np.ndarray, dist: float, feat):
+                    self._poses[int(k)] = np.asarray(T, float).copy()
+                    if int(k) == 3:
+                        self._off = np.array([0.25, -0.10], dtype=float)
+                        return [{"from": 3, "to": 0}]
+                    return []
+
+                def pose(self, k: int) -> np.ndarray:
+                    return self._poses[int(k)]
+
+                def poses(self) -> dict[int, np.ndarray]:
+                    return dict(self._poses)
+
+                def offset(self) -> np.ndarray:
+                    return self._off
+
+                def status(self) -> dict:
+                    return {"count": 1 if np.any(self._off) else 0}
+
+            nav = Batch0OnlineFixesTest._make_nav(
+                cfg=OnlineNavConfig(map_min_interval_s=1.0, map_max_kf_per_batch=8,
+                                    loop_closure=False, stereo_backend="sgbm"),
+                clock=lambda: clk[0],
+            )
+            nav.loops = _StubLoops()  # type: ignore[assignment]
+            rec = SessionRecorder(rec_dir, 10e6, {"test": True}, images=False)
+            nav.recorder = rec
+
+            # 编排 4 次循环：
+            #   iter 0 (t=10.0): k=0 -> 快速 compute (120 ms) -> 不写 map_slow
+            #   iter 1 (t=10.2): k=1 -> 节流跳过 compute，batch_kf 累计为 1
+            #   iter 2 (t=10.4): k=2,3 (k=3 触发回环，绕过节流) -> 慢 compute (620 ms) -> 写 1 条 map_slow
+            #                    (batch_kf=3, loop_updated=True)
+            #   iter 3 (t=12.0): k=4 -> 慢 apply (520 ms)，无回环 -> 写第 2 条 map_slow
+            #                    (batch_kf=1, loop_updated=False)，验证重置与非 compute 尖峰也能捕获
+            stage = [0]
+
+            class _StepEvent(threading.Event):
+                def wait(self, timeout: float | None = None) -> bool:
+                    s = stage[0]
+                    stage[0] += 1
+                    if s == 0:
+                        clk[0] = 10.0
+                        nav._commit_keyframe(0, pts, Batch0OnlineFixesTest._pose(0.0, 0.0),
+                                             None, 0.0, "new", None, None, None, (g, g), map_ev=self)
+                    elif s == 1:
+                        clk[0] = 10.2
+                        nav._commit_keyframe(1, pts, Batch0OnlineFixesTest._pose(1.0, 0.0),
+                                             None, 1.0, "new", None, None, None, (g, g), map_ev=self)
+                    elif s == 2:
+                        clk[0] = 10.4
+                        nav._commit_keyframe(2, pts, Batch0OnlineFixesTest._pose(2.0, 0.0),
+                                             None, 2.0, "new", None, None, None, (g, g), map_ev=self)
+                        nav._commit_keyframe(3, pts, Batch0OnlineFixesTest._pose(3.0, 0.0),
+                                             None, 3.0, "new", None, None, None, (g, g), map_ev=self)
+                    elif s == 3:
+                        clk[0] = 12.0
+                        nav._commit_keyframe(4, pts, Batch0OnlineFixesTest._pose(4.0, 0.0),
+                                             None, 4.0, "new", None, None, None, (g, g), map_ev=self)
+                    else:
+                        nav._stop.set()
+                    return True
+
+            orig_compute = nav.session.compute
+            orig_apply = nav.session.apply
+            comp_calls = [0]
+
+            def _fake_compute(est, snap):
+                comp_calls[0] += 1
+                res = orig_compute(est, snap)
+                if comp_calls[0] == 1:
+                    perf[0] += 0.120
+                    nav.session.last_timing = {"rasterize": 80.0, "build": 35.0}
+                elif comp_calls[0] == 2:
+                    perf[0] += 0.620
+                    nav.session.last_timing = {
+                        "rasterize": 410.14, "build": 180.56, "plan": 19.26,
+                        "bad_nan": float("nan"), "flag": True,
+                    }
+                else:
+                    perf[0] += 0.015
+                    nav.session.last_timing = {"rasterize": 10.0, "build": 5.0}
+                return res
+
+            def _fake_apply(res):
+                if comp_calls[0] == 3:
+                    perf[0] += 0.520
+                return orig_apply(res)
+
+            step_ev = _StepEvent()
+            with mock.patch.object(nav_online, "time", fake_time), \
+                 mock.patch.object(nav.session, "compute", side_effect=_fake_compute), \
+                 mock.patch.object(nav.session, "apply", side_effect=_fake_apply):
+                nav._mapping_loop(gen=nav._gen, stop_ev=nav._stop, map_ev=step_ev)
+            self.assertEqual(nav._errors, [])
+            self.assertEqual(nav._map_updates, 3)
+            rec.close(None)
+
+            evs = [json.loads(line) for line in (rec_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                   if line.strip()]
+            # 现有读者按 e["kind"] 索引不得抛出 KeyError
+            self.assertEqual(len([e for e in evs if e["kind"] == "kf"]), 5)
+            slow = [e for e in evs if e["kind"] == "map_slow"]
+            self.assertEqual(len(slow), 2)
+
+            first = slow[0]
+            self.assertEqual(first["t"], 10.4)
+            self.assertAlmostEqual(first["ms"], 620.0, places=1)
+            self.assertEqual(first["batch_kf"], 3)
+            self.assertIs(first["loop_updated"], True)
+            self.assertEqual(first["seg"]["rasterize"], 410.1)
+            self.assertEqual(first["seg"]["build"], 180.6)
+            self.assertEqual(first["seg"]["plan"], 19.3)
+            self.assertAlmostEqual(first["seg"]["comp_ms"], 620.0, places=1)
+            self.assertNotIn("bad_nan", first["seg"])
+            self.assertNotIn("flag", first["seg"])
+            for k in ("wait_snap", "est", "apply", "unaccounted"):
+                self.assertIn(k, first["seg"])
+                self.assertTrue(math.isfinite(first["seg"][k]))
+            json.dumps(first, allow_nan=False)
+
+            second = slow[1]
+            self.assertEqual(second["t"], 12.0)
+            self.assertAlmostEqual(second["ms"], 535.0, places=1)
+            self.assertEqual(second["batch_kf"], 1)
+            self.assertIs(second["loop_updated"], False)
+            self.assertAlmostEqual(second["seg"]["comp_ms"], 15.0, places=1)
+            self.assertAlmostEqual(second["seg"]["apply"], 520.0, places=1)
+
+        # rec.line 抛异常时不得拖垮建图线程或阻断 _map_updates 递增
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp) / "sess_err"
+            perf2 = [10.0]
+            fake_time2 = SimpleNamespace(
+                perf_counter=lambda: perf2[0],
+                monotonic=time.monotonic,
+                sleep=time.sleep,
+                thread_time=time.thread_time,
+            )
+            nav2 = Batch0OnlineFixesTest._make_nav(
+                cfg=OnlineNavConfig(map_min_interval_s=0.0, map_max_kf_per_batch=4,
+                                    loop_closure=False, stereo_backend="sgbm"),
+                clock=lambda: 1.0,
+            )
+            rec2 = SessionRecorder(rec_dir, 10e6, {"test": True}, images=False)
+            nav2.recorder = rec2
+            orig_line = rec2.line
+
+            def _boom_on_slow(name: str, obj: dict) -> None:
+                if name == "events" and obj.get("kind") == "map_slow":
+                    raise RuntimeError("boom")
+                orig_line(name, obj)
+
+            fired = [False]
+
+            class _OnceEvent(threading.Event):
+                def wait(self, timeout: float | None = None) -> bool:
+                    if not fired[0]:
+                        fired[0] = True
+                        nav2._commit_keyframe(0, pts, Batch0OnlineFixesTest._pose(0.0, 0.0),
+                                              None, 0.0, "new", None, None, None, (g, g), map_ev=self)
+                    else:
+                        nav2._stop.set()
+                    return True
+
+            orig_comp2 = nav2.session.compute
+
+            def _slow_comp2(est, snap):
+                res = orig_comp2(est, snap)
+                perf2[0] += 0.600
+                return res
+
+            with mock.patch.object(nav_online, "time", fake_time2), \
+                 mock.patch.object(rec2, "line", side_effect=_boom_on_slow), \
+                 mock.patch.object(nav2.session, "compute", side_effect=_slow_comp2):
+                nav2._mapping_loop(gen=nav2._gen, stop_ev=nav2._stop, map_ev=_OnceEvent())
+            rec2.close(None)
+            self.assertEqual(nav2._errors, [])
+            self.assertEqual(nav2._map_updates, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

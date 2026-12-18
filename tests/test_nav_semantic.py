@@ -624,13 +624,15 @@ def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
     nav._clearance = (1.50, 2.20, 0.90)
     nav._control_tick(1.2)
     assert nav._avoid_stopped is False and len(moves) == 1 and moves[0][0] >= 0.35 and turns == []
-    # 4d) 过完 1.0 s 脱困窗且进入窄通道（左右都在 1.2 m 内）-> 限速 <= 0.45 并向空旷右侧微调
+    # 4d) 过完 1.0 s 脱困窗且进入窄通道（side_max=1.05 ∈ [0.8, 1.5)）-> 线性限速并向空旷右侧微调
     moves.clear(); turns.clear()
     nav._stereo_at = 2.5
     nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 1.0, "turn_rate": 0.0}  # type: ignore[method-assign]
     nav._clearance = (2.50, 0.65, 1.05)
     nav._control_tick(2.5)
-    assert len(moves) == 1 and moves[0][0] <= 0.45 and turns[-1] < 0.0
+    expected_cap = 0.45 + (1.0 - 0.45) * (1.05 - 0.8) / (1.5 - 0.8)
+    assert len(moves) == 1 and math.isclose(moves[0][0], expected_cap, rel_tol=1e-6)
+    assert nav._last_step.get("avoid_narrow") is True and turns[-1] < 0.0
     # 4e) 8 s 内原地连续触发 3 次 stopped -> 进入 10 s 拉锯冷却期，停止 pivot
     nav._reset_avoid()
     nav._est = lambda: {"state": "localized", "xy": (1.0, 1.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
@@ -653,6 +655,149 @@ def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
     nav._clearance = (0.60, 2.40, 0.60)
     nav._control_tick(12.1)
     assert turns == []
+
+
+def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
+    """Batch 5A 避障平滑 3 项微调：avoid_pivot 门控、avoid_turn 0.95 权重、窄通道线性限速。"""
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    assert OnlineNavConfig().stop_ahead_m == pytest.approx(0.70)
+
+    def _make_nav():
+        moves: list[tuple[float, int]] = []
+        turns: list[float] = []
+        nav = OnlineNavigator(
+            motion_history=lambda: [],
+            send_move=lambda f, ms: moves.append((f, ms)),
+            send_turn=turns.append,
+            stop_motion=lambda: None,
+            drive_block_reason=lambda: None,
+            cfg=OnlineNavConfig(radius_m=0.32, stop_ahead_m=0.70, local_avoid=True, control_hz=10.0),
+        )
+        nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+        nav.session.mode = "goto"
+        nav._near = False
+        return nav, moves, turns
+
+    # (a) avoid_pivot 门控：v_cur=1.2 (<1.5) 且 dc=dyn_stop+0.03（滞回带内）触发 pivot 且 forward=0
+    nav, moves, turns = _make_nav()
+    nav.dr._v = np.array([1.2, 0.0], dtype=float)
+    dyn_stop_12 = max(0.70, 0.45 + 0.30 * 1.2)
+    nav._avoid_stopped = True
+    nav._avoid_pivot_since = 1.0
+    nav._avoid_pivot_sign = 1.0
+    nav._avoid_pivot_locked = True
+    nav._avoid_pivot_used = False
+    nav._stereo_at = 1.1
+    nav._clearance = (dyn_stop_12 + 0.03, 2.40, 0.60)
+    # 即使 step 桩异常返回非零 forward，pivot 分支也必须强制 forward=0（不发 send_move）
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "stopped", "reason": "local_obstacle", "forward": 0.25, "turn_rate": 0.0}
+    )
+    nav._control_tick(1.1)
+    assert nav._avoid_stopped is True
+    assert moves == []
+    assert len(turns) == 1 and turns[0] == pytest.approx(45.0 / 10.0)
+    assert nav._last_step["avoid_pivot"] == pytest.approx(round(math.radians(45.0), 3))
+
+    # v_cur=1.2 且 dc=dyn_stop+0.10（仍在 0.20 m 滞回带内，但 >= dyn_stop+0.05）-> 不触发 pivot
+    nav, moves, turns = _make_nav()
+    nav.dr._v = np.array([1.2, 0.0], dtype=float)
+    nav._avoid_stopped = True
+    nav._avoid_pivot_since = 1.0
+    nav._avoid_pivot_sign = 1.0
+    nav._avoid_pivot_locked = True
+    nav._stereo_at = 1.1
+    nav._clearance = (dyn_stop_12 + 0.10, 2.40, 0.60)
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
+    )
+    nav._control_tick(1.1)
+    assert nav._avoid_stopped is True and moves == [] and turns == []
+
+    # v_cur=1.6 (>=1.5) -> 即使 dc=dyn_stop+0.03 也不触发 pivot
+    nav, moves, turns = _make_nav()
+    nav.dr._v = np.array([1.6, 0.0], dtype=float)
+    dyn_stop_16 = max(0.70, 0.45 + 0.30 * 1.6)
+    nav._avoid_stopped = True
+    nav._avoid_pivot_since = 1.0
+    nav._avoid_pivot_sign = 1.0
+    nav._avoid_pivot_locked = True
+    nav._stereo_at = 1.1
+    nav._clearance = (dyn_stop_16 + 0.03, 2.40, 0.60)
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
+    )
+    nav._control_tick(1.1)
+    assert nav._avoid_stopped is True and moves == [] and turns == []
+
+    # stop_ahead_m=0.70 与 0.20 m 释放滞回保持不变
+    nav, moves, turns = _make_nav()
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
+        if local_stop else {"state": "following", "forward": 1.0, "turn_rate": 0.0}
+    )
+    for t_s, dc, exp_stop in ((1.0, 0.71, False), (1.1, 0.69, True), (1.2, 0.89, True), (1.3, 0.91, False)):
+        nav._stereo_at = t_s
+        nav._clearance = (dc, 2.40, 2.40)
+        nav._control_tick(t_s)
+        assert nav._avoid_stopped is exp_stop
+
+    # (b) avoid_turn 偏置权重 0.95（非旧 0.65）并保留 0.55/0.45 EMA 平滑
+    nav, moves, turns = _make_nav()
+    nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 1.0, "turn_rate": 0.0}  # type: ignore[method-assign]
+    dc, dl, dr = 1.35, 2.00, 1.20
+    closeness = (2.0 - dc) / 1.35
+    raw_bias = (dl - dr) * closeness
+    ema1 = 0.45 * raw_bias
+    ema2 = 0.55 * ema1 + 0.45 * raw_bias
+    nav._stereo_at = 2.0
+    nav._clearance = (dc, dl, dr)
+    nav._control_tick(2.0)
+    assert nav._avoid_bias_ema == pytest.approx(ema1)
+    assert turns[0] == pytest.approx(math.degrees(ema1 * 0.95) / 10.0)
+    assert not math.isclose(turns[0], math.degrees(ema1 * 0.65) / 10.0, rel_tol=0.05)
+    nav._stereo_at = 2.1
+    nav._control_tick(2.1)
+    assert nav._avoid_bias_ema == pytest.approx(ema2)
+    assert turns[1] == pytest.approx(math.degrees(ema2 * 0.95) / 10.0)
+    assert nav._last_step["avoid_turn"] == pytest.approx(round(ema2 * 0.95, 3))
+
+    # (c) 窄通道线性限速（1.5 -> 0.8 m 过渡到 0.45），非对称与 NaN 不误限速
+    cases = [
+        (1.50, 1.50, 1.0, False),
+        (2.00, 1.60, 1.0, False),
+        (1.15, 1.15, 0.725, True),
+        (0.90, 1.15, 0.725, True),
+        (0.80, 0.80, 0.45, True),
+        (0.50, 0.60, 0.45, True),
+        (0.60, 1.80, 1.0, False),
+        (1.80, 0.60, 1.0, False),
+        (float("nan"), 0.70, 1.0, False),
+        (0.70, float("nan"), 1.0, False),
+        (float("nan"), float("nan"), 1.0, False),
+    ]
+    for dl_c, dr_c, exp_fwd, exp_narrow in cases:
+        nav, moves, turns = _make_nav()
+        nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 1.0, "turn_rate": 0.0}  # type: ignore[method-assign]
+        nav._stereo_at = 3.0
+        nav._clearance = (3.0, dl_c, dr_c)
+        nav._control_tick(3.0)
+        assert len(moves) == 1 and math.isfinite(moves[0][0])
+        assert moves[0][0] == pytest.approx(exp_fwd, rel=1e-6), (dl_c, dr_c, moves[0][0])
+        if exp_narrow:
+            assert nav._last_step.get("avoid_narrow") is True
+        else:
+            assert "avoid_narrow" not in nav._last_step
+
+    # 原本速度低于 narrow_cap 时不改写也不打 avoid_narrow 标记
+    nav, moves, turns = _make_nav()
+    nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 0.60, "turn_rate": 0.0}  # type: ignore[method-assign]
+    nav._stereo_at = 3.0
+    nav._clearance = (3.0, 1.15, 1.15)
+    nav._control_tick(3.0)
+    assert len(moves) == 1 and moves[0][0] == pytest.approx(0.60)
+    assert "avoid_narrow" not in nav._last_step
 
 
 def test_openvr_frame_timing_rotation_and_read_order() -> None:
@@ -773,6 +918,61 @@ def test_openvr_frame_timing_rotation_and_read_order() -> None:
     s._eyes[1].img = None
     assert s.read_stereo_rgb() is None
     assert s.last_stereo_rotation is None
+
+
+def test_openvr_st9_snapshot_before_downsample_read_order() -> None:
+    """ST-9：MirrorEye 暴露 snapshot/downsample 时，两眼先连续 snapshot 再 downsample，
+    然后 R.flush -> getFrameTiming -> L.map -> R.map；部分缺失时退回 legacy copy()。"""
+    from unittest import mock
+    from neko_anyadance_body.backend.nav_online import OpenVRSensors
+
+    events: list[str] = []
+
+    class _SplitEye:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+        def snapshot(self) -> None:
+            events.append(f"{self.tag}.snapshot")
+        def downsample(self) -> None:
+            events.append(f"{self.tag}.downsample")
+        def copy(self) -> None:
+            events.append(f"{self.tag}.copy")
+        def flush(self) -> None:
+            events.append(f"{self.tag}.flush")
+        def map_rgb(self) -> np.ndarray:
+            events.append(f"{self.tag}.map")
+            return np.zeros((4, 4, 3), dtype=np.uint8)
+
+    class _LegacyEye:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+        def copy(self) -> None:
+            events.append(f"{self.tag}.copy")
+        def flush(self) -> None:
+            events.append(f"{self.tag}.flush")
+        def map_rgb(self) -> np.ndarray:
+            events.append(f"{self.tag}.map")
+            return np.zeros((4, 4, 3), dtype=np.uint8)
+
+    rot = np.eye(3, dtype=float)
+    s = OpenVRSensors()
+    s._eyes = [_SplitEye("L"), _SplitEye("R")]
+    with mock.patch.object(s, "_capture_frame_timing_rotation",
+                           side_effect=lambda: (events.append("getFrameTiming"), rot)[1]):
+        pair = s.read_stereo_rgb()
+    assert pair is not None and s.last_stereo_rotation is rot
+    assert events == [
+        "L.snapshot", "R.snapshot", "L.downsample", "R.downsample",
+        "R.flush", "getFrameTiming", "L.map", "R.map",
+    ]
+
+    # 单眼缺失拆分接口时退回双目 copy()
+    events.clear()
+    s._eyes = [_SplitEye("L"), _LegacyEye("R")]
+    with mock.patch.object(s, "_capture_frame_timing_rotation",
+                           side_effect=lambda: (events.append("getFrameTiming"), None)[1]):
+        assert s.read_stereo_rgb() is not None
+    assert events == ["L.copy", "R.copy", "R.flush", "getFrameTiming", "L.map", "R.map"]
 
 
 def test_frame_timing_pose_split_and_fast_turn_loop_gate() -> None:
