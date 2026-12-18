@@ -4013,6 +4013,43 @@ def test_forward_floor_safe_and_cold_start_blind_spot_exit() -> None:
     nav._control_tick(30.0)
     assert nav._avoid_stopped is True and moves == [] and nav._last_step.get("drop_stop") is True
 
+    # 4) 纯色无纹理出生点保守回退：双目 floor_ok=False 但 drop_n=0 且盲区外 1.8-3.0 m 有连续 FREE 环 -> 允许缓行
+    #    但若前方有 OCC、或 drop_n>0、或 dc<2.0 -> 仍严格扫描不迈步
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    g_ring = np.full((100, 100), UNK, dtype=np.uint8)
+    g_ring[40:60, 68:85] = FREE  # x=+1.8..+3.5 m, y=-1..+1 m
+    ng_ring = NavGrid(g_ring, GridMeta(resolution_m=0.1, origin_xy_m=(-5.0, -5.0), world_scale=1.0))
+    nav.session.ng = ng_ring
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "blocked", "reason": "start_unknown", "forward": 0.0, "turn_rate": 0.0}
+    )
+    pos[0] = 0.0
+    nav._blind_exit_used = False
+    nav._blind_exit_origin = None
+    nav._blind_exit_scan_since = -math.inf
+    nav._reset_avoid()
+    nav._clearance = (2.2, 1.5, 1.5)
+    nav._near = False
+    nav._floor_safe = (False, 12, 0, False)
+    nav._stereo_at = 40.0
+    moves.clear()
+    nav._control_tick(40.0)
+    assert len(moves) == 1 and nav._last_step["state"] == "blind_spot_exit" and nav._last_step.get("floor_fallback") is True
+    # 有下陷点 drop_n=5 或前方有 OCC 时严禁回退迈步
+    nav._blind_exit_origin = None
+    nav._blind_exit_scan_since = -math.inf
+    nav._floor_safe = (False, 12, 5, False)
+    nav._stereo_at = 41.0
+    moves.clear()
+    nav._control_tick(41.0)
+    assert moves == [] and nav._last_step["reason"] == "start_unknown_scan"
+    ng_ring.grid[48:52, 62:66] = OCC
+    nav._floor_safe = (False, 12, 0, False)
+    nav._stereo_at = 42.0
+    moves.clear()
+    nav._control_tick(42.0)
+    assert moves == [] and nav._last_step["reason"] == "start_unknown_scan"
+
 
 def test_fall_detection_respawn_relocalize_and_hazard_stamp(monkeypatch: pytest.MonkeyPatch) -> None:
     """正常跳跃不误报跌落；掉出地图重生后停车、标悬崖 OCC、屏蔽错位位姿并跨段视觉重定位回出生点。"""
@@ -5148,23 +5185,45 @@ def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, c
     assert got_calls[0][0] == pytest.approx(f1_orig[0] + 1.5, abs=0.02)
     assert got_calls[0][1] == pytest.approx(f1_orig[1] - 0.5, abs=0.02)
 
-    # 3) dsh_nav_ctl overview + goto-frontier CLI 透传
+    # 3) SessionWriter.status() 暴露 world_id（<world_id>/sessions/<sid>），dsh_nav_ctl overview 优先用 world_id 并支持回退查 memory
+    from backend.nav_memory import NavMemoryStore, world_dir_name
+    store = NavMemoryStore(tmp_path / "mem")
+    w_sess, why = store.begin({"world_key": "wrld_t", "world_name": "T", "world_source": "manual_id"}, {})
+    assert w_sess is not None and why is None
+    try:
+        want_wid = world_dir_name("wrld_t")
+        assert w_sess.status()["world_id"] == want_wid
+        nav._mem = w_sess  # type: ignore[assignment]
+        lf_mem = nav.list_frontiers(limit=4)
+        assert lf_mem["world"] == want_wid and lf_mem["world_key"] == "wrld_t"
+    finally:
+        store.end(None)
+
     spec = importlib.util.spec_from_file_location("dsh_ctl_mm", Path("research/tools/dsh_nav_ctl.py"))
     assert spec and spec.loader
     ctl = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ctl)
     png_b64 = ann_v.pop("png_base64")
-    monkeypatch.setattr(ctl.NavClient, "get", lambda self, path, params=None, **kw: {
-        "running": True, "pose": {"xy_m": [0.0, 0.0], "theta_rad": 0.0},
-        "last_plan": {"grid": {"observed_free_m2": 100.0}},
-        "memory": {"world_key": "wrld_t", "session_id": "s1"},
-        "grid_png_base64": png_b64, "grid_meta": ann_v,
-    })
-    monkeypatch.setattr(ctl.NavClient, "get_bytes", lambda self, path, params=None, **kw: b"\xff\xd8\xfffake")
+    thumb_worlds: list[str] = []
+    def _fake_get(self, path, params=None, **kw):
+        if path == "/worldmodel/navmesh/memory":
+            return {"world_list": [{"world_key": "wrld_t", "world_id": want_wid}]}
+        return {
+            "running": True, "pose": {"xy_m": [0.0, 0.0], "theta_rad": 0.0},
+            "last_plan": {"grid": {"observed_free_m2": 100.0}},
+            "memory": {"world_key": "wrld_t", "session_id": "s1"},  # 模拟旧后端缺 world_id 触发回退
+            "grid_png_base64": png_b64, "grid_meta": ann_v,
+        }
+    monkeypatch.setattr(ctl.NavClient, "get", _fake_get)
+    monkeypatch.setattr(
+        ctl.NavClient, "get_bytes",
+        lambda self, path, params=None, **kw: (thumb_worlds.append(str((params or {}).get("world"))), b"\xff\xd8\xfffake")[1],
+    )
     out_png = tmp_path / "ov.png"
     tdir = tmp_path / "thumbs"
     rc = ctl.main(["overview", "--out", str(out_png), "--thumbs-dir", str(tdir)])
     assert rc == 0 and out_png.exists() and out_png.stat().st_size > 1000
+    assert thumb_worlds and all(w == want_wid for w in thumb_worlds)
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True and len(payload["frontiers"]) == len(ann_v["frontiers"])
     assert any(Path(p).exists() for p in payload["thumbs"].values())

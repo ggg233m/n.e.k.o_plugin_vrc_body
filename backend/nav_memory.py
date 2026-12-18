@@ -243,8 +243,12 @@ class SessionWriter:
     def status(self) -> dict[str, Any]:
         with self._lock:
             m = self._meta
+            world_id = self.dir.parent.parent.name if self.dir.parent.name == "sessions" else self.dir.parent.name
             return {k: m.get(k) for k in ("session_id", "world_key", "status", "keyframes", "features", "thumbs",
-                                           "dropped", "size_limited", "error")} | {"mb": round(m["bytes"] / 1e6, 2)}
+                                          "dropped", "size_limited", "error")} | {
+                "world_id": world_id,
+                "mb": round(m["bytes"] / 1e6, 2),
+            }
 
     def annotate(self, **fields: Any) -> None:
         """补充会话元数据（传感器、基线等启动后才知道的字段）；下次整表写位姿时落盘。"""

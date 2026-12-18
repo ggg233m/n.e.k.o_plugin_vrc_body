@@ -5332,7 +5332,7 @@ class OnlineNavigator:
             self._halt()
             return
         dc, dl, dr = clr
-        floor_ok, _floor_n, _drop_n, steep_drop = fsafe
+        floor_ok, _floor_n, drop_n, steep_drop = fsafe
         cur_xy = (float(est["xy"][0]), float(est["xy"][1])) if est.get("xy") is not None else None
         v_cur = float(np.hypot(*self.dr._v)) if c.local_avoid else 0.0
         # 按当前速度动态拉长急停距离（高速 ~1.6 m，低速 0.70 m），并加 0.20 m 释放滞回防停-走抖动。
@@ -5415,7 +5415,15 @@ class OnlineNavigator:
                 and cur_xy is not None):
             if self._blind_exit_scan_since == -math.inf:
                 self._blind_exit_scan_since = tick
-            if not near_eff and dc >= 1.5 and min(dl, dr) >= 0.45 and floor_ok and not steep_drop:
+            grid_floor_ok = False
+            if (not floor_ok and drop_n == 0 and not steep_drop
+                    and not near_eff and dc >= 2.0 and min(dl, dr) >= 0.45):
+                th_b = est.get("theta")
+                if th_b is not None and math.isfinite(float(th_b)):
+                    with self._nav_lock:
+                        ng_b = self.session.ng
+                    grid_floor_ok = self._cold_start_grid_floor_ahead(ng_b, cur_xy, float(th_b))
+            if not near_eff and dc >= 1.5 and min(dl, dr) >= 0.45 and (floor_ok or grid_floor_ok) and not steep_drop:
                 if self._blind_exit_origin is None:
                     self._blind_exit_origin = cur_xy
                     self._blind_exit_since = tick
@@ -5431,6 +5439,8 @@ class OnlineNavigator:
                         "turn_rate": 0.0,
                         "blind_moved_m": round(moved_b, 2),
                     }
+                    if grid_floor_ok and not floor_ok:
+                        step_info["floor_fallback"] = True
                     blind_active = True
                 else:
                     self._blind_exit_used = True
@@ -5893,7 +5903,8 @@ class OnlineNavigator:
             "revision": rev,
             "pose": {"xy_m": [round(here[0], 2), round(here[1], 2)],
                      "theta_rad": None if theta is None else round(theta, 3)},
-            "world": mem_st.get("world_key"),
+            "world": mem_st.get("world_id") or mem_st.get("world_key"),
+            "world_key": mem_st.get("world_key"),
             "session": mem_st.get("session_id"),
             "total_raw": total_raw,
             "blacklisted": blacklisted,
@@ -6466,6 +6477,38 @@ class OnlineNavigator:
             out["grid"]["png_base64"] = self._cov_png[1]
         return out
 
+    @staticmethod
+    def _cold_start_grid_floor_ahead(ng: Any, cur_xy: tuple[float, float], theta: float) -> bool:
+        """纯色/发光无纹理出生点（如平滑蓝色光板）的保守脱盲回退：
+
+        当双目因缺纹理凑不够 ``forward_floor_safe`` 的 80 个近距平地点、但 ``drop_n == 0`` 且无障碍时，
+        仅当已建三态栅格在正前方 ``1.0–3.0 m × ±0.2 m`` 内无任何 ``OCC``，且在盲区外
+        ``1.8–3.0 m`` 已观测到足够多 ``FREE`` 地面（``>= 4/12`` 且 ``>= 2`` 落在 ``>= 2.2 m``）才放行。
+        真悬崖/虚空/浅池外侧为 ``UNK`` 或有下陷点，仍严格返回 ``False``。
+        """
+        if ng is None or not hasattr(ng, "grid") or not hasattr(ng, "to_cell"):
+            return False
+        g = ng.grid
+        fx, fy = math.cos(theta), math.sin(theta)
+        rx, ry = -fy, fx
+        free_n = 0
+        far_free_n = 0
+        for d in (1.0, 1.4, 1.8, 2.2, 2.6, 3.0):
+            for lat in (-0.2, 0.0, 0.2):
+                wx = float(cur_xy[0]) + fx * d + rx * lat
+                wy = float(cur_xy[1]) + fy * d + ry * lat
+                rc = ng.to_cell((wx, wy))
+                if not ng.inside(rc):
+                    continue
+                v = int(g[rc[0], rc[1]])
+                if v == OCC:
+                    return False
+                if d >= 1.8 and v == FREE:
+                    free_n += 1
+                    if d >= 2.2:
+                        far_free_n += 1
+        return free_n >= 4 and far_free_n >= 2
+
     def _render_annotated_grid(
         self,
         base_bgr: np.ndarray,
@@ -6576,7 +6619,7 @@ class OnlineNavigator:
                         continue
                     lx, ly = w2px(float(cw_pt[0]), float(cw_pt[1]))
                     raw_lbl = str(e.get("label") or "")
-                    lbl = "".join(ch for ch in raw_lbl if 32 <= ord(ch) < 127).strip()[:15]
+                    lbl = "".join(ch for ch in raw_lbl if 32 <= ord(ch) < 127).strip()[:22]
                     if lbl:
                         _draw_pill(lx, ly, lbl, (55, 70, 85), (235, 240, 245), fscale=0.40, thick=1, force=False)
             except Exception:  # noqa: BLE001

@@ -771,7 +771,14 @@ def main(argv: list[str] | None = None) -> int:
         gm = res.get("grid_meta") or {}
         flist = list(gm.get("frontiers") or ())
         mem = res.get("memory") or {}
-        world_k, sess_id = mem.get("world_key"), mem.get("session_id")
+        world_k = mem.get("world_id") or mem.get("world_key")
+        sess_id = mem.get("session_id")
+        if args.thumbs_dir and sess_id and not mem.get("world_id") and mem.get("world_key"):
+            msum = cli.get("/worldmodel/navmesh/memory", {"sizes": "0"})
+            for w in (msum.get("world_list") or ()):
+                if w.get("world_key") == mem.get("world_key") and w.get("world_id"):
+                    world_k = str(w["world_id"])
+                    break
         thumbs: dict[str, str] = {}
         if args.thumbs_dir and world_k and sess_id:
             tdir = Path(args.thumbs_dir).resolve()
