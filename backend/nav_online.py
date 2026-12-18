@@ -4770,7 +4770,8 @@ class OnlineNavigator:
                             mem_feat = None if fast_turn else feat
                             mem.keyframe(k, mem_feat, thumb, refresh)
                             # 仅作未提供 thumb_ids() 的测试桩回退；真 SessionWriter 以磁盘实际落盘集合为准。
-                            if refresh and mem_feat is not None and len(mem_feat.des3d) > 0:
+                            des3d = getattr(mem_feat, "des3d", None)
+                            if refresh and des3d is not None and len(des3d) > 0:
                                 self._thumb_kfs.discard(int(k) - 1)
                             if thumb is not None:
                                 self._thumb_kfs.add(int(k))
