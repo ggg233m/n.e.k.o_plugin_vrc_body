@@ -2695,3 +2695,558 @@ def test_hazard_fingerprint_deterministic_and_sensitive() -> None:
     assert fp_nan == sm.hazard_fingerprint()
     assert isinstance(hash(fp_nan), int)
 
+
+def _make_textured_stereo_gray(
+    h: int = 180,
+    w: int = 320,
+    disp_px: int = 12,
+    seed: int = 7,
+) -> tuple[np.ndarray, np.ndarray]:
+    """生成带低中频平滑纹理与正水平视差的合成灰度双目对（下采样至 160×90 后仍具高对比度）。"""
+    import cv2
+
+    rng = np.random.default_rng(seed)
+    pad = max(32, abs(int(disp_px)) + 8)
+    raw_hi = rng.normal(0.0, 1.0, size=(h, w + 2 * pad)).astype(np.float32)
+    raw_lo = rng.normal(0.0, 1.0, size=(h, w + 2 * pad)).astype(np.float32)
+    hi = cv2.GaussianBlur(raw_hi, (0, 0), sigmaX=3.0, sigmaY=3.0)
+    lo = cv2.GaussianBlur(raw_lo, (0, 0), sigmaX=10.0, sigmaY=10.0)
+    hi = hi / (float(hi.std()) + 1e-6)
+    lo = lo / (float(lo.std()) + 1e-6)
+    base = np.clip(128.0 + 38.0 * hi + 28.0 * lo, 10.0, 245.0).astype(np.uint8)
+    # 同一物理点在左目 xL、右目 xR = xL - disp_px（正视差）：right[:, xL - d] == left[:, xL]。
+    left = base[:, pad : pad + w].copy()
+    right = base[:, pad + disp_px : pad + disp_px + w].copy()
+    return left, right
+
+
+def test_stereo_lr_consistent_edges_and_occlusion() -> None:
+    """左右目一致性门控：放行极小桩/双目纯平/正常视差/半眼遮挡，拦截大撕裂/整眼遮挡/异常输入。"""
+    from neko_anyadance_body.backend.nav_online import stereo_lr_consistent
+
+    # 异常形状 / None / 非有限值
+    assert stereo_lr_consistent(None, None) == (False, 0.0)
+    assert stereo_lr_consistent(np.zeros((180, 320), np.uint8), np.zeros((180, 319), np.uint8)) == (False, 0.0)
+    assert stereo_lr_consistent(np.zeros((180, 320, 3), np.uint8), np.zeros((180, 320, 3), np.uint8)) == (False, 0.0)
+    tiny_nan = np.zeros((4, 4), np.float32)
+    tiny_nan[0, 0] = float("nan")
+    assert stereo_lr_consistent(tiny_nan, np.zeros((4, 4), np.float32)) == (False, 0.0)
+
+    # 极小单测桩与双眼纯平/全黑默认放行
+    assert stereo_lr_consistent(np.zeros((4, 4), np.uint8), np.zeros((4, 4), np.uint8)) == (True, 1.0)
+    assert stereo_lr_consistent(np.zeros((180, 320), np.uint8), np.zeros((180, 320), np.uint8)) == (True, 1.0)
+    assert stereo_lr_consistent(np.full((180, 320), 200, np.uint8), np.full((180, 320), 198, np.uint8)) == (True, 1.0)
+
+    left, right = _make_textured_stereo_gray(180, 320, disp_px=12, seed=11)
+    ok_full, score_full = stereo_lr_consistent(left, right)
+    assert ok_full and score_full >= 0.85
+
+    full_nan = left.astype(np.float32)
+    full_nan[10, 10] = float("nan")
+    assert stereo_lr_consistent(full_nan, right.astype(np.float32)) == (False, 0.0)
+
+    # 大水平撕裂（~40° 偏航错帧）、越界负视差（roll +40 => xR = xL + 40）与越界大正视差（roll -80）-> 拦截
+    ok_tear, score_tear = stereo_lr_consistent(left, np.roll(left, 110, axis=1))
+    assert not ok_tear and score_tear < 0.55
+    ok_neg, score_neg = stereo_lr_consistent(left, np.roll(left, 40, axis=1))
+    assert not ok_neg and score_neg < 0.55
+    ok_far, score_far = stereo_lr_consistent(left, np.roll(left, -80, axis=1))
+    assert not ok_far and score_far < 0.55
+
+    # 单眼 50% 局部遮挡（纯黑或独立噪声，左半或右半）-> 仍应放行
+    rng = np.random.default_rng(99)
+    for half in (slice(0, 160), slice(160, 320)):
+        r_flat = right.copy()
+        r_flat[:, half] = 0
+        ok_hf, sc_hf = stereo_lr_consistent(left, r_flat)
+        assert ok_hf and sc_hf >= 0.55
+        r_noise = right.copy()
+        r_noise[:, half] = rng.integers(0, 256, size=(180, 160), dtype=np.uint8)
+        ok_hn, sc_hn = stereo_lr_consistent(left, r_noise)
+        assert ok_hn and sc_hn >= 0.55
+
+    # 单眼 100% 遮挡（纯黑/纯灰/独立噪声，右眼或左眼）-> 拦截
+    assert stereo_lr_consistent(left, np.zeros_like(right)) == (False, 0.0)
+    assert stereo_lr_consistent(np.zeros_like(left), right) == (False, 0.0)
+    assert stereo_lr_consistent(left, np.full_like(right, 128)) == (False, 0.0)
+    ok_rn, sc_rn = stereo_lr_consistent(left, rng.integers(0, 256, size=right.shape, dtype=np.uint8))
+    assert not ok_rn and sc_rn < 0.55
+
+
+def test_openvr_frame_timing_img_age_and_open_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OpenVRSensors：跨天纪元差下运行最小偏移计算 img_age_s、失败/复位清零，以及 open() 2 帧预热。"""
+    import ctypes
+    from types import SimpleNamespace
+    from unittest import mock
+    import neko_anyadance_body.backend.nav_online as nav_online
+    from neko_anyadance_body.backend import openvr_mirror
+    from neko_anyadance_body.backend.nav_online import OpenVRSensors
+
+    class _Mat34(ctypes.Structure):
+        _fields_ = [("m", (ctypes.c_float * 4) * 3)]
+        def __getitem__(self, idx: int):
+            return self.m[idx]
+
+    class _Pose(ctypes.Structure):
+        _fields_ = [
+            ("mDeviceToAbsoluteTracking", _Mat34),
+            ("eTrackingResult", ctypes.c_ulong),
+            ("bPoseIsValid", ctypes.c_ubyte),
+            ("bDeviceIsConnected", ctypes.c_ubyte),
+        ]
+
+    class _FrameTiming(ctypes.Structure):
+        _fields_ = [
+            ("m_nSize", ctypes.c_ulong),
+            ("m_nFrameIndex", ctypes.c_ulong),
+            ("m_flSystemTimeInSeconds", ctypes.c_double),
+            ("m_HmdPose", _Pose),
+        ]
+
+    state: dict[str, object] = {
+        "ok": True, "valid": True, "idx": 10, "ts": 13247.54,
+    }
+    now = [708188.82]  # 与 ft_ts 相差 ~694,941.28 s（约 8 天）
+
+    def _get_ft(ptr, frames_ago: int) -> bool:
+        ft = ptr._obj
+        if int(ft.m_nSize) != ctypes.sizeof(_FrameTiming):
+            return False
+        ft.m_nFrameIndex = int(state["idx"])  # type: ignore[arg-type]
+        ft.m_flSystemTimeInSeconds = float(state["ts"])  # type: ignore[arg-type]
+        ft.m_HmdPose.bDeviceIsConnected = 1
+        ft.m_HmdPose.bPoseIsValid = int(bool(state["valid"]))
+        ft.m_HmdPose.eTrackingResult = 200
+        for i in range(3):
+            for j in range(4):
+                ft.m_HmdPose.mDeviceToAbsoluteTracking.m[i][j] = 1.0 if i == j else 0.0
+        return bool(state["ok"])
+
+    class _Eye:
+        def __init__(self, img: np.ndarray | None = None, *, raise_map: bool = False) -> None:
+            self.desc = {"Width": 32, "Height": 24}
+            self.gpu_size = (32, 24)
+            self.img = np.zeros((4, 4, 3), np.uint8) if img is None else img
+            self.map_calls = 0
+            self.raise_map = raise_map
+        def snapshot(self) -> None:
+            pass
+        def downsample(self) -> None:
+            pass
+        def flush(self) -> None:
+            pass
+        def map_rgb(self):
+            self.map_calls += 1
+            if self.raise_map:
+                raise RuntimeError("warmup boom")
+            return self.img
+        def close(self) -> None:
+            pass
+
+    fake_comp = SimpleNamespace(
+        getTrackingSpace=lambda: 1,
+        function_table=SimpleNamespace(getFrameTiming=_get_ft),
+    )
+    fake_vr = SimpleNamespace(
+        Compositor_FrameTiming=_FrameTiming,
+        TrackingUniverseStanding=1,
+        TrackingResult_Running_OK=200,
+        Eye_Left=0,
+        Eye_Right=1,
+    )
+    s = OpenVRSensors(clock=lambda: now[0])
+    s._vr = fake_vr
+    s._compositor = fake_comp
+    left_eye, right_eye = _Eye(), _Eye()
+    s._eyes = [left_eye, right_eye]
+
+    # 1) 首帧初始化运行最小偏移 -> img_age_s = 0
+    assert s.read_stereo_rgb() is not None
+    assert s.last_stereo_img_age_s == pytest.approx(0.0, abs=1e-9)
+    assert s.last_stereo_ft_ts == pytest.approx(13247.54, abs=1e-9)
+    init_off = s._ft_clock_offset
+    assert init_off is not None and init_off > 600000.0
+
+    # 2) 延迟帧（now +0.08, ft_ts +0.02）-> age = +0.06
+    now[0] += 0.08
+    state.update({"idx": 11, "ts": 13247.56})
+    assert s.read_stereo_rgb() is not None
+    assert s.last_stereo_img_age_s == pytest.approx(0.06, abs=1e-6)
+    assert s.last_stereo_ft_ts == pytest.approx(13247.56, abs=1e-9)
+
+    # 3) 复用同一合成器帧（now +0.02, ft 未推进但未超时）-> age = +0.08
+    now[0] += 0.02
+    assert s.read_stereo_rgb() is not None
+    assert s.last_stereo_img_age_s == pytest.approx(0.08, abs=1e-6)
+
+    # 4) 更新鲜帧拉低运行最小偏移 -> age 归 0
+    now[0] += 0.01
+    state.update({"idx": 12, "ts": 13247.69})
+    assert s.read_stereo_rgb() is not None
+    assert s.last_stereo_img_age_s == pytest.approx(0.0, abs=1e-9)
+    assert s._ft_clock_offset is not None and s._ft_clock_offset < init_off
+    saved_off = s._ft_clock_offset
+
+    # 5) 倒退帧：拒掉且不污染 _ft_clock_offset，并清空 last_stereo_*
+    state.update({"idx": 9, "ts": 13248.0})
+    assert s.read_stereo_rgb() is not None
+    assert s.last_stereo_rotation is None
+    assert s.last_stereo_img_age_s is None
+    assert s.last_stereo_ft_ts is None
+    assert s._ft_clock_offset == saved_off
+
+    # 6) 无效位姿与 map_rgb=None 均清空 last_stereo_*
+    state.update({"idx": 13, "ts": 13247.70, "valid": True})
+    assert s.read_stereo_rgb() is not None and s.last_stereo_img_age_s is not None
+    state.update({"idx": 14, "ts": 13247.71, "valid": False})
+    assert s.read_stereo_rgb() is not None
+    assert s.last_stereo_img_age_s is None and s.last_stereo_ft_ts is None
+
+    state.update({"idx": 15, "ts": 13247.72, "valid": True})
+    assert s.read_stereo_rgb() is not None and s.last_stereo_img_age_s is not None
+    right_eye.img = None
+    assert s.read_stereo_rgb() is None
+    assert s.last_stereo_img_age_s is None and s.last_stereo_ft_ts is None
+    right_eye.img = np.zeros((4, 4, 3), np.uint8)
+
+    # 7) monkeypatch _capture_frame_timing_rotation 不应泄漏上一次 _ft_last_age_s
+    assert s.read_stereo_rgb() is not None and s.last_stereo_img_age_s is not None
+    rot_stub = np.eye(3, dtype=float)
+    with mock.patch.object(s, "_capture_frame_timing_rotation", return_value=rot_stub):
+        assert s.read_stereo_rgb() is not None
+    assert s.last_stereo_rotation is rot_stub
+    assert s.last_stereo_img_age_s is None and s.last_stereo_ft_ts is None
+
+    # 8) rebuild_eyes / close 清空偏移与字段
+    s._system = SimpleNamespace(
+        getEyeToHeadTransform=lambda e: [[0.0, 0.0, 0.0, -0.063 if e == 0 else 0.063]] * 3
+    )
+    s._device = s._context = None
+    assert s.read_stereo_rgb() is not None and s._ft_clock_offset is not None
+    assert s.rebuild_eyes(recreate_device=False) is False
+    assert s.last_stereo_img_age_s is None and s.last_stereo_ft_ts is None and s._ft_clock_offset is None
+
+    s._eyes = [left_eye, right_eye]
+    assert s.read_stereo_rgb() is not None and s._ft_clock_offset is not None
+    s.close()
+    assert s.last_stereo_img_age_s is None and s.last_stereo_ft_ts is None and s._ft_clock_offset is None
+
+    # 9) open() 丢弃 2 帧预热并复位 FT 状态；异常时静默中止不阻断 open()
+    class _Sys:
+        def getEyeToHeadTransform(self, e: int):
+            return [[0.0, 0.0, 0.0, -0.063 if e == 0 else 0.063]] + [[0.0] * 4] * 2
+
+    open_vr = SimpleNamespace(
+        isHmdPresent=lambda: True,
+        isRuntimeInstalled=lambda: True,
+        VRApplication_Background=1,
+        Eye_Left=0,
+        Eye_Right=1,
+        k_unMaxTrackedDeviceCount=2,
+        TrackedDevicePose_t=_Pose,
+        Compositor_FrameTiming=_FrameTiming,
+        TrackingUniverseStanding=1,
+        TrackingResult_Running_OK=200,
+        init=lambda app: _Sys(),
+        VRCompositor=lambda: fake_comp,
+        shutdown=lambda: None,
+    )
+    created: list[_Eye] = []
+    sleeps: list[float] = []
+
+    def _mk_eye(*_a, **_kw) -> _Eye:
+        e = _Eye()
+        created.append(e)
+        return e
+
+    monkeypatch.setitem(sys.modules, "openvr", open_vr)
+    monkeypatch.setattr(openvr_mirror, "create_device", lambda: (None, None))
+    monkeypatch.setattr(openvr_mirror, "MirrorEye", _mk_eye)
+    monkeypatch.setattr(openvr_mirror, "projection_intrinsics", lambda *a, **kw: (300.0, 300.0, 16.0, 12.0))
+    monkeypatch.setattr(nav_online.time, "sleep", lambda dt: sleeps.append(float(dt)))
+
+    s_open = OpenVRSensors(clock=lambda: now[0])
+    s_open.open()
+    try:
+        assert [e.map_calls for e in created] == [2, 2]
+        assert len(sleeps) == 1 and sleeps[0] == pytest.approx(0.015)
+        assert s_open.last_stereo_rotation is None
+        assert s_open.last_stereo_img_age_s is None
+        assert s_open.last_stereo_ft_ts is None
+        assert s_open._ft_last_key is None
+        assert s_open._ft_clock_offset is None
+    finally:
+        s_open.close()
+
+    created_err: list[_Eye] = []
+
+    def _mk_eye_err(*_a, **_kw) -> _Eye:
+        e = _Eye(raise_map=True)
+        created_err.append(e)
+        return e
+
+    monkeypatch.setattr(openvr_mirror, "MirrorEye", _mk_eye_err)
+    s_err = OpenVRSensors(clock=lambda: now[0])
+    s_err.open()
+    try:
+        assert created_err[0].map_calls == 1
+        assert s_err._ft_clock_offset is None
+    finally:
+        s_err.close()
+
+
+def test_fast_turn_threshold_split_hmd_vs_frame_timing() -> None:
+    """frame_timing 锁帧下 fast_turn 阈值放宽至 max(kf_defer_dps, 180)，hmd 维持 kf_defer_dps，policy 不变。"""
+    from neko_anyadance_body.backend.nav_online import KeyframePolicy, OnlineNavConfig, OnlineNavigator
+
+    cfg = OnlineNavConfig(kf_defer_dps=45.0, loop_closure=False, stereo_prewarm=False)
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test", cfg=cfg,
+    )
+    nav._reset()
+    pts = np.zeros((1, 3), np.float32)
+    g = np.zeros((4, 4), np.uint8)
+    T = np.eye(4, dtype=float)
+
+    cases = [
+        ("hmd", 45.0, False),
+        ("hmd", 45.1, True),
+        ("hmd", -60.0, True),
+        ("hmd", 150.0, True),
+        ("hmd", float("nan"), True),
+        ("hmd", float("inf"), True),
+        ("frame_timing", 45.0, False),
+        ("frame_timing", 60.0, False),
+        ("frame_timing", 150.0, False),
+        ("frame_timing", 180.0, False),
+        ("frame_timing", 180.1, True),
+        ("frame_timing", -200.0, True),
+        ("frame_timing", float("nan"), True),
+        ("frame_timing", float("-inf"), True),
+    ]
+    for i, (src, rate, expected) in enumerate(cases):
+        nav._commit_keyframe(i, pts, T, None, float(i), "new", None, None, None, (g, g),
+                             yaw_rate_dps=rate, rot_src=src)
+        assert nav._pending[-1][1][10] is expected, (src, rate, expected)
+
+    # 显式配置更高 kf_defer_dps 时尊重更高值
+    nav_hi = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(kf_defer_dps=240.0, loop_closure=False, stereo_prewarm=False),
+    )
+    nav_hi._reset()
+    nav_hi._commit_keyframe(0, pts, T, None, 0.0, "new", None, None, None, (g, g),
+                            yaw_rate_dps=200.0, rot_src="frame_timing")
+    nav_hi._commit_keyframe(1, pts, T, None, 1.0, "new", None, None, None, (g, g),
+                            yaw_rate_dps=250.0, rot_src="frame_timing")
+    assert nav_hi._pending[0][1][10] is False
+    assert nav_hi._pending[1][1][10] is True
+
+    # KeyframePolicy.decide() 仍在 45°/s 推迟
+    pol = KeyframePolicy(OnlineNavConfig(kf_defer_dps=45.0, kf_defer_max_s=1.0, kf_turn_deg=5.0))
+    assert pol.decide(0.0, np.zeros(2), 0.0, 0.0) == "new"
+    assert pol.decide(0.2, np.zeros(2), math.radians(20.0), 60.0) is None
+    assert pol.deferred == 1
+
+
+def test_lr_mismatch_skips_keyframe_keeps_stereo_alive_and_undoes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """解耦与内联路径遇到左右目撕裂/整眼遮挡时：保持 _stereo_at/_near 更新、撤销策略并跳过关键帧入队。"""
+    import threading
+    import neko_anyadance_body.backend.nav_online as nav_online
+    from neko_anyadance_body.backend.nav_online import KeyframePolicy, OnlineNavConfig, OnlineNavigator
+
+    left, right = _make_textured_stereo_gray(180, 320, disp_px=12, seed=21)
+    bad_right = np.zeros_like(right)
+
+    class _FakeMatcher:
+        def describe(self) -> dict[str, str]:
+            return {"kind": "sgbm"}
+        def compute(self, l_img: np.ndarray, r_img: np.ndarray) -> np.ndarray:
+            return np.zeros(l_img.shape[:2], dtype=np.float32)
+
+    extract_calls = [0]
+    monkeypatch.setattr(nav_online, "stereo_points", lambda *_a, **_kw: np.zeros((1, 3), np.float32))
+    monkeypatch.setattr(nav_online, "near_obstacle", lambda *_a, **_kw: (True, 42))
+    monkeypatch.setattr(nav_online, "local_clearance", lambda *_a, **_kw: (0.4, 2.0, 2.0))
+    monkeypatch.setattr(nav_online, "extract_features",
+                        lambda *_a, **_kw: (extract_calls.__setitem__(0, extract_calls[0] + 1), None)[1])
+
+    # 1) 解耦路径 _stereo_worker_loop
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(decoupled=True, stereo_prewarm=False, stereo_min_period_s=0.0, loop_closure=True),
+        clock=lambda: 20.0,
+    )
+    nav._reset()
+    monkeypatch.setattr(nav, "_make_matcher", lambda *_a, **_kw: _FakeMatcher())
+    T = np.eye(4, dtype=float)
+    bad_job = (7, 12.5, left, bad_right, None, None, np.eye(3), 300.0, 160.0, 90.0, 0.126,
+               "new", T, 1.0, 0.0, "frame_timing", (0.01, False), 0, 0.02, 13247.0)
+    nav._stereo_q.put_nowait(bad_job)
+
+    orig_get = nav._stereo_q.get
+    get_count = [0]
+
+    def _stop_after_one(timeout: float = 0.1):
+        if get_count[0] >= 1:
+            nav._stop.set()
+            import queue as _q
+            raise _q.Empty
+        get_count[0] += 1
+        return orig_get(timeout=timeout)
+
+    monkeypatch.setattr(nav._stereo_q, "get", _stop_after_one)
+    nav._stereo_worker_loop()
+
+    assert nav._stereo_at == pytest.approx(12.5)
+    assert nav._near is True and nav._near_pts == 42
+    assert nav._kf_lr_mismatch_skipped == 1
+    assert nav._policy_undo_seq == 7
+    assert nav._kf_next_id == 0
+    assert nav._pending == []
+    assert extract_calls[0] == 0
+    assert nav.status()["kf_lr_mismatch_skipped"] == 1
+
+    # 下一帧正常双目 -> 正常入队并透传 img_age_s / ft_ts
+    nav._stop.clear()
+    get_count[0] = 0
+    good_job = (8, 13.0, left, right, None, None, np.eye(3), 300.0, 160.0, 90.0, 0.126,
+                "new", T, 1.5, 0.0, "frame_timing", (0.01, False), 0, 0.04256, 13247.54321)
+    nav._stereo_q.put_nowait(good_job)
+    nav._stereo_worker_loop()
+    assert nav._kf_next_id == 1
+    assert nav._kf_lr_mismatch_skipped == 1
+    assert len(nav._pending) == 1
+    item = nav._pending[0][1]
+    assert item[0] == 0 and item[11] == "frame_timing"
+    assert item[14] == pytest.approx(0.04256)
+    assert item[15] == pytest.approx(13247.54321)
+    assert extract_calls[0] == 1
+
+    # 2) 内联路径 decoupled=False
+    undo_calls = [0]
+    orig_undo = KeyframePolicy.undo
+    monkeypatch.setattr(KeyframePolicy, "undo",
+                        lambda self_p: (undo_calls.__setitem__(0, undo_calls[0] + 1), orig_undo(self_p))[1])
+
+    done_ev = threading.Event()
+    nav_holder: list[OnlineNavigator] = []
+    t_now = [0.0]
+
+    def _clk() -> float:
+        t_now[0] += 0.02
+        return t_now[0]
+
+    class _InlineSensors:
+        fx = 300.0; cx = 160.0; cy = 90.0; baseline_m = 0.126; size = (320, 180)
+        def __init__(self) -> None:
+            self.calls = 0
+            self.last_stereo_rotation: np.ndarray | None = None
+            self.last_stereo_img_age_s: float | None = None
+            self.last_stereo_ft_ts: float | None = None
+        def open(self) -> dict[str, object]:
+            return {"size": [320, 180], "fx": 300.0, "cx": 160.0, "cy": 90.0, "baseline_m": 0.126}
+        def hmd_rotation(self) -> np.ndarray:
+            return np.eye(3, dtype=float)
+        def read_stereo(self):
+            self.calls += 1
+            self.last_stereo_rotation = np.eye(3, dtype=float)
+            self.last_stereo_img_age_s = 0.015
+            self.last_stereo_ft_ts = 100.25
+            if self.calls == 1:
+                return left, bad_right
+            if self.calls == 2:
+                return left, right
+            done_ev.set()
+            if nav_holder:
+                nav_holder[0]._stop.set()
+            return None
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(nav_online, "make_stereo_backend", lambda *_a, **_kw: _FakeMatcher())
+    nav_in = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(decoupled=False, loop_closure=False, pose_hz=100.0,
+                            stereo_period_s=0.01, stereo_prewarm=False, stereo_backend="sgbm"),
+        sensors_factory=_InlineSensors, clock=_clk,
+    )
+    nav_holder.append(nav_in)
+    nav_in._reset()
+    nav_in._started_at = 0.0
+    th = threading.Thread(target=nav_in._perception_loop, daemon=True)
+    th.start()
+    assert done_ev.wait(timeout=3.0)
+    th.join(timeout=3.0)
+    assert nav_in._kf_lr_mismatch_skipped == 1
+    assert undo_calls[0] == 1
+    assert nav_in._near is True and nav_in._stereo_at is not None
+    kf_items = [it for kd, it in nav_in._pending if kd == "kf"]
+    assert len(kf_items) == 1
+    assert kf_items[0][0] == -1  # OR-10：inline 初始 kf_id=-1，说明首帧被拦截未递增
+    assert kf_items[0][14] == pytest.approx(0.015)
+    assert kf_items[0][15] == pytest.approx(100.25)
+
+
+def test_events_and_meta_final_record_img_age_and_lr_mismatch(tmp_path: Path) -> None:
+    """events.jsonl（建图主链与停机 backlog 补写）写入 img_age_s/ft_ts；meta['final'] 与 status 含 kf_lr_mismatch_skipped。"""
+    import json
+    from unittest import mock
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator, SessionRecorder
+
+    rec_dir = tmp_path / "sess"
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(loop_closure=False, stereo_prewarm=False,
+                            map_min_interval_s=10.0, map_max_kf_per_batch=8),
+    )
+    nav._reset()
+    nav._kf_lr_mismatch_skipped = 3
+    rec = SessionRecorder(rec_dir, 10e6, {"test": True}, images=False)
+    nav.recorder = rec
+    pts = np.zeros((1, 3), np.float32)
+    g = np.zeros((4, 4), np.uint8)
+    T = np.eye(4, dtype=float)
+
+    nav._commit_keyframe(0, pts, T, None, 1.0, "new", None, None, None, (g, g),
+                         rot_src="frame_timing", img_age_s=0.03126, ft_ts=13247.54326)
+    nav._commit_keyframe(1, pts, T, None, 2.0, "new", None, None, None, (g, g),
+                         rot_src="hmd")
+    nav._commit_keyframe(2, pts, T, None, 3.0, "new", None, None, None, (g, g),
+                         rot_src="frame_timing", img_age_s=float("nan"), ft_ts=float("inf"))
+    # 旧 9 元组兼容
+    nav._pending.append(("kf", (3, pts, T, 0.0, None, 4.0, False, None, None)))
+
+    nav._map_event.set()
+    orig_flush = rec.flush
+    with mock.patch.object(nav.mapper, "add_keyframe"),          mock.patch.object(rec, "flush", side_effect=lambda: (orig_flush(), nav._stop.set())):
+        nav._mapping_loop()
+
+    # 塞入 1 条 backlog 帧，由 _stop_session -> _finalize_stopped_session 补写
+    nav._pending.append(("kf", (4, pts, T, 0.0, None, 5.0, False, None, None,
+                                None, False, "frame_timing", (0.0, False), 0, 0.08764, 13248.00001)))
+    assert nav.status()["kf_lr_mismatch_skipped"] == 3
+    nav._stop_session(0.5)
+
+    meta = json.loads((rec_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["final"]["kf_lr_mismatch_skipped"] == 3
+
+    evs = [json.loads(line) for line in (rec_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    kf_evs = [e for e in evs if e["kind"] == "kf"]
+    for e in kf_evs:
+        json.dumps(e, allow_nan=False)
+    assert [(e["k"], e["img_age_s"], e["ft_ts"]) for e in kf_evs] == [
+        (0, 0.0313, 13247.5433),
+        (1, None, None),
+        (2, None, None),
+        (3, None, None),
+        (4, 0.0876, 13248.0),
+    ]
+    nav._reset()
+    assert nav.status()["kf_lr_mismatch_skipped"] == 0
+
