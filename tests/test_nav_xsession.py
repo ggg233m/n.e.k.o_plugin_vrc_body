@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import tempfile
 import unittest
+import zipfile
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1087,13 +1090,322 @@ class TestVerifyOneNanGuard(unittest.TestCase):
             self.assertEqual(tr.status()["confirmed"], 0)
             self.assertFalse((Path(tmp) / "xsession" / "constraints.jsonl").exists())
 
-            # 共识池中位数为 NaN 时，abs(signed - theta) 为 NaN，也必须拒绝而非穿透。
+            # 共识池中位数为 NaN 时，abs(signed - theta) 为 NaN，也必须拒绝而非穿透（Batch 2 守卫）。
             tr_c = self._tracker(tmp, yaw_consensus=True, yaw_consensus_min=2)
-            tr_c._yaw_pool[("NEW", "OLD")] = XS.deque([0.0, float("nan")], maxlen=256)
-            with mock.patch.object(XS, "relative_pose",
-                                   return_value=({**base, "R_ab": np.eye(3), "t_ab": np.zeros(3)}, "ok")):
+            tr_c._yaw_pool[("NEW", "OLD")] = XS.deque([0.0, 0.0], maxlen=256)
+            with mock.patch.object(XS, "_circular_median_deg", return_value=float("nan")), \
+                    mock.patch.object(XS, "relative_pose",
+                                      return_value=({**base, "R_ab": np.eye(3), "t_ab": np.zeros(3)}, "ok")):
                 self.assertIsNone(tr_c._verify_one(0, 0.9, feat, np.eye(3), 1.0, 20))
             self.assertEqual(tr_c.status()["rejects"].get("rotation_mismatch"), 1)
+
+            # LX-6：通过 _verify_one 喂入 NaN 不得进入池；池中已有 NaN 也不得毒化后续中位数。
+            tr_np = self._tracker(tmp, yaw_consensus=True, yaw_consensus_min=2)
+            with mock.patch.object(XS, "relative_pose",
+                                   return_value=({**base, "R_ab": np.full((3, 3), np.nan),
+                                                 "t_ab": np.zeros(3)}, "ok")):
+                self.assertIsNone(tr_np._verify_one(0, 0.9, feat, np.eye(3), 1.0, 21))
+            self.assertEqual(len(tr_np._yaw_pool.get(("NEW", "OLD"), ())), 0)
+            tr_np._yaw_pool[("NEW", "OLD")] = XS.deque([0.0, float("nan")], maxlen=256)
+            with mock.patch.object(XS, "relative_pose",
+                                   return_value=({**base, "R_ab": np.eye(3), "t_ab": np.zeros(3)}, "ok")):
+                # 仅 1 条有限样本 < min=2：退回绝对门，9° 仍拒、0° 放行
+                self.assertIsNone(tr_np._verify_one(0, 0.9, feat, _rz(9.0), 1.0, 22))
+            tr_np._yaw_pool[("NEW", "OLD")] = XS.deque([9.0, 9.0, float("nan"), 9.0], maxlen=256)
+            with mock.patch.object(XS, "relative_pose",
+                                   return_value=({**base, "R_ab": np.eye(3), "t_ab": np.zeros(3)}, "ok")):
+                self.assertIsNotNone(tr_np._verify_one(0, 0.9, feat, _rz(9.0), 1.0, 23))
+
+
+def _rx(deg: float) -> np.ndarray:
+    t = math.radians(deg)
+    return np.array([[1.0, 0.0, 0.0], [0.0, math.cos(t), -math.sin(t)], [0.0, math.sin(t), math.cos(t)]])
+
+
+def _ry(deg: float) -> np.ndarray:
+    t = math.radians(deg)
+    return np.array([[math.cos(t), 0.0, math.sin(t)], [0.0, 1.0, 0.0], [-math.sin(t), 0.0, math.cos(t)]])
+
+
+class TestLX6YawConsensusPool(unittest.TestCase):
+    """LX-6：入池顺序（过硬顶/倾角/距离后、过 yaw_tol 前）、±180° 回绕与俯仰/滚转门。"""
+
+    def _tracker(self, tmp: str, *, R_old: np.ndarray | None = None, **kw: Any) -> XSessionTracker:
+        loop = kw.pop("loop", LoopConfig(min_inliers=4, yaw_tol_deg=6.0, max_offset_m=6.0))
+        cfg = XSessionConfig(enabled=False, yaw_consensus=True, loop=loop, **kw)
+        tr = XSessionTracker(cfg, Path(tmp), "NEW")
+        ro = np.eye(3) if R_old is None else R_old
+        tr._index = SimpleNamespace(
+            doc=lambda _i: ("OLD", 0, np.zeros(2), ro),
+            load_kf=lambda _i: (np.zeros((10, 3), np.float32), np.zeros((10, 32), np.uint8)),
+        )
+        return tr
+
+    def _feat(self) -> KeyframeFeatures:
+        return feat_from(np.zeros((10, 3), np.float32), np.zeros((10, 2), np.float32),
+                         np.zeros((10, 32), np.uint8))
+
+    def test_bad_candidates_do_not_enter_pool_and_cold_start_converges(self) -> None:
+        feat = self._feat()
+        base = {"inliers": 20, "coverage": 0.5, "reproj_px": 0.5}
+        with tempfile.TemporaryDirectory() as tmp:
+            tr = self._tracker(tmp, yaw_consensus_min=3, yaw_cap_deg=20.0)
+            bad = [
+                (_rz(40.0), np.zeros(3)),                 # 超 yaw_cap_deg
+                (_rz(10.0), np.array([10.0, 0.0, 0.0])),  # too_far
+                (_rz(10.0) @ _ry(8.0), np.zeros(3)),      # pitch 8° > 6°（总角 12.8° ≤ 20°）
+                (_rz(10.0) @ _rx(8.0), np.zeros(3)),      # roll 8° > 6°
+            ]
+            for i, (R_m, t_ab) in enumerate(bad):
+                with mock.patch.object(XS, "relative_pose",
+                                       return_value=({**base, "R_ab": np.eye(3), "t_ab": t_ab}, "ok")):
+                    self.assertIsNone(tr._verify_one(0, 0.9, feat, R_m, 1.0, i))
+            self.assertEqual(len(tr._yaw_pool.get(("NEW", "OLD"), ())), 0)
+
+            # 冷启动：9° > yaw_tol_deg(6°) 仍必须先入池再拒，满 3 条后第 4 条放行（C18 §洞 4）
+            with mock.patch.object(XS, "relative_pose",
+                                   return_value=({**base, "R_ab": np.eye(3), "t_ab": np.zeros(3)}, "ok")):
+                for k in range(3):
+                    self.assertIsNone(tr._verify_one(0, 0.9, feat, _rz(9.0), 2.0 + k, 10 + k))
+                self.assertEqual(len(tr._yaw_pool[("NEW", "OLD")]), 3)
+                self.assertIsNotNone(tr._verify_one(0, 0.9, feat, _rz(9.0), 6.0, 13))
+                # θ 已建立后，yaw 吻合但 pitch/roll 超 6° 仍必须拒且不入池
+                n_before = len(tr._yaw_pool[("NEW", "OLD")])
+                self.assertIsNone(tr._verify_one(0, 0.9, feat, _rz(9.0) @ _ry(8.0), 8.0, 14))
+                self.assertIsNone(tr._verify_one(0, 0.9, feat, _rz(9.0) @ _rx(8.0), 9.0, 15))
+                self.assertEqual(len(tr._yaw_pool[("NEW", "OLD")]), n_before)
+                # 小倾角 2° 仍放行
+                self.assertIsNotNone(tr._verify_one(0, 0.9, feat, _rz(9.0) @ _ry(2.0), 10.0, 16))
+
+    def test_tilted_hmd_pure_world_yaw_offset_has_no_spurious_tilt(self) -> None:
+        feat = self._feat()
+        base = {"inliers": 20, "coverage": 0.5, "reproj_px": 0.5}
+        R_old = _ry(30.0)
+        R_map = _rz(15.0) @ _ry(30.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            tr = self._tracker(tmp, R_old=R_old, yaw_consensus_min=2, yaw_cap_deg=20.0)
+            with mock.patch.object(XS, "relative_pose",
+                                   return_value=({**base, "R_ab": np.eye(3), "t_ab": np.zeros(3)}, "ok")):
+                for k in range(2):
+                    tr._verify_one(0, 0.9, feat, R_map, float(k), k)
+                self.assertEqual(len(tr._yaw_pool[("NEW", "OLD")]), 2)
+                self.assertIsNotNone(tr._verify_one(0, 0.9, feat, R_map, 3.0, 2))
+
+    def test_circular_wraparound_near_180_deg(self) -> None:
+        feat = self._feat()
+        base = {"inliers": 20, "coverage": 0.5, "reproj_px": 0.5}
+        med = XS._circular_median_deg([178.0, 179.0, -179.0, -178.0], 4)
+        self.assertIsNotNone(med)
+        self.assertAlmostEqual(abs(med), 180.0, places=6)
+        med_bi = XS._circular_median_deg([179.0, 179.0, -179.0, -179.0, 0.0, 0.0, 0.0], 4)
+        self.assertIsNotNone(med_bi)
+        self.assertLess(abs(XS._wrap_deg(med_bi - 180.0)), 3.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            tr = self._tracker(tmp, yaw_consensus_min=4, yaw_cap_deg=180.0)
+            tr._yaw_pool[("NEW", "OLD")] = XS.deque([178.0, 179.0, -179.0, -178.0], maxlen=256)
+            with mock.patch.object(XS, "relative_pose",
+                                   return_value=({**base, "R_ab": np.eye(3), "t_ab": np.zeros(3)}, "ok")):
+                self.assertIsNotNone(tr._verify_one(0, 0.9, feat, _rz(-178.0), 1.0, 1))
+                self.assertIsNotNone(tr._verify_one(0, 0.9, feat, _rz(178.0), 2.0, 2))
+                self.assertIsNone(tr._verify_one(0, 0.9, feat, _rz(0.0), 3.0, 3))
+                self.assertIsNone(tr._verify_one(0, 0.9, feat, _rz(170.0), 4.0, 4))
+
+
+class TestLX9AndLX10PersistenceAndLineage(XSessionTestBase):
+    """LX-9（损坏 zip/JSON 容错、原子写、built_wall 成对校验、constraints.jsonl 跳过坏行）
+    与 LX-10（parent_sid 持久化与中间父过期检测、build_index manifest 真实来源）。"""
+
+    def test_corrupt_npz_and_non_dict_json_handled_cleanly(self) -> None:
+        # 1) BadZipFile / zlib.error / EOFError in merged -> session_pose_table 回退 raw
+        mp = self.wdir / "xsession" / "merged_B_into_A.npz"
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_bytes(b"PK\x03\x04truncated")
+        for exc_type in (zipfile.BadZipFile, zlib.error, EOFError):
+            with mock.patch.object(XS.np, "load", side_effect=[
+                np.load(self.wdir / "sessions" / "B" / "poses.npz"),
+                exc_type("corrupt"),
+            ]):
+                tab = session_pose_table(self.wdir, "B")
+            self.assertIsNotNone(tab)
+            self.assertEqual(tab["source"], "raw")
+        # 2) BadZipFile in build_index -> 实际回退 raw，manifest 必须写 "raw"，table_base 返回 "B"
+        idx, info = build_index(self.cfg, self.wdir, exclude_sid=None)
+        self.assertIsNotNone(idx)
+        self.assertEqual(info["tables"]["B"], "raw")
+        man_b = next(s for s in idx.manifest["sessions"] if s["sid"] == "B")
+        self.assertEqual(man_b["table"], "raw")
+        tr = self.tr = XSessionTracker(self.cfg, self.wdir, "NEW")
+        self.assertTrue(tr.wait_ready(30.0) and tr.ready)
+        self.assertEqual(tr.table_base("B"), "B")
+        # 3) table_base 直接遇到损坏 merged 返回 None
+        idx.manifest["sessions"] = [{"sid": "B", "features": 2, "table": f"merged:{mp.name}:1"}]
+        tr._index = idx
+        tr._base_cache.clear()
+        self.assertIsNone(tr.table_base("B"))
+        # 4) manifest 为 null / [] 或 index.npz 损坏或 built_wall 不一致 -> load_index 重建
+        for bad_json in ("null", "[]", "{bad"):
+            (self.wdir / "xsession" / "manifest.json").write_text(bad_json, encoding="utf-8")
+            idx2, info2 = load_index(self.cfg, self.wdir, exclude_sid=None)
+            self.assertIsNotNone(idx2)
+            self.assertEqual(info2["source"], "rebuild")
+        (self.wdir / "xsession" / "index.npz").write_bytes(b"PK\x03\x04corrupt")
+        idx3, info3 = load_index(self.cfg, self.wdir, exclude_sid=None)
+        self.assertIsNotNone(idx3)
+        self.assertEqual(info3["source"], "rebuild")
+        # built_wall 成对校验（需先移除损坏 merged 使表标记匹配）
+        mp.unlink()
+        build_index(self.cfg, self.wdir, exclude_sid=None)
+        m_path = self.wdir / "xsession" / "manifest.json"
+        m_doc = json.loads(m_path.read_text(encoding="utf-8"))
+        m_doc["built_wall"] = float(m_doc["built_wall"]) + 10.0
+        m_path.write_text(json.dumps(m_doc), encoding="utf-8")
+        _, info4 = load_index(self.cfg, self.wdir, exclude_sid=None)
+        self.assertEqual(info4["source"], "rebuild")
+        # 5) session.json 为 null/[] 时跳过；kf/*.npz 损坏时 _verify_one 拒为 kf_unreadable
+        (self.wdir / "sessions" / "BAD").mkdir(parents=True)
+        (self.wdir / "sessions" / "BAD" / "session.json").write_text("null", encoding="utf-8")
+        self.assertNotIn("BAD", [s["sid"] for s in XS._scan_sessions(self.wdir, 1)])
+        (self.wdir / "sessions" / "A" / "kf" / "000000.npz").write_bytes(b"PK\x03\x04corrupt")
+        tr_bad = XSessionTracker(XSessionConfig(enabled=False, loop=self.cfg.loop), self.wdir, "Q")
+        tr_bad._index = idx3
+        idx3._kf_cache.clear()
+        doc_a0 = idx3.index_of("A", 0)
+        assert doc_a0 is not None
+        self.assertIsNone(tr_bad._verify_one(doc_a0, 0.9, feat_from(*self.a0), np.eye(3), 1.0, 0))
+        self.assertEqual(tr_bad.status()["rejects"].get("kf_unreadable"), 1)
+        # 6) 损坏 poses.npz -> align_into 返回 ok=False
+        (self.wdir / "sessions" / "B" / "poses.npz").write_bytes(b"PK\x03\x04bad")
+        self.assertIsNone(session_pose_table(self.wdir, "B"))
+        ao = align_into(self.wdir, "B", "A")
+        self.assertFalse(ao["ok"])
+        self.assertTrue(ao["reason"].startswith("poses_unreadable:"), ao)
+
+    def test_build_index_manifest_matches_actual_source_both_ways(self) -> None:
+        # ids 不匹配回退 raw -> manifest 写 raw，且跳过无法读取的会话
+        xdir = self.wdir / "xsession"
+        xdir.mkdir(parents=True, exist_ok=True)
+        with np.load(self.wdir / "sessions" / "B" / "poses.npz") as z:
+            T = np.asarray(z["T_map"], np.float64)
+            dist = np.asarray(z["dist_m"], np.float64)
+        np.savez_compressed(xdir / "merged_B_into_A.npz", ids=np.array([99, 100]),
+                            T_map=T, dist_m=dist, base_sid="A")
+        idx, info = build_index(self.cfg, self.wdir, exclude_sid=None)
+        assert idx is not None
+        self.assertEqual(info["tables"]["B"], "raw")
+        self.assertEqual(next(s for s in idx.manifest["sessions"] if s["sid"] == "B")["table"], "raw")
+
+        # 反向：扫描时标 raw，但加载时 session_pose_table 返回 merged -> manifest 写 merged:...
+        with np.load(self.wdir / "sessions" / "B" / "poses.npz") as z:
+            ids = np.asarray(z["ids"], np.int64)
+        mp = xdir / "merged_B_into_A.npz"
+        np.savez_compressed(mp, ids=ids, T_map=T, dist_m=dist, base_sid="A", parent_sid="A")
+        real_scan = XS._scan_sessions
+
+        def stale_raw_scan(*a, **kw):
+            rows = real_scan(*a, **kw)
+            for r in rows:
+                r["table"] = "raw"
+            return rows
+
+        with mock.patch.object(XS, "_scan_sessions", side_effect=stale_raw_scan):
+            idx2, info2 = build_index(self.cfg, self.wdir, exclude_sid=None)
+        assert idx2 is not None
+        self.assertEqual(info2["tables"]["B"], "merged")
+        man_b = next(s for s in idx2.manifest["sessions"] if s["sid"] == "B")["table"]
+        self.assertTrue(man_b.startswith(f"merged:{mp.name}:"), man_b)
+
+    def test_constraints_jsonl_skips_blank_and_corrupt_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wdir = Path(td) / "wrld_c"
+            build_align_fixture(wdir)
+            cpath = wdir / "xsession" / "constraints.jsonl"
+            valid_bytes = cpath.read_bytes()
+            cpath.write_bytes(
+                b"\n   \n{truncated\nnull\n[1,2,3]\n\xff\xfe\n{}\n"
+                + valid_bytes
+                + b"\n{\"new_sid\":\"NEW\",\"old_sid\":\"OLD\",\"new_kf\":0,\"old_kf\":0,\"R_ab\":\"bad\",\"t_ab\":[0,0,0],\"inliers\":10}\n"
+            )
+            edges = XS._constraint_edges(wdir)
+            self.assertGreaterEqual(edges.get(("NEW", "OLD"), 0), 25)
+            out = align_into_auto(wdir, "NEW", XSessionConfig(align_min_constraints=8, align_tail_m=8.0))
+            self.assertTrue(out["ok"] and out["written"], out)
+
+    def test_align_into_atomic_npz_retry_and_parent_sid_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wdir = Path(td) / "wrld_p"
+            _chain_fixture(wdir)
+            cfg = XSessionConfig(min_session_kf=2, align_tail_m=8.0, align_holdout_frac=0.5)
+            # 模拟一次瞬态 PermissionError，确认 _write_npz_atomic / _write_json 正常重试且无 .tmp 残留
+            from neko_anyadance_body.backend import nav_memory
+            real_replace = os.replace
+            flaky_count = {"n": 0}
+
+            def flaky_replace(src, dst):
+                if str(dst).endswith("merged_B_into_A.npz") and flaky_count["n"] == 0:
+                    flaky_count["n"] += 1
+                    raise PermissionError(5, "busy")
+                return real_replace(src, dst)
+
+            with mock.patch.object(nav_memory.os, "replace", side_effect=flaky_replace), \
+                    mock.patch.object(nav_memory.time, "sleep"):
+                out = align_world_tree(wdir, cfg, write=True)
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(flaky_count["n"], 1)
+            xdir = wdir / "xsession"
+            self.assertEqual(list(xdir.glob("*.tmp*")), [])
+
+            with np.load(xdir / "merged_C_into_B.npz") as z:
+                self.assertEqual(str(z["base_sid"]), "A")
+                self.assertEqual(str(z["parent_sid"]), "B")
+            rec_c = json.loads((xdir / "align_C_into_B.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec_c["parent_sid"], "B")
+            self.assertEqual(rec_c["base_sid"], "A")
+            self.assertEqual(XS._chain_sids(wdir, "C"), ["C", "B", "A"])
+
+            # 1) 中间父 B 更新 mtime（A 未动）-> C 链必须失效，align_world_tree 重对齐 C
+            mp_b = xdir / "merged_B_into_A.npz"
+            mp_c = xdir / "merged_C_into_B.npz"
+            t_c = mp_c.stat().st_mtime_ns
+            os.utime(mp_b, ns=(t_c + 5_000_000_000, t_c + 5_000_000_000))
+            self.assertIsNone(XS._chain_sids(wdir, "C"))
+            out2 = align_world_tree(wdir, cfg, write=True)
+            ops2 = {o["sid"]: o["status"] for o in out2["components"][0]["ops"]}
+            self.assertEqual(ops2, {"B": "already", "C": "aligned"})
+            # 2) 中间父 B 改系（先对齐 mtime 确认原本有效，同 mtime 下 base_sid 变为 OTHER -> C 链必须失效）
+            with np.load(mp_b) as z:
+                data_b = {k: z[k] for k in z.files}
+            t_b = mp_b.stat().st_mtime_ns
+            os.utime(mp_c, ns=(t_b, t_b))
+            self.assertEqual(XS._chain_sids(wdir, "C"), ["C", "B", "A"])
+            data_b["base_sid"] = "OTHER"
+            nav_memory._write_npz_atomic(mp_b, **data_b)
+            os.utime(mp_b, ns=(t_b, t_b))
+            self.assertIsNone(XS._chain_sids(wdir, "C"))
+            # 3) 兼容旧版 merged_*.npz（移除 parent_sid）
+            data_b["base_sid"] = "A"
+            data_b.pop("parent_sid", None)
+            nav_memory._write_npz_atomic(mp_b, **data_b)
+            with np.load(mp_c) as z:
+                data_c = {k: z[k] for k in z.files if k != "parent_sid"}
+            nav_memory._write_npz_atomic(mp_c, **data_c)
+            t_base = max(mp_b.stat().st_mtime_ns, mp_c.stat().st_mtime_ns)
+            os.utime(mp_b, ns=(t_base, t_base))
+            os.utime(mp_c, ns=(t_base + 1_000_000, t_base + 1_000_000))
+            tab_c = session_pose_table(wdir, "C")
+            self.assertIsNotNone(tab_c)
+            self.assertIsNone(tab_c["parent_sid"])
+            self.assertEqual(XS._chain_sids(wdir, "C"), ["C", "B", "A"])
+            out3 = align_world_tree(wdir, cfg, write=False)
+            self.assertEqual({o["sid"]: o["status"] for o in out3["components"][0]["ops"]},
+                             {"B": "already", "C": "already"})
+            # 4) _plan_tree：C 同时有强边 C->B(99) 与弱边 C->A(8) 时，必须挂回直接父 B 而非 A
+            plan = XS._plan_tree(
+                "A", ["A", "B", "C"],
+                {"B": [("A", 50)], "C": [("B", 99), ("A", 8)]},
+                {"A": 30, "B": 30, "C": 30},
+                {"A": ["A"], "B": ["B", "A"], "C": ["C", "B", "A"]},
+            )
+            self.assertEqual(plan["parent"]["C"], ("B", 99))
 
 
 if __name__ == "__main__":

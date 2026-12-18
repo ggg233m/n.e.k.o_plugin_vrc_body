@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body import config
+from neko_anyadance_body.backend import nav_memory
 from neko_anyadance_body.backend.nav_memory import (MemoryConfig, NavMemoryStore, config_from_plugin,
                                                     load_features, world_dir_name)
 
@@ -160,6 +164,181 @@ class NavMemoryStoreTest(unittest.TestCase):
         self.assertEqual((mem.max_total_mb, mem.enabled), (100.0, False))
         with self.assertRaises(ValueError):
             config.PluginConfig.from_mapping({"navmesh": {"memory": {"max_totl_mb": 1}}})
+
+    def test_atomic_write_unique_tmp_fsync_retry_and_cleanup(self) -> None:
+        target = self.root / "state.json"
+        target.write_bytes(b"old")
+        seen_srcs: list[Path] = []
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            seen_srcs.append(Path(src))
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise PermissionError(5, "Access is denied")
+            return real_replace(src, dst)
+
+        with mock.patch("neko_anyadance_body.backend.nav_memory.os.fsync") as m_fsync, \
+                mock.patch("neko_anyadance_body.backend.nav_memory.os.replace", side_effect=flaky_replace), \
+                mock.patch("neko_anyadance_body.backend.nav_memory.time.sleep"):
+            nav_memory._write_atomic(target, b"new")
+        self.assertEqual(target.read_bytes(), b"new")
+        self.assertGreaterEqual(m_fsync.call_count, 1)
+        self.assertEqual(calls["n"], 3)
+        self.assertNotEqual(seen_srcs[0].name, target.name + ".tmp")
+        self.assertIn(f".tmp.{os.getpid()}.", seen_srcs[0].name)
+        self.assertEqual(list(self.root.glob("state.json.tmp*")), [])
+
+        # 持续失败时保留原文件并清理唯一临时文件
+        with mock.patch("neko_anyadance_body.backend.nav_memory.os.replace",
+                        side_effect=PermissionError(5, "locked")), \
+                mock.patch("neko_anyadance_body.backend.nav_memory.time.sleep"):
+            with self.assertRaises(PermissionError):
+                nav_memory._write_atomic(target, b"broken")
+        self.assertEqual(target.read_bytes(), b"new")
+        self.assertEqual(list(self.root.glob("state.json.tmp*")), [])
+
+    def test_write_npz_atomic_uses_file_object_no_double_suffix(self) -> None:
+        npz_path = self.root / "arr.npz"
+        nav_memory._write_npz_atomic(npz_path, a=np.array([1, 2, 3]), label="ok")
+        self.assertTrue(npz_path.is_file())
+        self.assertEqual(list(self.root.glob("arr.npz.tmp*")), [])
+        with np.load(npz_path) as z:
+            self.assertEqual(z["a"].tolist(), [1, 2, 3])
+            self.assertEqual(str(z["label"]), "ok")
+
+        # 失败时不遗留 .tmp 或 .tmp.npz
+        with mock.patch("neko_anyadance_body.backend.nav_memory.os.replace",
+                        side_effect=PermissionError(5, "locked")), \
+                mock.patch("neko_anyadance_body.backend.nav_memory.time.sleep"):
+            with self.assertRaises(PermissionError):
+                nav_memory._write_npz_atomic(npz_path, a=np.array([9]))
+        self.assertEqual(list(self.root.glob("arr.npz.tmp*")), [])
+        with np.load(npz_path) as z:
+            self.assertEqual(z["a"].tolist(), [1, 2, 3])
+
+    def test_end_keeps_active_during_close_and_clears_on_error(self) -> None:
+        w, reason = self.store.begin(WORLD, {})
+        self.assertIsNone(reason)
+        assert w is not None
+        wid = world_dir_name(WORLD["world_key"])
+        entered = threading.Event()
+        release = threading.Event()
+        real_close = w.close
+
+        def slow_close(tbl, status="complete", timeout_s=5.0):
+            entered.set()
+            self.assertTrue(release.wait(timeout=5.0))
+            return real_close(tbl, status, timeout_s=timeout_s)
+
+        w.close = slow_close  # type: ignore[method-assign]
+        t = threading.Thread(target=lambda: self.store.end(table(3)))
+        t.start()
+        self.assertTrue(entered.wait(timeout=5.0))
+        try:
+            # close 刷盘期间 _active 仍有效：并发删改与重开会话必须被拒绝
+            self.assertIs(self.store._active, w)
+            with self.assertRaises(PermissionError):
+                self.store.delete_session(wid, w.session_id)
+            with self.assertRaises(PermissionError):
+                self.store.update_session(wid, w.session_id, label="race")
+            with self.assertRaises(PermissionError):
+                self.store.delete_world(wid)
+            self.assertEqual(self.store.begin(WORLD, {})[1], "session_already_active")
+            self.assertIsNone(self.store.end(None))
+        finally:
+            release.set()
+            t.join(timeout=5.0)
+        self.assertIsNone(self.store._active)
+        self.assertIsNone(self.store._active_world)
+
+        # writer.close() 抛异常时 finally 仍必须清理 _active
+        w2, reason2 = self.store.begin(WORLD, {})
+        self.assertIsNone(reason2)
+        assert w2 is not None
+        real_close2 = w2.close
+        w2.close = mock.Mock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(RuntimeError):
+                self.store.end(None)
+            self.assertIsNone(self.store._active)
+            self.assertIsNone(self.store._active_world)
+        finally:
+            real_close2(None)
+
+    def _make_raw_session(self, wdir: Path, sid: str, payload_bytes: int = 16) -> Path:
+        sdir = wdir / "sessions" / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "session.json").write_text(json.dumps({"session_id": sid, "status": "complete", "pinned": False}),
+                                           encoding="utf-8")
+        (sdir / "blob.bin").write_bytes(b"x" * payload_bytes)
+        return sdir
+
+    def test_prune_protects_prior_and_merged_ancestors_and_cleans_orphans(self) -> None:
+        store = NavMemoryStore(self.root, MemoryConfig(min_session_keyframes=1, max_sessions_per_world=2))
+        wdir = self.root / world_dir_name(WORLD["world_key"])
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "world.json").write_text(json.dumps({"world_key": WORLD["world_key"]}), encoding="utf-8")
+        s_a = self._make_raw_session(wdir, "20260101_000001")
+        s_b = self._make_raw_session(wdir, "20260101_000002")
+        s_c = self._make_raw_session(wdir, "20260101_000003")
+        s_d = self._make_raw_session(wdir, "20260101_000004")
+        xdir = wdir / "xsession"
+        xdir.mkdir()
+        # 链 C -> B -> A（C 同时引用 base_sid=A 与 parent_sid=B），B 为旧版（缺 parent_sid）
+        m_ba = xdir / f"merged_{s_b.name}_into_{s_a.name}.npz"
+        a_ba = xdir / f"align_{s_b.name}_into_{s_a.name}.json"
+        m_cb = xdir / f"merged_{s_c.name}_into_{s_b.name}.npz"
+        a_cb = xdir / f"align_{s_c.name}_into_{s_b.name}.json"
+        np.savez_compressed(m_ba, base_sid=s_a.name)
+        a_ba.write_text(json.dumps({"new_sid": s_b.name, "old_sid": s_a.name}), encoding="utf-8")
+        np.savez_compressed(m_cb, base_sid=s_a.name, parent_sid=s_b.name)
+        a_cb.write_text(json.dumps({"new_sid": s_c.name, "old_sid": s_b.name}), encoding="utf-8")
+        # 损坏 merged 不应拖垮 prune
+        (xdir / f"merged_{s_d.name}_into_{s_a.name}.npz").write_bytes(b"not a zip archive")
+        # 既有孤儿（DEAD 与 SHORT 均无会话目录）+ 临时文件
+        m_dead = xdir / f"merged_DEAD_into_{s_d.name}.npz"
+        a_dead = xdir / f"align_DEAD_into_{s_d.name}.json"
+        m_short = xdir / "merged_SHORT.npz"
+        a_short = xdir / "align_SHORT.json"
+        tmp_keep = xdir / f"merged_{s_b.name}_into_{s_a.name}.npz.tmp.1.2.abcd"
+        np.savez_compressed(m_dead, base_sid=s_d.name)
+        a_dead.write_text("{}", encoding="utf-8")
+        np.savez_compressed(m_short, base_sid=s_a.name)
+        a_short.write_text("{}", encoding="utf-8")
+        tmp_keep.write_bytes(b"tmp")
+        # prior.json 保护 A
+        pdir = wdir / "prior"
+        pdir.mkdir()
+        (pdir / "prior.json").write_text(json.dumps({"base_sid": s_a.name}), encoding="utf-8")
+        (pdir / "prior.npz").write_bytes(b"prior")
+
+        self.assertTrue(store._protected(s_a))
+        self.assertTrue(store._protected(s_b))
+        self.assertFalse(store._protected(s_c))
+        self.assertFalse(store._protected(s_d))
+
+        out = store.prune()
+        # A 与 B 受保护，叶子 C 与 D 被驱逐以回到 max_sessions_per_world=2
+        left = sorted(p.name for p in (wdir / "sessions").iterdir())
+        self.assertEqual(left, [s_a.name, s_b.name], out)
+        # 存活 B->A 产物、prior 与 tmp 保留
+        self.assertTrue(m_ba.is_file() and a_ba.is_file())
+        self.assertTrue((pdir / "prior.json").is_file() and (pdir / "prior.npz").is_file())
+        self.assertTrue(tmp_keep.is_file())
+        # 被删 C/D 与既有孤儿产物全部清理
+        for gone in (m_cb, a_cb, xdir / f"merged_{s_d.name}_into_{s_a.name}.npz",
+                     m_dead, a_dead, m_short, a_short):
+            self.assertFalse(gone.exists(), f"orphan not removed: {gone.name}")
+
+        # 全局配额超限时 prior.json 的 base_sid / parent_sid 仍永不删
+        (pdir / "prior.json").write_text(
+            json.dumps({"base_sid": s_a.name, "parent_sid": s_b.name}), encoding="utf-8")
+        store.cfg.max_sessions_per_world = 0
+        store.cfg.max_total_mb = 0.0
+        store.prune()
+        self.assertEqual(sorted(p.name for p in (wdir / "sessions").iterdir()), [s_a.name, s_b.name])
 
 
 if __name__ == "__main__":

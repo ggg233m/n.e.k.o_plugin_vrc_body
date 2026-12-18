@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -46,9 +47,13 @@ import numpy as np
 try:
     from .nav_bow import BowIndex, BowVocabulary
     from .nav_loop import KeyframeFeatures, LoopConfig, relative_pose, rotation_angle_deg
+    from .nav_memory import (_NPZ_LOAD_ERRORS, _read_json, _write_atomic,
+                             _write_json, _write_npz_atomic)
 except ImportError:                                          # pragma: no cover - 离线脚本单文件加载
     from nav_bow import BowIndex, BowVocabulary              # type: ignore[no-redef]
     from nav_loop import KeyframeFeatures, LoopConfig, relative_pose, rotation_angle_deg  # type: ignore[no-redef]
+    from nav_memory import (_NPZ_LOAD_ERRORS, _read_json, _write_atomic,  # type: ignore[no-redef]
+                            _write_json, _write_npz_atomic)
 
 __all__ = ["XSessionConfig", "XSessionIndex", "XSessionTracker", "estimate_gauge",
            "align_into", "align_into_auto", "align_world_tree", "session_pose_table"]
@@ -81,6 +86,61 @@ class XSessionConfig:
     yaw_cap_deg: float = 20.0             # 硬顶：总旋转角超它一律拒（与共识窗无关）
     loop: LoopConfig = field(default_factory=LoopConfig)  # 只消费 ratio/min_inliers/reproj_px/
     #                                                       min_coverage/yaw_tol_deg/max_offset_m
+
+
+def _wrap_deg(deg: float) -> float:
+    """将角度（度）规整到 ``(-180, 180]``；非有限值返回 ``NaN``。"""
+    if not math.isfinite(deg):
+        return float("nan")
+    w = (deg + 180.0) % 360.0 - 180.0
+    return 180.0 if w == -180.0 else w
+
+
+def _circular_median_deg(samples: Any, min_samples: int) -> float | None:
+    """计算角度样本（度）的循环中位数：忽略非有限值，样本不足返回 ``None``。"""
+    need = max(1, int(min_samples))
+    if len(samples) < need:
+        return None
+    arr = np.fromiter((float(v) for v in samples), dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if len(arr) < need:
+        return None
+    arr = ((arr + 180.0) % 360.0) - 180.0
+    rad = np.deg2rad(arr)
+    cs = float(np.cos(rad).sum())
+    sn = float(np.sin(rad).sum())
+    if math.hypot(cs, sn) >= 0.5 * len(arr):
+        ref = math.degrees(math.atan2(sn, cs))
+    else:
+        # 大离散/多峰（池上限 256）取最小循环 L1 距离样本作展开基准，防止均值抵消或拉偏。
+        diff = np.abs(((arr[:, None] - arr[None, :] + 180.0) % 360.0) - 180.0)
+        ref = float(arr[int(np.argmin(diff.sum(axis=1)))])
+    rel = ((arr - ref + 180.0) % 360.0) - 180.0
+    return _wrap_deg(ref + float(np.median(rel)))
+
+
+def _read_constraints(world_dir: Path) -> list[dict[str, Any]] | None:
+    """逐行容错读取 ``xsession/constraints.jsonl``。
+
+    文件不存在返回 ``None``；空行、截断/非 UTF-8、坏 JSON 与非 dict 行跳过，
+    避免单条损坏记录锁死整个世界的跨会话对齐。底层 IO 错误仍抛 ``OSError``。
+    """
+    cpath = Path(world_dir) / "xsession" / "constraints.jsonl"
+    if not cpath.is_file():
+        return None
+    out: list[dict[str, Any]] = []
+    with open(cpath, "rb") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    return out
 
 
 def _vocab_path(raw: str) -> Path | None:
@@ -134,7 +194,7 @@ def session_pose_table(world_dir: Path, sid: str) -> dict[str, Any] | None:
     * 再次对齐时按 ``base_sid`` 继续往上传（链式：C→B、B→A ⇒ C 落在 A 系）。
 
     ids 对不上 / 文件坏 ⇒ 退回原表（宁可旧坐标，不要错误坐标）。返回 dict：
-    ``ids / T_map / dist_m / has_feat / source("raw"|"merged") / base_sid``。
+    ``ids / T_map / dist_m / has_feat / source("raw"|"merged") / base_sid / parent_sid``。
     """
     sdir = Path(world_dir) / "sessions" / sid
     try:
@@ -145,24 +205,28 @@ def session_pose_table(world_dir: Path, sid: str) -> dict[str, Any] | None:
                    "dist_m": np.asarray(z["dist_m"], np.float64),
                    "has_feat": (np.asarray(z["has_feat"], bool) if "has_feat" in z.files
                                 else np.ones(len(ids), bool)),
-                   "source": "raw", "base_sid": None}
-    except (OSError, KeyError, ValueError):
+                   "source": "raw", "base_sid": None, "parent_sid": None,
+                   "table_marker": "raw"}
+    except _NPZ_LOAD_ERRORS:
         return None
     mp = _merged_table_path(world_dir, sid)
     if mp is None:
         return raw
     try:
+        m_mtime_ns = mp.stat().st_mtime_ns
         with np.load(mp) as z:
             m_ids = np.asarray(z["ids"], np.int64)
             T_map = np.asarray(z["T_map"], np.float64)
             dist_m = np.asarray(z["dist_m"], np.float64)
-            base = str(z["base_sid"]) if "base_sid" in z.files else None
-    except (OSError, KeyError, ValueError):
+            base = (str(z["base_sid"]).strip() or None) if "base_sid" in z.files else None
+            parent = (str(z["parent_sid"]).strip() or None) if "parent_sid" in z.files else None
+    except _NPZ_LOAD_ERRORS:
         return raw
     if len(m_ids) != len(ids) or not np.array_equal(m_ids, ids):
         return raw
     return {"ids": ids, "T_map": T_map, "dist_m": dist_m, "has_feat": raw["has_feat"],
-            "source": "merged", "base_sid": base}
+            "source": "merged", "base_sid": base, "parent_sid": parent,
+            "table_marker": f"merged:{mp.name}:{m_mtime_ns}"}
 
 
 class XSessionIndex:
@@ -267,14 +331,15 @@ def _scan_sessions(world_dir: Path, min_kf: int, world_scale: float | None = Non
     for sdir in sorted(sroot.iterdir()):
         if not sdir.is_dir():
             continue
-        meta = {}
-        try:
-            meta = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        meta = _read_json(sdir / "session.json")
+        if meta is None:
             continue
         if meta.get("status") not in _INCLUDE_STATUS or not _same_scale(meta, world_scale):
             continue
-        n_feat = int(meta.get("features") or 0)
+        try:
+            n_feat = int(meta.get("features") or 0)
+        except (TypeError, ValueError):
+            continue
         if n_feat < min_kf or not (sdir / "poses.npz").is_file() or not (sdir / "kf").is_dir():
             continue
         out.append({"sid": sdir.name, "dir": sdir, "features": n_feat,
@@ -282,11 +347,14 @@ def _scan_sessions(world_dir: Path, min_kf: int, world_scale: float | None = Non
     return out
 
 
-def _load_session_docs(sdir: Path, vocab: BowVocabulary) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str] | None:
-    """一个会话 → (kf ids, xy, R, dist, words, indptr, 表来源)。任何缺口返回 None（该会话跳过）。
+def _load_session_docs(
+    sdir: Path, vocab: BowVocabulary,
+) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, str] | None:
+    """一个会话 → (kf ids, xy, R, dist, words, indptr, 表来源, manifest 表标记)。任何缺口返回 None。
 
     位姿走 ``session_pose_table``：**已采纳的会话读 merged 表**（采纳收益由此进入索引）；
-    末位 ``"raw"|"merged"`` 是**实际用到的**表来源，供 ``build_index`` 的 info 如实报告。
+    ``source``（``"raw"|"merged"``）与 ``marker`` 严格对应**实际用到的**那张表，
+    避免 merged 坏掉/ids 失配静默回退 raw 时 manifest 仍宣称 merged 导致混 gauge。
     """
     tab = session_pose_table(sdir.parent.parent, sdir.name)
     if tab is None:
@@ -299,7 +367,7 @@ def _load_session_docs(sdir: Path, vocab: BowVocabulary) -> tuple[list[int], np.
         try:
             with np.load(sdir / "kf" / f"{int(k):06d}.npz") as z:
                 des3d = np.asarray(z["des3d"], np.uint8)
-        except (OSError, KeyError, ValueError):
+        except _NPZ_LOAD_ERRORS:
             continue
         if len(des3d) == 0:
             continue
@@ -310,11 +378,21 @@ def _load_session_docs(sdir: Path, vocab: BowVocabulary) -> tuple[list[int], np.
         wparts.append(vocab.transform(des3d).astype(np.int16))
     if not kfs:
         return None
+    source = str(tab.get("source", "raw"))
+    if source == "merged":
+        marker = str(tab.get("table_marker") or "")
+        if not marker.startswith("merged:"):
+            marker = _table_marker(sdir.parent.parent, sdir.name)
+            if not marker.startswith("merged:"):
+                marker = "merged"
+    else:
+        source = "raw"
+        marker = "raw"
     words = np.concatenate(wparts) if wparts else np.zeros(0, np.int16)
     counts = np.array([len(w) for w in wparts], np.int64)
     indptr = np.concatenate([[0], np.cumsum(counts)])
     return (kfs, np.asarray(xys, np.float32), np.asarray(Rs, np.float32),
-            np.asarray(dists, np.float32), words, indptr, str(tab["source"]))
+            np.asarray(dists, np.float32), words, indptr, source, marker)
 
 
 def build_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
@@ -342,14 +420,16 @@ def build_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
         docs += s["features"]
     kept.reverse()
     kfs_all, xy_all, R_all, dist_all, w_all, ip_all, sids_all, dirs = [], [], [], [], [], [], [], {}
+    manifest_sessions: list[dict[str, Any]] = []
     offsets = [0]
     for s in kept:
         got = _load_session_docs(s["dir"], vocab)
         if got is None:
             info["skipped"].append(s["sid"])
             continue
-        kfs, xy, R, dist, words, indptr, source = got
+        kfs, xy, R, dist, words, indptr, source, marker = got
         info["tables"][s["sid"]] = source
+        manifest_sessions.append({"sid": s["sid"], "features": s["features"], "table": marker})
         sids_all += [s["sid"]] * len(kfs)
         kfs_all += kfs
         xy_all.append(xy)
@@ -366,8 +446,7 @@ def build_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
         return None, info
     manifest = {"schema": SCHEMA, "built_wall": time.time(), "vocab_sha1": info["vocab_sha1"],
                 "min_session_kf": cfg.min_session_kf,
-                "sessions": [{"sid": s["sid"], "features": s["features"],
-                              "table": s.get("table", "raw")} for s in kept]}
+                "sessions": manifest_sessions}
     idx = XSessionIndex(vocab, world_dir, sids_all, kfs_all,
                         np.concatenate(xy_all) if xy_all else np.zeros((0, 2), np.float32),
                         np.concatenate(R_all) if R_all else np.zeros((0, 3, 3), np.float32),
@@ -384,41 +463,23 @@ def build_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
 
 
 def _save_index(world_dir: Path, idx: XSessionIndex, manifest: dict[str, Any]) -> None:
-    """原子写索引缓存 + manifest。先写 tmp 再 replace（nav_memory 同款）。"""
+    """原子写索引缓存 + manifest（唯一 tmp + fsync + Windows 重试），并写入 ``built_wall`` 成对校验。"""
     xdir = world_dir / "xsession"
     xdir.mkdir(parents=True, exist_ok=True)
-    tmp_npz = xdir / "index.npz.tmp"
-    with _NpzWriter(tmp_npz) as w:
-        w.write(idx)
-    tmp_npz.replace(xdir / "index.npz")
-    tmp_json = xdir / "manifest.json.tmp"
-    tmp_json.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp_json.replace(xdir / "manifest.json")
-
-
-class _NpzWriter:
-    """np.savez_compressed 的临时句柄。必须走文件对象：直接给路径时 savez 会自动追加 .npz。"""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-
-    def write(self, idx: XSessionIndex) -> None:
-        with open(self.path, "wb") as f:
-            np.savez_compressed(f,
-                                kfs=np.asarray(idx.kfs, np.int32),
-                                sids=np.asarray(idx.sids),
-                                xy=idx.xy.astype(np.float32),
-                                R=idx.R.astype(np.float32),
-                                dist_m=idx.dist_m.astype(np.float32),
-                                words=idx.words.astype(np.int16),
-                                indptr=idx.indptr.astype(np.int64))
-
-    def __enter__(self) -> "_NpzWriter":
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        if any(exc) and self.path.exists():               # 写一半失败别留半个 tmp
-            self.path.unlink(missing_ok=True)
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8")
+    built = _finite_float(manifest.get("built_wall"))
+    _write_npz_atomic(
+        xdir / "index.npz",
+        kfs=np.asarray(idx.kfs, np.int32),
+        sids=np.asarray(idx.sids),
+        xy=idx.xy.astype(np.float32),
+        R=idx.R.astype(np.float32),
+        dist_m=idx.dist_m.astype(np.float32),
+        words=idx.words.astype(np.int16),
+        indptr=idx.indptr.astype(np.int64),
+        built_wall=np.float64(0.0 if built is None else built),
+    )
+    _write_atomic(xdir / "manifest.json", manifest_bytes)
 
 
 def load_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
@@ -430,16 +491,25 @@ def load_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
         return None, {"reason": "vocab_missing"}
     try:
         vocab = BowVocabulary.load(str(vpath))
-        manifest = json.loads((world_dir / "xsession" / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (*_NPZ_LOAD_ERRORS, TypeError):
         out = build_index(cfg, world_dir, exclude_sid, world_scale)
         return out[0], {"source": "rebuild", **out[1]}
-    if int(manifest.get("schema", 0)) != SCHEMA or manifest.get("vocab_sha1") != _sha1(vpath):
+    manifest = _read_json(world_dir / "xsession" / "manifest.json")
+    if manifest is None:
+        out = build_index(cfg, world_dir, exclude_sid, world_scale)
+        return out[0], {"source": "rebuild", **out[1]}
+    try:
+        if int(manifest.get("schema", 0)) != SCHEMA or manifest.get("vocab_sha1") != _sha1(vpath):
+            raise ValueError("manifest_mismatch")
+        raw_sessions = manifest.get("sessions", [])
+        if not isinstance(raw_sessions, list):
+            raise ValueError("manifest_bad_sessions")
+        want = {str(s["sid"]): (int(s.get("features") or 0), str(s.get("table") or "raw"))
+                for s in raw_sessions}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         out = build_index(cfg, world_dir, exclude_sid, world_scale)
         return out[0], {"source": "rebuild", **out[1]}
     have = {s["sid"]: s for s in _scan_sessions(world_dir, cfg.min_session_kf, world_scale) if s["sid"] != exclude_sid}
-    want = {s["sid"]: (int(s.get("features") or 0), s.get("table", "raw"))
-            for s in manifest.get("sessions", [])}
     # 会话表标记也算有效性：会话被采纳后换了表（raw → merged），缓存必须重算。
     if have.keys() != want.keys() or any(
             (have[k]["features"], have[k].get("table", "raw")) != v for k, v in want.items()):
@@ -447,6 +517,11 @@ def load_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
         return out[0], {"source": "rebuild", **out[1]}
     try:
         with np.load(world_dir / "xsession" / "index.npz") as z:
+            if "built_wall" in z.files:
+                bw_npz = _finite_float(z["built_wall"])
+                bw_man = _finite_float(manifest.get("built_wall"))
+                if bw_npz is None or bw_man is None or abs(bw_npz - bw_man) > 1e-6:
+                    raise ValueError("index_pair_mismatch")
             sids = [str(s) for s in z["sids"]]
             kfs = [int(k) for k in z["kfs"]]
             words = np.asarray(z["words"], np.int16)
@@ -458,7 +533,7 @@ def load_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
         if len(indptr) != len(kfs) + 1 or (len(kfs) and indptr[-1] != len(words)):
             raise ValueError("index_corrupt")
         idx = XSessionIndex(vocab, world_dir, sids, kfs, xy, R, dist, words, indptr, dirs, manifest)
-    except (OSError, KeyError, ValueError):
+    except (*_NPZ_LOAD_ERRORS, TypeError):
         out = build_index(cfg, world_dir, exclude_sid, world_scale)
         return out[0], {"source": "rebuild", **out[1]}
     info["sessions"] = len(set(sids))
@@ -745,7 +820,7 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
     **原始约束数**与**有效锚数**都少于此数就拒绝（世界树 pass 用它当桥门槛）。
     产物（write=True 时，均在世界 ``xsession/`` 下，**不碰 sessions/*/poses.npz 原表**）：
       * ``align_<new>_into_<old>.json``：gauge/优化/留出统计 + 逐锚内外点掩码；
-      * ``merged_<new>_into_<old>.npz``：修正整表（ids/T_map/dist_m + base_sid/method）。
+      * ``merged_<new>_into_<old>.npz``：修正整表（ids/T_map/dist_m + base_sid/parent_sid/method）。
     返回 dict（ok/reason + 统计）；输入缺口返回 ok=False（不抛，供后台线程直接消费）。
     """
     world_dir = Path(world_dir)
@@ -755,25 +830,24 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
             ids = np.asarray(z["ids"], np.int64)
             T = np.asarray(z["T_map"], np.float64)
             dist = np.asarray(z["dist_m"], np.float64)
-    except (OSError, KeyError, ValueError) as exc:
+    except _NPZ_LOAD_ERRORS as exc:
         return {"ok": False, "written": False, "reason": f"poses_unreadable:{type(exc).__name__}"}
     if not (np.all(np.isfinite(T)) and np.all(np.isfinite(dist))):
         return {"ok": False, "written": False, "reason": "non_finite_poses"}
     # 旧会话（基准）：优先已采纳的 merged 表 ⇒ 链式采纳（C→B、B→A）时 C 落在最终基准系，
-    # base_sid 随之往上传（写出的 merged 记录的是**最终**基准而不是中间会话）。
+    # base_sid 随之往上传（同时持久化直接父 parent_sid=old_sid 供 _chain_sids 逐跳查新）。
     old_tab = session_pose_table(world_dir, old_sid)
     if old_tab is None:
         return {"ok": False, "written": False, "reason": "poses_unreadable:OSError"}
     T_old = {int(k): Tm for k, Tm in zip(old_tab["ids"], old_tab["T_map"])}
     base_sid = old_tab.get("base_sid") or old_sid
-    cpath = world_dir / "xsession" / "constraints.jsonl"
-    if not cpath.is_file():
-        return {"ok": False, "written": False, "reason": "no_constraints"}
     try:
-        cons = [json.loads(l) for l in cpath.read_text(encoding="utf-8").strip().splitlines() if l.strip()]
-    except (OSError, ValueError) as exc:
+        all_cons = _read_constraints(world_dir)
+    except OSError as exc:
         return {"ok": False, "written": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}
-    cons = [c for c in cons if c.get("new_sid") == new_sid and c.get("old_sid") == old_sid]
+    if all_cons is None:
+        return {"ok": False, "written": False, "reason": "no_constraints"}
+    cons = [c for c in all_cons if c.get("new_sid") == new_sid and c.get("old_sid") == old_sid]
     if len(cons) < int(min_constraints):
         return {"ok": False, "written": False, "reason": "too_few_constraints", "n": len(cons),
                 "threshold": int(min_constraints)}
@@ -783,17 +857,23 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
     anchors = []
     sel = []
     for c in cons:
-        Tj = T_old.get(c["old_kf"])
-        r = row_of.get(c["new_kf"])
-        if Tj is None or r is None:
+        try:
+            Tj = T_old.get(int(c["old_kf"]))
+            r = row_of.get(int(c["new_kf"]))
+            if Tj is None or r is None:
+                continue
+            R_ab = np.asarray(c["R_ab"], np.float64)
+            t_ab = np.asarray(c["t_ab"], np.float64)
+            w_val = float(c["inliers"])
+        except (KeyError, TypeError, ValueError):
             continue
-        R_ab = np.asarray(c["R_ab"], np.float64)
-        t_ab = np.asarray(c["t_ab"], np.float64)
+        if R_ab.shape != (3, 3) or t_ab.shape != (3,):
+            continue
         R_pred = Tj[:3, :3] @ R_ab
         p_pred = Tj[:3, :3] @ t_ab + Tj[:3, 3]
         anchors.append({"row": r, "ax": p_pred[0], "ay": p_pred[1],
                         "ayaw": math.atan2(R_pred[1, 0], R_pred[0, 0]),
-                        "w": float(c["inliers"]), "dist": float(dist[r])})
+                        "w": w_val, "dist": float(dist[r])})
         sel.append(c)
     if len(anchors) < int(min_constraints):
         return {"ok": False, "written": False, "reason": "too_few_valid_anchors", "n": len(anchors),
@@ -870,24 +950,25 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
     if write:
         xdir = world_dir / "xsession"
         xdir.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(xdir / f"merged_{new_sid}_into_{old_sid}.npz",
-                            ids=ids, T_map=T_out, dist_m=dist,
-                            base_sid=base_sid, method="anchored_pose_graph_v1")
+        mp = xdir / f"merged_{new_sid}_into_{old_sid}.npz"
+        jp = xdir / f"align_{new_sid}_into_{old_sid}.json"
         tr_med_val = m["train_med"] if m["train_med"] is not None else 1.0
         thr = max(2.0 * float(tr_med_val), 1.0)       # 内外点掩码（供证据加权参考）
         rec = {"wall": round(time.time(), 1), "method": "anchored_pose_graph_v1",
-               "new_sid": new_sid, "old_sid": old_sid, "base_sid": base_sid,
+               "new_sid": new_sid, "old_sid": old_sid, "parent_sid": old_sid,
+               "base_sid": base_sid,
                **{k: v for k, v in out.items() if k not in ("ok", "written")},
                "gauge_R_G": [[round(float(v), 5) for v in row] for row in g["R_G"]],
                # 掩码只对训练锚（len = train.n）；留出锚不参与优化故无残差
                "inlier_note": "per TRAIN anchor, len==train.n; holdout anchors excluded",
                "inlier": [bool(v) for v in (m["e_train"] < thr)]}
-        jp = xdir / f"align_{new_sid}_into_{old_sid}.json"
-        tmp = jp.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(jp)                               # 原子写
+        # 先原子写 align_*.json，再原子写 merged_*.npz 作为提交点，避免并发读到新 merged 配旧/缺失 align。
+        _write_json(jp, rec)
+        _write_npz_atomic(mp, ids=ids, T_map=T_out, dist_m=dist,
+                          base_sid=base_sid, parent_sid=old_sid,
+                          method="anchored_pose_graph_v1")
         out["written"] = True
-        out["merged"] = str(xdir / f"merged_{new_sid}_into_{old_sid}.npz")
+        out["merged"] = str(mp)
         out["align"] = str(jp)
     return out
 
@@ -895,12 +976,11 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
 def align_into_auto(world_dir: Path, new_sid: str, cfg: XSessionConfig) -> dict[str, Any]:
     """会话末自动采纳入口：按约束数降序挑选旧会话，先预演过严格质量闸再落盘。不抛异常。"""
     try:
-        cpath = Path(world_dir) / "xsession" / "constraints.jsonl"
-        if not cpath.is_file():
-            return {"ok": False, "written": False, "reason": "no_constraints"}
-        cons = [json.loads(l) for l in cpath.read_text(encoding="utf-8").strip().splitlines() if l.strip()]
-    except (OSError, ValueError) as exc:
+        cons = _read_constraints(Path(world_dir))
+    except OSError as exc:
         return {"ok": False, "written": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}
+    if cons is None:
+        return {"ok": False, "written": False, "reason": "no_constraints"}
     per: dict[str, int] = {}
     for c in cons:
         if c.get("new_sid") == new_sid and c.get("old_sid") is not None:
@@ -937,10 +1017,13 @@ def align_into_auto(world_dir: Path, new_sid: str, cfg: XSessionConfig) -> dict[
             if first_prev is None:
                 first_prev, first_why = prev, gate_why
             continue
-        real = align_into(world_dir, new_sid, old_sid,
-                          tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
-                          elastic=cfg.align_elastic,
-                          min_constraints=min_c, write=True)
+        try:
+            real = align_into(world_dir, new_sid, old_sid,
+                              tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
+                              elastic=cfg.align_elastic,
+                              min_constraints=min_c, write=True)
+        except OSError as exc:
+            real = {"ok": False, "written": False, "reason": f"write_failed:{type(exc).__name__}"}
         if real.get("ok") and real.get("written"):
             return real
         attempts.append({"old_sid": old_sid, "n": n, "reason": real.get("reason", "write_failed")})
@@ -987,34 +1070,53 @@ def _effective_table_path(world_dir: Path, sid: str) -> Path | None:
 
 
 def _chain_sids(world_dir: Path, sid: str, max_hops: int = 16) -> list[str] | None:
-    """"已采纳链"上的 sid 列表（含自己、以坐标系终点结尾）；过期/成环返回 None。
+    """"已采纳链"上的 sid 列表（含自己、以坐标系终点结尾）；过期/改系/成环返回 None。
 
-    每一环都做**过期检查**：``merged_u`` 必须不早于 base 当前有效表——base 在 u 被采纳
-    之后又换过表的话，u 的坐标还停在 base 的旧系里，整条链作废（调用方必须重算 u）。
+    优先沿直接父 ``parent_sid`` 逐跳上溯（旧版 ``merged_*.npz`` 缺该键时回退到文件名
+    ``_merged_target`` 或 ``base_sid``），每一跳均校验：
+      * ``merged_u`` 不早于直接父当前有效表（以及最终 ``base_sid`` 当前有效表）；
+      * 全链 ``base_sid`` 一致且终点等于该 ``base_sid``（捕获中间父被重对齐或改系）。
     """
     chain, cur = [sid], sid
     seen = {sid}
+    expected_base: str | None = None
     for _ in range(max_hops):
         tab = session_pose_table(world_dir, cur)
         if tab is None:
             return None
-        base = tab.get("base_sid")
+        base = tab.get("base_sid") if tab.get("source") == "merged" else None
         if not base or str(base) == cur:
+            if expected_base is not None and cur != expected_base:
+                return None
             return chain
+        base_s = str(base)
+        if expected_base is None:
+            expected_base = base_s
+        elif base_s != expected_base:
+            return None
         mp = _merged_table_path(world_dir, cur)
-        bp = _effective_table_path(world_dir, str(base))
-        if mp is None or bp is None:
+        if mp is None:
+            return None
+        parent_raw = tab.get("parent_sid")
+        nxt = str(parent_raw) if parent_raw else (_merged_target(mp, cur) or base_s)
+        pp = _effective_table_path(world_dir, nxt)
+        if pp is None:
             return None
         try:
-            if mp.stat().st_mtime_ns < bp.stat().st_mtime_ns:
+            m_ns = mp.stat().st_mtime_ns
+            if m_ns < pp.stat().st_mtime_ns:
                 return None
+            if base_s != nxt:
+                bp = _effective_table_path(world_dir, base_s)
+                if bp is None or m_ns < bp.stat().st_mtime_ns:
+                    return None
         except OSError:                              # pragma: no cover - 竞态删除
             return None
-        if str(base) in seen:
+        if nxt in seen:
             return None
-        seen.add(str(base))
-        chain.append(str(base))
-        cur = str(base)
+        seen.add(nxt)
+        chain.append(nxt)
+        cur = nxt
     return None
 
 
@@ -1026,16 +1128,16 @@ def _constraint_edges(world_dir: Path) -> dict[tuple[str, str], int]:
     """
     out: dict[tuple[str, str], int] = {}
     try:
-        lines = (Path(world_dir) / "xsession" / "constraints.jsonl").read_text(
-            encoding="utf-8").strip().splitlines()
+        rows = _read_constraints(Path(world_dir))
     except OSError:
         return out
-    for ln in lines:
-        try:
-            c = json.loads(ln)
-            k = (str(c["new_sid"]), str(c["old_sid"]))
-        except (ValueError, KeyError, TypeError):
+    if not rows:
+        return out
+    for c in rows:
+        ns, os_ = c.get("new_sid"), c.get("old_sid")
+        if ns is None or os_ is None:
             continue
+        k = (str(ns), str(os_))
         out[k] = out.get(k, 0) + 1
     return out
 
@@ -1245,20 +1347,17 @@ def _verify_existing_align(world_dir: Path, sid: str) -> tuple[bool, str, str | 
     mp = _merged_table_path(world_dir, sid)
     if mp is None:
         return False, "merged_missing", None
-    target = _merged_target(mp, sid)
     tab = session_pose_table(world_dir, sid)
     if tab is None or tab.get("source") != "merged":
-        return False, "merged_invalid", target
+        return False, "merged_invalid", _merged_target(mp, sid)
+    target = tab.get("parent_sid") or _merged_target(mp, sid)
     if not (np.all(np.isfinite(tab["T_map"])) and np.all(np.isfinite(tab["dist_m"]))):
         return False, "merged_non_finite", target
     jp = mp.with_name(f"align_{mp.stem[len('merged_'):]}.json")
     if not jp.is_file():
         return False, "align_json_missing", target
-    try:
-        rec = json.loads(jp.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False, "align_json_corrupt", target
-    if not isinstance(rec, dict) or rec.get("new_sid") not in (None, sid):
+    rec = _read_json(jp)
+    if rec is None or rec.get("new_sid") not in (None, sid):
         return False, "align_json_corrupt", target
     gate_ok, why = _align_gate(rec, legacy_ok=True)
     if not gate_ok:
@@ -1370,10 +1469,11 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                     continue
                 ex_ok, ex_why, target = _verify_existing_align(world_dir, u)
                 if ex_ok:
+                    ext_anc = [anc for anc in chu[1:] if anc not in comp_set and anc != root_gauge]
                     target_ok = (target == root_gauge or target in previewable
                                  or (target is not None and target not in comp_set
-                                     and _verify_existing_align(world_dir, target)[0]))
-                    if target_ok and target not in realigned:
+                                     and all(_verify_existing_align(world_dir, anc)[0] for anc in ext_anc)))
+                    if target_ok and not any(anc in realigned for anc in chu[1:]):
                         op["status"] = "already"          # 链新鲜、align 报告过闸且已在该系：不重复算
                         ok_sids.add(u)
                         previewable.add(u)
@@ -1439,10 +1539,8 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
     xdir = world_dir / "xsession"
     xdir.mkdir(parents=True, exist_ok=True)
     jp = xdir / "world_tree.json"
-    tmp = jp.with_suffix(".json.tmp")
     try:
-        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(jp)                               # 原子写
+        _write_json(jp, report)                       # 原子写（唯一 tmp + fsync + 重试）
         report["report"] = str(jp)
     except OSError:                                   # pragma: no cover - 报告写不出去不影响结论
         report["report"] = None
@@ -1551,18 +1649,19 @@ class XSessionTracker:
         if sid in self._base_cache:
             return self._base_cache[sid]
         marker: str | None = None
-        for s in idx.manifest.get("sessions", []):
-            if s.get("sid") == sid:
-                marker = str(s.get("table", "raw"))
+        sessions = idx.manifest.get("sessions", []) if isinstance(idx.manifest, dict) else []
+        for s in sessions if isinstance(sessions, list) else []:
+            if isinstance(s, dict) and s.get("sid") == sid:
+                marker = str(s.get("table") or "raw")
                 break
-        if marker is None:
+        if marker is None or marker == "merged":
             base: str | None = None
         elif marker.startswith("merged:"):
             name = marker.split(":", 2)[1]
             try:
                 with np.load(self.world_dir / "xsession" / name) as z:
-                    base = str(z["base_sid"]) if "base_sid" in z.files else sid
-            except (OSError, KeyError, ValueError):
+                    base = (str(z["base_sid"]).strip() or sid) if "base_sid" in z.files else sid
+            except _NPZ_LOAD_ERRORS:
                 base = None
         else:
             base = sid
@@ -1619,7 +1718,11 @@ class XSessionTracker:
                     dist_m: float, k: int) -> dict[str, Any] | None:
         cfg = self.cfg.loop
         sid, old_k, _xy_old, R_old = self._index.doc(doc_i)
-        xyz, des3d = self._index.load_kf(doc_i)
+        try:
+            xyz, des3d = self._index.load_kf(doc_i)
+        except _NPZ_LOAD_ERRORS:
+            self._reject("kf_unreadable")
+            return None
         if len(des3d) < cfg.min_inliers:
             self._reject("short_map_kf")
             return None
@@ -1631,27 +1734,39 @@ class XSessionTracker:
             self._reject(why)
             return None
         # HMD 朝向不漂（跨会话也成立：旋转与平移 gauge 无关；play space 被重置会先被 yaw_jump 留痕）。
-        # 2026-10-06：绝对 6° 门实测吞真重合 ⇒ yaw_consensus 用"相对该会话对中位数"的窗（见 cfg 注释）。
-        R_err = (np.asarray(R_old, np.float64) @ rel["R_ab"]).T @ R_map
-        yaw_err = rotation_angle_deg(R_err)
-        signed = math.degrees(math.atan2(float(R_err[1, 0]), float(R_err[0, 0])))
-        theta = None
-        if self.cfg.yaw_consensus:
-            pool = self._yaw_pool.setdefault((self.sid, sid), deque(maxlen=256))
-            if len(pool) >= int(self.cfg.yaw_consensus_min):
-                theta = float(np.median(np.fromiter(pool, float)))
-            pool.append(signed)                       # 先收样：被拒的样本同样进池（中位数靠池收敛）
-        if not (np.isfinite(R_err).all() and math.isfinite(yaw_err) and yaw_err <= float(self.cfg.yaw_cap_deg)):
+        # 在世界系比较 R_err = R_map @ (R_old @ R_ab)^T：纯世界 z 轴 gauge 偏置不随 HMD 俯仰/滚转泄入倾角。
+        with np.errstate(over="ignore", invalid="ignore"):
+            R_pred = np.asarray(R_old, np.float64) @ np.asarray(rel["R_ab"], np.float64)
+            R_err = np.asarray(R_map, np.float64) @ R_pred.T
+            yaw_err = rotation_angle_deg(R_err)
+            signed = math.degrees(math.atan2(float(R_err[1, 0]), float(R_err[0, 0])))
+            tilt_err = math.degrees(math.atan2(
+                math.hypot(float(R_err[0, 2]), float(R_err[1, 2])), float(R_err[2, 2])))
+        if not (np.isfinite(R_err).all() and math.isfinite(yaw_err) and math.isfinite(signed)
+                and yaw_err <= float(self.cfg.yaw_cap_deg)):
             self._reject("rotation_mismatch")         # 硬顶：重置/坏会话（如 025013）照拦
             return None
-        yaw_diff = yaw_err if theta is None else abs(signed - theta)
-        if not (math.isfinite(yaw_diff) and yaw_diff <= cfg.yaw_tol_deg):
+        # 俯仰/滚转残差门：即使 yaw 共识 θ 已建立，也始终约束重力轴倾角 ≤ yaw_tol_deg。
+        if not (math.isfinite(tilt_err) and tilt_err <= float(cfg.yaw_tol_deg)):
             self._reject("rotation_mismatch")
             return None
-        t_ab = rel["t_ab"]
-        off = float(np.hypot(*t_ab[:2]))
-        if not (np.isfinite(t_ab).all() and math.isfinite(off) and off <= cfg.max_offset_m):
+        t_ab = np.asarray(rel["t_ab"], np.float64)
+        with np.errstate(over="ignore", invalid="ignore"):
+            off = float(np.hypot(t_ab[0], t_ab[1])) if t_ab.size >= 2 else float("nan")
+        if not (np.isfinite(t_ab).all() and math.isfinite(off) and off <= float(cfg.max_offset_m)):
             self._reject("too_far")
+            return None
+        # 2026-10-06：绝对 6° 门实测吞真重合 ⇒ yaw_consensus 用"相对该会话对循环中位数"的窗。
+        # 入池在有限性 / yaw_cap_deg / 俯仰滚转 / too_far 之后、yaw_tol_deg 之前（C18 §洞 4），
+        # 既防坏样本与 NaN 污染 256 池，又保留冷启动阶段中位数收敛能力。
+        theta: float | None = None
+        if self.cfg.yaw_consensus:
+            pool = self._yaw_pool.setdefault((self.sid, sid), deque(maxlen=256))
+            theta = _circular_median_deg(pool, int(self.cfg.yaw_consensus_min))
+            pool.append(_wrap_deg(signed))
+        yaw_diff = yaw_err if theta is None else abs(_wrap_deg(signed - theta))
+        if not (math.isfinite(yaw_diff) and yaw_diff <= float(cfg.yaw_tol_deg)):
+            self._reject("rotation_mismatch")
             return None
         rec = {"wall": round(time.time(), 3), "new_sid": self.sid, "new_kf": k,
                "old_sid": sid, "old_kf": old_k, "score": round(score, 3),
@@ -1665,6 +1780,8 @@ class XSessionTracker:
             xdir.mkdir(parents=True, exist_ok=True)
             with open(xdir / "constraints.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
         except OSError:
             pass                                      # 写盘失败只丢留痕，不影响内存态
         with self._lock:
@@ -1732,7 +1849,7 @@ class XSessionTracker:
                 idx.dirs[self.sid] = self.session_dir
             idx.manifest = {**idx.manifest, "built_wall": time.time(),
                             "sessions": list(idx.manifest.get("sessions", []))
-                            + [{"sid": self.sid, "features": len(ks)}]}
+                            + [{"sid": self.sid, "features": len(ks), "table": "raw"}]}
             _save_index(self.world_dir, idx, idx.manifest)
             out.update(written=True, docs=len(ks), sessions=idx.manifest["sessions"])
         except Exception as exc:                      # noqa: BLE001 - 写回失败不能拖垮 stop

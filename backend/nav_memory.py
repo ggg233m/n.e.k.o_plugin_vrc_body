@@ -20,7 +20,9 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import itertools
 import json
 import os
 import queue
@@ -28,18 +30,28 @@ import re
 import shutil
 import threading
 import time
+import uuid
+import zipfile
+import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import cv2
 import numpy as np
 
-from .world_model import sanitize_world_key
+try:
+    from .world_model import sanitize_world_key
+except ImportError:                                          # pragma: no cover - 离线脚本单文件加载
+    from world_model import sanitize_world_key               # type: ignore[no-redef]
 
 SCHEMA = 1
 _SID_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 _LABEL_MAX = 80
+# numpy.load 读取损坏 npz 时，zipfile.BadZipFile / zlib.error / EOFError 均直接继承 Exception，
+# 必须与 OSError / KeyError / ValueError 一并捕获，防止损坏产物破坏回退路径。
+_NPZ_LOAD_ERRORS = (OSError, KeyError, ValueError, zipfile.BadZipFile, zlib.error, EOFError)
+_TMP_SEQ = itertools.count(1)
 
 
 @dataclass
@@ -62,8 +74,49 @@ def world_dir_name(world_key: str) -> str:
     return f"{sanitize_world_key(world_key)[:80]}-{digest}"
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
-    """写临时文件再原子改名。
+def _unique_tmp_path(path: Path) -> Path:
+    """生成同目录唯一临时文件名，避免多线程/多进程并发写盘互相覆盖。"""
+    return path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{next(_TMP_SEQ):x}_{uuid.uuid4().hex[:8]}")
+
+
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 5) -> None:
+    """原子替换 ``src -> dst``，带 Windows ``PermissionError``（WinError 5）短重试。"""
+    last: OSError | None = None
+    n_att = max(1, int(attempts))
+    for attempt in range(n_att):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:          # WinError 5：目标被占用
+            last = exc
+            if attempt + 1 < n_att:
+                time.sleep(0.01 * (attempt + 1))    # 10/20/30/40 ms
+    assert last is not None
+    raise last
+
+
+@contextlib.contextmanager
+def _atomic_open(path: Path | str) -> Iterator[Any]:
+    """打开同目录唯一临时二进制文件：退出时 flush + fsync 并原子改名，任何失败均清理临时文件。"""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_tmp_path(dst)
+    try:
+        with open(tmp, "wb") as f:
+            yield f
+            f.flush()
+            os.fsync(f.fileno())
+        _replace_with_retry(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _write_atomic(path: Path | str, data: bytes) -> None:
+    """写唯一临时文件、flush + fsync 后再原子改名。
 
     ⚠️ Windows 上 ``os.replace`` 会**偶发** ``PermissionError: [WinError 5]``：
     目标文件正被另一个进程短暂打开（杀毒实时扫描 / 索引器 / 阅读器）时，
@@ -74,22 +127,32 @@ def _write_atomic(path: Path, data: bytes) -> None:
     这是**真实的写盘缺陷**，不是测试问题：线上同样会在同样的时机丢会话状态。
     重试几次即可——竞争窗口是毫秒级。超过预算仍然抛出，**不静默吞掉**。
     """
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    last: OSError | None = None
-    for attempt in range(5):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError as exc:          # WinError 5：目标被占用
-            last = exc
-            time.sleep(0.01 * (attempt + 1))    # 10/20/30/40 ms
-    assert last is not None
-    raise last
+    with _atomic_open(path) as f:
+        f.write(data)
 
 
-def _write_json(path: Path, obj: dict[str, Any]) -> None:
+def _write_json(path: Path | str, obj: Any) -> None:
     _write_atomic(path, json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8"))
+
+
+def _write_npz_atomic(path: Path | str, *, compressed: bool = True, **arrays: Any) -> None:
+    """原子写 ``.npz``：必须传已打开的二进制文件对象，避免 numpy 对非 ``.npz`` 临时名自动追加后缀。"""
+    saver = np.savez_compressed if compressed else np.savez
+    with _atomic_open(path) as f:
+        saver(f, **arrays)
+
+
+def _parse_xsession_name(name: str, prefix: str, suffix: str) -> tuple[str | None, str | None]:
+    """解析 ``<prefix><owner>_into_<target><suffix>`` 或 ``<prefix><owner><suffix>``。"""
+    if not (name.startswith(prefix) and name.endswith(suffix)):
+        return None, None
+    body = name[len(prefix):-len(suffix)]
+    if not body:
+        return None, None
+    if "_into_" in body:
+        owner, target = body.split("_into_", 1)
+        return (owner or None), (target or None)
+    return body, None
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -197,10 +260,13 @@ class SessionWriter:
 
     def close(self, table: dict[str, np.ndarray] | None, status: str = "complete",
               timeout_s: float = 5.0) -> dict[str, Any]:
-        if not self._closed:
-            self._closed = True
+        with self._lock:
+            do_close = not self._closed
+            if do_close:
+                self._closed = True
+        if do_close:
             self._q.put(("close", table, status))     # 阻塞放入：收尾那一条不能丢
-            self._thread.join(timeout=timeout_s)
+        self._thread.join(timeout=timeout_s)
         return self.status()
 
     def _put(self, item: tuple) -> None:
@@ -333,6 +399,7 @@ class NavMemoryStore:
         self._lock = threading.RLock()
         self._active: SessionWriter | None = None
         self._active_world: Path | None = None
+        self._ending = False
         self._recovered = 0
         self._last_prune: dict[str, Any] | None = None
         self._size_cache: dict[str, tuple[float, int]] = {}
@@ -381,11 +448,20 @@ class NavMemoryStore:
 
     def end(self, table: dict[str, np.ndarray] | None, status: str = "complete") -> dict[str, Any] | None:
         with self._lock:
-            writer, self._active = self._active, None
-            self._active_world = None
-        if writer is None:
-            return None
-        result = writer.close(table, status)
+            writer = self._active
+            if writer is None or self._ending:
+                return None
+            # 保持 _active / _active_world 直到 writer.close() 刷盘结束，
+            # 防止 HTTP 线程或并发 begin/prune 在收尾期间删改正在落盘的会话。
+            self._ending = True
+        try:
+            result = writer.close(table, status)
+        finally:
+            with self._lock:
+                if self._active is writer:
+                    self._active = None
+                    self._active_world = None
+                self._ending = False
         self.prune()
         return result
 
@@ -484,36 +560,75 @@ class NavMemoryStore:
             return {"deleted_world": world_id, "freed_mb": round(freed / 1e6, 2)}
 
     def prune(self) -> dict[str, Any]:
-        """配额清理：每个世界超出会话数/字节就删最旧的未钉会话，然后全局超额同样处理。钉住和进行中的永不删。"""
+        """配额清理：每个世界超出会话数/字节就删最旧的未受保护会话，然后全局超额同样处理。
+
+        受保护会话：进行中、已钉住、以及被 ``prior.json`` 或存活 ``xsession/merged_*.npz``
+        引用的 ``base_sid`` / ``parent_sid``（根与祖先会话永不被驱逐）。
+        清理后同步移除不归属任何存活会话且未被 ``prior.json`` 引用的孤儿 ``xsession/`` 产物。
+        """
         with self._lock:
             deleted: list[str] = []
             freed = 0
+            pruned_by_world: dict[Path, set[str]] = {}
             for wdir in self._world_dirs():
                 sessions = [(s, _dir_bytes(s)) for s in self._session_dirs(wdir)]
+                surviving = {s.name for s, _ in sessions}
                 total = sum(b for _, b in sessions)
-                for sdir, b in list(sessions):
-                    if (len(sessions) <= self.cfg.max_sessions_per_world
-                            and total <= self.cfg.max_world_mb * 1e6):
+                while (len(sessions) > self.cfg.max_sessions_per_world
+                       or total > self.cfg.max_world_mb * 1e6):
+                    refs = self._referenced_sids(wdir, surviving)
+                    progressed = False
+                    for sdir, b in list(sessions):
+                        if (len(sessions) <= self.cfg.max_sessions_per_world
+                                and total <= self.cfg.max_world_mb * 1e6):
+                            break
+                        if self._protected(sdir, referenced=refs):
+                            continue
+                        shutil.rmtree(sdir, ignore_errors=True)
+                        sessions.remove((sdir, b))
+                        surviving.discard(sdir.name)
+                        total -= b
+                        freed += b
+                        deleted.append(f"{wdir.name}/{sdir.name}")
+                        pruned_by_world.setdefault(wdir, set()).add(sdir.name)
+                        refs = self._referenced_sids(wdir, surviving)
+                        progressed = True
+                    if not progressed:
                         break
-                    if self._protected(sdir):
+            everything = sorted(((s, _dir_bytes(s)) for w in self._world_dirs() for s in self._session_dirs(w)),
+                                key=lambda x: x[0].name)
+            surv_by_world: dict[Path, set[str]] = {}
+            for sdir, _ in everything:
+                surv_by_world.setdefault(sdir.parent.parent, set()).add(sdir.name)
+            refs_by_world: dict[Path, set[str]] = {}
+            total = sum(b for _, b in everything)
+            while total > self.cfg.max_total_mb * 1e6:
+                progressed = False
+                for sdir, b in list(everything):
+                    if total <= self.cfg.max_total_mb * 1e6:
+                        break
+                    wdir = sdir.parent.parent
+                    refs = refs_by_world.get(wdir)
+                    if refs is None:
+                        refs = self._referenced_sids(wdir, surv_by_world.get(wdir, set()))
+                        refs_by_world[wdir] = refs
+                    if self._protected(sdir, referenced=refs):
                         continue
                     shutil.rmtree(sdir, ignore_errors=True)
-                    sessions.remove((sdir, b))
+                    everything.remove((sdir, b))
+                    surv_by_world.setdefault(wdir, set()).discard(sdir.name)
+                    refs_by_world.pop(wdir, None)
                     total -= b
                     freed += b
                     deleted.append(f"{wdir.name}/{sdir.name}")
-            everything = sorted(((s, _dir_bytes(s)) for w in self._world_dirs() for s in self._session_dirs(w)),
-                                key=lambda x: x[0].name)
-            total = sum(b for _, b in everything)
-            for sdir, b in everything:
-                if total <= self.cfg.max_total_mb * 1e6:
+                    pruned_by_world.setdefault(wdir, set()).add(sdir.name)
+                    progressed = True
+                if not progressed:
                     break
-                if self._protected(sdir):
-                    continue
-                shutil.rmtree(sdir, ignore_errors=True)
-                total -= b
-                freed += b
-                deleted.append(f"{sdir.parent.parent.name}/{sdir.name}")
+            for wdir in self._world_dirs():
+                surviving = {s.name for s in self._session_dirs(wdir)}
+                freed += self._cleanup_xsession_orphans(
+                    wdir, surviving, pruned_by_world.get(wdir, set()))
             self._last_prune = {"wall": time.time(), "deleted": deleted, "freed_mb": round(freed / 1e6, 2)}
             return dict(self._last_prune)
 
@@ -525,8 +640,111 @@ class NavMemoryStore:
         if self._active_dir() == sdir:
             raise PermissionError("session_active")
 
-    def _protected(self, sdir: Path) -> bool:
-        return self._active_dir() == sdir or bool((_read_json(sdir / "session.json") or {}).get("pinned"))
+    @staticmethod
+    def _prior_referenced_sids(wdir: Path) -> set[str]:
+        refs: set[str] = set()
+        doc = _read_json(wdir / "prior" / "prior.json")
+        if doc is None:
+            return refs
+        for key in ("base_sid", "parent_sid"):
+            val = doc.get(key)
+            if isinstance(val, str) and val.strip():
+                refs.add(val.strip())
+        return refs
+
+    @classmethod
+    def _referenced_sids(cls, wdir: Path, surviving_sids: set[str] | None = None) -> set[str]:
+        """收集被 ``prior.json`` 或存活会话的 ``merged_*.npz`` 引用的 ``base_sid`` / ``parent_sid``。"""
+        if surviving_sids is None:
+            surviving_sids = {p.name for p in cls._session_dirs(wdir)}
+        refs = cls._prior_referenced_sids(wdir)
+        keep_owners = surviving_sids | refs
+        xdir = wdir / "xsession"
+        if not xdir.is_dir():
+            return refs
+        try:
+            entries = sorted(xdir.iterdir())
+        except OSError:
+            return refs
+        for p in entries:
+            if not p.is_file():
+                continue
+            owner, target = _parse_xsession_name(p.name, "merged_", ".npz")
+            if owner is None or owner not in keep_owners:
+                continue
+            try:
+                with np.load(p) as z:
+                    files = set(z.files)
+                    if "base_sid" in files:
+                        base = str(z["base_sid"]).strip()
+                        if base:
+                            refs.add(base)
+                    if "parent_sid" in files:
+                        parent = str(z["parent_sid"]).strip()
+                        if parent:
+                            refs.add(parent)
+                    elif target:
+                        refs.add(target)
+            except _NPZ_LOAD_ERRORS:
+                continue
+        return refs
+
+    @classmethod
+    def _cleanup_xsession_orphans(cls, wdir: Path, surviving_sids: set[str],
+                                  pruned_sids: set[str]) -> int:
+        """清理孤儿 ``merged_*.npz`` / ``align_*.json``，不删除存活会话或 ``prior.json`` 引用的产物。"""
+        xdir = wdir / "xsession"
+        if not xdir.is_dir():
+            return 0
+        prior_refs = cls._prior_referenced_sids(wdir)
+        keep_sids = surviving_sids | prior_refs
+        try:
+            entries = sorted(xdir.iterdir())
+        except OSError:
+            return 0
+        freed = 0
+        # 先清 merged，再清 align（避免残留无对应 merged 且指向已删目标的 align）。
+        for p in entries:
+            if not p.is_file():
+                continue
+            owner, target = _parse_xsession_name(p.name, "merged_", ".npz")
+            if owner is None:
+                continue
+            if owner not in keep_sids or (target is not None and target in pruned_sids):
+                try:
+                    sz = p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    freed += sz
+                except OSError:
+                    pass
+        for p in entries:
+            if not p.is_file():
+                continue
+            owner, target = _parse_xsession_name(p.name, "align_", ".json")
+            if owner is None:
+                continue
+            if owner not in keep_sids:
+                remove = True
+            elif target is not None and target not in keep_sids:
+                paired = xdir / f"merged_{owner}_into_{target}.npz"
+                remove = (target in pruned_sids) or not paired.is_file()
+            else:
+                remove = False
+            if remove:
+                try:
+                    sz = p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    freed += sz
+                except OSError:
+                    pass
+        return freed
+
+    def _protected(self, sdir: Path, referenced: set[str] | None = None) -> bool:
+        if self._active_dir() == sdir or bool((_read_json(sdir / "session.json") or {}).get("pinned")):
+            return True
+        if referenced is None:
+            referenced = self._referenced_sids(sdir.parent.parent)
+        return sdir.name in referenced
 
     def _world_dirs(self) -> list[Path]:
         if not self.root.is_dir():
