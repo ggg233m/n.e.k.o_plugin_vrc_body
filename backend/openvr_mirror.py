@@ -216,26 +216,47 @@ class MirrorEye:
             return
         self._scratch_format = fmt
 
-    def copy(self) -> None:
-        """只提交 GPU 拷贝，不等待。配合 :meth:`map_rgb` 实现两眼同帧取样。
+    def _copy_region_fn(self) -> Any:
+        return _vtbl_call(
+            self._context, _VTBL_CONTEXT_COPY_SUBRESOURCE_REGION, None,
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p)
 
-        开了 GPU 缩放时是三步：镜像 → mip0（同分辨率，走显存内拷贝）→
-        GenerateMips → 取第 ``_mip`` 级到 staging。三步都在 GPU 上排队，
-        回读量降到 1/4**mip，这才是省掉那 37 MB PCIe 传输的地方。
+    def snapshot(self) -> None:
+        """只提交源镜像纹理的抓拍拷贝，不触发 ``GenerateMips`` 也不等待。
+
+        未开 GPU 缩放时直接 ``CopyResource`` 到 staging；开启时仅把镜像拷贝到
+        ``_scratch`` 的 mip 0，便于双目采集把左右眼 ``snapshot()`` 紧挨着入队，
+        避免左眼 ``GenerateMips`` 插在右眼源拷贝之前拉宽采样间隔（ST-9）。
         """
         if not self._mip:
             _vtbl_call(self._context, _VTBL_CONTEXT_COPY_RESOURCE, None, ctypes.c_void_p,
                        ctypes.c_void_p)(self._context, self._staging, self._texture)
             return
-        copy_region = _vtbl_call(
-            self._context, _VTBL_CONTEXT_COPY_SUBRESOURCE_REGION, None,
-            ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p)
         # 源 box 传 NULL = 整个 subresource。TYPELESS→UNORM 是同族，允许。
-        copy_region(self._context, self._scratch, 0, 0, 0, 0, self._texture, 0, None)
+        self._copy_region_fn()(self._context, self._scratch, 0, 0, 0, 0, self._texture, 0, None)
+
+    def downsample(self) -> None:
+        """对已抓拍的 ``_scratch`` 入队 ``GenerateMips`` 并拷出目标 mip 到 staging。
+
+        未开 GPU 缩放（``not self._mip``）时为空操作。
+        """
+        if not self._mip:
+            return
         _vtbl_call(self._context, _VTBL_CONTEXT_GENERATE_MIPS, None, ctypes.c_void_p)(
             self._context, self._scratch_srv)
-        copy_region(self._context, self._staging, 0, 0, 0, 0, self._scratch, self._mip, None)
+        self._copy_region_fn()(self._context, self._staging, 0, 0, 0, 0, self._scratch, self._mip, None)
+
+    def copy(self) -> None:
+        """只提交 GPU 拷贝，不等待。配合 :meth:`map_rgb` 实现两眼同帧取样。
+
+        等价于顺序调用 :meth:`snapshot` 与 :meth:`downsample`：开了 GPU 缩放时是
+        三步：镜像 → mip0（同分辨率，走显存内拷贝）→ GenerateMips → 取第
+        ``_mip`` 级到 staging。三步都在 GPU 上排队，回读量降到 1/4**mip，
+        这才是省掉那 37 MB PCIe 传输的地方。
+        """
+        self.snapshot()
+        self.downsample()
 
     def flush(self) -> None:
         """显式冲刷 D3D11 立即上下文，促使已入队的拷贝命令提交到 GPU。"""
@@ -332,6 +353,22 @@ class MirrorEye:
             self._srv = ctypes.c_void_p()
 
 
+def _enqueue_stereo_copy(left: Any, right: Any) -> None:
+    """优先两眼连着 ``snapshot`` 再 ``downsample``；旧桩缺少接口时退回 ``copy``。"""
+    l_snap = getattr(left, "snapshot", None)
+    r_snap = getattr(right, "snapshot", None)
+    l_down = getattr(left, "downsample", None)
+    r_down = getattr(right, "downsample", None)
+    if callable(l_snap) and callable(r_snap) and callable(l_down) and callable(r_down):
+        l_snap()
+        r_snap()
+        l_down()
+        r_down()
+        return
+    left.copy()
+    right.copy()
+
+
 def read_stereo(left: MirrorEye, right: MirrorEye,
                 size: tuple[int, int] | None = None) -> tuple[Any, Any]:
     """两眼**同一合成帧**的画面。
@@ -341,10 +378,12 @@ def read_stereo(left: MirrorEye, right: MirrorEye,
     静止时看不出来；行走时实测每帧立体点从 1118 掉到 155（run2），剩下的点
     水平视差里还混着运动光流，导致尺度随深度系统性漂移。
 
-    这里两次 CopyResource 连着入队，GPU 按序执行、间隔远小于一帧，再统一 Map。
+    这里先让两眼连续 :meth:`~MirrorEye.snapshot`（开启 GPU 缩放时仅拷镜像到
+    各自 ``_scratch`` 的 mip 0，不让左眼 ``GenerateMips`` 插在右眼抓拍前），
+    再分别 :meth:`~MirrorEye.downsample`，最后统一 Map；若传入仅实现 ``copy``
+    的旧桩则自动回退到连续 ``copy()``。
     """
-    left.copy()
-    right.copy()
+    _enqueue_stereo_copy(left, right)
     return left.map_rgb(size), right.map_rgb(size)
 
 

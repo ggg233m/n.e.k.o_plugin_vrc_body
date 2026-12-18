@@ -1,4 +1,4 @@
-"""backend/openvr_mirror.py 契约与 ST-5 设备丢失 / 纹理描述变化单元测试。"""
+"""backend/openvr_mirror.py 契约、ST-5 设备丢失/纹理描述变化与 ST-9 抓拍拆分单元测试。"""
 from __future__ import annotations
 
 import ctypes
@@ -259,6 +259,171 @@ class MapRgbDeviceRemovedTest(unittest.TestCase):
             eye.close()
         self.assertEqual(sorted(released), [0x11, 0x12, 0x13, 0x14])
         self.assertEqual(srv_releases, [0x15])
+
+
+class StereoSnapshotSplitTest(unittest.TestCase):
+    @staticmethod
+    def _make_pair(ctx: ctypes.c_void_p, mip: int) -> tuple[openvr_mirror.MirrorEye, openvr_mirror.MirrorEye]:
+        left = _make_stub_eye(eye=0, texture=ctypes.c_void_p(0xA100))
+        left._context = ctx
+        left._scratch = ctypes.c_void_p(0xA200)
+        left._scratch_srv = ctypes.c_void_p(0xA300)
+        left._staging = ctypes.c_void_p(0xA400)
+        left._mip = mip
+
+        right = _make_stub_eye(eye=1, texture=ctypes.c_void_p(0xB100))
+        right._context = ctx
+        right._scratch = ctypes.c_void_p(0xB200)
+        right._scratch_srv = ctypes.c_void_p(0xB300)
+        right._staging = ctypes.c_void_p(0xB400)
+        right._mip = mip
+        return left, right
+
+    def _recorder(self, events: list[tuple[object, ...]]):
+        def fake_vtbl(_ptr: object, index: int, *sig: object):
+            if index == openvr_mirror._VTBL_CONTEXT_COPY_RESOURCE:
+                self.assertEqual(sig, (None, ctypes.c_void_p, ctypes.c_void_p))
+
+                def copy_res(c: object, dst: object, src: object) -> None:
+                    events.append(("copy_resource", c, dst, src))
+
+                return copy_res
+            if index == openvr_mirror._VTBL_CONTEXT_COPY_SUBRESOURCE_REGION:
+                self.assertEqual(
+                    sig,
+                    (
+                        None,
+                        ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+                        ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p,
+                    ),
+                )
+
+                def copy_region(
+                    c: object, dst: object, dst_sub: int, x: int, y: int, z: int,
+                    src: object, src_sub: int, box: object,
+                ) -> None:
+                    events.append(("copy_region", c, dst, dst_sub, x, y, z, src, src_sub, box))
+
+                return copy_region
+            if index == openvr_mirror._VTBL_CONTEXT_GENERATE_MIPS:
+                self.assertEqual(sig, (None, ctypes.c_void_p))
+
+                def gen_mips(c: object, srv: object) -> None:
+                    events.append(("gen_mips", c, srv))
+
+                return gen_mips
+            if index == openvr_mirror._VTBL_CONTEXT_MAP:
+                def map_fn(c: object, res: object, sub: int, map_type: int, flags: int, _mapped: object) -> int:
+                    events.append(("map", c, res, sub, map_type, flags))
+                    return 0
+
+                return map_fn
+            raise AssertionError(f"unexpected vtbl index {index}")
+
+        return fake_vtbl
+
+    def test_read_stereo_mip_snapshots_both_eyes_before_gen_mips(self) -> None:
+        ctx = ctypes.c_void_p(0x2000)
+        left, right = self._make_pair(ctx, mip=2)
+        right._mip = 3
+        events: list[tuple[object, ...]] = []
+        with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=self._recorder(events)):
+            self.assertEqual(openvr_mirror.read_stereo(left, right), (None, None))
+
+        expected = [
+            ("copy_region", ctx, left._scratch, 0, 0, 0, 0, left._texture, 0, None),
+            ("copy_region", ctx, right._scratch, 0, 0, 0, 0, right._texture, 0, None),
+            ("gen_mips", ctx, left._scratch_srv),
+            ("copy_region", ctx, left._staging, 0, 0, 0, 0, left._scratch, 2, None),
+            ("gen_mips", ctx, right._scratch_srv),
+            ("copy_region", ctx, right._staging, 0, 0, 0, 0, right._scratch, 3, None),
+            ("map", ctx, left._staging, 0, openvr_mirror._D3D11_MAP_READ, 0),
+            ("map", ctx, right._staging, 0, openvr_mirror._D3D11_MAP_READ, 0),
+        ]
+        self.assertEqual(events, expected)
+        self.assertLess(events.index(expected[1]), events.index(expected[2]))
+
+    def test_no_mip_snapshot_copy_resource_downsample_noop_and_read_stereo(self) -> None:
+        ctx = ctypes.c_void_p(0x2000)
+        left, right = self._make_pair(ctx, mip=0)
+        events: list[tuple[object, ...]] = []
+        with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=self._recorder(events)):
+            left.snapshot()
+            self.assertEqual(events, [("copy_resource", ctx, left._staging, left._texture)])
+            events.clear()
+            left.downsample()
+            self.assertEqual(events, [])
+            self.assertEqual(openvr_mirror.read_stereo(left, right), (None, None))
+
+        self.assertEqual(
+            events,
+            [
+                ("copy_resource", ctx, left._staging, left._texture),
+                ("copy_resource", ctx, right._staging, right._texture),
+                ("map", ctx, left._staging, 0, openvr_mirror._D3D11_MAP_READ, 0),
+                ("map", ctx, right._staging, 0, openvr_mirror._D3D11_MAP_READ, 0),
+            ],
+        )
+
+    def test_copy_delegates_to_snapshot_then_downsample(self) -> None:
+        ctx = ctypes.c_void_p(0x2000)
+        eye_mip, eye_full = self._make_pair(ctx, mip=2)
+        eye_full._mip = 0
+
+        events: list[tuple[object, ...]] = []
+        with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=self._recorder(events)):
+            eye_mip.copy()
+        self.assertEqual(
+            events,
+            [
+                ("copy_region", ctx, eye_mip._scratch, 0, 0, 0, 0, eye_mip._texture, 0, None),
+                ("gen_mips", ctx, eye_mip._scratch_srv),
+                ("copy_region", ctx, eye_mip._staging, 0, 0, 0, 0, eye_mip._scratch, 2, None),
+            ],
+        )
+
+        events.clear()
+        with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=self._recorder(events)):
+            eye_full.copy()
+        self.assertEqual(events, [("copy_resource", ctx, eye_full._staging, eye_full._texture)])
+
+        order: list[str] = []
+        with mock.patch.object(eye_mip, "snapshot", side_effect=lambda: order.append("snapshot")), \
+                mock.patch.object(eye_mip, "downsample", side_effect=lambda: order.append("downsample")):
+            eye_mip.copy()
+        self.assertEqual(order, ["snapshot", "downsample"])
+
+    def test_read_stereo_falls_back_to_copy_for_legacy_stubs(self) -> None:
+        order: list[object] = []
+
+        class _LegacyEye:
+            def __init__(self, tag: str) -> None:
+                self._tag = tag
+
+            def copy(self) -> None:
+                order.append(f"{self._tag}.copy")
+
+            def map_rgb(self, size: tuple[int, int] | None = None) -> str:
+                order.append((f"{self._tag}.map", size))
+                return self._tag
+
+        res = openvr_mirror.read_stereo(_LegacyEye("L"), _LegacyEye("R"), size=(320, 180))  # type: ignore[arg-type]
+        self.assertEqual(res, ("L", "R"))
+        self.assertEqual(order, ["L.copy", "R.copy", ("L.map", (320, 180)), ("R.map", (320, 180))])
+
+        # 仅单侧具备 snapshot/downsample 时同样回退 copy()，不混调。
+        order.clear()
+
+        class _SplitEye(_LegacyEye):
+            def snapshot(self) -> None:
+                order.append(f"{self._tag}.snapshot")
+
+            def downsample(self) -> None:
+                order.append(f"{self._tag}.downsample")
+
+        res = openvr_mirror.read_stereo(_SplitEye("L"), _LegacyEye("R"))  # type: ignore[arg-type]
+        self.assertEqual(res, ("L", "R"))
+        self.assertEqual(order, ["L.copy", "R.copy", ("L.map", None), ("R.map", None)])
 
 
 if __name__ == "__main__":
