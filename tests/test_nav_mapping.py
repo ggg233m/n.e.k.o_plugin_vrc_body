@@ -837,13 +837,20 @@ class SessionTests(unittest.TestCase):
         now = [0.0]
         sess = self._sess(lambda: now[0])
         seen = set()
+        late = set()
         t = 0.0
         while t < 200.0:
             now[0] = t
-            seen.add(sess.step(self.est(0.5, 0.0), local_stop=True)["state"])
+            st = sess.step(self.est(0.5, 0.0), local_stop=True)["state"]
+            seen.add(st)
+            if t >= 40.0:
+                late.add(st)
             t += 0.5
         self.assertEqual(sess._scan_budget, 0)          # 额度用光
-        self.assertEqual(seen, {"stopped", "stalled_scan"})
+        # 预算耗尽后拍临时障碍触发同步重规划，A* 给出偏离受阻扇区的绕行路径会放行 1 次有界 local_obstacle_turn；
+        # 因桩朝向冻结，超过 LOCAL_TURN_MAX_S 后必须退回并稳定停在 stopped。
+        self.assertEqual(seen, {"stopped", "stalled_scan", "turning"})
+        self.assertEqual(late, {"stopped"})
         # 额度用光后必须退回 stopped（不再原地转圈）
         now[0] = 500.0
         self.assertEqual(sess.step(self.est(0.5, 0.0), local_stop=True)["state"], "stopped")

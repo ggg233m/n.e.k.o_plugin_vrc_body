@@ -3674,6 +3674,74 @@ def test_corner_local_obstacle_turn_and_no_stall_scan_pingpong() -> None:
     detour = sess2.step({"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(120.0), "sigma_m": 0.1}, local_stop=False)
     assert detour["state"] == "following" and detour["forward"] > 0.0
 
+    # (d) 复现 s10 R1/R2：_scan_budget == 0 且仍面朝障碍（local_stop=True）时，
+    #     重规划到身后未受阻绕行方向必须允许 local_obstacle_turn 转身脱困；
+    #     但原受阻方向（即使 BLOCK_TTL_S 过期）、冻结朝向（含 local_stop 抖动）与 360° 来回换向都必须有界停住。
+    now_d = [100.0]
+    sess_d = _make_sess(now_d, [])
+    sess_d._last_xy = (0.0, 0.0)
+    sess_d._last_fwd = (math.cos(math.radians(-90.0)), math.sin(math.radians(-90.0)))
+    sess_d._scan_budget = 0
+    sess_d._record_local_block((0.0, 0.0), sess_d._last_fwd, ("stopped", "local_obstacle"), now_d[0])
+    # d1) 即使超过 BLOCK_TTL_S，仍指向受阻扇区（-90°）且偏角 >20° 也不得折返
+    sess_d.follower = PathFollower([[0.0, 0.0], [0.0, -3.0]], FollowConfig())
+    now_d[0] += sess_d.BLOCK_TTL_S + 5.0
+    o_blk = sess_d.step({"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(-120.0), "sigma_m": 0.1}, local_stop=True)
+    assert o_blk["state"] == "stopped" and o_blk["turn_rate"] == 0.0
+    # d2) 新绕行方向在身后（+135°），面朝传送门（-90°，local_stop=True）立即允许转身并最终进入 following
+    sess_d.follower = PathFollower(
+        [[0.0, 0.0], [3.0 * math.cos(math.radians(135.0)), 3.0 * math.sin(math.radians(135.0))]],
+        FollowConfig(),
+    )
+    yaw_d = -90.0
+    saw_detour_turn = False
+    for _ in range(30):
+        ls = -115.0 <= yaw_d <= -65.0
+        o = sess_d.step({"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(yaw_d), "sigma_m": 0.1}, local_stop=ls)
+        assert not (ls and o["forward"] > 0.0)
+        if o["state"] == "turning" and o.get("reason") == "local_obstacle_turn":
+            saw_detour_turn = True
+        yaw_d = _wrap_deg(yaw_d + math.degrees(float(o["turn_rate"])) * dt)
+        if o["state"] == "following":
+            break
+        now_d[0] += dt
+    assert saw_detour_turn is True and o["state"] == "following"
+    # 前进 >=0.5 m 后预算与绕行额度一并恢复
+    sess_d.step({"state": "localized", "xy": (0.6 * math.cos(math.radians(135.0)), 0.6 * math.sin(math.radians(135.0))), "theta": math.radians(135.0), "sigma_m": 0.1}, local_stop=False)
+    assert sess_d._scan_budget == sess_d.STALL_SCAN_TURNS
+    assert sess_d._detour_turns_left == sess_d.STALL_DETOUR_TURNS
+    assert sess_d._exhausted_bl_done is False
+    # d3) 冻结朝向 + local_stop 抖动 -> 超过 LOCAL_TURN_MAX_S 停住；360° 盒子连续换向 -> 超过 STALL_DETOUR_TURNS 停住
+    sess_d._scan_budget = 0
+    sess_d._record_local_block((0.0, 0.0), (0.0, -1.0), ("stopped", "local_obstacle"), now_d[0])
+    est_f = {"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(-90.0), "sigma_m": 0.1}
+    sess_d.follower = PathFollower([[0.0, 0.0], [3.0, 0.0]], FollowConfig())  # 第 1 个绕行方向 0°
+    assert sess_d.step(est_f, local_stop=True)["reason"] == "local_obstacle_turn"
+    now_d[0] += 1.0
+    sess_d.step(est_f, local_stop=False)  # 抖动不得刷新 _detour_turn_since
+    now_d[0] += sess_d.LOCAL_TURN_MAX_S
+    assert sess_d.step(est_f, local_stop=True)["state"] == "stopped"
+    sess_d.follower = PathFollower([[0.0, 0.0], [0.0, 3.0]], FollowConfig())  # 第 2 个绕行方向 +90°
+    assert sess_d.step(est_f, local_stop=True)["reason"] == "local_obstacle_turn"
+    sess_d.follower = PathFollower([[0.0, 0.0], [-3.0, 0.0]], FollowConfig())  # 第 3 个绕行方向 180°（超限）
+    assert sess_d.step(est_f, local_stop=True)["state"] == "stopped"
+
+    # (e) 扫开折返阶段已提前置 _block_marked_for 后，若预算耗尽仍指向受阻扇区，explore 仍需拉黑该前沿一次并请求重规划
+    now_e = [0.0]
+    replans_e: list[int] = []
+    sess_e = _make_sess(now_e, replans_e)
+    sess_e._anchor = (0, (0.0, -3.0))
+    sess_e.mapper.resolve = lambda _anc: (0.0, -3.0)  # type: ignore[method-assign]
+    sess_e.follower = PathFollower([[0.0, 0.0], [0.0, -3.0]], FollowConfig())
+    sess_e._last_xy = (0.0, 0.0)
+    sess_e._scan_budget = 0
+    sess_e._record_local_block((0.0, 0.0), (0.0, -1.0), ("stopped", "local_obstacle"), now_e[0])
+    est_e = {"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(-90.0), "sigma_m": 0.1}
+    sess_e.step(est_e, local_stop=True)
+    now_e[0] += sess_e.STALL_S + 0.1
+    sess_e.step(est_e, local_stop=True)
+    assert sess_e._anchor is None and len(replans_e) == 1 and len(sess_e._frontier_bl) == 1
+
 
 def test_landmark_viewpoint_fallback_snap_and_alt_kf_without_crossing_wall() -> None:
     """goto_landmark 主视点落入贴墙/邻 UNK 的 too_narrow 时自动吸附或切换备选观测站位，且绝不跨 OCC 墙。"""

@@ -2348,6 +2348,7 @@ class NavSession:
     FRONTIER_LOCK_RATIO = 0.25        # 目标粘性：当前目标得分 >= 0.25 * best 时不中途换目标（新目标需 >=4× 更优）
     LOCAL_TURN_ALIGN_RAD = math.radians(20.0)   # local_stop 下仍允许原地转向目标，直到落入前向近距锥（~20°）
     LOCAL_TURN_MAX_S = 4.0                      # 单次 local_stop 原地转向兜底上限（防冻结朝向桩无限转）
+    STALL_DETOUR_TURNS = 2                      # 扫描预算耗尽后，原地最多允许向几个新绕行方向尝试转身（防 360° 死角抖动）
     BLOCKED_HEADING_RAD = math.radians(35.0)    # 刚被近距障碍堵死的方向扇区半角；扫开后禁止原地 turning 立刻折返
 
     def __init__(self, mapper: KeyframeGridMapper, *, radius_m: float = 0.25,
@@ -2384,6 +2385,10 @@ class NavSession:
         self._blocked_until: float = -math.inf
         self._local_turn_since: float | None = None
         self._local_turn_sign: float = 0.0
+        self._detour_turns_left = self.STALL_DETOUR_TURNS
+        self._detour_turn_th: float | None = None
+        self._detour_turn_since: float | None = None
+        self._exhausted_bl_done = False
         self._last_xy: tuple[float, float] | None = None
         self._last_fwd: tuple[float, float] | None = None
         # 跨会话世界先验（P0.3b）：callable 返回已投影到本会话帧的 ``nav_prior.PriorOverlay``，
@@ -2449,6 +2454,10 @@ class NavSession:
             self._blocked_fwd = None
             self._blocked_xy = None
             self._blocked_until = -math.inf
+            self._detour_turns_left = self.STALL_DETOUR_TURNS
+            self._detour_turn_th = None
+            self._detour_turn_since = None
+            self._exhausted_bl_done = False
 
     def _intent(self, mode: str, anchor: Any = None, goal_req: tuple[float, float] | None = None) -> None:
         self.mode, self._anchor, self._goal_req, self.follower = mode, anchor, goal_req, None
@@ -3078,14 +3087,47 @@ class NavSession:
         err = math.atan2(-float(dx_r), float(dz_f))
         return err, self._wrap_rad(theta + err)
 
-    def _is_heading_blocked(self, here: tuple[float, float] | None,
-                            goal_th: float, now: float) -> bool:
-        if here is None or self._blocked_fwd is None or self._blocked_xy is None or now >= self._blocked_until:
+    def _is_heading_in_blocked_sector(self, here: tuple[float, float] | None,
+                                      goal_th: float) -> bool:
+        """判断 ``goal_th`` 是否落入最近一次标堵的受阻扇区（不含 TTL 过期判定，供预算耗尽后门控）。"""
+        if here is None or self._blocked_fwd is None or self._blocked_xy is None:
             return False
         if math.hypot(here[0] - self._blocked_xy[0], here[1] - self._blocked_xy[1]) >= 0.35:
             return False
         blk_th = math.atan2(self._blocked_fwd[1], self._blocked_fwd[0])
         return abs(self._wrap_rad(goal_th - blk_th)) <= self.BLOCKED_HEADING_RAD
+
+    def _is_heading_blocked(self, here: tuple[float, float] | None,
+                            goal_th: float, now: float) -> bool:
+        if now >= self._blocked_until:
+            return False
+        return self._is_heading_in_blocked_sector(here, goal_th)
+
+    def _allow_exhausted_local_turn(self, here: tuple[float, float],
+                                    goal_th: float, now: float) -> bool:
+        """扫描预算耗尽后，仅对偏离受阻扇区的新绕行方向放行有界（``STALL_DETOUR_TURNS`` 次）原地转身。"""
+        if self._blocked_fwd is None or self._blocked_xy is None:
+            return False
+        if self._is_heading_in_blocked_sector(here, goal_th):
+            return False
+        if (self._detour_turn_th is not None
+                and abs(self._wrap_rad(goal_th - self._detour_turn_th)) <= self.BLOCKED_HEADING_RAD):
+            return self._detour_turn_since is not None and (now - self._detour_turn_since) <= self.LOCAL_TURN_MAX_S
+        if self._detour_turns_left <= 0:
+            return False
+        self._detour_turns_left -= 1
+        self._detour_turn_th = float(goal_th)
+        self._detour_turn_since = now
+        self._local_turn_since = now
+        self._local_turn_sign = 0.0
+        return True
+
+    def _blacklist_current_explore_frontier(self, now: float) -> None:
+        if self.mode == "explore" and self._anchor is not None:
+            g_xy = self.goal_xy()
+            if g_xy is not None:
+                self._blacklist_frontier(g_xy, now, anchor=self._anchor)
+            self._anchor = None
 
     def _record_local_block(self, here: tuple[float, float], fwd: tuple[float, float] | None,
                             key: tuple[str, str], now: float) -> None:
@@ -3141,11 +3183,19 @@ class NavSession:
                 here = self._last_xy
                 if here is not None:
                     self._record_local_block(here, self._stuck_fwd, key, now)
-                    if self.mode == "explore" and self._anchor is not None:
-                        g_xy = self.goal_xy()
-                        if g_xy is not None:
-                            self._blacklist_frontier(g_xy, now, anchor=self._anchor)
-                        self._anchor = None
+                    self._blacklist_current_explore_frontier(now)
+                    self._exhausted_bl_done = True
+                    self._need_update(est)
+            elif (state == "stopped" and not self._exhausted_bl_done
+                  and self.mode == "explore" and self._anchor is not None):
+                # 扫开折返阶段可能已提前置 _block_marked_for；若撤块后仍持续指向受阻扇区直至
+                # 预算耗尽，仍需把该卡死前沿拉黑一次并触发重规划，交由绕行转身脱困。
+                here = self._last_xy
+                th = est.get("theta")
+                ge = self._follower_goal_err(here, float(th)) if (here is not None and th is not None) else None
+                if ge is None or self._is_heading_in_blocked_sector(here, ge[1]):
+                    self._blacklist_current_explore_frontier(now)
+                    self._exhausted_bl_done = True
                     self._need_update(est)
             return None
         if self._scan_turn_since is None:
@@ -3210,14 +3260,16 @@ class NavSession:
             # 转身掠过墙角时被 local_stop 截停 → _stall_scan 反向扫回 → 无限左右摆动。
             stop_sig = float(getattr(getattr(self.follower, "cfg", None), "stop_sigma_m", 0.9))
             if (reason == "local_obstacle" and self._scan_turn_since is None
-                    and self._scan_budget > 0
+                    and (self._scan_budget > 0 or self._detour_turns_left > 0 or self._detour_turn_th is not None)
                     and loc_ok and self._last_xy is not None
                     and float(est.get("sigma_m", 0.0)) <= stop_sig):
                 ge = self._follower_goal_err(self._last_xy, cur_th)
                 if ge is not None:
                     err, goal_th = ge
                     if (abs(err) > self.LOCAL_TURN_ALIGN_RAD
-                            and not self._is_heading_blocked(self._last_xy, goal_th, now)):
+                            and not self._is_heading_blocked(self._last_xy, goal_th, now)
+                            and (self._scan_budget > 0
+                                 or self._allow_exhausted_local_turn(self._last_xy, goal_th, now))):
                         if self._local_turn_since is None:
                             self._local_turn_since = now
                         if (now - self._local_turn_since) <= self.LOCAL_TURN_MAX_S:
