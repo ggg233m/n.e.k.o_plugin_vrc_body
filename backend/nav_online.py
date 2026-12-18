@@ -4767,8 +4767,12 @@ class OnlineNavigator:
                         mem = self._mem
                         if mem is not None:
                             self._mem_rows[k] = (T.copy(), float(dist), t_kf - (self._started_at or t_kf))
-                            mem.keyframe(k, None if fast_turn else feat, thumb, refresh)
-                            if thumb is not None and not refresh:
+                            mem_feat = None if fast_turn else feat
+                            mem.keyframe(k, mem_feat, thumb, refresh)
+                            # 仅作未提供 thumb_ids() 的测试桩回退；真 SessionWriter 以磁盘实际落盘集合为准。
+                            if refresh and mem_feat is not None and len(mem_feat.des3d) > 0:
+                                self._thumb_kfs.discard(int(k) - 1)
+                            if thumb is not None:
                                 self._thumb_kfs.add(int(k))
                         _tkf_xs0 = time.perf_counter()
                         xs = self._xs
@@ -5824,6 +5828,10 @@ class OnlineNavigator:
             bl_snap = self._frontier_bl_snap
             kf_poses = self._kf_poses_snap
             thumb_kfs = self._thumb_kfs_snap
+        mem = self._mem
+        tid_fn = getattr(mem, "thumb_ids", None)
+        if callable(tid_fn):
+            thumb_kfs = tid_fn()
         picked, total_raw, blacklisted = major_frontiers(
             ng, here, theta=theta, blacklist=bl_snap, limit=max(1, min(16, int(limit))),
         )
@@ -5959,6 +5967,9 @@ class OnlineNavigator:
             thumb_kfs = self._thumb_kfs_snap
             choices = self._frontier_choices
         mem = self._mem
+        tid_fn = getattr(mem, "thumb_ids", None)
+        if callable(tid_fn):
+            thumb_kfs = tid_fn()
         mem_st = mem.status() if mem is not None else {}
         world_id = mem_st.get("world_id") or mem_st.get("world_key")
         session_id = mem_st.get("session_id")

@@ -5236,7 +5236,7 @@ def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, c
 
 def test_recall_keyframes_landmark_frontier_xy_and_history(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     """recall_keyframes 支持地标/查询/前沿（含回环锚点）/坐标（朝向优先+视角去重）/帧号、历史场次 semantic_obbs.json 与 CLI 下载。"""
-    import importlib.util, json
+    import importlib.util, json, time
     from types import SimpleNamespace
     from backend.nav_memory import NavMemoryStore, world_dir_name
     from backend.nav_online import OnlineNavConfig, OnlineNavigator
@@ -5260,7 +5260,27 @@ def test_recall_keyframes_landmark_frontier_xy_and_history(tmp_path: Path, capsy
         "poses": {"12": [[1, 0, 0, 3.0], [0, 1, 0, -2.0], [0, 0, 1, 0.0], [0, 0, 0, 1]]},
     }), encoding="utf-8")
 
-    # 1) NavMemoryStore 历史场次召回（仅返回有 thumb 文件的帧）
+    # 1) NavMemoryStore 历史场次召回（仅返回有 thumb 文件的帧）+ SessionWriter.thumb_ids() 反映 refresh 替换
+    w_ref, why_r = store.begin({"world_key": "wrld_ref", "world_name": "Ref", "world_source": "manual_id"}, {})
+    assert w_ref is not None and why_r is None
+    try:
+        from backend.nav_loop import KeyframeFeatures
+        _des = np.ones((20, 32), dtype=np.uint8)
+        _f0 = KeyframeFeatures(uv=np.zeros((20, 2), np.float32), des=_des, xyz=np.ones((20, 3), np.float32),
+                               des3d=_des.copy(), K=np.eye(3, dtype=np.float32), size=(32, 24), eye_y=0.0)
+        _img = np.zeros((24, 32, 3), np.uint8)
+        w_ref.keyframe(0, _f0, _img, False)
+        w_ref.keyframe(1, _f0, _img, True)   # refresh 且 k=0 在 _feat_ids：替换 k=0 的缩略图
+        w_ref.keyframe(2, None, _img, True)  # feat=None 不删除 k=1
+        w_ref.keyframe(3, _f0, _img, True)   # k=2 不在 _feat_ids：保留 k=2 并写入 k=3
+        deadline = time.monotonic() + 3.0
+        while 3 not in w_ref.thumb_ids() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert w_ref.thumb_ids() == frozenset({1, 2, 3})
+        assert {p.name for p in (w_ref.dir / "thumb").glob("*.jpg")} == {"000001.jpg", "000002.jpg", "000003.jpg"}
+    finally:
+        store.end(None)
+
     hist_hits = store.recall_semantic_keyframes(wid, query="tree", limit=3)
     assert len(hist_hits) == 1 and hist_hits[0]["k"] == 12 and hist_hits[0]["session_id"] == h_sid
     assert hist_hits[0]["xy_m"] == [3.0, -2.0] and hist_hits[0]["source"] == "history"

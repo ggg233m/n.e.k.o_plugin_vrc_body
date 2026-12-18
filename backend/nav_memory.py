@@ -228,6 +228,7 @@ class SessionWriter:
                       "bytes": 0, "dropped": 0, "size_limited": False, "pinned": False, "label": "",
                       "frame": "session_map_track_m", "error": None, **meta}
         self._feat_ids: set[int] = set()
+        self._thumb_ids: set[int] = set()
         self._q: queue.Queue = queue.Queue(maxsize=cfg.queue_max)
         self._closed = False
         (self.dir / "kf").mkdir(parents=True, exist_ok=True)
@@ -239,6 +240,11 @@ class SessionWriter:
     @property
     def session_id(self) -> str:
         return str(self._meta["session_id"])
+
+    def thumb_ids(self) -> frozenset[int]:
+        """当前会话磁盘上**实际存在**的缩略图关键帧号集合（已反映 refresh 替换与写盘完成态）。"""
+        with self._lock:
+            return frozenset(self._thumb_ids)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -325,6 +331,8 @@ class SessionWriter:
                     self._add_bytes(-size)
                 except OSError:
                     pass
+            with self._lock:
+                self._thumb_ids.discard(k - 1)
         if limited:
             return
         if has_new:
@@ -338,6 +346,8 @@ class SessionWriter:
             if ok:
                 _write_atomic(self.dir / "thumb" / f"{k:06d}.jpg", buf.tobytes())
                 self._add_bytes(len(buf))
+                with self._lock:
+                    self._thumb_ids.add(k)
         with self._lock:
             self._meta["features"] = len(self._feat_ids)
             self._meta["thumbs"] = sum(1 for _ in (self.dir / "thumb").glob("*.jpg"))
