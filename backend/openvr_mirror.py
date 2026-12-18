@@ -118,70 +118,78 @@ class MirrorEye:
         self._device = device
         self.last_hr = 0
         self._closed = False
+        self._srv = ctypes.c_void_p()
+        self._texture = ctypes.c_void_p()
         self._scratch = ctypes.c_void_p()
         self._scratch_srv = ctypes.c_void_p()
+        self._staging = ctypes.c_void_p()
         self._mip = 0
         self.gpu_size: tuple[int, int] | None = None
-        self._srv = ctypes.c_void_p()
-        fn = compositor.function_table.getMirrorTextureD3D11
-        error = fn(eye, device, ctypes.byref(self._srv))
-        if error != 0 or not self._srv.value:
-            raise RuntimeError(f"getMirrorTextureD3D11(eye={eye}) 失败：CompositorError={error}")
-
-        resource = ctypes.c_void_p()
-        _vtbl_call(self._srv, _VTBL_VIEW_GET_RESOURCE, None,
-                   ctypes.POINTER(ctypes.c_void_p))(self._srv, ctypes.byref(resource))
-        if not resource.value:
-            raise RuntimeError(f"eye={eye}: SRV.GetResource 返回空")
         try:
-            texture = _query_interface(resource, _IID_ID3D11TEXTURE2D)
-        finally:
-            _release(resource)
-        if texture is None:
-            raise RuntimeError(f"eye={eye}: 镜像资源不是 Texture2D")
-        self._texture = texture
+            srv = ctypes.c_void_p()
+            fn = compositor.function_table.getMirrorTextureD3D11
+            error = fn(eye, device, ctypes.byref(srv))
+            if error != 0 or not srv.value:
+                raise RuntimeError(f"getMirrorTextureD3D11(eye={eye}) 失败：CompositorError={error}")
+            self._srv = srv
 
-        desc = _D3D11_TEXTURE2D_DESC()
-        _vtbl_call(texture, _VTBL_TEXTURE2D_GET_DESC, None,
-                   ctypes.POINTER(_D3D11_TEXTURE2D_DESC))(texture, ctypes.byref(desc))
-        self.desc = {name: int(getattr(desc, name)) for name, _ in desc._fields_}
-        self.texture_ptr = int(texture.value)
-        if desc.Format not in _RGBA_FORMATS | _BGRA_FORMATS:
-            raise RuntimeError(f"eye={eye}: 不支持的纹理格式 DXGI_FORMAT={desc.Format}")
-        if desc.SampleDescCount != 1:
-            # 多重采样纹理不能直接 CopyResource 到 staging，需要先 resolve。
-            raise RuntimeError(f"eye={eye}: 多重采样纹理（count={desc.SampleDescCount}）未处理")
-        self._bgra = desc.Format in _BGRA_FORMATS
+            resource = ctypes.c_void_p()
+            _vtbl_call(self._srv, _VTBL_VIEW_GET_RESOURCE, None,
+                       ctypes.POINTER(ctypes.c_void_p))(self._srv, ctypes.byref(resource))
+            if not resource.value:
+                raise RuntimeError(f"eye={eye}: SRV.GetResource 返回空")
+            try:
+                texture = _query_interface(resource, _IID_ID3D11TEXTURE2D)
+            finally:
+                _release(resource)
+            if texture is None or not _has_ptr(texture):
+                raise RuntimeError(f"eye={eye}: 镜像资源不是 Texture2D")
+            self._texture = texture
 
-        if gpu_downscale is not None:
-            self._mip = _mip_for(desc.Width, desc.Height, gpu_downscale)
+            desc = _D3D11_TEXTURE2D_DESC()
+            _vtbl_call(texture, _VTBL_TEXTURE2D_GET_DESC, None,
+                       ctypes.POINTER(_D3D11_TEXTURE2D_DESC))(texture, ctypes.byref(desc))
+            self.desc = {name: int(getattr(desc, name)) for name, _ in desc._fields_}
+            self.texture_ptr = int(texture.value)
+            if desc.Format not in _RGBA_FORMATS | _BGRA_FORMATS:
+                raise RuntimeError(f"eye={eye}: 不支持的纹理格式 DXGI_FORMAT={desc.Format}")
+            if desc.SampleDescCount != 1:
+                # 多重采样纹理不能直接 CopyResource 到 staging，需要先 resolve。
+                raise RuntimeError(f"eye={eye}: 多重采样纹理（count={desc.SampleDescCount}）未处理")
+            self._bgra = desc.Format in _BGRA_FORMATS
+
+            if gpu_downscale is not None:
+                self._mip = _mip_for(desc.Width, desc.Height, gpu_downscale)
+                if self._mip:
+                    self._setup_scratch(device, desc, eye)
+
+            # 不缩小时 CopyResource 要求规格完全一致，所以照抄源规格；缩小时
+            # staging 只需装得下那一级 mip。
             if self._mip:
-                self._setup_scratch(device, desc, eye)
-
-        # 不缩小时 CopyResource 要求规格完全一致，所以照抄源规格；缩小时
-        # staging 只需装得下那一级 mip。
-        if self._mip:
-            stage_w, stage_h = desc.Width >> self._mip, desc.Height >> self._mip
-            stage_fmt, stage_mips = self._scratch_format, 1
-            self.gpu_size = (stage_w, stage_h)
-        else:
-            stage_w, stage_h = desc.Width, desc.Height
-            stage_fmt, stage_mips = desc.Format, desc.MipLevels
-        staging_desc = _D3D11_TEXTURE2D_DESC(
-            Width=stage_w, Height=stage_h, MipLevels=stage_mips,
-            ArraySize=desc.ArraySize, Format=stage_fmt,
-            SampleDescCount=1, SampleDescQuality=0,
-            Usage=_D3D11_USAGE_STAGING, BindFlags=0,
-            CPUAccessFlags=_D3D11_CPU_ACCESS_READ, MiscFlags=0,
-        )
-        staging = ctypes.c_void_p()
-        hr = _vtbl_call(device, _VTBL_CREATE_TEXTURE2D, ctypes.c_long, ctypes.c_void_p,
-                        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
-            device, ctypes.byref(staging_desc), None, ctypes.byref(staging))
-        if hr != 0 or not staging.value:
-            raise RuntimeError(f"eye={eye}: CreateTexture2D(staging) hr=0x{hr & 0xFFFFFFFF:08x}")
-        self._staging = staging
-        self._stage_size = (stage_w, stage_h)
+                stage_w, stage_h = desc.Width >> self._mip, desc.Height >> self._mip
+                stage_fmt, stage_mips = self._scratch_format, 1
+                self.gpu_size = (stage_w, stage_h)
+            else:
+                stage_w, stage_h = desc.Width, desc.Height
+                stage_fmt, stage_mips = desc.Format, desc.MipLevels
+            staging_desc = _D3D11_TEXTURE2D_DESC(
+                Width=stage_w, Height=stage_h, MipLevels=stage_mips,
+                ArraySize=desc.ArraySize, Format=stage_fmt,
+                SampleDescCount=1, SampleDescQuality=0,
+                Usage=_D3D11_USAGE_STAGING, BindFlags=0,
+                CPUAccessFlags=_D3D11_CPU_ACCESS_READ, MiscFlags=0,
+            )
+            staging = ctypes.c_void_p()
+            hr = _vtbl_call(device, _VTBL_CREATE_TEXTURE2D, ctypes.c_long, ctypes.c_void_p,
+                            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                device, ctypes.byref(staging_desc), None, ctypes.byref(staging))
+            if hr != 0 or not staging.value:
+                raise RuntimeError(f"eye={eye}: CreateTexture2D(staging) hr=0x{hr & 0xFFFFFFFF:08x}")
+            self._staging = staging
+            self._stage_size = (stage_w, stage_h)
+        except BaseException:
+            self.close()
+            raise
 
     def _setup_scratch(self, device: Any, desc: Any, eye: int) -> None:
         """建一张带完整 mip 链的中间纹理 + 它的 SRV（GenerateMips 要 SRV）。
@@ -197,23 +205,27 @@ class MirrorEye:
             BindFlags=_D3D11_BIND_SHADER_RESOURCE | _D3D11_BIND_RENDER_TARGET,
             CPUAccessFlags=0, MiscFlags=_D3D11_RESOURCE_MISC_GENERATE_MIPS,
         )
+        scratch = ctypes.c_void_p()
         hr = _vtbl_call(device, _VTBL_CREATE_TEXTURE2D, ctypes.c_long, ctypes.c_void_p,
                         ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
-            device, ctypes.byref(scratch_desc), None, ctypes.byref(self._scratch))
-        if hr != 0 or not self._scratch.value:
+            device, ctypes.byref(scratch_desc), None, ctypes.byref(scratch))
+        if hr != 0 or not scratch.value:
             print(f"eye={eye}: mip 纹理创建失败 hr=0x{hr & 0xFFFFFFFF:08x}，退回全分辨率回读")
             self._mip = 0
             return
+        self._scratch = scratch
         # SRV 传 NULL desc 即覆盖全部 mip，正是 GenerateMips 需要的。
+        scratch_srv = ctypes.c_void_p()
         hr = _vtbl_call(device, _VTBL_CREATE_SRV, ctypes.c_long, ctypes.c_void_p,
                         ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
-            device, self._scratch, None, ctypes.byref(self._scratch_srv))
-        if hr != 0 or not self._scratch_srv.value:
+            device, self._scratch, None, ctypes.byref(scratch_srv))
+        if hr != 0 or not scratch_srv.value:
             print(f"eye={eye}: mip SRV 创建失败 hr=0x{hr & 0xFFFFFFFF:08x}，退回全分辨率回读")
-            _release(self._scratch)
             self._scratch = ctypes.c_void_p()
+            _release(scratch)
             self._mip = 0
             return
+        self._scratch_srv = scratch_srv
         self._scratch_format = fmt
 
     def _copy_region_fn(self) -> Any:
@@ -338,19 +350,56 @@ class MirrorEye:
         return self.map_rgb()
 
     def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
         self._closed = True
-        _release(self._scratch_srv)
-        self._scratch_srv = ctypes.c_void_p()
-        _release(self._scratch)
-        self._scratch = ctypes.c_void_p()
-        _release(self._staging)
-        self._staging = ctypes.c_void_p()
-        _release(self._texture)
-        self._texture = ctypes.c_void_p()
-        if self._srv and self._srv.value:
-            # 按文档用 ReleaseMirrorTextureD3D11，而不是对 SRV 直接 Release。
-            self._compositor.function_table.releaseMirrorTextureD3D11(self._srv)
-            self._srv = ctypes.c_void_p()
+        handles: list[Any] = []
+        for attr in ("_scratch_srv", "_scratch", "_staging", "_texture"):
+            ptr = getattr(self, attr, None)
+            setattr(self, attr, ctypes.c_void_p())
+            handles.append(ptr)
+        srv = getattr(self, "_srv", None)
+        self._srv = ctypes.c_void_p()
+        for ptr in handles:
+            if _has_ptr(ptr):
+                try:
+                    _release(ptr)
+                except Exception:  # noqa: BLE001 - 释放路径尽力而为，不阻断其余句柄清理
+                    pass
+        if _has_ptr(srv):
+            comp = getattr(self, "_compositor", None)
+            fn_table = getattr(comp, "function_table", None) if comp is not None else None
+            rel_fn = getattr(fn_table, "releaseMirrorTextureD3D11", None) if fn_table is not None else None
+            if callable(rel_fn):
+                try:
+                    # 按文档用 ReleaseMirrorTextureD3D11，而不是对 SRV 直接 Release。
+                    rel_fn(srv)
+                except Exception:  # noqa: BLE001 - 释放路径尽力而为
+                    pass
+
+
+def validate_stereo_eyes(left: Any, right: Any) -> None:
+    """校验左右眼镜像纹理非同一底层纹理且 staging 尺寸一致（ST-8）。"""
+    left_ptr = int(left.texture_ptr)
+    right_ptr = int(right.texture_ptr)
+    if left_ptr == right_ptr:
+        raise RuntimeError(
+            f"left/right MirrorEye share the same texture_ptr (0x{left_ptr:x})"
+        )
+    left_size = tuple(left._stage_size)
+    right_size = tuple(right._stage_size)
+    if left_size != right_size:
+        raise RuntimeError(
+            f"left/right MirrorEye _stage_size mismatch "
+            f"(left={left_size}, right={right_size})"
+        )
+
+
+def _has_stereo_eye_metadata(eye: Any) -> bool:
+    return (
+        getattr(eye, "texture_ptr", None) is not None
+        and getattr(eye, "_stage_size", None) is not None
+    )
 
 
 def _enqueue_stereo_copy(left: Any, right: Any) -> None:
@@ -383,6 +432,8 @@ def read_stereo(left: MirrorEye, right: MirrorEye,
     再分别 :meth:`~MirrorEye.downsample`，最后统一 Map；若传入仅实现 ``copy``
     的旧桩则自动回退到连续 ``copy()``。
     """
+    if _has_stereo_eye_metadata(left) and _has_stereo_eye_metadata(right):
+        validate_stereo_eyes(left, right)
     _enqueue_stereo_copy(left, right)
     return left.map_rgb(size), right.map_rgb(size)
 
@@ -425,4 +476,5 @@ __all__ = [
     "create_device",
     "projection_intrinsics",
     "read_stereo",
+    "validate_stereo_eyes",
 ]

@@ -6,7 +6,9 @@ LAS2 本体的数值与编译在 `.venv_las` 里另测（见 LAS2 doc）。
 from __future__ import annotations
 
 import ast
+import mmap
 import os
+import signal
 import sys
 import tempfile
 import threading
@@ -20,7 +22,7 @@ import numpy as np
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body import config
-from neko_anyadance_body.backend import nav_online, stereo_backend
+from neko_anyadance_body.backend import nav_online, stereo_backend, stereo_worker
 from neko_anyadance_body.backend.nav_mapping import make_sgbm, stereo_disparity
 from neko_anyadance_body.backend.nav_online import OnlineNavConfig
 from tests.test_nav_online import Harness, ground_and_wall
@@ -810,6 +812,306 @@ class LAS2LifecycleGuardsTest(unittest.TestCase):
         self.assertTrue(captured[0]._closed)
         self.assertIsNone(stereo_backend._sub)
         self.assertFalse(stereo_backend._closing.is_set())
+
+
+class _MmapShm:
+    """基于匿名 mmap 的共享内存替身：若 numpy 视图仍存活，close() 会触发真实 BufferError。"""
+
+    def __init__(self, size: int, *, on_close: "object | None" = None) -> None:
+        self._mm = mmap.mmap(-1, size)
+        self.buf: memoryview | None = memoryview(self._mm)
+        self._on_close = on_close
+        self.closed = False
+        self.close_errors = 0
+        self.snapshot = b""
+
+    def close(self) -> None:
+        if callable(self._on_close):
+            self._on_close()
+        if not self.closed:
+            self.snapshot = self._mm[: min(len(self._mm), stereo_worker.CTRL_BYTES)]
+        if self.buf is not None:
+            self.buf.release()
+            self.buf = None
+        try:
+            self._mm.close()
+        except BufferError:
+            self.close_errors += 1
+            raise
+        self.closed = True
+
+
+class StereoWorkerST12ContractTest(unittest.TestCase):
+    """ST-12：heartbeat 单写者契约与退出路径零 BufferError 清理。"""
+
+    def test_mmap_shm_enforces_buffer_error_when_view_alive(self) -> None:
+        shm = _MmapShm(stereo_worker.CTRL_BYTES)
+        arr = stereo_worker.control(shm.buf)  # type: ignore[arg-type]
+        try:
+            with self.assertRaises(BufferError):
+                shm.close()
+            self.assertEqual(shm.close_errors, 1)
+            self.assertFalse(shm.closed)
+        finally:
+            del arr
+            shm.close()
+        self.assertTrue(shm.closed)
+
+    def test_single_writer_heartbeat_ast_contract(self) -> None:
+        src = (ROOT / "backend" / "stereo_worker.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="stereo_worker.py")
+        funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        start_hb = funcs["_start_heartbeat"]
+        run_fn = funcs["run"]
+        beat_fn = funcs["_beat"]
+        warmup_fn = funcs["_warmup"]
+
+        # _beat 默认写入 MAIN_HEARTBEAT，且所有调用不得改写为 HEARTBEAT。
+        kw_defaults = {
+            arg.arg: val for arg, val in zip(beat_fn.args.kwonlyargs, beat_fn.args.kw_defaults)
+        }
+        self.assertIsInstance(kw_defaults.get("index"), ast.Name)
+        self.assertEqual(kw_defaults["index"].id, "MAIN_HEARTBEAT")  # type: ignore[union-attr]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_beat":
+                for kw in node.keywords:
+                    if kw.arg == "index":
+                        self.assertFalse(
+                            isinstance(kw.value, ast.Name) and kw.value.id == "HEARTBEAT",
+                            f"line {node.lineno}: _beat 不得写 HEARTBEAT",
+                        )
+
+        def _ctrl_writes(scope: ast.AST) -> list[tuple[int, str]]:
+            hits: list[tuple[int, str]] = []
+            for node in ast.walk(scope):
+                targets: list[ast.expr] = []
+                if isinstance(node, ast.Assign):
+                    targets = list(node.targets)
+                elif isinstance(node, ast.AugAssign):
+                    targets = [node.target]
+                for tgt in targets:
+                    elems = tgt.elts if isinstance(tgt, ast.Tuple) else [tgt]
+                    for el in elems:
+                        if (
+                            isinstance(el, ast.Subscript)
+                            and isinstance(el.value, ast.Name)
+                            and el.value.id == "ctrl"
+                        ):
+                            key = ast.unparse(el.slice)
+                            hits.append((el.lineno, key))
+            return hits
+
+        # 找到 run() 中 _start_heartbeat(...) 调用行号。
+        start_calls = [
+            n.lineno for n in ast.walk(run_fn)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "_start_heartbeat"
+        ]
+        self.assertEqual(len(start_calls), 1)
+        start_line = start_calls[0]
+
+        # 全模块对 ctrl[HEARTBEAT] 的写入：仅允许 _start_heartbeat 内部，以及 run() 启动线程前的初始化。
+        for lineno, key in _ctrl_writes(tree):
+            if key == "HEARTBEAT":
+                in_start_hb = start_hb.lineno <= lineno <= (start_hb.end_lineno or 0)
+                pre_start_init = run_fn.lineno <= lineno < start_line
+                self.assertTrue(
+                    in_start_hb or pre_start_init,
+                    f"line {lineno}: 非法写入 ctrl[HEARTBEAT]（必须在 _start_heartbeat 内或线程启动前初始化）",
+                )
+            elif key == "MAIN_HEARTBEAT":
+                self.assertFalse(
+                    start_hb.lineno <= lineno <= (start_hb.end_lineno or 0),
+                    f"line {lineno}: _start_heartbeat 不得写 ctrl[MAIN_HEARTBEAT]",
+                )
+                self.assertFalse(
+                    warmup_fn.lineno <= lineno <= (warmup_fn.end_lineno or 0),
+                    f"line {lineno}: _warmup 不得写 ctrl[MAIN_HEARTBEAT]",
+                )
+
+        # run() 的外层 finally 必须在 del ctrl 与 shm.close() 之前执行 beat_stop.set() 与 beat_thread.join()。
+        outer_tries = [n for n in run_fn.body if isinstance(n, ast.Try) and n.finalbody]
+        self.assertEqual(len(outer_tries), 1)
+        fin = outer_tries[0].finalbody
+        fin_src = [ast.unparse(stmt) for stmt in fin]
+        joined_fin = "\n".join(fin_src)
+        self.assertLess(joined_fin.index("beat_stop.set()"), joined_fin.index("beat_thread.join("))
+        self.assertLess(joined_fin.index("beat_thread.join("), joined_fin.index("del ctrl"))
+        self.assertLess(joined_fin.index("del ctrl"), joined_fin.index("shm.close()"))
+
+    def test_normal_exit_stops_heartbeat_and_closes_shm_without_buffer_error(self) -> None:
+        h, w = 4, 8
+        events: list[str] = []
+        captured_hb: dict[str, object] = {}
+        orig_start_hb = stereo_worker._start_heartbeat
+
+        def spy_start_hb(ctrl: np.ndarray, alive: object):
+            stop, th = orig_start_hb(ctrl, alive)
+            captured_hb["stop"] = stop
+            captured_hb["thread"] = th
+            return stop, th
+
+        def on_disp_close() -> None:
+            stop = captured_hb.get("stop")
+            th = captured_hb.get("thread")
+            self.assertIsNotNone(stop)
+            self.assertIsNotNone(th)
+            self.assertTrue(stop.is_set(), "shm_disp.close() 前必须先调用 beat_stop.set()")  # type: ignore[union-attr]
+            self.assertFalse(th.is_alive(), "shm_disp.close() 前心跳线程必须已退出")  # type: ignore[union-attr]
+            events.append("disp_close")
+
+        shm_l = _MmapShm(h * w * 3)
+        shm_r = _MmapShm(h * w * 3)
+        shm_d = _MmapShm(stereo_worker.CTRL_BYTES + h * w * 4, on_close=on_disp_close)
+        sem_ready = _FakeSem()
+        sem_done = _FakeSem()
+
+        def driver() -> None:
+            ctrl = stereo_worker.control(shm_d.buf)  # type: ignore[arg-type]
+            deadline = time.monotonic() + 5.0
+            while float(ctrl[stereo_worker.PHASE]) != stereo_worker.PHASE_READY and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(stereo_worker.HEARTBEAT_S * 2.5)
+            ctrl[stereo_worker.SEQ_REQ] = 1.0
+            sem_ready.release()
+            self.assertTrue(sem_done.acquire(5.0))
+            self.assertEqual(int(ctrl[stereo_worker.SEQ_DONE]), 1)
+            ctrl[stereo_worker.CTRL] = 1.0
+            del ctrl
+            sem_ready.release()
+
+        prev_sig = signal.getsignal(signal.SIGTERM) if hasattr(signal, "SIGTERM") else None
+        drv = threading.Thread(target=driver, daemon=True)
+        drv.start()
+        try:
+            with mock.patch.object(
+                stereo_worker, "_open_bus", return_value=(shm_l, shm_r, shm_d, sem_ready, sem_done)
+            ), mock.patch.object(stereo_worker, "_start_heartbeat", new=spy_start_hb):
+                rc = stereo_worker.run({"h": h, "w": w, "engine": "echo", "parent_pid": 0})
+        finally:
+            drv.join(timeout=5.0)
+            if hasattr(signal, "SIGTERM") and prev_sig is not None:
+                after_sig = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, prev_sig)
+            else:
+                after_sig = None
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["disp_close"])
+        if hasattr(signal, "SIGTERM"):
+            self.assertEqual(after_sig, prev_sig, "run() 退出后必须恢复原有 SIGTERM 处理器")
+        for shm in (shm_l, shm_r, shm_d):
+            self.assertTrue(shm.closed)
+            self.assertEqual(shm.close_errors, 0)
+        self.assertTrue(sem_ready.closed and sem_done.closed)
+        ctrl_snap = np.frombuffer(shm_d.snapshot, np.float32, stereo_worker.CTRL_FLOATS, 0)
+        self.assertEqual(float(ctrl_snap[stereo_worker.PHASE]), stereo_worker.PHASE_EXITED)
+        self.assertGreaterEqual(float(ctrl_snap[stereo_worker.HEARTBEAT]), 2.0)
+        self.assertGreaterEqual(float(ctrl_snap[stereo_worker.MAIN_HEARTBEAT]), 2.0)
+
+    def test_warmup_failure_does_not_leak_ctrl_or_trigger_buffer_error(self) -> None:
+        h, w = 4, 8
+        captured_hb: dict[str, object] = {}
+        orig_start_hb = stereo_worker._start_heartbeat
+
+        def spy_start_hb(ctrl: np.ndarray, alive: object):
+            stop, th = orig_start_hb(ctrl, alive)
+            captured_hb["stop"] = stop
+            captured_hb["thread"] = th
+            return stop, th
+
+        class _BoomEngine:
+            compiled = True
+            compile_error = None
+
+            def compute(self, _left: np.ndarray, _right: np.ndarray):
+                raise RuntimeError("warmup boom")
+
+        shm_l = _MmapShm(h * w * 3)
+        shm_r = _MmapShm(h * w * 3)
+        shm_d = _MmapShm(stereo_worker.CTRL_BYTES + h * w * 4)
+        sem_ready = _FakeSem()
+        sem_done = _FakeSem()
+        with mock.patch.object(
+            stereo_worker, "_open_bus", return_value=(shm_l, shm_r, shm_d, sem_ready, sem_done)
+        ), mock.patch.object(stereo_worker, "_load_las2", return_value=_BoomEngine()), \
+                mock.patch.object(stereo_worker, "_start_heartbeat", new=spy_start_hb):
+            rc = stereo_worker.run({"h": h, "w": w, "engine": "las2", "parent_pid": 0})
+
+        self.assertEqual(rc, 1)
+        self.assertTrue(captured_hb["stop"].is_set())  # type: ignore[union-attr]
+        self.assertFalse(captured_hb["thread"].is_alive())  # type: ignore[union-attr]
+        for shm in (shm_l, shm_r, shm_d):
+            self.assertEqual(shm.close_errors, 0, "预热异常栈帧不得滞留 ctrl 导致 BufferError")
+            self.assertTrue(shm.closed)
+        self.assertTrue(sem_ready.closed and sem_done.closed)
+        ctrl_snap = np.frombuffer(shm_d.snapshot, np.float32, stereo_worker.CTRL_FLOATS, 0)
+        self.assertEqual(float(ctrl_snap[stereo_worker.PHASE]), stereo_worker.PHASE_FAILED)
+
+    def test_setup_failure_parent_gone_and_non_main_thread_exit_cleanly(self) -> None:
+        h, w = 4, 8
+        # 1) 共享内存过小导致 disparity() 在启动心跳线程前抛错，仍应释放已打开的 shm 与信号量。
+        shm_l = _MmapShm(h * w * 3)
+        shm_r = _MmapShm(h * w * 3)
+        shm_d = _MmapShm(stereo_worker.CTRL_BYTES)  # 缺少视差区
+        sem_ready = _FakeSem()
+        sem_done = _FakeSem()
+        with mock.patch.object(
+            stereo_worker, "_open_bus", return_value=(shm_l, shm_r, shm_d, sem_ready, sem_done)
+        ):
+            with self.assertRaises(ValueError):
+                stereo_worker.run({"h": h, "w": w, "engine": "echo", "parent_pid": 0})
+        for shm in (shm_l, shm_r, shm_d):
+            self.assertEqual(shm.close_errors, 0)
+            self.assertTrue(shm.closed)
+        self.assertTrue(sem_ready.closed and sem_done.closed)
+
+        # 2) 预热期间父进程消失 -> _ParentGone -> 返回 0 且无 BufferError。
+        shm_l2 = _MmapShm(h * w * 3)
+        shm_r2 = _MmapShm(h * w * 3)
+        shm_d2 = _MmapShm(stereo_worker.CTRL_BYTES + h * w * 4)
+        sr2, sd2 = _FakeSem(), _FakeSem()
+        with mock.patch.object(
+            stereo_worker, "_open_bus", return_value=(shm_l2, shm_r2, shm_d2, sr2, sd2)
+        ), mock.patch.object(stereo_worker, "_parent_alive", return_value=False):
+            rc = stereo_worker.run({"h": h, "w": w, "engine": "echo", "delay_s": 0.25, "parent_pid": 999999})
+        self.assertEqual(rc, 0)
+        for shm in (shm_l2, shm_r2, shm_d2):
+            self.assertEqual(shm.close_errors, 0)
+            self.assertTrue(shm.closed)
+        self.assertTrue(sr2.closed and sd2.closed)
+
+        # 3) 非主线程进程内调用 run() 不得因 signal.signal 抛 ValueError，且正常关闭。
+        shm_l3 = _MmapShm(h * w * 3)
+        shm_r3 = _MmapShm(h * w * 3)
+        shm_d3 = _MmapShm(stereo_worker.CTRL_BYTES + h * w * 4)
+        sr3, sd3 = _FakeSem(), _FakeSem()
+        ctrl3 = stereo_worker.control(shm_d3.buf)  # type: ignore[arg-type]
+        ctrl3[stereo_worker.CTRL] = 1.0
+        del ctrl3
+        sr3.release()
+        result: dict[str, object] = {}
+
+        def run_bg() -> None:
+            try:
+                result["rc"] = stereo_worker.run({"h": h, "w": w, "engine": "echo", "parent_pid": 0})
+            except BaseException as exc:  # noqa: BLE001
+                result["err"] = exc
+
+        with mock.patch.object(
+            stereo_worker, "_open_bus", return_value=(shm_l3, shm_r3, shm_d3, sr3, sd3)
+        ):
+            th = threading.Thread(target=run_bg)
+            th.start()
+            th.join(timeout=5.0)
+        self.assertFalse(th.is_alive())
+        self.assertNotIn("err", result)
+        self.assertEqual(result.get("rc"), 0)
+        for shm in (shm_l3, shm_r3, shm_d3):
+            self.assertEqual(shm.close_errors, 0)
+            self.assertTrue(shm.closed)
+        self.assertTrue(sr3.closed and sd3.closed)
 
 
 if __name__ == "__main__":

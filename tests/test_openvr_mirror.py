@@ -65,6 +65,7 @@ class OpenVRMirrorContractTest(unittest.TestCase):
     def test_exports_and_exception_hierarchy(self) -> None:
         self.assertIn("D3D11DeviceRemovedError", openvr_mirror.__all__)
         self.assertIn("MirrorDescChangedError", openvr_mirror.__all__)
+        self.assertIn("validate_stereo_eyes", openvr_mirror.__all__)
         self.assertTrue(issubclass(openvr_mirror.D3D11DeviceRemovedError, RuntimeError))
         self.assertTrue(issubclass(openvr_mirror.MirrorDescChangedError, RuntimeError))
 
@@ -93,8 +94,8 @@ class OpenVRMirrorContractTest(unittest.TestCase):
             )
         )
 
-        def fake_vtbl(_ptr: object, index: int, *_args: object):
-            if index == openvr_mirror._VTBL_VIEW_GET_RESOURCE:
+        def fake_vtbl(_ptr: object, index: int, *sig: object):
+            if index == openvr_mirror._VTBL_VIEW_GET_RESOURCE and len(sig) == 2:
                 def get_res(_self: object, out_ptr: object) -> None:
                     out_ptr._obj.value = 0x1002
                 return get_res
@@ -424,6 +425,280 @@ class StereoSnapshotSplitTest(unittest.TestCase):
         res = openvr_mirror.read_stereo(_SplitEye("L"), _LegacyEye("R"))  # type: ignore[arg-type]
         self.assertEqual(res, ("L", "R"))
         self.assertEqual(order, ["L.copy", "R.copy", ("L.map", None), ("R.map", None)])
+
+
+class MirrorEyeST8Test(unittest.TestCase):
+    """ST-8：MirrorEye 半途构造失败清理、幂等 close() 异常安全与双目校验。"""
+
+    @staticmethod
+    def _build_env(
+        *,
+        mirror_err: int = 0,
+        mirror_srv: int = 0x1001,
+        resource_ptr: int = 0x1002,
+        get_resource_exc: BaseException | None = None,
+        qi_result: object = "default",
+        fmt: int = 28,
+        sample_count: int = 1,
+        width: int = 256,
+        height: int = 128,
+        scratch_hr: int = 0,
+        scratch_ptr: int = 0x1004,
+        scratch_srv_hr: int = 0,
+        scratch_srv_ptr: int = 0x1005,
+        scratch_srv_exc: BaseException | None = None,
+        staging_hr: int = 0,
+        staging_ptr: int = 0x1006,
+        release_srv_exc: BaseException | None = None,
+    ):
+        released: list[int] = []
+        srv_released: list[int] = []
+        create_tex_calls = [0]
+
+        def fake_get_mirror(_eye: int, _dev: object, out_ptr: object) -> int:
+            out_ptr._obj.value = mirror_srv
+            return mirror_err
+
+        def fake_rel_mirror(ptr: object) -> None:
+            srv_released.append(int(ptr.value))  # type: ignore[attr-defined]
+            if release_srv_exc is not None:
+                raise release_srv_exc
+
+        compositor = types.SimpleNamespace(
+            function_table=types.SimpleNamespace(
+                getMirrorTextureD3D11=fake_get_mirror,
+                releaseMirrorTextureD3D11=fake_rel_mirror,
+            )
+        )
+
+        def fake_vtbl(_ptr: object, index: int, *sig: object):
+            if index == openvr_mirror._VTBL_VIEW_GET_RESOURCE and len(sig) == 2:
+                def get_res(_self: object, out_ptr: object) -> None:
+                    if get_resource_exc is not None:
+                        raise get_resource_exc
+                    out_ptr._obj.value = resource_ptr
+                return get_res
+            if index == openvr_mirror._VTBL_TEXTURE2D_GET_DESC:
+                def get_desc(_self: object, out_ptr: object) -> None:
+                    d = out_ptr._obj
+                    d.Width, d.Height = width, height
+                    d.MipLevels, d.ArraySize = 1, 1
+                    d.Format, d.SampleDescCount = fmt, sample_count
+                return get_desc
+            if index == openvr_mirror._VTBL_CREATE_TEXTURE2D:
+                def create_tex(_self: object, desc_ptr: object, _init: object, out_ptr: object) -> int:
+                    create_tex_calls[0] += 1
+                    usage = int(desc_ptr._obj.Usage)
+                    if usage == openvr_mirror._D3D11_USAGE_DEFAULT:
+                        out_ptr._obj.value = scratch_ptr
+                        return scratch_hr
+                    out_ptr._obj.value = staging_ptr
+                    return staging_hr
+                return create_tex
+            if index == openvr_mirror._VTBL_CREATE_SRV and len(sig) == 4:
+                def create_srv(_self: object, _res: object, _desc: object, out_ptr: object) -> int:
+                    if scratch_srv_exc is not None:
+                        raise scratch_srv_exc
+                    out_ptr._obj.value = scratch_srv_ptr
+                    return scratch_srv_hr
+                return create_srv
+            raise AssertionError(f"unexpected vtbl index {index}")
+
+        qi_val = ctypes.c_void_p(0x1003) if qi_result == "default" else qi_result
+
+        def fake_release(ptr: object) -> None:
+            if ptr is None:
+                return
+            val = getattr(ptr, "value", ptr)
+            if val:
+                released.append(int(val))
+
+        return compositor, fake_vtbl, qi_val, fake_release, released, srv_released
+
+    def test_mid_init_failures_release_all_acquired_handles(self) -> None:
+        # 1) getMirrorTextureD3D11 失败（即使 out_ptr 被写入非零值也不得释放未拥有句柄）
+        comp, vtbl, qi, rel, released, srv_rel = self._build_env(mirror_err=101, mirror_srv=0x9999)
+        with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=vtbl), \
+                mock.patch.object(openvr_mirror, "_query_interface", return_value=qi), \
+                mock.patch.object(openvr_mirror, "_release", side_effect=rel):
+            with self.assertRaises(RuntimeError):
+                openvr_mirror.MirrorEye(comp, ctypes.c_void_p(1), ctypes.c_void_p(2), 0)
+        self.assertEqual(released, [])
+        self.assertEqual(srv_rel, [])
+
+        # 2) GetResource 返回空或抛 BaseException -> 仅通过 releaseMirrorTextureD3D11 释放 _srv
+        for kw, exc_cls in (
+            ({"resource_ptr": 0}, RuntimeError),
+            ({"get_resource_exc": KeyboardInterrupt("abort")}, KeyboardInterrupt),
+        ):
+            comp, vtbl, qi, rel, released, srv_rel = self._build_env(**kw)
+            with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=vtbl), \
+                    mock.patch.object(openvr_mirror, "_query_interface", return_value=qi), \
+                    mock.patch.object(openvr_mirror, "_release", side_effect=rel):
+                with self.assertRaises(exc_cls):
+                    openvr_mirror.MirrorEye(comp, ctypes.c_void_p(1), ctypes.c_void_p(2), 0)
+            self.assertEqual(released, [])
+            self.assertEqual(srv_rel, [0x1001])
+
+        # 3) QueryInterface 返回 None 或空指针 -> 释放 resource（_release）与 _srv（releaseMirrorTextureD3D11）
+        for qi_bad in (None, ctypes.c_void_p(0)):
+            comp, vtbl, qi, rel, released, srv_rel = self._build_env(qi_result=qi_bad)
+            with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=vtbl), \
+                    mock.patch.object(openvr_mirror, "_query_interface", return_value=qi), \
+                    mock.patch.object(openvr_mirror, "_release", side_effect=rel):
+                with self.assertRaises(RuntimeError):
+                    openvr_mirror.MirrorEye(comp, ctypes.c_void_p(1), ctypes.c_void_p(2), 0)
+            self.assertEqual(released, [0x1002])
+            self.assertEqual(srv_rel, [0x1001])
+
+        # 4) 不支持的 Format 与 SampleDescCount != 1 -> 释放 resource、_texture 与 _srv
+        for kw in ({"fmt": 10}, {"sample_count": 4}):
+            comp, vtbl, qi, rel, released, srv_rel = self._build_env(**kw)
+            with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=vtbl), \
+                    mock.patch.object(openvr_mirror, "_query_interface", return_value=qi), \
+                    mock.patch.object(openvr_mirror, "_release", side_effect=rel):
+                with self.assertRaises(RuntimeError):
+                    openvr_mirror.MirrorEye(comp, ctypes.c_void_p(1), ctypes.c_void_p(2), 0)
+            self.assertEqual(sorted(released), [0x1002, 0x1003])
+            self.assertEqual(srv_rel, [0x1001])
+
+        # 5) 开启 gpu_downscale 且 CreateTexture2D(staging) 失败 -> 释放 _scratch_srv/_scratch/_texture/_srv
+        comp, vtbl, qi, rel, released, srv_rel = self._build_env(staging_hr=-2147024882, staging_ptr=0)
+        with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=vtbl), \
+                mock.patch.object(openvr_mirror, "_query_interface", return_value=qi), \
+                mock.patch.object(openvr_mirror, "_release", side_effect=rel):
+            with self.assertRaises(RuntimeError):
+                openvr_mirror.MirrorEye(comp, ctypes.c_void_p(1), ctypes.c_void_p(2), 0, gpu_downscale=(64, 32))
+        self.assertEqual(sorted(released), [0x1002, 0x1003, 0x1004, 0x1005])
+        self.assertEqual(srv_rel, [0x1001])
+
+        # 6) _setup_scratch 创建 SRV 返回失败后 staging 也失败 -> _scratch 只释放一次，不双重释放
+        comp, vtbl, qi, rel, released, srv_rel = self._build_env(
+            scratch_srv_hr=-2147467259, scratch_srv_ptr=0, staging_hr=-2147024882, staging_ptr=0,
+        )
+        with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=vtbl), \
+                mock.patch.object(openvr_mirror, "_query_interface", return_value=qi), \
+                mock.patch.object(openvr_mirror, "_release", side_effect=rel):
+            with self.assertRaises(RuntimeError):
+                openvr_mirror.MirrorEye(comp, ctypes.c_void_p(1), ctypes.c_void_p(2), 0, gpu_downscale=(64, 32))
+        self.assertEqual(released.count(0x1004), 1)
+        self.assertEqual(sorted(released), [0x1002, 0x1003, 0x1004])
+        self.assertEqual(srv_rel, [0x1001])
+
+        # 7) _setup_scratch 创建 SRV 抛异常且 releaseMirrorTextureD3D11 也抛异常 -> 原异常不被吞，全部清理
+        comp, vtbl, qi, rel, released, srv_rel = self._build_env(
+            scratch_srv_exc=ValueError("srv boom"),
+            release_srv_exc=OSError("rel boom"),
+        )
+        with mock.patch.object(openvr_mirror, "_vtbl_call", side_effect=vtbl), \
+                mock.patch.object(openvr_mirror, "_query_interface", return_value=qi), \
+                mock.patch.object(openvr_mirror, "_release", side_effect=rel):
+            with self.assertRaisesRegex(ValueError, "srv boom"):
+                openvr_mirror.MirrorEye(comp, ctypes.c_void_p(1), ctypes.c_void_p(2), 0, gpu_downscale=(64, 32))
+        self.assertEqual(sorted(released), [0x1002, 0x1003, 0x1004])
+        self.assertEqual(srv_rel, [0x1001])
+
+    def test_close_resets_all_handles_even_when_individual_releases_raise(self) -> None:
+        eye = _make_stub_eye(texture=ctypes.c_void_p(0x11))
+        eye._scratch = ctypes.c_void_p(0x12)
+        eye._scratch_srv = ctypes.c_void_p(0x13)
+        eye._staging = ctypes.c_void_p(0x14)
+        eye._srv = ctypes.c_void_p(0x15)
+        rel_calls: list[int] = []
+        srv_calls: list[int] = []
+
+        def flaky_release(ptr: ctypes.c_void_p) -> None:
+            rel_calls.append(int(ptr.value or 0))
+            if ptr.value in (0x13, 0x11):
+                raise RuntimeError(f"fail 0x{ptr.value:x}")
+
+        def flaky_rel_srv(ptr: ctypes.c_void_p) -> None:
+            srv_calls.append(int(ptr.value or 0))
+            raise RuntimeError("fail srv")
+
+        eye._compositor = types.SimpleNamespace(
+            function_table=types.SimpleNamespace(releaseMirrorTextureD3D11=flaky_rel_srv)
+        )
+        with mock.patch.object(openvr_mirror, "_release", side_effect=flaky_release):
+            eye.close()
+            eye.close()
+
+        self.assertTrue(eye._closed)
+        self.assertEqual(sorted(rel_calls), [0x11, 0x12, 0x13, 0x14])
+        self.assertEqual(srv_calls, [0x15])
+        for attr in ("_scratch_srv", "_scratch", "_staging", "_texture", "_srv"):
+            val = getattr(eye, attr)
+            self.assertIsInstance(val, ctypes.c_void_p, attr)
+            self.assertIsNone(val.value, attr)
+
+        # compositor 为 None 且 _srv 非空时亦不崩并清零。
+        eye2 = _make_stub_eye(texture=None)
+        eye2._srv = ctypes.c_void_p(0x25)
+        eye2._compositor = None
+        with mock.patch.object(openvr_mirror, "_release"):
+            eye2.close()
+        self.assertTrue(eye2._closed)
+        self.assertIsInstance(eye2._srv, ctypes.c_void_p)
+        self.assertIsNone(eye2._srv.value)
+
+    def test_validate_stereo_eyes_and_read_stereo_hook(self) -> None:
+        left = types.SimpleNamespace(texture_ptr=0x1000, _stage_size=(720, 405))
+        right = types.SimpleNamespace(texture_ptr=0x2000, _stage_size=[720, 405])
+        self.assertIsNone(openvr_mirror.validate_stereo_eyes(left, right))
+
+        # 同指针 / 同对象
+        dup = types.SimpleNamespace(texture_ptr=0x1000, _stage_size=(720, 405))
+        with self.assertRaisesRegex(RuntimeError, "left/right MirrorEye share the same texture_ptr"):
+            openvr_mirror.validate_stereo_eyes(left, dup)
+        with self.assertRaisesRegex(RuntimeError, "left/right MirrorEye share the same texture_ptr"):
+            openvr_mirror.validate_stereo_eyes(left, left)
+
+        # 尺寸不一致（例如单眼 _setup_scratch 退回全分辨率）
+        diff = types.SimpleNamespace(texture_ptr=0x3000, _stage_size=(1440, 810))
+        with self.assertRaisesRegex(RuntimeError, "left/right MirrorEye _stage_size mismatch"):
+            openvr_mirror.validate_stereo_eyes(left, diff)
+
+        # read_stereo 在双方同时提供非 None texture_ptr 与 _stage_size 时提前校验，不触发 GPU 拷贝。
+        called: list[str] = []
+
+        class _Eye:
+            def __init__(self, tag: str, ptr: int | None, stage: tuple[int, int] | None) -> None:
+                self._tag = tag
+                self.texture_ptr = ptr
+                self._stage_size = stage
+
+            def snapshot(self) -> None:
+                called.append(f"{self._tag}.snapshot")
+
+            def downsample(self) -> None:
+                called.append(f"{self._tag}.downsample")
+
+            def map_rgb(self, size: tuple[int, int] | None = None) -> str:
+                called.append(f"{self._tag}.map")
+                return self._tag
+
+        with self.assertRaisesRegex(RuntimeError, "same texture_ptr"):
+            openvr_mirror.read_stereo(_Eye("L", 0xAA, (64, 32)), _Eye("R", 0xAA, (64, 32)))  # type: ignore[arg-type]
+        self.assertEqual(called, [])
+
+        with self.assertRaisesRegex(RuntimeError, "_stage_size mismatch"):
+            openvr_mirror.read_stereo(_Eye("L", 0xAA, (64, 32)), _Eye("R", 0xBB, (128, 64)))  # type: ignore[arg-type]
+        self.assertEqual(called, [])
+
+        # 合法双目正常执行
+        self.assertEqual(
+            openvr_mirror.read_stereo(_Eye("L", 0xAA, (64, 32)), _Eye("R", 0xBB, (64, 32))),  # type: ignore[arg-type]
+            ("L", "R"),
+        )
+        self.assertEqual(called, ["L.snapshot", "R.snapshot", "L.downsample", "R.downsample", "L.map", "R.map"])
+
+        # 任一侧 texture_ptr 或 _stage_size 为 None 时跳过校验，兼容轻量桩
+        called.clear()
+        self.assertEqual(
+            openvr_mirror.read_stereo(_Eye("L", None, (64, 32)), _Eye("R", None, (128, 64))),  # type: ignore[arg-type]
+            ("L", "R"),
+        )
+        self.assertEqual(called, ["L.snapshot", "R.snapshot", "L.downsample", "R.downsample", "L.map", "R.map"])
 
 
 if __name__ == "__main__":

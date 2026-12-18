@@ -225,25 +225,33 @@ def run(spec: dict[str, Any]) -> int:
         print(f"stereo_worker: 连不上父进程的共享对象：{traceback.format_exc()}", file=sys.stderr, flush=True)
         return 2
 
-    ctrl = control(shm_disp.buf)
-    disp = disparity(shm_disp.buf, h, w)
-    left = np.ndarray((h, w, 3), np.uint8, buffer=shm_left.buf)
-    right = np.ndarray((h, w, 3), np.uint8, buffer=shm_right.buf)
-
-    # 尺寸/版本先自检：父进程按错尺寸开共享内存是**协议错**，宁可立刻报死也不要算错。
-    ctrl[H_IX], ctrl[W_IX], ctrl[VERSION_IX] = h, w, PROTOCOL_VERSION
-    ctrl[WORKER_PID] = float(os.getpid())     # 父进程按这个 pid 杀，见 WORKER_PID 的注释
-    ctrl[HEARTBEAT] = 1.0        # 进程已经起来了：从 1 开始，之后按 HEARTBEAT_S 递增
-    ctrl[MAIN_HEARTBEAT] = 1.0   # 主线程进度心跳：仅由主线程写，进入就绪主循环后持续递推
-    ctrl[PHASE] = PHASE_LOADING
-
-    def alive() -> bool:
-        return parent_pid <= 0 or _parent_alive(parent_pid)
-
-    # 心跳线程从载入一直跑到进程退出：载入 79 s + 编译最长 330 s 都是阻塞调用，
-    # 主线程没法自己推心跳，而父进程正是靠它区分「在忙」和「死了」。
-    beat_stop, beat_thread = _start_heartbeat(ctrl, alive)
+    ctrl: Any = None
+    disp: Any = None
+    left: Any = None
+    right: Any = None
+    beat_stop: threading.Event | None = None
+    beat_thread: threading.Thread | None = None
+    prev_sigterm: Any = None
+    sigterm_installed = False
     try:
+        ctrl = control(shm_disp.buf)
+        disp = disparity(shm_disp.buf, h, w)
+        left = np.ndarray((h, w, 3), np.uint8, buffer=shm_left.buf)
+        right = np.ndarray((h, w, 3), np.uint8, buffer=shm_right.buf)
+
+        # 尺寸/版本先自检：父进程按错尺寸开共享内存是**协议错**，宁可立刻报死也不要算错。
+        ctrl[H_IX], ctrl[W_IX], ctrl[VERSION_IX] = h, w, PROTOCOL_VERSION
+        ctrl[WORKER_PID] = float(os.getpid())     # 父进程按这个 pid 杀，见 WORKER_PID 的注释
+        ctrl[HEARTBEAT] = 1.0        # 进程已经起来了：从 1 开始，之后按 HEARTBEAT_S 递增
+        ctrl[MAIN_HEARTBEAT] = 1.0   # 主线程进度心跳：仅由主线程写，进入就绪主循环后持续递推
+        ctrl[PHASE] = PHASE_LOADING
+
+        def alive() -> bool:
+            return parent_pid <= 0 or _parent_alive(parent_pid)
+
+        # 心跳线程从载入一直跑到进程退出：载入 79 s + 编译最长 330 s 都是阻塞调用，
+        # 主线程没法自己推心跳，而父进程正是靠它区分「在忙」和「死了」。
+        beat_stop, beat_thread = _start_heartbeat(ctrl, alive)
         try:
             if engine_name == "echo":
                 engine: Any = EchoEngine(delay_s)
@@ -253,7 +261,7 @@ def run(spec: dict[str, Any]) -> int:
             # 预热：跑一帧全零图。torch.compile 的 70–330 s 冷编译就发生在这里，父进程
             # 靠轮询 PHASE 看进度（而不是等 compute 超时）。
             ctrl[PHASE] = PHASE_COMPILING
-            _warmup(engine, h, w, alive, ctrl)
+            _warmup(engine, h, w, alive)
             if engine.compiled is False:
                 # 编译失败退回 eager（慢一倍但结果相同）。原因要留给父进程：否则 status 里只有
                 # 一个 "eager"，没人知道是缺 cl、缺 PYTHONUTF8 还是 inductor 炸了。
@@ -276,9 +284,11 @@ def run(spec: dict[str, Any]) -> int:
         frames = 0
         last_beat = time.perf_counter()
         # terminate() 兜底：被 SIGTERM 打断时先把 PHASE 标成「已退出」再走，父进程看得到。
-        with_signal = hasattr(signal, "SIGTERM")
+        with_signal = hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
         if with_signal:
-            signal.signal(signal.SIGTERM, lambda *_: (_set_phase(ctrl, PHASE_EXITED), os._exit(0)))
+            prev_sigterm = signal.signal(
+                signal.SIGTERM, lambda *_: (_set_phase(ctrl, PHASE_EXITED), os._exit(0)))
+            sigterm_installed = True
 
         while True:
             # 用带超时的 acquire 而不是无限等：空闲期（父进程还没送帧）也要推主线程心跳，
@@ -334,14 +344,21 @@ def run(spec: dict[str, Any]) -> int:
     finally:
         # 先停并等待心跳线程退出，确保它释放对 ctrl（shm_disp.buf）的引用，否则
         # SharedMemory.close() 会因残留 memoryview 抛 BufferError。
-        beat_stop.set()
-        beat_thread.join(timeout=1.0)
+        if beat_stop is not None:
+            beat_stop.set()
+        if beat_thread is not None:
+            beat_thread.join(timeout=1.0)
+        if sigterm_installed:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (OSError, ValueError):
+                pass
         del ctrl, disp, left, right
         for shm in (shm_left, shm_right, shm_disp):
             try:
                 shm.close()
-            except BufferError:
-                pass
+            except BufferError as exc:
+                print(f"stereo_worker: shm.close() 仍有未释放缓冲视图：{exc}", file=sys.stderr, flush=True)
         sem_ready.close()
         sem_done.close()
 
@@ -389,8 +406,9 @@ def _parent_alive(pid: int) -> bool:
         k32.CloseHandle(handle)
 
 
-def _warmup(engine: Any, h: int, w: int, alive: Any, ctrl: np.ndarray) -> None:
+def _warmup(engine: Any, h: int, w: int, alive: Any, ctrl: np.ndarray | None = None) -> None:
     """跑一帧全零图触发编译。编译期长，每 100 ms 摸一下父进程还在不在。"""
+    del ctrl  # 保留可选参数兼容既有签名；编译期心跳由独立线程推进，避免异常栈帧滞留 ctrl 视图。
     import threading
 
     done = threading.Event()
@@ -411,7 +429,12 @@ def _warmup(engine: Any, h: int, w: int, alive: Any, ctrl: np.ndarray) -> None:
         if not alive():
             raise _ParentGone()
     if "err" in box:
-        raise box["err"]
+        # 弹出后再抛出并清空局部引用，打破 box -> err -> traceback -> frame -> box 循环引用。
+        err = box.pop("err")
+        try:
+            raise err
+        finally:
+            err = None
 
 
 def main(argv: list[str] | None = None) -> int:
