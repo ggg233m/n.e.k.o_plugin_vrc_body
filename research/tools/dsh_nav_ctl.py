@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""供 dsh / 高层 agent 操控在线 navmesh 导航的极薄 CLI 包装（纯标准库，无第三方依赖）。
+
+只通过 ``backend/process.py`` 的本机 HTTP IPC 通信，不读写代码、不碰进程、不落盘凭据。
+
+凭据传入（任选其一，优先级：命令行 > 环境变量；绝不写入仓库或打印到输出）：
+    $env:NEKO_BACKEND_URL   = "http://127.0.0.1:48912"   # 或直接贴浏览器 URL（含 #token=...）
+    $env:NEKO_BACKEND_TOKEN = "<token>"
+
+常用命令（均输出紧凑 JSON）：
+    python research/tools/dsh_nav_ctl.py status
+    python research/tools/dsh_nav_ctl.py landmarks -q "sofa"
+    python research/tools/dsh_nav_ctl.py goto-landmark --id ent_00056 --wait --timeout 60
+    python research/tools/dsh_nav_ctl.py goto 3.2 -4.5 --wait
+    python research/tools/dsh_nav_ctl.py explore --wait --timeout 45
+    python research/tools/dsh_nav_ctl.py snap --out .tmp/dsh_snap.jpg
+    python research/tools/dsh_nav_ctl.py grid --out .tmp/dsh_grid.png
+    python research/tools/dsh_nav_ctl.py cancel
+    python research/tools/dsh_nav_ctl.py estop
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import math
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_URL = "http://127.0.0.1:48912"
+
+
+def _resolve_endpoint(
+    raw_url: str | None,
+    raw_token: str | None,
+    token_file: str | None,
+    allow_remote: bool,
+) -> tuple[str, str]:
+    url_in = (raw_url or os.environ.get("NEKO_BACKEND_URL") or _DEFAULT_URL).strip()
+    parts = urllib.parse.urlsplit(url_in)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"invalid backend URL (scheme/host required): {parts.scheme}://{parts.netloc}")
+    host = (parts.hostname or "").lower()
+    if not allow_remote and host not in _LOOPBACK_HOSTS:
+        raise ValueError(f"refusing non-loopback host {host!r} (pass --allow-remote to override)")
+
+    frag_token: str | None = None
+    if parts.fragment:
+        fq = urllib.parse.parse_qs(parts.fragment)
+        if "token" in fq and fq["token"]:
+            frag_token = fq["token"][0]
+    if not frag_token and parts.query:
+        qq = urllib.parse.parse_qs(parts.query)
+        if "token" in qq and qq["token"]:
+            frag_token = qq["token"][0]
+
+    base_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+    tok = raw_token or os.environ.get("NEKO_BACKEND_TOKEN") or frag_token or ""
+    if not tok and token_file:
+        for line in Path(token_file).read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                tok = s
+                break
+    return base_url, tok.strip()
+
+
+class NavClient:
+    def __init__(self, base_url: str, token: str, *, timeout_s: float = 10.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._token = token
+        self.timeout_s = float(timeout_s)
+
+    def _req(self, method: str, path: str, body: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        headers = {"Accept": "application/json"}
+        if self._token:
+            headers["X-Neko-Backend-Token"] = self._token
+        data: bytes | None = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s if timeout_s is None else float(timeout_s)) as resp:
+                raw = resp.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            try:
+                detail = json.loads(raw.decode("utf-8"))
+            except Exception:
+                detail = {"raw": raw.decode("utf-8", errors="replace")[:300]}
+            return {"ok": False, "http_status": int(exc.code), "error": detail}
+        except urllib.error.URLError as exc:
+            return {"ok": False, "error": f"connection_failed: {exc.reason}"}
+        except TimeoutError:
+            return {"ok": False, "error": "request_timeout"}
+
+    def get(self, path: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> dict[str, Any]:
+        if params:
+            q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+            if q:
+                path = f"{path}?{q}"
+        return self._req("GET", path, None, timeout_s=timeout_s)
+
+    def post(self, path: str, body: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> dict[str, Any]:
+        return self._req("POST", path, {} if body is None else body, timeout_s=timeout_s)
+
+
+def _compact_status(st: dict[str, Any]) -> dict[str, Any]:
+    if st.get("ok") is False and "running" not in st:
+        return st
+    pose = st.get("pose") or {}
+    theta = pose.get("theta_rad")
+    lc = st.get("loop_closure") or {}
+    sem = st.get("semantic") or {}
+    rec = st.get("recording")
+    sb = st.get("stereo_backend") or {}
+    pre = sb.get("prewarm") or {}
+    errs = st.get("errors") or []
+    return {
+        "running": bool(st.get("running")),
+        "mode": st.get("mode"),
+        "pose_state": st.get("pose_state"),
+        "xy_m": pose.get("xy_m"),
+        "yaw_deg": None if theta is None else round(math.degrees(float(theta)), 1),
+        "dist_m": st.get("odometry_distance_m"),
+        "goal_xy_m": st.get("goal_xy_m"),
+        "drive_block": st.get("drive_block"),
+        "near_obstacle": st.get("near_obstacle"),
+        "last_step": st.get("last_step"),
+        "last_plan": st.get("last_plan"),
+        "keyframes": st.get("keyframes"),
+        "kf_lr_mismatch_skipped": st.get("kf_lr_mismatch_skipped"),
+        "ft": {"used": st.get("ft_used"), "fallback": st.get("ft_fallback")},
+        "loops": lc.get("loops") if lc else None,
+        "stereo": {
+            "active": sb.get("active"),
+            "prewarm": pre.get("state"),
+            "age_s": st.get("stereo_age_s"),
+            "ms": st.get("stereo_ms"),
+        },
+        "semantic": {
+            "active": sem.get("active"),
+            "entities": sem.get("entities"),
+            "in_flight": (sem.get("vlm") or {}).get("in_flight") if isinstance(sem.get("vlm"), dict) else sem.get("in_flight"),
+            "committed_kfs": sem.get("committed_kfs"),
+            "active_landmark": sem.get("active_landmark"),
+        },
+        "recording": None if not isinstance(rec, dict) else {
+            "keyframes": rec.get("keyframes"),
+            "images": rec.get("images"),
+            "mb": rec.get("mb"),
+            "stopped": rec.get("stopped"),
+        },
+        "errors_tail": errs[-3:],
+    }
+
+
+def _compact_landmarks(res: dict[str, Any], limit: int) -> dict[str, Any]:
+    if not res.get("available"):
+        return res
+    ents = list(res.get("entities") or [])
+    ents.sort(key=lambda e: (
+        float("inf") if e.get("dist_m") is None else float(e["dist_m"]),
+        -len(e.get("kf_ids") or []),
+        str(e.get("entity_id") or ""),
+    ))
+    short = []
+    for e in ents[: max(1, int(limit))]:
+        cw = e.get("center_map_world") or []
+        sz = e.get("size_lwh") or []
+        short.append({
+            "id": e.get("entity_id"),
+            "label": e.get("label"),
+            "cat": e.get("category"),
+            "nkf": len(e.get("kf_ids") or []),
+            "dist_m": e.get("dist_m"),
+            "xy_m": [round(float(cw[0]), 2), round(float(cw[1]), 2)] if len(cw) >= 2 else None,
+            "sz_m": [round(float(v), 2) for v in sz[:3]] if sz else None,
+            "neighbors": e.get("neighbors") or [],
+            "ov": bool(e.get("is_overhead", False)),
+            "blk": bool(e.get("blocks_nav", False)),
+        })
+    return {
+        "available": True,
+        "revision": res.get("revision"),
+        "total": len(ents),
+        "shown": len(short),
+        "entities": short,
+        "frontiers": res.get("frontiers") or [],
+        "active_landmark": res.get("active_landmark"),
+    }
+
+
+def _angle_diff_deg(a_rad: float, b_rad: float) -> float:
+    d = math.degrees(a_rad - b_rad)
+    return abs((d + 180.0) % 360.0 - 180.0)
+
+
+def _wait_loop(
+    cli: NavClient,
+    *,
+    timeout_s: float,
+    poll_s: float,
+    stall_s: float,
+    expect_landmark: bool = False,
+    stop_on_landmark: bool = False,
+    initial_entities: int | None = None,
+) -> dict[str, Any]:
+    t_start = time.monotonic()
+    last_move_t = t_start
+    start_xy: list[float] | None = None
+    ref_xy: list[float] | None = None
+    ref_th: float | None = None
+    blocked_streak = 0
+    seen_active = False
+    last_st: dict[str, Any] = {}
+
+    poll_dt = max(0.25, float(poll_s))
+    while True:
+        st = cli.get("/worldmodel/navmesh")
+        last_st = st
+        now = time.monotonic()
+        elapsed = round(now - t_start, 2)
+        if st.get("ok") is False and "running" not in st:
+            return {"ok": False, "done_reason": "http_error", "elapsed_s": elapsed, "detail": st}
+        if not st.get("running"):
+            return {"ok": False, "done_reason": "not_running", "elapsed_s": elapsed, "status": _compact_status(st)}
+
+        pose = st.get("pose") or {}
+        xy = pose.get("xy_m")
+        th = pose.get("theta_rad")
+        if isinstance(xy, list) and len(xy) >= 2:
+            if start_xy is None:
+                start_xy = [float(xy[0]), float(xy[1])]
+                ref_xy = list(start_xy)
+                ref_th = None if th is None else float(th)
+            elif ref_xy is not None:
+                dm = math.hypot(float(xy[0]) - ref_xy[0], float(xy[1]) - ref_xy[1])
+                dyaw = 0.0 if (th is None or ref_th is None) else _angle_diff_deg(float(th), ref_th)
+                if dm >= 0.12 or dyaw >= 8.0:
+                    last_move_t = now
+                    ref_xy = [float(xy[0]), float(xy[1])]
+                    ref_th = None if th is None else float(th)
+
+        moved = (
+            None if (start_xy is None or not isinstance(xy, list) or len(xy) < 2)
+            else round(math.hypot(float(xy[0]) - start_xy[0], float(xy[1]) - start_xy[1]), 2)
+        )
+
+        db = st.get("drive_block")
+        if db:
+            blocked_streak += 1
+            if blocked_streak >= 3:
+                return {
+                    "ok": False, "done_reason": "drive_blocked", "drive_block": db,
+                    "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(st),
+                }
+        else:
+            blocked_streak = 0
+
+        if stop_on_landmark and initial_entities is not None:
+            cur_ents = (st.get("semantic") or {}).get("entities")
+            if isinstance(cur_ents, int) and cur_ents > initial_entities:
+                return {
+                    "ok": True, "done_reason": "new_landmark",
+                    "entities_before": initial_entities, "entities_after": cur_ents,
+                    "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(st),
+                }
+
+        mode = str(st.get("mode") or "").lower()
+        step_state = str((st.get("last_step") or {}).get("state") or "").lower()
+        plan = st.get("last_plan") or {}
+        plan_state = str(plan.get("state") or plan.get("status") or plan.get("reason") or "").lower()
+        act_lm = (st.get("semantic") or {}).get("active_landmark")
+        act_state = str((act_lm or {}).get("state") or "").lower() if isinstance(act_lm, dict) else ""
+
+        still_aligning = (step_state == "align_landmark") or (expect_landmark and act_state == "approaching")
+        is_terminal_mode = mode in ("idle", "done")
+
+        if not is_terminal_mode or still_aligning:
+            seen_active = True
+
+        # Wait at least 1 poll (or until active observed) and finish landmark alignment before returning
+        if is_terminal_mode and not still_aligning and (seen_active or elapsed >= 0.8):
+            if step_state in ("no_path", "unreachable", "failed") or "no_path" in plan_state or "unreachable" in plan_state:
+                reason = "no_path"
+                ok = False
+            elif act_state == "aborted":
+                reason = f"aborted:{step_state or 'unknown'}"
+                ok = False
+            elif act_state == "arrived_view":
+                reason = "arrived_view"
+                ok = True
+            elif act_state == "arrived" or step_state in ("arrived", "done") or (expect_landmark and act_lm is None and step_state != "cancelled"):
+                reason = "arrived"
+                ok = True
+            else:
+                reason = f"{mode}:{step_state or 'unknown'}"
+                ok = step_state in ("", "idle", "arrived", "done")
+            return {
+                "ok": ok, "done_reason": reason,
+                "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(st),
+            }
+
+        if stall_s > 0 and (now - last_move_t) >= float(stall_s):
+            return {
+                "ok": False, "done_reason": "stalled",
+                "stalled_for_s": round(now - last_move_t, 1),
+                "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(st),
+            }
+        if (now - t_start) >= float(timeout_s):
+            return {
+                "ok": False, "done_reason": "timeout",
+                "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(last_st),
+            }
+        time.sleep(poll_dt)
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    if not math.isfinite(v):
+        raise ValueError(f"non-finite numeric argument: {v!r}")
+    return max(lo, min(hi, float(v)))
+
+
+def _emit(obj: dict[str, Any]) -> int:
+    print(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+    return 0 if obj.get("ok") is not False and obj.get("accepted") is not False else 1
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="N.E.K.O. navmesh thin CLI for dsh / agent control")
+    p.add_argument("--url", default=None, help="Backend base URL or UI URL with #token=... (env: NEKO_BACKEND_URL)")
+    p.add_argument("--token", default=None, help="Backend auth token (env: NEKO_BACKEND_TOKEN)")
+    p.add_argument("--token-file", default=None, help="Path to file containing auth token on first line")
+    p.add_argument("--allow-remote", action="store_true", help="Allow non-loopback backend host")
+    p.add_argument("--http-timeout", type=float, default=10.0, help="HTTP request timeout seconds (default: 10)")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("health", help="Check backend /health and basic navmesh state")
+
+    sp = sub.add_parser("status", help="Get compact navmesh status")
+    sp.add_argument("--raw", action="store_true", help="Print raw /worldmodel/navmesh JSON")
+
+    sp = sub.add_parser("landmarks", help="List or query semantic landmarks and frontiers")
+    sp.add_argument("-q", "--query", default=None, help="English query string")
+    sp.add_argument("-c", "--category", default=None, help="Filter category (furniture/prop/decor/mirror/doorway/hazard_zone)")
+    sp.add_argument("--navigable-only", action="store_true")
+    sp.add_argument("--include-overhead", action="store_true")
+    sp.add_argument("--limit", type=int, default=60)
+    sp.add_argument("--raw", action="store_true")
+
+    sub.add_parser("coverage", help="Get coverage summary")
+
+    sp = sub.add_parser("start", help="Start online navmesh session")
+    sp.add_argument("--record", action="store_true", help="Record session to navmesh_recordings/")
+    sp.add_argument("--no-images", action="store_true", help="Skip saving lossless kf_img PNGs when recording")
+    grp_sem = sp.add_mutually_exclusive_group()
+    grp_sem.add_argument("--semantic", action="store_true", help="Enable cloud VLM semantic 3D mapping")
+    grp_sem.add_argument("--no-semantic", action="store_true", help="Disable semantic 3D mapping")
+
+    sub.add_parser("stop-session", help="Stop online navmesh session and flush recording")
+
+    sp = sub.add_parser("arm", help="Arm autonomous movement")
+    sp.add_argument("--ttl", type=float, default=300.0, help="TTL seconds (default: 300)")
+
+    sp = sub.add_parser("disarm", help="Disarm autonomous movement")
+    sp.add_argument("--reason", default="dsh_nav_ctl_disarm")
+
+    def _add_wait_args(s: argparse.ArgumentParser, def_timeout: float = 90.0, def_stall: float = 12.0) -> None:
+        s.add_argument("--wait", action="store_true", help="Poll until arrived/blocked/stalled/timeout")
+        s.add_argument("--timeout", type=float, default=def_timeout)
+        s.add_argument("--poll", type=float, default=1.0)
+        s.add_argument("--stall", type=float, default=def_stall, help="Seconds without >=0.12m or >=8deg movement (0=disable)")
+
+    sp = sub.add_parser("goto-landmark", help="Navigate to a semantic landmark viewing pose")
+    g_lm = sp.add_mutually_exclusive_group(required=True)
+    g_lm.add_argument("--id", dest="entity_id", help="Exact entity_id (recommended)")
+    g_lm.add_argument("-q", "--query", help="English query string")
+    _add_wait_args(sp, 90.0, 12.0)
+
+    sp = sub.add_parser("goto", help="Navigate to world-meter (x, y) coordinate")
+    sp.add_argument("x", type=float)
+    sp.add_argument("y", type=float)
+    _add_wait_args(sp, 90.0, 12.0)
+
+    sp = sub.add_parser("explore", help="Start frontier exploration")
+    _add_wait_args(sp, 60.0, 15.0)
+    sp.add_argument("--stop-on-landmark", action="store_true", help="Return once semantic entity count increases")
+
+    sp = sub.add_parser("wait", help="Wait for current navigation goal to finish")
+    sp.add_argument("--timeout", type=float, default=60.0)
+    sp.add_argument("--poll", type=float, default=1.0)
+    sp.add_argument("--stall", type=float, default=12.0)
+
+    sub.add_parser("cancel", help="Cancel current navigation goal (keeps session running)")
+
+    sp = sub.add_parser("estop", help="Emergency stop: cancel goal + stop autonomy + stop OSC movement")
+    sp.add_argument("--disarm", action="store_true", help="Also disarm autonomous movement")
+
+    sp = sub.add_parser("turn", help="Turn in place via OSC (rate in [-1, 1], ms in [50, 3000])")
+    sp.add_argument("rate", type=float)
+    sp.add_argument("--ms", type=int, default=600)
+
+    sp = sub.add_parser("nudge", help="Move forward/backward/strafe via OSC (values in [-1, 1], ms in [50, 3000])")
+    sp.add_argument("forward", type=float)
+    sp.add_argument("--strafe", type=float, default=0.0)
+    sp.add_argument("--ms", type=int, default=500)
+
+    sp = sub.add_parser("snap", help="Save latest vision JPEG frame")
+    sp.add_argument("--out", default=".tmp/dsh_snap.jpg")
+    sp.add_argument("--overlay", action="store_true")
+    sp.add_argument("--max-age-ms", type=int, default=3000)
+
+    sp = sub.add_parser("grid", help="Save latest 2D NavGrid PNG")
+    sp.add_argument("--out", default=".tmp/dsh_grid.png")
+    sp.add_argument("--layer", default="tristate")
+
+    sp = sub.add_parser("chat", help="Send text to VRChat chatbox")
+    sp.add_argument("text")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        base_url, token = _resolve_endpoint(args.url, args.token, args.token_file, args.allow_remote)
+    except Exception as exc:
+        return _emit({"ok": False, "error": str(exc)})
+    cli = NavClient(base_url, token, timeout_s=args.http_timeout)
+
+    cmd = args.cmd
+    if cmd == "health":
+        h = cli.get("/health")
+        if h.get("ok") is not True:
+            return _emit(h)
+        st = cli.get("/worldmodel/navmesh")
+        return _emit({
+            "ok": True,
+            "pid": h.get("pid"),
+            "stopping": h.get("stopping"),
+            "navmesh_running": st.get("running"),
+            "mode": st.get("mode"),
+            "drive_block": st.get("drive_block"),
+        })
+
+    if cmd == "status":
+        st = cli.get("/worldmodel/navmesh")
+        return _emit(st if args.raw else _compact_status(st))
+
+    if cmd == "landmarks":
+        params = {
+            "q": args.query,
+            "category": args.category,
+            "navigable_only": "1" if args.navigable_only else "0",
+            "include_overhead": "1" if args.include_overhead else "0",
+        }
+        res = cli.get("/worldmodel/navmesh/landmarks", params)
+        if res.get("ok") is False:
+            return _emit(res)
+        return _emit(res if args.raw else _compact_landmarks(res, args.limit))
+
+    if cmd == "coverage":
+        return _emit(cli.get("/worldmodel/navmesh/coverage"))
+
+    if cmd == "start":
+        body: dict[str, Any] = {
+            "record": bool(args.record),
+            "record_images": bool(args.record and not args.no_images),
+        }
+        if args.semantic:
+            body["semantic"] = True
+        elif args.no_semantic:
+            body["semantic"] = False
+        res = cli.post("/worldmodel/navmesh/start", body, timeout_s=max(20.0, args.http_timeout))
+        return _emit(res if res.get("ok") is False else {"ok": True, "status": _compact_status(res)})
+
+    if cmd == "stop-session":
+        res = cli.post("/worldmodel/navmesh/stop", {}, timeout_s=max(15.0, args.http_timeout))
+        return _emit(res if res.get("ok") is False else {"ok": True, "status": _compact_status(res)})
+
+    if cmd == "arm":
+        return _emit(cli.post("/autonomy/arm", {"ttl_s": _clamp(args.ttl, 5.0, 3600.0)}))
+
+    if cmd == "disarm":
+        return _emit(cli.post("/autonomy/disarm", {"reason": str(args.reason)}))
+
+    if cmd == "goto-landmark":
+        body = {"entity_id": args.entity_id} if args.entity_id else {"query": args.query}
+        res = cli.post("/worldmodel/navmesh/goto_landmark", body)
+        if not res.get("ok") or not args.wait:
+            return _emit(res)
+        w = _wait_loop(cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall, expect_landmark=True)
+        return _emit({**w, "landmark": res.get("landmark"), "goal_xy_m": res.get("goal_xy_m")})
+
+    if cmd == "goto":
+        res = cli.post("/worldmodel/navmesh/goto", {"x": _clamp(args.x, -500.0, 500.0), "y": _clamp(args.y, -500.0, 500.0)})
+        if not res.get("ok") or not args.wait:
+            return _emit(res)
+        return _emit(_wait_loop(cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall))
+
+    if cmd == "explore":
+        init_ents: int | None = None
+        if args.wait and args.stop_on_landmark:
+            pre = cli.get("/worldmodel/navmesh")
+            ce = (pre.get("semantic") or {}).get("entities")
+            if isinstance(ce, int):
+                init_ents = ce
+        res = cli.post("/worldmodel/navmesh/explore", {})
+        if not res.get("ok") or not args.wait:
+            return _emit(res)
+        return _emit(_wait_loop(
+            cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
+            stop_on_landmark=args.stop_on_landmark, initial_entities=init_ents,
+        ))
+
+    if cmd == "wait":
+        return _emit(_wait_loop(cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall))
+
+    if cmd == "cancel":
+        return _emit(cli.post("/worldmodel/navmesh/cancel", {}))
+
+    if cmd == "estop":
+        r_can = cli.post("/worldmodel/navmesh/cancel", {})
+        r_aut = cli.post("/autonomy/stop", {"reason": "dsh_nav_ctl_estop"})
+        r_osc = cli.post("/osc/stop_movement", {})
+        out: dict[str, Any] = {"ok": True, "cancel": r_can, "autonomy_stop": r_aut, "osc_stop": r_osc}
+        if args.disarm:
+            out["disarm"] = cli.post("/autonomy/disarm", {"reason": "dsh_nav_ctl_estop"})
+        return _emit(out)
+
+    if cmd == "turn":
+        ms = int(_clamp(float(args.ms), 50.0, 3000.0))
+        return _emit(cli.post("/osc/turn", {"horizontal": _clamp(args.rate, -1.0, 1.0), "duration_ms": ms}))
+
+    if cmd == "nudge":
+        ms = int(_clamp(float(args.ms), 50.0, 3000.0))
+        return _emit(cli.post("/osc/locomotion", {
+            "vertical": _clamp(args.forward, -1.0, 1.0),
+            "horizontal": _clamp(args.strafe, -1.0, 1.0),
+            "duration_ms": ms,
+        }))
+
+    if cmd == "snap":
+        res = cli.get("/vision/frame", {
+            "max_age_ms": int(_clamp(float(args.max_age_ms), 250.0, 30000.0)),
+            "overlay": "1" if args.overlay else "0",
+        })
+        b64 = res.pop("data_base64", None)
+        if not res.get("available") or not isinstance(b64, str):
+            return _emit({"ok": False, **res})
+        raw = base64.b64decode(b64)
+        out_p = Path(args.out).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(raw)
+        res["ok"] = True
+        res["path"] = str(out_p)
+        res["bytes"] = len(raw)
+        return _emit(res)
+
+    if cmd == "grid":
+        res = cli.get("/worldmodel/navmesh", {"grid": "1", "layer": str(args.layer)})
+        b64 = res.get("grid_png_base64")
+        if not isinstance(b64, str) or not b64:
+            return _emit({"ok": False, "error": "no_grid_available", "running": res.get("running")})
+        raw = base64.b64decode(b64)
+        out_p = Path(args.out).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(raw)
+        return _emit({"ok": True, "path": str(out_p), "bytes": len(raw), "grid_meta": res.get("grid_meta")})
+
+    if cmd == "chat":
+        return _emit(cli.post("/osc/chatbox", {"text": str(args.text), "immediate": True}))
+
+    return _emit({"ok": False, "error": f"unknown command: {cmd}"})
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
