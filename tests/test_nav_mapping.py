@@ -182,6 +182,114 @@ class MapperTests(unittest.TestCase):
         mid = m.walked()[0][3]
         self.assertAlmostEqual(float(mid[1]), 1.0 * s, places=6)
 
+    @staticmethod
+    def _pose_rpy(x: float, y: float, z: float = 0.0, *,
+                  yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0) -> np.ndarray:
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cr, sr = math.cos(roll), math.sin(roll)
+        rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+        ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = rz @ ry @ rx
+        T[:3, 3] = (x, y, z)
+        return T
+
+    def test_trail_preserves_3d_translation_under_pitch_roll_and_dz(self) -> None:
+        # GM-3：add_trail 保存完整 rel[:3, 3]，_walked 用 R[:2, :3] 投影，俯仰/滚转平走不按 cos²θ 缩水，
+        # 且不会在下一关键帧处被 OSC 门限误切；纯竖直位移也不再串入 XY。
+        for label, pitch_deg, roll_deg, yaw_deg, step_vec in (
+            ("pitch30", 30.0, 0.0, 0.0, (0.5, 0.0, 0.0)),
+            ("pitch45", 45.0, 0.0, 0.0, (0.5, 0.0, 0.0)),
+            ("roll35", 0.0, 35.0, 0.0, (0.0, 0.5, 0.0)),
+            ("rpy_dz", 28.0, -32.0, 25.0, (0.35, -0.25, 0.15)),
+        ):
+            with self.subTest(label=label):
+                m = KeyframeGridMapper(MapperConfig(res_m=0.10))
+                s = m.cfg.world_scale
+                T0 = self._pose_rpy(1.0, -0.5, 0.2,
+                                    yaw=math.radians(yaw_deg),
+                                    pitch=math.radians(pitch_deg),
+                                    roll=math.radians(roll_deg))
+                m.add_keyframe(0, np.zeros((0, 3)), T0, osc_dist_m=0.0)
+                step_xy = math.hypot(step_vec[0], step_vec[1])
+                expected_xy = [T0[:2, 3] * s]
+                for i in range(1, 5):
+                    Tf = self._pose_rpy(
+                        1.0 + i * step_vec[0],
+                        -0.5 + i * step_vec[1],
+                        0.2 + i * step_vec[2],
+                        yaw=math.radians(yaw_deg),
+                        pitch=math.radians(pitch_deg),
+                        roll=math.radians(roll_deg),
+                    )
+                    m.add_trail(0, Tf, osc_dist_m=i * step_xy * s)
+                    t_rel = m._trail[0][-1][0]
+                    self.assertEqual(t_rel.shape, (3,))
+                    np.testing.assert_allclose(t_rel, (np.linalg.inv(T0) @ Tf)[:3, 3], atol=1e-9)
+                    expected_xy.append(Tf[:2, 3] * s)
+                T1 = self._pose_rpy(
+                    1.0 + 5 * step_vec[0],
+                    -0.5 + 5 * step_vec[1],
+                    0.2 + 5 * step_vec[2],
+                )
+                m.add_keyframe(1, np.zeros((0, 3)), T1, osc_dist_m=5 * step_xy * s)
+                expected_xy.append(T1[:2, 3] * s)
+
+                polys = m.walked()
+                self.assertEqual(len(polys), 1)
+                np.testing.assert_allclose(polys[0], np.array(expected_xy), atol=1e-9)
+
+                # 回环平移 kf0 后，俯仰/滚转挂接的轨迹点按精确水平位移跟随。
+                T0_shift = T0.copy()
+                T0_shift[:2, 3] += (0.8, -0.4)
+                m.update_poses({0: T0_shift, 1: self._pose_rpy(
+                    T1[0, 3] + 0.8, T1[1, 3] - 0.4, T1[2, 3])})
+                polys2 = m.walked()
+                self.assertEqual(len(polys2), 1)
+                np.testing.assert_allclose(polys2[0], np.array(expected_xy) + np.array([0.8, -0.4]) * s, atol=1e-9)
+
+        # 纯竖直 dz 位移在俯仰下不得串入 XY 投影。
+        mv = KeyframeGridMapper(MapperConfig(res_m=0.10))
+        s = mv.cfg.world_scale
+        T0 = self._pose_rpy(2.0, 3.0, 0.0, pitch=math.radians(35.0), roll=math.radians(20.0))
+        mv.add_keyframe(0, np.zeros((0, 3)), T0, osc_dist_m=0.0)
+        mv.add_trail(0, self._pose_rpy(2.0, 3.0, 0.6), osc_dist_m=0.0)
+        polys_v = mv.walked()
+        self.assertEqual(len(polys_v), 1)
+        np.testing.assert_allclose(polys_v[0][1], np.array([2.0, 3.0]) * s, atol=1e-9)
+
+    def test_walked_empty_mixed_trail_and_osc_gate_under_pitch(self) -> None:
+        # GM-3：空轨迹、单关键帧、混合有/无 trail，以及俯仰下真实 SLAM 跳变仍被 OSC 门切断。
+        m = KeyframeGridMapper(MapperConfig(res_m=0.10))
+        s = m.cfg.world_scale
+        self.assertEqual(m.walked(), [])
+
+        T0 = self._pose_rpy(0.0, 0.0, pitch=math.radians(30.0))
+        m.add_keyframe(0, np.zeros((0, 3)), T0, osc_dist_m=0.0)
+        self.assertEqual(m.walked(), [])
+
+        m.add_keyframe(1, np.zeros((0, 3)), self._pose_rpy(0.4, 0.0), osc_dist_m=0.4 * s)
+        self.assertEqual(len(m.walked()), 1)
+
+        # kf0 有 trail、kf1 无 trail、kf2 有 trail：拼接 (0, 3) 不报错且坐标精确。
+        m.add_trail(0, self._pose_rpy(0.2, 0.0), osc_dist_m=0.2 * s)
+        m.add_keyframe(2, np.zeros((0, 3)), self._pose_rpy(0.8, 0.0, pitch=math.radians(-25.0)), osc_dist_m=0.8 * s)
+        m.add_trail(2, self._pose_rpy(1.0, 0.0), osc_dist_m=1.0 * s)
+        polys = m.walked()
+        self.assertEqual(len(polys), 1)
+        self.assertEqual(len(polys[0]), 5)
+        np.testing.assert_allclose(polys[0][:, 0], np.array([0.0, 0.2, 0.4, 0.8, 1.0]) * s, atol=1e-9)
+
+        # 真实位姿跳变（+2.0 m，OSC 仅 +0.2 m）即使在俯仰帧上仍被 OSC 门断开。
+        m.add_trail(2, self._pose_rpy(3.0, 0.0), osc_dist_m=1.2 * s)
+        m.add_trail(2, self._pose_rpy(3.3, 0.0), osc_dist_m=1.5 * s)
+        polys_cut = m.walked()
+        self.assertEqual(len(polys_cut), 2)
+        np.testing.assert_allclose(polys_cut[0][-1], np.array([1.0, 0.0]) * s, atol=1e-9)
+        np.testing.assert_allclose(polys_cut[1][0], np.array([3.0, 0.0]) * s, atol=1e-9)
+
     def test_frontier_empty_when_start_not_walkable(self) -> None:
         ng = self.mapper_with([pose(0, 0)]).rasterize()
         ng.build(radius_m=0.25)
@@ -402,6 +510,207 @@ class RayClearTests(unittest.TestCase):
         self.assertEqual(value_at(ref, (1.65, 0.75)), FREE)       # 鬼影跟着挪了 0.5 m，仍被清掉
         self.assertGreaterEqual(int(m._ray_hit.min()), 0)
         self.assertGreaterEqual(int(m._ray_mis.min()), 0)
+
+    def test_ray_veto_requires_at_least_one_hit(self) -> None:
+        # GM-2：全列 hit == 0（含 hit==0 且 mis==0 零看穿射线，或仅有 mis）不得否决障碍格。
+        m = self._plane_grid(np.full((1, 4), 0.85))
+        m._ray_hit[...] = 0
+        m._ray_mis[...] = 0
+        # 列 0: hit=0, mis=0 -> False
+        # 列 1: hit=0, mis=10 -> False（无任何打中记录）
+        m._ray_mis[5, 0, 1] = 10
+        # 列 2: hit=1, mis=10 -> True（唯一打中层被看穿）
+        m._ray_hit[5, 0, 2] = 1
+        m._ray_mis[5, 0, 2] = 10
+        # 列 3: 第 5 层被看穿但第 6 层 hit=1, mis=0 存活 -> False
+        m._ray_hit[5, 0, 3] = 1
+        m._ray_mis[5, 0, 3] = 10
+        m._ray_hit[6, 0, 3] = 1
+        veto = m._ray_veto(None)
+        np.testing.assert_array_equal(veto[0], np.array([False, False, True, False]))
+
+        # 走过中心线经过列 0/1（hit 仍为 0）也不得在无 hit 列触发否决。
+        s = m.cfg.world_scale
+        walked = [np.array([[0.05 * s, 0.05 * s], [0.15 * s, 0.05 * s]])]
+        veto_w = m._ray_veto(walked)
+        np.testing.assert_array_equal(veto_w[0], np.array([False, False, True, False]))
+
+    @staticmethod
+    def _assert_ray_acc_equal(a: KeyframeGridMapper, b: KeyframeGridMapper) -> None:
+        """按世界格坐标对齐比较两个 mapper 的 _acc_o / _ray_hit / _ray_mis（允许原点/边距不同）。"""
+        for attr in ("_acc_o", "_ray_hit", "_ray_mis"):
+            aa = getattr(a, attr)
+            bb = getattr(b, attr)
+            assert aa is not None and bb is not None, attr
+            ax, ay = a._acc_lo
+            bx, by = b._acc_lo
+            a_pts = {tuple(int(v) for v in idx[:-2]) + (int(idx[-2]) + ay, int(idx[-1]) + ax): float(aa[idx])
+                     for idx in zip(*np.nonzero(aa))}
+            b_pts = {tuple(int(v) for v in idx[:-2]) + (int(idx[-2]) + by, int(idx[-1]) + bx): float(bb[idx])
+                     for idx in zip(*np.nonzero(bb))}
+            assert a_pts == b_pts, f"{attr} mismatch: only_a={set(a_pts) - set(b_pts)} only_b={set(b_pts) - set(a_pts)}"
+
+    def test_kf_ray_invalidates_on_cam_h_change_and_subcell_shift_matches_cold_build(self) -> None:
+        # GM-2：地面点 <300（_ground_offset=0 不吸收 Δcam_h）+ 亚格平移（0.04 -> 0.08 m，rxy=1.03 跨格）
+        # 后触发 cam_h 更新：纯平移不重追线；cam_h 更新后 _ray 同步失效重追并与冷启动重建逐格一致。
+        from neko_anyadance_body.backend import nav_mapping as NM
+
+        # 稀疏地面（25 点 < 300）+ 高度在 cam_h=1.73 时为地面、cam_h=1.98 时升入障碍带的 3×3 块，
+        # 以及 x=1.025（rxy=1.025 + 0.04 = 1.065 -> ix=10；+0.08 = 1.105 -> ix=11）处的障碍块。
+        gx, gy = np.meshgrid(np.linspace(1.5, 2.0, 5), np.linspace(1.5, 2.0, 5))
+        sparse_g = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, -CAM_H)])
+        bx, by, bz = np.meshgrid(
+            np.arange(1.02, 1.32, 0.02),
+            np.arange(-0.15, 0.15, 0.02),
+            np.arange(-CAM_H + 0.45, -CAM_H + 0.65, 0.02),
+        )
+        block = np.column_stack([bx.ravel(), by.ravel(), bz.ravel()])
+        lx, ly = np.meshgrid(np.arange(0.55, 0.85, 0.02), np.arange(-0.15, 0.15, 0.02))
+        low_block = np.column_stack([lx.ravel(), ly.ravel(), np.full(lx.size, -CAM_H + 0.20)])
+        kf0_pts = np.vstack([sparse_g, block, low_block]).astype(np.float32)
+
+        # 高出 0.25 m 的大面积地板（推动 cam_h 跨过滞回带），且放在远处不与 kf0 视线交叉。
+        fx, fy = np.meshgrid(np.arange(0.3, 2.8, 0.04), np.arange(-1.0, 1.0, 0.04))
+        hi_floor = np.column_stack([fx.ravel(), fy.ravel(), np.full(fx.size, -CAM_H - 0.25)]).astype(np.float32)
+
+        calls = 0
+        real_rv = NM._ray_voxels
+
+        def counting(*a, **k):
+            nonlocal calls
+            calls += 1
+            return real_rv(*a, **k)
+
+        cfg = MapperConfig(res_m=0.10, ray_clear=True, q_tiers=False)
+        with mock.patch.object(NM, "_ray_voxels", counting):
+            m = KeyframeGridMapper(cfg)
+            m.add_keyframe(0, kf0_pts, pose(0.04, 0.0))
+            m.rasterize()
+            h_before = m.cam_h
+            self.assertEqual(calls, 1)
+            self.assertEqual(m._ray[0][6], h_before)
+            np.testing.assert_allclose(m._ray[0][1], [0.04, 0.0])
+
+            # 仅亚格平移（round(0.4)=0）：_base 与 _ray 共同沿用 t0=0.04，不重追线。
+            m.update_poses({0: pose(0.08, 0.0)})
+            m.rasterize()
+            self.assertEqual(calls, 1)
+            np.testing.assert_allclose(m._ray[0][1], m._base[0][4])
+
+            # 加入更高地面帧触发 cam_h 变更：_sync_acc 重建并使 _ray[0] 同步以新 t1=0.08 与新 cam_h 重算。
+            m.add_keyframe(1, hi_floor, pose(12.0, 0.0))
+            m.add_keyframe(2, hi_floor, pose(14.0, 0.0))
+            inc = m.rasterize()
+            self.assertNotEqual(m.cam_h, h_before)
+            self.assertEqual(calls, 4)
+            self.assertEqual(m._ray[0][6], m.cam_h)
+            np.testing.assert_allclose(m._ray[0][1], [0.08, 0.0])
+            np.testing.assert_allclose(m._ray[0][1], m._base[0][4])
+
+            # 仅修改 cam_h 后直接调 _kf_ray(0) 也必须按 cam_h 失效重算。
+            saved_h = m.cam_h
+            m.cam_h = saved_h + 0.10
+            m._kf_ray(0)
+            self.assertEqual(calls, 5)
+            self.assertEqual(m._ray[0][6], saved_h + 0.10)
+            m.cam_h = saved_h
+            m._kf_ray(0)
+            self.assertEqual(calls, 6)
+
+        # 冷启动重建：同批点云与终态位姿（kf0 在 0.08），栅格与射线累加器逐格一致。
+        cold = KeyframeGridMapper(cfg)
+        cold.add_keyframe(0, kf0_pts, pose(0.08, 0.0))
+        cold.add_keyframe(1, hi_floor, pose(12.0, 0.0))
+        cold.add_keyframe(2, hi_floor, pose(14.0, 0.0))
+        ref = cold.rasterize()
+        self.assertEqual(m.cam_h, cold.cam_h)
+        np.testing.assert_array_equal(inc.grid, ref.grid)
+        self._assert_ray_acc_equal(m, cold)
+        # 跨格障碍块与新升入障碍带的低块都必须保留为 OCC（不得因 hit==0 或缓存失同步被误清）。
+        self.assertEqual(value_at(inc, (1.20, 0.0)), OCC)
+        self.assertEqual(value_at(inc, (0.75, 0.0)), OCC)
+
+    def test_kf_ray_invalidates_on_repl_veto_after_subcell_shift(self) -> None:
+        # GM-2：repl_clear 弹出旧帧 _base[j] 时，若 j 曾经历亚格平移，必须同步失效 _ray[j] 对齐新 t1。
+        # kf0 在 x=0.04 看到：可被 kf1 否决的 ghost、以及 x=1.025（+0.04->ix=10, +0.08->ix=11）的实墙。
+        fx, fy = np.meshgrid(np.arange(0.4, 2.5, 0.04), np.arange(-0.8, 0.8, 0.04))
+        floor = np.column_stack([fx.ravel(), fy.ravel(), np.full(fx.size, -CAM_H)])
+        ghost = ghost_block(1.30, 1.60, -0.20, 0.20, 0.40, 0.80)
+        wx, wy, wz = np.meshgrid(
+            np.arange(1.02, 1.32, 0.02),
+            np.arange(-1.80, -1.50, 0.02),
+            np.arange(-CAM_H + 0.45, -CAM_H + 0.95, 0.04),
+        )
+        side_wall = np.column_stack([wx.ravel(), wy.ravel(), wz.ravel()])
+        kf0_pts = np.vstack([floor, ghost, side_wall]).astype(np.float32)
+
+        # kf1 只看 ghost 所在地面（不看 side_wall），且足够晚（t_s=30）触发 _repl_veto。
+        k1x, k1y = np.meshgrid(np.arange(0.6, 1.4, 0.04), np.arange(-0.5, 0.5, 0.04))
+        kf1_pts = np.column_stack([k1x.ravel(), k1y.ravel(), np.full(k1x.size, -CAM_H)]).astype(np.float32)
+
+        cfg = MapperConfig(res_m=0.10, ray_clear=True, repl_clear=True, q_tiers=False)
+        m = KeyframeGridMapper(cfg)
+        m.add_keyframe(0, kf0_pts, pose(0.04, 0.0), t_s=0.0)
+        m.rasterize()
+        m.update_poses({0: pose(0.08, 0.0)})
+        m.rasterize()
+        np.testing.assert_allclose(m._ray[0][1], [0.04, 0.0])
+
+        m.add_keyframe(1, kf1_pts, pose(0.50, 0.0), t_s=30.0)
+        inc = m.rasterize()
+        self.assertGreater(m.repl_dropped_vox, 0)
+        np.testing.assert_allclose(m._base[0][4], [0.08, 0.0])
+        np.testing.assert_allclose(m._ray[0][1], [0.08, 0.0])
+        self.assertGreaterEqual(int(m._ray_hit.min()), 0)
+        self.assertGreaterEqual(int(m._ray_mis.min()), 0)
+
+        # 冷启动同终态位姿与同 _repl_keep 掩码：栅格与 _acc_o/_ray_hit/_ray_mis 逐格一致。
+        cold = KeyframeGridMapper(cfg)
+        for k in sorted(m._pts):
+            cold.add_keyframe(k, m._pts[k], m._pose[k])
+            cold._cnt[k] = m._cnt[k].copy()
+        cold._repl_keep = {k: v.copy() for k, v in m._repl_keep.items()}
+        cold._repl_seen = set(m._pts)
+        cold.cam_h = m.cam_h
+        ref = cold.rasterize()
+        np.testing.assert_array_equal(inc.grid, ref.grid)
+        self._assert_ray_acc_equal(m, cold)
+
+    def test_drop_points_and_cam_h_change_same_rasterize_prunes_ray_cache(self) -> None:
+        # GM-2：drop_points(k) 与 cam_h 变更落在同一次 rasterize() 时，已摘除键不得残留在 _ray 中。
+        m = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        m.add_keyframe(0, observe(self.scene, pose(0.0, 0.0)), pose(0.0, 0.0))
+        m.add_keyframe(1, observe(self.scene, pose(1.0, 0.0)), pose(1.0, 0.0))
+        m.rasterize()
+        self.assertEqual(set(m._ray), {0, 1})
+        h_before = m.cam_h
+
+        m.drop_points(0)
+        self.assertNotIn(0, m._ray)
+        # 额外注入一个不在 _pts 中的残留键，验证 _sync_acc 重建路径本身也会清理 _ray。
+        m._ray[999] = m._ray[1]
+
+        hi = self.scene.copy()
+        hi[:, 2] -= 0.25
+        m.add_keyframe(2, observe(hi, pose(2.0, 0.0)), pose(2.0, 0.0))
+        m.add_keyframe(3, observe(hi, pose(3.0, 0.0)), pose(3.0, 0.0))
+        inc = m.rasterize()
+        self.assertNotEqual(m.cam_h, h_before)
+        self.assertNotIn(0, m._ray)
+        self.assertNotIn(999, m._ray)
+        self.assertEqual(set(m._ray), {1, 2, 3})
+
+        cold = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        # drop_points(0) 保留 kf0 位姿锚点（影响图幅边界与 walked 折线），冷启动只保留该位姿、不含其点云。
+        cold.add_keyframe(0, np.zeros((0, 3)), pose(0.0, 0.0))
+        cold.drop_points(0)
+        cold.add_keyframe(1, observe(self.scene, pose(1.0, 0.0)), pose(1.0, 0.0))
+        cold.add_keyframe(2, observe(hi, pose(2.0, 0.0)), pose(2.0, 0.0))
+        cold.add_keyframe(3, observe(hi, pose(3.0, 0.0)), pose(3.0, 0.0))
+        ref = cold.rasterize()
+        self.assertEqual(m.cam_h, cold.cam_h)
+        np.testing.assert_array_equal(inc.grid, ref.grid)
+        self._assert_ray_acc_equal(m, cold)
 
 
 class SessionTests(unittest.TestCase):

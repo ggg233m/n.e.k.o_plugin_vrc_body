@@ -149,7 +149,7 @@ class MapperConfig:
     # 且这一帧在该格没有任何障碍点 ⇒ 更早关键帧落在该格的障碍体素作废（只作废障碍票，地面票不动）。
     # 针对的是"障碍票只增不减"：跨经过错位时旧经过画下的墙没有机制清掉（假障碍的主因，见
     # Docs 10-09 §十一）。作废记在体素上（关键帧局部系），回环挪位跟着关键帧走、不随之恢复；
-    # 射线缓存不重算（只依赖朝向），看穿/打中计数仍含被作废的体素。
+    # 重访替换失效旧帧 base 时会同步失效其射线缓存以对齐 cam_h 与 t0（看穿/打中计数仍含被作废的体素）。
     # 离线原型 .tmp/revisit_replace.py 的 repl,10,2：路上障碍 −9~−25%、路外 −1~−12%。
     repl_clear: bool = False
     repl_dt_s: float = 10.0
@@ -597,8 +597,9 @@ class KeyframeGridMapper:
         self._walked_cache: tuple[int, list[np.ndarray]] | None = None
         self._ver = 0                            # 关键帧/位姿/轨迹任一变了就 +1，walked() 按它缓存
         # 射线清除：[iz, iy − lo_y, ix − lo_x] 的打中/看穿关键帧数，与 _acc_* 同原点同大小。
-        # _ray[k] = [算它用的 _rot 条目, t0, t0 下的格包围盒, 打中, 看穿, 编码布局]：只依赖朝向（HMD 给的，回环不改），
-        # 每个关键帧一辈子只追一次线；cam_h 变了也不重追——逐帧地面修正已吸收掉它。
+        # _ray[k] = [算它用的 _rot 条目, t0, t0 下的格包围盒, 打中, 看穿, 编码布局, cam_h]：依赖朝向、
+        # cam_h 与对应 _base[k] 的基准平移 t0；回环纯平移且 base 未重算时复用并按整格挪下标，
+        # 朝向/cam_h 变更、_sync_acc 重建、_base[k] 重算（含 _repl_veto 弹出 _base[j]）或 drop_points 时失效。
         self._ray: dict[int, list] = {}
         self._ray_applied: dict[int, tuple[tuple, int, int]] = {}
         self._ray_hit: np.ndarray | None = None
@@ -663,6 +664,7 @@ class KeyframeGridMapper:
     def _drop_cache(self, k: int) -> None:
         self._rot.pop(k, None)
         self._base.pop(k, None)
+        self._ray.pop(k, None)
         self._repl_vox.pop(k, None)
         h = self._hist.pop(k, None)
         if h is not None:
@@ -741,6 +743,8 @@ class KeyframeGridMapper:
         cached = self._base.get(k)
         if cached is not None and cached[5] == self.cam_h:
             return cached
+        # _base[k] 重算会采用当前平移 t 与 cam_h，同步失效 _ray[k] 避免 t0/cam_h 失同步。
+        self._ray.pop(k, None)
         t = self._pose[k][:2, 3].copy()
         rxy, rel, cnt, _R = self._rot[k]
         h = rel + np.float32(self.cam_h)
@@ -857,6 +861,7 @@ class KeyframeGridMapper:
             self._ray_hit = self._ray_mis = None
             self._applied.clear()
             self._ray_applied.clear()
+            self._ray.clear()
             self._acc_cam_h = self.cam_h
             keys = set(self._pts)
         work: list[tuple[tuple, int, int, float]] = []
@@ -938,11 +943,14 @@ class KeyframeGridMapper:
         self._acc_lo = (nx0, ny0)
 
     def _kf_ray(self, k: int) -> list:
-        """关键帧 k 的射线体素；只依赖朝向，缓存到 _rot 条目换掉为止。新算的先存 K×3 原始体素
-        （布局 None），累加器长够之后由 ``_encode_ray`` 换成一维下标。"""
+        """关键帧 k 的射线体素；依赖 _rot 条目、cam_h 与对应 _base[k] 的 t0（回环纯平移且 base 未重算时复用）。
+        新算的先存 K×3 原始体素（布局 None），累加器长够之后由 ``_encode_ray`` 换成一维下标。"""
         rot = self._rot[k]
+        base = self._base.get(k)
+        t_ref = base[4] if base is not None and base[5] == self.cam_h else None
         c = self._ray.get(k)
-        if c is not None and c[0] is rot:
+        if (c is not None and c[0] is rot and c[6] == self.cam_h
+                and (t_ref is None or np.array_equal(c[1], t_ref))):
             return c
         cfg = self.cfg
         rxy, rel, cnt, _R = rot
@@ -950,14 +958,14 @@ class KeyframeGridMapper:
         corr, under = _ground_model(h, cnt, rxy, cfg.ground_offset_max_m, cfg.ground_offset_min_range_m,
                                     cfg.ground_plane_max_deg, cfg.ground_plane_band_m)
         h = h - np.float32(corr)
-        t = self._pose[k][:2, 3].copy()
+        t = (self._pose[k][:2, 3] if t_ref is None else t_ref).copy()
         hits, miss = _ray_voxels(rxy, h, t, self.cam_h - under, cfg)
         Z = self._ray_z()
         hits = hits[(hits[:, 2] >= 0) & (hits[:, 2] < Z)]
         miss = miss[(miss[:, 2] >= 0) & (miss[:, 2] < Z)]
         both = np.vstack([hits, miss])
         box = (int(both[:, 0].min()), int(both[:, 1].min()), int(both[:, 0].max()), int(both[:, 1].max()))             if len(both) else None
-        c = [rot, t, box, hits, miss, None]
+        c = [rot, t, box, hits, miss, None, self.cam_h]
         self._ray[k] = c
         return c
 
@@ -1106,7 +1114,7 @@ class KeyframeGridMapper:
         return self._near_plane_parts()["all"]
 
     def _ray_veto(self, walked: list[np.ndarray] | None) -> np.ndarray | None:
-        """累加器坐标下"障碍被看穿清掉"的格：没有任何一层体素满足 看穿 < ray_beta × 打中。"""
+        """累加器坐标下"障碍被看穿清掉"的格：至少有一层打中，且没有任何一层体素满足 看穿 < ray_beta × 打中。"""
         if not self.cfg.ray_clear or self._ray_hit is None:
             return None
         c = self.cfg
@@ -1125,7 +1133,7 @@ class KeyframeGridMapper:
                 p = np.column_stack([np.floor(q[:, 0] * k) - x0, np.floor(q[:, 1] * k) - y0]).astype(np.int32)
                 cv2.polylines(line, [p.reshape(-1, 1, 2)], False, 1, 1)
             mis += line.reshape(-1)[cand].astype(np.float32) * np.float32(c.ray_walk_w)
-        veto.reshape(-1)[cand] = ~((hit > 0) & (mis < c.ray_beta * hit)).any(axis=0)
+        veto.reshape(-1)[cand] = (hit > 0).any(axis=0) & ~((hit > 0) & (mis < c.ray_beta * hit)).any(axis=0)
         # 近距票豁免（默认关）。1.5 m 处 δz 只有 9 cm，一次近距打中本身就是可信的，不该让
         # **远距离**的"看穿"统计把它抹掉。现有判据要求整列**所有** z 层都不通过才清零，而一根
         # 从相机掠过矮墙顶、往墙后地面俯冲的射线会在墙顶那一层 0.80~0.90 m 处穿过去记一次看穿，
@@ -1142,7 +1150,7 @@ class KeyframeGridMapper:
         if k not in self._pose:
             return
         rel = np.linalg.inv(self._pose[k]) @ np.asarray(pose_map_frame, np.float64).reshape(4, 4)
-        self._trail.setdefault(k, []).append((rel[:2, 3].copy(), rel[:2, :2].copy(),
+        self._trail.setdefault(k, []).append((rel[:3, 3].copy(), rel[:2, :2].copy(),
                                               None if osc_dist_m is None else float(osc_dist_m)))
         self._trail_arr.pop(k, None)
         self._ver += 1
@@ -1151,7 +1159,7 @@ class KeyframeGridMapper:
         c = self._trail_arr.get(k)
         if c is None:
             tr = self._trail.get(k, ())
-            c = (np.array([t for t, _r, _d in tr], float).reshape(-1, 2),
+            c = (np.array([t for t, _r, _d in tr], float).reshape(-1, 3),
                  np.array([np.nan if d is None else d for _t, _r, d in tr], float))
             self._trail_arr[k] = c
         return c
@@ -1180,7 +1188,7 @@ class KeyframeGridMapper:
         tr = [self._trail_xy_d(k) for k in keys]
         n = np.array([1 + len(t[0]) for t in tr])
         owner = np.repeat(np.arange(len(keys)), n)
-        rel = np.zeros((len(owner), 2))
+        rel = np.zeros((len(owner), 3))
         d = np.empty(len(owner))
         head = np.cumsum(n) - n
         d[head] = [self._osc.get(k, np.nan) for k in keys]
@@ -1189,7 +1197,7 @@ class KeyframeGridMapper:
         if tail.any():
             rel[tail] = np.concatenate([t[0] for t in tr])
             d[tail] = np.concatenate([t[1] for t in tr])
-        p = (Ts[owner, :2, 3] + np.einsum("nij,nj->ni", Ts[owner, :2, :2], rel)) * s
+        p = (Ts[owner, :2, 3] + np.einsum("nij,nj->ni", Ts[owner, :2, :3], rel)) * s
         step = np.hypot(*(p[1:] - p[:-1]).T)
         dd = d[1:] - d[:-1]                        # 任一端没有 OSC 路程 → NaN → 退回硬门限
         limit = np.where(np.isnan(dd), max_hop_m * s, np.nan_to_num(dd) * (1 + gate_frac) + gate_m)
@@ -1369,9 +1377,10 @@ class KeyframeGridMapper:
                     keep = self._repl_keep[j] = np.ones(len(self._pts[j]), bool)
                 keep[vi[hit]] = False
                 self.repl_dropped_vox += int(hit.sum())
-                # 只扔 base（同步累加器时按新掩码重算一次）；体素表就地删掉命中项，
-                # 与重算出来的逐项相同，同一轮里后面的新帧不必再重算 j。_rot 与射线缓存不动。
+                # 扔 base（同步累加器时按新掩码重算一次）并同步失效射线缓存（避免与重算后 base 的 t0 失同步）；
+                # 体素表就地删掉命中项，与重算出来的逐项相同，同一轮里后面的新帧不必再重算 j。_rot 不动。
                 self._base.pop(j, None)
+                self._ray.pop(j, None)
                 m = ~hit
                 self._repl_vox[j] = (vi[m], vx[m], vy[m], t0, _h)
                 changed.add(j)

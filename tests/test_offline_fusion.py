@@ -444,7 +444,7 @@ class TrailReplayTests(unittest.TestCase):
                 self.assertEqual(mapper._osc[1], 1.5)
                 self.assertEqual(len(mapper._trail.get(0, ())), 1)
                 t_rel, _r_rel, osc = mapper._trail[0][0]
-                np.testing.assert_allclose(t_rel, rel[:2, 3], atol=1e-9)
+                np.testing.assert_allclose(t_rel, rel[:3, 3], atol=1e-9)
                 self.assertAlmostEqual(osc, 0.45)
 
             err_buf = io.StringIO()
@@ -452,7 +452,7 @@ class TrailReplayTests(unittest.TestCase):
                 _ng, _tr, mapper = gp.replay(rec, cfg, {0: kf0_map, 1: np.eye(4)})
             self.assertEqual(mapper._osc[0], 0.0)
             self.assertEqual(mapper._osc[1], 1.5)
-            np.testing.assert_allclose(mapper._trail[0][0][0], rel[:2, 3], atol=1e-9)
+            np.testing.assert_allclose(mapper._trail[0][0][0], rel[:3, 3], atol=1e-9)
             self.assertAlmostEqual(mapper._trail[0][0][2], 0.45)
             self.assertIn("skipped 2 trail", err_buf.getvalue())
 
