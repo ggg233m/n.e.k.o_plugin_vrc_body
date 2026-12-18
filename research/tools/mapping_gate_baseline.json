@@ -243,12 +243,12 @@
         "accepted": true,
         "corridor_half_width_m": 0.3171,
         "goal": 284,
-        "len_m": 19.05,
+        "len_m": 19.124,
         "n_wp": 9,
         "reason": "ok",
         "start": 224,
         "start_snapped_m": 0.0,
-        "wp_sha": "cf2c61721c6cf8af00e91bf3d42333817a4be73f1cf6364a5e7f0b9bb2790f42"
+        "wp_sha": "368471e31198d7d72c6cfabe50dcca4ec6c81b287a8017f0e89a6a0dc079e85a"
       },
       {
         "accepted": true,
