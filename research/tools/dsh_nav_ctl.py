@@ -142,6 +142,8 @@ def _compact_status(st: dict[str, Any]) -> dict[str, Any]:
         "last_plan": st.get("last_plan"),
         "keyframes": st.get("keyframes"),
         "kf_lr_mismatch_skipped": st.get("kf_lr_mismatch_skipped"),
+        "kf_dashboard_skipped": st.get("kf_dashboard_skipped"),
+        "dashboard_visible": st.get("dashboard_visible"),
         "ft": {"used": st.get("ft_used"), "fallback": st.get("ft_fallback")},
         "loops": lc.get("loops") if lc else None,
         "stereo": {
@@ -155,6 +157,11 @@ def _compact_status(st: dict[str, Any]) -> dict[str, Any]:
             "entities": sem.get("entities"),
             "in_flight": (sem.get("vlm") or {}).get("in_flight") if isinstance(sem.get("vlm"), dict) else sem.get("in_flight"),
             "committed_kfs": sem.get("committed_kfs"),
+            "vlm_landmarks_total": sem.get("vlm_landmarks_total"),
+            "rejected_total": sem.get("rejected_total"),
+            "rejected_reasons": sem.get("rejected_reasons"),
+            "breaker_open": (sem.get("vlm") or {}).get("breaker_open") if isinstance(sem.get("vlm"), dict) else None,
+            "last_error": (sem.get("vlm") or {}).get("last_error") if isinstance(sem.get("vlm"), dict) else None,
             "active_landmark": sem.get("active_landmark"),
         },
         "recording": None if not isinstance(rec, dict) else {
@@ -208,22 +215,45 @@ def _angle_diff_deg(a_rad: float, b_rad: float) -> float:
     return abs((d + 180.0) % 360.0 - 180.0)
 
 
+_FATAL_BLOCKED_REASONS = frozenset({
+    "goal_too_narrow",
+    "goal_obstacle",
+    "goal_disconnected",
+    "start_obstacle",
+    "start_too_narrow",
+    "no_path",
+    "unreachable",
+})
+
+
+def _maybe_cancel(cli: NavClient, auto_cancel: bool) -> bool:
+    if not auto_cancel:
+        return False
+    res = cli.post("/worldmodel/navmesh/cancel", {})
+    return res.get("ok") is not False
+
+
 def _wait_loop(
     cli: NavClient,
     *,
     timeout_s: float,
     poll_s: float,
     stall_s: float,
+    blocked_s: float = 4.0,
+    auto_cancel: bool = True,
     expect_landmark: bool = False,
     stop_on_landmark: bool = False,
     initial_entities: int | None = None,
 ) -> dict[str, Any]:
     t_start = time.monotonic()
     last_move_t = t_start
+    last_pos_t = t_start
     start_xy: list[float] | None = None
     ref_xy: list[float] | None = None
+    pos_ref_xy: list[float] | None = None
     ref_th: float | None = None
     blocked_streak = 0
+    plan_blocked_since: float | None = None
     seen_active = False
     last_st: dict[str, Any] = {}
 
@@ -245,6 +275,7 @@ def _wait_loop(
             if start_xy is None:
                 start_xy = [float(xy[0]), float(xy[1])]
                 ref_xy = list(start_xy)
+                pos_ref_xy = list(start_xy)
                 ref_th = None if th is None else float(th)
             elif ref_xy is not None:
                 dm = math.hypot(float(xy[0]) - ref_xy[0], float(xy[1]) - ref_xy[1])
@@ -253,6 +284,9 @@ def _wait_loop(
                     last_move_t = now
                     ref_xy = [float(xy[0]), float(xy[1])]
                     ref_th = None if th is None else float(th)
+                if pos_ref_xy is not None and math.hypot(float(xy[0]) - pos_ref_xy[0], float(xy[1]) - pos_ref_xy[1]) >= 0.15:
+                    last_pos_t = now
+                    pos_ref_xy = [float(xy[0]), float(xy[1])]
 
         moved = (
             None if (start_xy is None or not isinstance(xy, list) or len(xy) < 2)
@@ -280,13 +314,17 @@ def _wait_loop(
                 }
 
         mode = str(st.get("mode") or "").lower()
-        step_state = str((st.get("last_step") or {}).get("state") or "").lower()
+        step_obj = st.get("last_step") or {}
+        step_state = str(step_obj.get("state") or "").lower()
+        step_reason = str(step_obj.get("reason") or "").lower()
         plan = st.get("last_plan") or {}
         plan_state = str(plan.get("state") or plan.get("status") or plan.get("reason") or "").lower()
         act_lm = (st.get("semantic") or {}).get("active_landmark")
         act_state = str((act_lm or {}).get("state") or "").lower() if isinstance(act_lm, dict) else ""
 
-        still_aligning = (step_state == "align_landmark") or (expect_landmark and act_state == "approaching")
+        still_aligning = (act_state not in ("arrived", "arrived_view", "aborted")) and (
+            (step_state == "align_landmark") or (expect_landmark and act_state == "approaching")
+        )
         is_terminal_mode = mode in ("idle", "done")
 
         if not is_terminal_mode or still_aligning:
@@ -309,20 +347,59 @@ def _wait_loop(
             else:
                 reason = f"{mode}:{step_state or 'unknown'}"
                 ok = step_state in ("", "idle", "arrived", "done")
-            return {
+            out_end: dict[str, Any] = {
                 "ok": ok, "done_reason": reason,
                 "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(st),
             }
+            if not ok and (reason == "no_path" or reason.startswith("aborted:")):
+                out_end["cancelled"] = _maybe_cancel(cli, auto_cancel)
+            return out_end
+
+        fatal_reason = (
+            step_reason if (step_state == "blocked" and step_reason in _FATAL_BLOCKED_REASONS)
+            else (
+                step_reason[6:]
+                if (step_state == "stalled_scan" and step_reason.startswith("stall_") and step_reason[6:] in _FATAL_BLOCKED_REASONS)
+                else ""
+            )
+        )
+        if blocked_s > 0 and fatal_reason:
+            if plan_blocked_since is None:
+                plan_blocked_since = now
+            elif (now - plan_blocked_since) >= float(blocked_s):
+                cancelled = _maybe_cancel(cli, auto_cancel)
+                return {
+                    "ok": False, "done_reason": f"blocked:{fatal_reason}",
+                    "blocked_for_s": round(now - plan_blocked_since, 1),
+                    "cancelled": cancelled,
+                    "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(st),
+                }
+        else:
+            plan_blocked_since = None
 
         if stall_s > 0 and (now - last_move_t) >= float(stall_s):
+            cancelled = _maybe_cancel(cli, auto_cancel)
             return {
                 "ok": False, "done_reason": "stalled",
                 "stalled_for_s": round(now - last_move_t, 1),
+                "cancelled": cancelled,
+                "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(st),
+            }
+        pos_stall_s = max(float(stall_s), 15.0)
+        if stall_s > 0 and not still_aligning and pos_ref_xy is not None and (now - last_pos_t) >= pos_stall_s:
+            cancelled = _maybe_cancel(cli, auto_cancel)
+            return {
+                "ok": False, "done_reason": "stalled",
+                "in_place": True,
+                "stalled_for_s": round(now - last_pos_t, 1),
+                "cancelled": cancelled,
                 "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(st),
             }
         if (now - t_start) >= float(timeout_s):
+            cancelled = _maybe_cancel(cli, auto_cancel)
             return {
                 "ok": False, "done_reason": "timeout",
+                "cancelled": cancelled,
                 "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(last_st),
             }
         time.sleep(poll_dt)
@@ -384,6 +461,8 @@ def _build_parser() -> argparse.ArgumentParser:
         s.add_argument("--timeout", type=float, default=def_timeout)
         s.add_argument("--poll", type=float, default=1.0)
         s.add_argument("--stall", type=float, default=def_stall, help="Seconds without >=0.12m or >=8deg movement (0=disable)")
+        s.add_argument("--blocked-s", type=float, default=4.0, help="Early exit after N seconds of fatal blocked state (0=disable)")
+        s.add_argument("--keep-goal", action="store_true", help="Do not auto-cancel active goal on stall/timeout/blocked")
 
     sp = sub.add_parser("goto-landmark", help="Navigate to a semantic landmark viewing pose")
     g_lm = sp.add_mutually_exclusive_group(required=True)
@@ -404,6 +483,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--timeout", type=float, default=60.0)
     sp.add_argument("--poll", type=float, default=1.0)
     sp.add_argument("--stall", type=float, default=12.0)
+    sp.add_argument("--blocked-s", type=float, default=4.0)
+    sp.add_argument("--keep-goal", action="store_true")
 
     sub.add_parser("cancel", help="Cancel current navigation goal (keeps session running)")
 
@@ -501,16 +582,36 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "goto-landmark":
         body = {"entity_id": args.entity_id} if args.entity_id else {"query": args.query}
         res = cli.post("/worldmodel/navmesh/goto_landmark", body)
-        if not res.get("ok") or not args.wait:
+        if not res.get("ok"):
+            if res.get("reason") == "landmark_not_found":
+                st = cli.get("/worldmodel/navmesh")
+                sem = st.get("semantic") or {}
+                vlm = sem.get("vlm") or {}
+                if sem.get("entities") == 0:
+                    res = {
+                        **res,
+                        "hint": "no_landmarks_available_yet",
+                        "entities": 0,
+                        "vlm_breaker_open": vlm.get("breaker_open"),
+                        "vlm_last_error": vlm.get("last_error"),
+                    }
             return _emit(res)
-        w = _wait_loop(cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall, expect_landmark=True)
+        if not args.wait:
+            return _emit(res)
+        w = _wait_loop(
+            cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
+            blocked_s=args.blocked_s, auto_cancel=not args.keep_goal, expect_landmark=True,
+        )
         return _emit({**w, "landmark": res.get("landmark"), "goal_xy_m": res.get("goal_xy_m")})
 
     if cmd == "goto":
         res = cli.post("/worldmodel/navmesh/goto", {"x": _clamp(args.x, -500.0, 500.0), "y": _clamp(args.y, -500.0, 500.0)})
         if not res.get("ok") or not args.wait:
             return _emit(res)
-        return _emit(_wait_loop(cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall))
+        return _emit(_wait_loop(
+            cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
+            blocked_s=args.blocked_s, auto_cancel=not args.keep_goal,
+        ))
 
     if cmd == "explore":
         init_ents: int | None = None
@@ -524,11 +625,15 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(res)
         return _emit(_wait_loop(
             cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
+            blocked_s=args.blocked_s, auto_cancel=not args.keep_goal,
             stop_on_landmark=args.stop_on_landmark, initial_entities=init_ents,
         ))
 
     if cmd == "wait":
-        return _emit(_wait_loop(cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall))
+        return _emit(_wait_loop(
+            cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
+            blocked_s=args.blocked_s, auto_cancel=not args.keep_goal,
+        ))
 
     if cmd == "cancel":
         return _emit(cli.post("/worldmodel/navmesh/cancel", {}))
