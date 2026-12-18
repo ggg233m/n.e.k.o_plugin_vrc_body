@@ -221,6 +221,7 @@ _FATAL_BLOCKED_REASONS = frozenset({
     "goal_disconnected",
     "start_obstacle",
     "start_too_narrow",
+    "start_unknown",
     "no_path",
     "unreachable",
 })
@@ -341,6 +342,9 @@ def _wait_loop(
             elif act_state == "arrived_view":
                 reason = "arrived_view"
                 ok = True
+            elif mode == "done" and (plan_state == "no_frontier" or step_state == "explore_done"):
+                reason = "no_frontier"
+                ok = True
             elif act_state == "arrived" or step_state in ("arrived", "done") or (expect_landmark and act_lm is None and step_state != "cancelled"):
                 reason = "arrived"
                 ok = True
@@ -368,12 +372,15 @@ def _wait_loop(
                 plan_blocked_since = now
             elif (now - plan_blocked_since) >= float(blocked_s):
                 cancelled = _maybe_cancel(cli, auto_cancel)
-                return {
+                out_blk: dict[str, Any] = {
                     "ok": False, "done_reason": f"blocked:{fatal_reason}",
                     "blocked_for_s": round(now - plan_blocked_since, 1),
                     "cancelled": cancelled,
                     "elapsed_s": elapsed, "moved_m": moved, "status": _compact_status(st),
                 }
+                if fatal_reason == "start_unknown":
+                    out_blk["hint"] = "nudge_forward_to_clear_blind_spot"
+                return out_blk
         else:
             plan_blocked_since = None
 
