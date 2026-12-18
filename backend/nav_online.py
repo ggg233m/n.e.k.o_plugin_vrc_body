@@ -248,13 +248,17 @@ class OnlineNavConfig:
 
 
 def check_baseline(measured_m: float, cfg: OnlineNavConfig) -> dict[str, Any]:
-    """实测基线对期望。``ok`` 为 None 表示不检查。"""
-    exp = float(cfg.expected_baseline_m)
-    if exp <= 0.0:
-        return {"ok": None, "measured_m": round(float(measured_m), 4), "expected_m": None}
-    ok = math.isfinite(measured_m) and abs(float(measured_m) - exp) <= cfg.baseline_tol_m
-    return {"ok": bool(ok), "measured_m": round(float(measured_m), 4), "expected_m": exp,
-            "tol_m": cfg.baseline_tol_m}
+    """实测基线对期望。``ok`` 为 None 表示不检查；非有限值一律转为 None。"""
+    meas_raw = float(measured_m)
+    meas_val = round(meas_raw, 4) if math.isfinite(meas_raw) else None
+    exp_raw = float(cfg.expected_baseline_m)
+    if not math.isfinite(exp_raw) or exp_raw <= 0.0:
+        return {"ok": None, "measured_m": meas_val, "expected_m": None}
+    tol_raw = float(cfg.baseline_tol_m)
+    tol_val = tol_raw if math.isfinite(tol_raw) else None
+    ok = meas_val is not None and tol_val is not None and abs(meas_raw - exp_raw) <= tol_val
+    return {"ok": bool(ok), "measured_m": meas_val, "expected_m": exp_raw,
+            "tol_m": tol_val}
 
 
 _SCALE_RANGE = (0.2, 5.0)      # 超出这个倍数的缩放读数当作坏值，不用
@@ -961,7 +965,10 @@ class OpenVRSensors:
         self._inited = True
         try:
             eye_x = [self._system.getEyeToHeadTransform(e)[0][3] for e in (openvr.Eye_Left, openvr.Eye_Right)]
-            self.baseline_m = float(eye_x[1] - eye_x[0])
+            baseline_m = float(eye_x[1] - eye_x[0])
+            if not math.isfinite(baseline_m) or baseline_m <= 0.0:
+                raise RuntimeError(f"invalid stereo baseline_m: {baseline_m!r} (eye_x={eye_x!r})")
+            self.baseline_m = baseline_m
             self._device, self._context = create_device()
             compositor = openvr.VRCompositor()
             self._compositor = compositor
@@ -1066,12 +1073,15 @@ class OpenVRSensors:
         """两眼同帧 RGB（记忆缩略图要彩色）；``read_stereo`` 是它的灰度版。"""
         self.last_stereo_rotation = None
         left_eye, right_eye = self._eyes[0], self._eyes[1]
-        # 与 openvr_mirror.read_stereo 相同：两眼 CopyResource 连着入队再统一 Map；
-        # 在 right.copy() 后立刻采样合成器最近一帧的 m_HmdPose（不把 Map 阻塞算进来），
+        # 与 openvr_mirror.read_stereo 相同：两眼 CopyResource 连着入队、flush 冲刷后再统一 Map；
+        # 在 right.copy() + flush 后立刻采样合成器最近一帧的 m_HmdPose（不把 Map 阻塞算进来），
         # 以匹配镜像纹理的实际渲染时刻（实测空闲滞后 ~18 ms、LAS2 负载 ~64 ms，
         # FrameTiming(0).m_HmdPose 与画面锁帧到 ~0.1–0.5°）。
         left_eye.copy()
         right_eye.copy()
+        flush = getattr(right_eye, "flush", None)
+        if callable(flush):
+            flush()
         rot = self._capture_frame_timing_rotation()
         left, right = left_eye.map_rgb(), right_eye.map_rgb()
         if left is None or right is None:
@@ -1373,6 +1383,7 @@ class OnlineNavigator:
         # 位姿冻结（OSC 静默 > osc_zoh_max_s）期间落盘的关键帧数。见 _pose_gap_s 的文档串：
         # 这些帧的画面在变、位姿不变 ⇒ 同一个点会被叠上多份点云，且离线看不出差别。
         self._kf_frozen = 0
+        self._kf_fast_turn = 0
         self._kf_airborne_skipped = 0
         self._ft_used = 0
         self._ft_fallback = 0
@@ -1428,6 +1439,9 @@ class OnlineNavigator:
         self._cov: dict[str, Any] | None = None
         self._cov_hist: deque = deque(maxlen=c.cov_hist_len)
         self._cov_png: tuple[int, str | None] | None = None
+        # 高度分带/表面层快照（mapping 线程在 _nav_lock 内随 session.apply 原子发布，HTTP 线程只读引用）。
+        self._band_snap: dict[str, Any] | None = None
+        self._layer_snap: dict[str, Any] | None = None
         # 跨会话地点检索（P0）：tracker 在 start() 里创建，mapping 线程喂数据。
         self._xs: XSessionTracker | None = None
         self._xs_reason = "not_started"
@@ -1672,6 +1686,8 @@ class OnlineNavigator:
                 for kind, item in pending:
                     if kind == "kf":
                         k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item[:9]
+                        fast_turn = bool(item[10]) if len(item) > 10 else False
+                        rot_src = str(item[11]) if len(item) > 11 else "hmd"
                         # T_map 没进位姿图：按最后一个入图关键帧的修正量平移（与逐帧 trail 同口径）。
                         T_map = T if self.loops is None else self.loops.correct(T)
                         rec.keyframe(k, pts, T, T_map, dist, feat, images=imgs, copy_images=False)
@@ -1684,7 +1700,9 @@ class OnlineNavigator:
                                             "unmapped": "backlog",
                                             "img_w": (int(rec.img_max_w) if rec.images else 0),
                                             "pose_gap_s": None if _gap is None else round(_gap, 3),
-                                            "pose_frozen": _frozen})
+                                            "pose_frozen": _frozen,
+                                            "fast_turn": bool(fast_turn),
+                                            "rot_src": str(rot_src)})
                     elif kind == "trail":
                         k, T_dr, dist, t_tr = item
                         rec.line("events", {"kind": "trail", "k": k, "t": t_tr, "dist_m": dist, "T_dr": T_dr})
@@ -1702,6 +1720,7 @@ class OnlineNavigator:
                     "stereo_drops": dict(self._stereo_drops),
                     "keyframes": int(self._keyframes),
                     "kf_frozen": int(self._kf_frozen),
+                    "kf_fast_turn": int(self._kf_fast_turn),
                     "kf_airborne_skipped": int(self._kf_airborne_skipped),
                     "kf_unique": int(self._kf_unique),
                     "kf_refreshed": int(self._kf_refreshed),
@@ -2090,8 +2109,10 @@ class OnlineNavigator:
             return
         try:
             identity = {} if self._world_identity is None else dict(self._world_identity() or {})
+            exp_bl = float(self.cfg.expected_baseline_m)
             self._mem, self._mem_reason = self.memory.begin(identity, {
-                "world_scale": self.cfg.world_scale, "expected_baseline_m": self.cfg.expected_baseline_m,
+                "world_scale": self.cfg.world_scale,
+                "expected_baseline_m": exp_bl if math.isfinite(exp_bl) else None,
                 "loop_closure": self.cfg.loop_closure})
         except Exception as exc:  # noqa: BLE001 - 记忆开不了照样导航
             self._mem, self._mem_reason = None, "memory_error"
@@ -2242,9 +2263,10 @@ class OnlineNavigator:
                 self._fail("stop_motion", exc)
 
     # ---- 位姿 ----
-    def _est(self) -> dict[str, Any]:
+    def _est(self, offset: np.ndarray | None = None) -> dict[str, Any]:
         with self._state_lock:
-            T, at, off = self._pose, self._pose_at, self._offset
+            T, at = self._pose, self._pose_at
+            off = self._offset if offset is None else offset
         # ⚠️ 这里的 max(0.0, ...) **不提供安全性**：max(0.0, 负数) 仍是 0.0，而 0.0 > 阈值
         # 依旧为假 —— 跨域负 age 照样永远判“新鲜”。它只让**报告出来的** age 非负。
         # 真正的防线是两端同域（_pose_at 与 _clock() 都是 perf_counter，见 __init__ 的 clock=
@@ -2279,7 +2301,16 @@ class OnlineNavigator:
         except Exception as exc:  # noqa: BLE001 - SteamVR 没开 / openvr 没装：如实报，不崩 backend
             self._fail_if_current("sensors_open", exc, gen, stop_ev)
             return
-        bl = check_baseline(float(sensors.baseline_m), c)
+        bl_raw = float(sensors.baseline_m)
+        bl_finite = round(bl_raw, 4) if math.isfinite(bl_raw) else None
+        bl = check_baseline(bl_raw, c)
+        if isinstance(info, dict) and "baseline_m" in info and info["baseline_m"] is not None:
+            try:
+                info_bl = float(info["baseline_m"])
+            except (TypeError, ValueError):
+                info_bl = math.nan
+            if not math.isfinite(info_bl):
+                info = {**info, "baseline_m": None}
         with self._state_lock:
             if self._is_stale(gen, stop_ev):
                 stale_open = True
@@ -2296,7 +2327,7 @@ class OnlineNavigator:
         mem = self._mem
         if mem is not None:
             # 基线不对的会话也记，但带实测基线：跨会话重定位只拿同基线的记忆比。
-            mem.annotate(sensors=info, baseline_m=round(float(sensors.baseline_m), 4), baseline_check=bl)
+            mem.annotate(sensors=info, baseline_m=bl_finite, baseline_check=bl)
         # 需要彩色的有三处：记忆缩略图（要彩色）、录制存档（要与采集端同颜色空间）、
         # LAS2 后端（RGB 比 gray3 精度高 5.5–9.5% EPE）。
         # `read_stereo_rgb` 与 `read_stereo` 是**同一次采集**（只差一次 cvtColor），成本差可忽略。
@@ -2315,7 +2346,8 @@ class OnlineNavigator:
         snap_devices = getattr(sensors, "snapshot_devices", None) if rec is not None else None
         if rec is not None:
             rec.line("events", {"kind": "sensors", "t": self._clock(), "info": info, "fx": sensors.fx,
-                                "cx": sensors.cx, "cy": sensors.cy, "baseline_m": sensors.baseline_m})
+                                "cx": sensors.cx, "cy": sensors.cy,
+                                "baseline_m": bl_raw if math.isfinite(bl_raw) else None})
         osc_seen = -math.inf
         vert_seen = -math.inf
         vert_start = self._started_at if self._started_at is not None else -math.inf
@@ -2515,18 +2547,21 @@ class OnlineNavigator:
                                     cos_a = max(-1.0, min(1.0, raw_cos))
                                     if math.degrees(math.acos(cos_a)) <= _FT_MAX_ANGLE_DEG:
                                         r_img = cand
-                            if r_img is not None:
+                            r_img_used_ft = r_img is not None
+                            if r_img_used_ft:
                                 self._ft_used += 1
                             else:
                                 r_img = r_ob
                                 self._ft_fallback += 1
+                            rot_src = "frame_timing" if r_img_used_ft else "hmd"
+                            dist_snap = float(self.dr.dist_m)
                             T_img = T.copy()
                             T_img[:3, :3] = r_img
                             if c.decoupled:
                                 # 只交接，不在这里算视差（见 _stereo_worker_loop）。
                                 # 关键帧判定也在这里做：它按 tick 算位移/转角/时长，
                                 # 必须在位姿线程的时钟上。切点一并算好递过去。
-                                yaw = math.atan2(T[1, 0], T[0, 0])
+                                yaw = math.atan2(r_img[1, 0], r_img[0, 0])
                                 (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
                                 rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
                                 self._last_yaw_rate_dps = float(rate)
@@ -2550,8 +2585,8 @@ class OnlineNavigator:
                                 job = (self._stereo_seq, tick, pair[0], pair[1],
                                        None,
                                        rgb, r_img, sensors.fx, sensors.cx, sensors.cy,
-                                       sensors.baseline_m, kf_kind, T_img, self.dr.dist_m,
-                                       float(rate))
+                                       sensors.baseline_m, kf_kind, T_img, dist_snap,
+                                       float(rate), rot_src)
                                 if self._is_stale(gen, stop_ev):
                                     break
                                 if self._offer_stereo(job, kf_kind is not None, stereo_q=stereo_q):
@@ -2590,7 +2625,7 @@ class OnlineNavigator:
                                 pts, r_img, cam_h=self._cam_h, scale=s,
                                 ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
                                 center_half_w_m=stop_hw)
-                            yaw = math.atan2(T[1, 0], T[0, 0])
+                            yaw = math.atan2(r_img[1, 0], r_img[0, 0])
                             (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
                             rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
                             self._last_yaw_rate_dps = float(rate)
@@ -2625,6 +2660,8 @@ class OnlineNavigator:
                                                       intr=(float(sensors.fx), float(sensors.cx), float(sensors.cy),
                                                             int(pair[0].shape[1]), int(pair[0].shape[0])),
                                                       yaw_rate_dps=float(rate),
+                                                      dist_m=dist_snap,
+                                                      rot_src=rot_src,
                                                       gen=gen, stop_ev=stop_ev, map_ev=map_ev)
                                 kf_id += 1
         except OSError as exc:  # noqa: BLE001 - 原生层崩（SteamVR 被关掉/退出）走这里
@@ -2662,6 +2699,8 @@ class OnlineNavigator:
                          kf_kind: str, mem: Any, left_rgb: Any, rgb: Any, pair: Any,
                          *, intr: tuple[float, float, float, int, int] | None = None,
                          yaw_rate_dps: float | None = None,
+                         dist_m: float | None = None,
+                         rot_src: str = "hmd",
                          gen: int | None = None, stop_ev: threading.Event | None = None,
                          map_ev: threading.Event | None = None) -> None:
         """关键帧入队。内联与解耦两条路径共用，保证行为逐位相同。"""
@@ -2683,8 +2722,10 @@ class OnlineNavigator:
                 s_rgb = left_rgb if left_rgb is not None else (rgb[0] if rgb is not None else None)
                 if s_rgb is not None and intr is not None:
                     sem_payload = (s_rgb.copy(), intr, yr_val)
-            self._pending.append(("kf", (kf_id, pts, T.copy(), self.dr.dist_m, feat, tick,
-                                         kf_kind == "refresh", thumb, imgs, sem_payload, fast_turn)))
+            dist_val = self.dr.dist_m if dist_m is None else float(dist_m)
+            self._pending.append(("kf", (kf_id, pts, T.copy(), dist_val, feat, tick,
+                                         kf_kind == "refresh", thumb, imgs, sem_payload, fast_turn,
+                                         str(rot_src))))
             # 发布「已入队」的关键帧号：它与上面的 append 在同一个临界区里，且排在任何
             # 后续 trail 入队之前 ⇒ 建图线程按 _pending 顺序必先见到 kf、再见 trail。
             # trail 必须挂这个号，不能挂 _kf_next_id-1（那是**正在提交**的那一帧，
@@ -2812,6 +2853,7 @@ class OnlineNavigator:
             (seq, tick, left, right, _left_gray, rgb, r_ob,
              fx, cx, cy, baseline_m, kf_kind, T, dist_m) = job[:14]
             job_yaw_rate = float(job[14]) if len(job) > 14 else self._last_yaw_rate_dps
+            job_rot_src = str(job[15]) if len(job) > 15 else "hmd"
             t0 = time.perf_counter()
             c0 = time.thread_time()
             kf_failed = False
@@ -2883,6 +2925,8 @@ class OnlineNavigator:
                                       intr=(float(fx), float(cx), float(cy),
                                             int(left.shape[1]), int(left.shape[0])),
                                       yaw_rate_dps=job_yaw_rate,
+                                      dist_m=float(dist_m),
+                                      rot_src=job_rot_src,
                                       gen=gen, stop_ev=stop_ev, map_ev=map_ev)
             except StereoBusy:
                 # 子进程还在载入/编译，或上一帧没回来。这是**预期状态**：编译期每 ~100 ms
@@ -2929,11 +2973,22 @@ class OnlineNavigator:
                 stop_ev = self._stop
             if map_ev is None:
                 map_ev = self._map_event
+        try:
+            self._mapping_loop_body(gen, stop_ev, map_ev)
+        finally:
+            with self._state_lock:
+                if self._stop is stop_ev:
+                    self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
+
+    def _mapping_loop_body(self, gen: int, stop_ev: threading.Event,
+                           map_ev: threading.Event) -> None:
         c = self.cfg
         dirty = False
         last_update = -math.inf
         timeout = c.map_min_interval_s
         rec = self.recorder
+        pending_offset: np.ndarray | None = None
+        loop_updated = False
         while not self._is_stale(gen, stop_ev):
             map_ev.wait(timeout=timeout)
             map_ev.clear()
@@ -2944,9 +2999,6 @@ class OnlineNavigator:
                 if self._is_stale(gen, stop_ev):
                     return
                 pending, self._pending = self._pending, []
-            # 每轮先清零：本轮若把队列处理空了，compute 后的检查会把它设回 0；
-            # 若这时还没 compute 就退出（异常/停止），下一轮不该沿用陈旧值。
-            self._map_backlog_seen = 0
             try:
                 # mapper / loops 只有本线程写，灌数据和栅格化都不拿 _nav_lock；
                 # 控制和 status 只在取意图快照、换结果时和这里抢一下锁。
@@ -2961,15 +3013,19 @@ class OnlineNavigator:
                 for i, (kind, item) in enumerate(pending):
                     if kind == "kf":
                         if _kf_seen >= c.map_max_kf_per_batch:
-                            # 放回队首（保持顺序），本轮到此为止。
+                            # 放回队首（保持顺序），同时记下队列里还剩多少 kf 没吃并唤醒下一轮；
                             # 仅在仍属本会话（self._stop is stop_ev）时放回，绝不污染新会话 _pending。
                             with self._state_lock:
                                 if not self._is_stale(gen, stop_ev):
                                     self._pending[:0] = pending[i:]
+                                    rem_kf = sum(1 for kd, _it in self._pending if kd == "kf")
+                                    self._map_backlog_seen = rem_kf
                                 else:
                                     if self._stop is stop_ev:
                                         self._pending[:0] = pending[i:]
                                     return
+                            if rem_kf > 0:
+                                map_ev.set()
                             break
                         _kf_seen += 1
                     if self._is_stale(gen, stop_ev):
@@ -2983,6 +3039,7 @@ class OnlineNavigator:
                         k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item[:9]
                         sem_payload = item[9] if len(item) > 9 else None
                         fast_turn = bool(item[10]) if len(item) > 10 else False
+                        rot_src = str(item[11]) if len(item) > 11 else "hmd"
                         refresh = bool(refresh)
                         T_arr = np.asarray(T, float)
                         if refresh:
@@ -3063,7 +3120,9 @@ class OnlineNavigator:
                                                 "refresh": refresh, "done_t": _done_t,
                                                 "img_w": (int(rec.img_max_w) if rec.images else 0),
                                                 "pose_gap_s": None if _gap is None else round(_gap, 3),
-                                                "pose_frozen": _frozen})
+                                                "pose_frozen": _frozen,
+                                                "fast_turn": bool(fast_turn),
+                                                "rot_src": str(rot_src)})
                         if found:
                             moved = self.mapper.update_poses(self.loops.poses())
                             self._last_loop = {"keyframe": k, "loops": found,
@@ -3102,12 +3161,23 @@ class OnlineNavigator:
                                 self._fail_if_current("semantic_kf", exc, gen, stop_ev)
                         if self.loops is not None:
                             loop_status = self.loops.status()
+                            new_off = np.asarray(self.loops.offset(), dtype=float).copy()
                             with self._state_lock:
                                 if not self._is_stale(gen, stop_ev):
-                                    self._offset = self.loops.offset()
                                     self._loop_status = loop_status
+                                    cur_off = np.asarray(
+                                        self._offset if pending_offset is None else pending_offset,
+                                        dtype=float,
+                                    )
+                                    off_changed = (cur_off.shape != new_off.shape
+                                                   or not np.allclose(cur_off, new_off, rtol=0.0, atol=1e-9))
+                                    if found or off_changed:
+                                        pending_offset = new_off
+                                        loop_updated = True
                         self._rate_kf.mark(self._clock())
                         self._keyframes += 1
+                        if fast_turn:
+                            self._kf_fast_turn += 1
                         if self._pose_trust(t_kf)[1]:
                             self._kf_frozen += 1
                         self._last_mapped_kf = (int(k), T_arr.copy())
@@ -3157,16 +3227,20 @@ class OnlineNavigator:
                     # **不是算不过来，是被节流器按住**。而积压时（_map_backlog_seen>0）
                     # 等待毫无意义：队列里已经有帧在等，早一秒建图就早一秒排空。
                     #
-                    # 判据：上一轮 `pending` 里因为 `map_max_kf_per_batch` 上限被放回队首的
-                    # kf 数 > 0 ⇒ 采集快于建图 ⇒ 跳过本轮节流（直接 compute）。
+                    # 判据：本轮被截断放回或上一轮 compute() 结束后队列里剩余的 kf 数 > 0
+                    # ⇒ 采集快于建图 ⇒ 跳过本轮节流（直接 compute）；有回环更新时同样绕过节流。
                     # 没有积压时行为**逐位不变**（仍然按 map_min_interval_s 节流，省 CPU）。
                     # 本机 20 逻辑核，写线程占约 0.23 核、LAS2 在子进程，节流省不出什么，
                     # 但低核机器/单核场景仍需要它 —— 所以是自适应，不是删掉。
                     backlogged = self._map_backlog_seen > 0
+                    self._map_backlog_seen = 0
                     wait = c.map_min_interval_s - (self._clock() - last_update)
-                    if wait > 0.0 and not backlogged:
-                        # 节流中：不等下一个关键帧，时间一到就补这次更新。
+                    if wait > 0.0 and not backlogged and not loop_updated:
+                        # 节流中：不等下一个关键帧，时间一到就补这次更新（不 set map_ev，避免空转）。
                         timeout = wait
+                        with self._state_lock:
+                            if not self._is_stale(gen, stop_ev):
+                                self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
                     else:
                         if wait > 0.0:
                             self._map_throttle_skips += 1
@@ -3178,7 +3252,7 @@ class OnlineNavigator:
                         # 分段计时：29551 ms 这种量级必须能看出花在哪一步，否则只能猜。
                         # 只在本线程写，读侧拿 int/float 无竞争。
                         seg: dict[str, float] = {}
-                        est = self._est()
+                        est = self._est(offset=pending_offset)
                         t_est = time.perf_counter()
                         res = self.session.compute(est, snap)
                         # compute 把分段写在 session.last_timing 上（不动方法签名，
@@ -3187,10 +3261,27 @@ class OnlineNavigator:
                         t_comp = time.perf_counter()
                         if self._is_stale(gen, stop_ev):
                             return
+                        try:
+                            band_snap, layer_snap = self._snapshot_height_layers()
+                        except Exception as exc:  # noqa: BLE001 - 旁路显示快照不得阻断主图发布
+                            self._fail_if_current("height_layers", exc, gen, stop_ev)
+                            band_snap, layer_snap = None, None
+                        if self._is_stale(gen, stop_ev):
+                            return
                         with self._nav_lock:
                             if self._is_stale(gen, stop_ev):
                                 return
                             self.session.apply(res)
+                            self._band_snap = band_snap
+                            self._layer_snap = layer_snap
+                            if pending_offset is not None:
+                                # 严格遵守锁序 _nav_lock -> _state_lock，与新 ng/follower 原子发布 _offset。
+                                with self._state_lock:
+                                    if self._is_stale(gen, stop_ev):
+                                        return
+                                    self._offset = pending_offset
+                        pending_offset = None
+                        loop_updated = False
                         t_apply = time.perf_counter()
                         if self._is_stale(gen, stop_ev):
                             return
@@ -3217,10 +3308,20 @@ class OnlineNavigator:
                         with self._state_lock:
                             if self._is_stale(gen, stop_ev):
                                 return
-                            self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
+                            backlog = sum(1 for kd, _it in self._pending if kd == "kf")
+                            self._map_backlog_seen = backlog
+                        if backlog > 0:
+                            map_ev.set()
                         self._update_coverage(res)
+                elif not self._is_stale(gen, stop_ev):
+                    with self._state_lock:
+                        if not self._is_stale(gen, stop_ev):
+                            self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
             except Exception as exc:  # noqa: BLE001
                 self._fail_if_current("mapping", exc, gen, stop_ev)
+                with self._state_lock:
+                    if not self._is_stale(gen, stop_ev):
+                        self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
 
     def _request_map_update(self) -> None:
         with self._state_lock:
@@ -3921,6 +4022,7 @@ class OnlineNavigator:
                 else "refresh_and_repeat"),
             "keyframes_deferred": 0 if self._kf_policy is None else self._kf_policy.deferred,
             "kf_airborne_skipped": int(self._kf_airborne_skipped),
+            "kf_fast_turn": int(self._kf_fast_turn),
             "map_updates": self._map_updates,
             # 节流自适应（2026-10-29）：跳过节流的次数，与上一轮看到的积压帧数。
             # 判读：skips>0 且 backlog 经常 >0 = 采集确实快于建图，节流在没有意义地拖后腿
@@ -4096,22 +4198,68 @@ class OnlineNavigator:
         y = xy_world[1] / meta.world_scale - meta.origin_xy_m[1]
         return rows - 1 - int(math.floor(y / coarse_m)), int(math.floor(x / coarse_m))
 
+    def _snapshot_height_layers(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """建图线程内（compute 之后、_nav_lock 之外）构建不可变高度分带/表面层快照。
+
+        HTTP 侧（``status`` / ``grid_view``）仅读发布后的快照引用，绝不碰活 ``mapper``。
+        """
+        mcfg = getattr(self.mapper, "cfg", None)
+        if not getattr(mcfg, "hi_bands", False):
+            return None, None
+        obst_top_m = float(mcfg.obst_top_m)
+        hi_band_top_m = float(mcfg.hi_band_top_m)
+        bc = self.mapper.band_counts()
+        edges: tuple[float, ...] = ()
+        band_snap: dict[str, Any] | None = None
+        if bc is not None:
+            edges = tuple(float(v) for v in bc["edges_m"])
+            bands: dict[str, dict[str, int]] = {}
+            for name in ("below", "lo", "mid", "hi"):
+                a = bc[name]
+                bands[name] = {"cells": int((a > 0.5).sum()), "points": int(a.sum())}
+            band_snap = {
+                "edges_m": list(edges),
+                "res_m": float(bc["res_m"]),
+                "bands": bands,
+                "obst_top_m": obst_top_m,
+            }
+        sg = self.mapper.surface_grid()
+        surface_entry: dict[str, np.ndarray] | None = None
+        if sg is not None:
+            mean_h = np.array(sg["mean_h"], copy=True)
+            n = np.array(sg["n"], copy=True)
+            mean_h.setflags(write=False)
+            n.setflags(write=False)
+            surface_entry = {"mean_h": mean_h, "n": n}
+        bg = self.mapper.band_grid()
+        bands_arr: np.ndarray | None = None
+        if bg is not None:
+            bands_arr = np.asarray(bg).copy() if isinstance(bg, np.ndarray) else np.stack(bg)
+            bands_arr.setflags(write=False)
+        layer_snap = {
+            "surface": surface_entry,
+            "bands": bands_arr,
+            "edges_m": edges,
+            "hi_band_top_m": hi_band_top_m,
+            "obst_top_m": obst_top_m,
+        }
+        return band_snap, layer_snap
+
     def _band_summary(self) -> dict[str, Any] | None:
-        """高度分带的**摘要**（给 status 看；原始 (4,h,w) 数组走 ``mapper.band_grid()``）。
+        """高度分带的**摘要**（仅读建图线程发布的快照，不碰活 ``mapper``）。
 
         只报"每条带有多少个格见过东西、总共多少点"——不替上层下"这是障碍还是楼板"的结论，
         那个要带内高度聚类，目前还没做。cells 是格子数、points 是原始点计数。
         """
-        bc = self.mapper.band_counts()
-        if bc is None:
+        snap = self._band_snap
+        if snap is None:
             return None
-        edges = bc["edges_m"]
-        out: dict[str, Any] = {"edges_m": edges, "res_m": bc["res_m"], "bands": {}}
-        for name in ("below", "lo", "mid", "hi"):
-            a = bc[name]
-            out["bands"][name] = {"cells": int((a > 0.5).sum()), "points": int(a.sum())}
-        out["obst_top_m"] = float(self.mapper.cfg.obst_top_m)
-        return out
+        return {
+            "edges_m": list(snap["edges_m"]),
+            "res_m": snap["res_m"],
+            "bands": {k: dict(v) for k, v in snap["bands"].items()},
+            "obst_top_m": snap["obst_top_m"],
+        }
 
     def coverage_view(self) -> dict[str, Any] | None:
         """覆盖快照（HTTP 线程只读 mapping 线程产出的整 dict 引用）；PNG 按快照代数惰性编码缓存。"""
@@ -4234,35 +4382,42 @@ class OnlineNavigator:
         return img, info
 
     def _surface_layer(self, ng, g) -> tuple[np.ndarray, dict[str, Any]]:
-        """头顶那张**面**的离地高。用 ``surface_grid`` 的均值 —— 注意它系统性偏高约 0.1 m
+        """头顶那张**面**的离地高（仅读建图线程发布的快照）。用 ``surface_grid`` 的均值 —— 注意它系统性偏高约 0.1 m
         （见 ``Docs/建图实测能力边界（2026-10-05）.md` §二），**只用于肉眼找结构，不当米制**。"""
-        sg = self.mapper.surface_grid()
-        hi = float(self.mapper.cfg.hi_band_top_m)
+        snap = self._layer_snap
+        sg = None if snap is None else snap.get("surface")
         if sg is None:
             return np.full(g.shape + (3,), 90, np.uint8), {"available": False,
                                                           "reason": "hi_bands_disabled"}
         mean_h = sg["mean_h"]
         n = sg["n"]
+        if mean_h.shape != g.shape or n.shape != g.shape:
+            return np.full(g.shape + (3,), 90, np.uint8), {"available": False,
+                                                          "reason": "snapshot_stale"}
+        hi = float(snap["hi_band_top_m"])
         img, ramp = _ramp_layer(mean_h, hi, lambda v: np.isfinite(v) & (v > -1.0),
                                 0.0, hi, "m")
         img[n <= 0.5] = (60, 60, 60)          # 没观测到面
-        ramp.update({"available": True, "field": "surface_mean_h", "above_m": float(self.mapper.cfg.obst_top_m)})
+        ramp.update({"available": True, "field": "surface_mean_h", "above_m": float(snap["obst_top_m"])})
         return img, ramp
 
     def _band_layer(self, ng, g) -> tuple[np.ndarray, dict[str, Any]]:
-        """四条高度带里点数最多的那条。**不替上层下"这是障碍还是楼板"的结论** ——
+        """四条高度带里点数最多的那条（仅读建图线程发布的快照）。**不替上层下"这是障碍还是楼板"的结论** ——
         那个要带内高度聚类（``surface_counts`` docstring 原话），尚未做。"""
-        bg = self.mapper.band_grid()
+        snap = self._layer_snap
+        bg = None if snap is None else snap.get("bands")
         if bg is None:
             return np.full(g.shape + (3,), 90, np.uint8), {"available": False,
                                                           "reason": "hi_bands_disabled"}
-        stacked = np.stack(bg)                       # (4, h, w)：below / lo / mid / hi
-        dom = np.argmax(stacked, axis=0)
-        any_pts = stacked.max(axis=0) > 0.5
+        if bg.ndim != 3 or bg.shape[1:] != g.shape:
+            return np.full(g.shape + (3,), 90, np.uint8), {"available": False,
+                                                          "reason": "snapshot_stale"}
+        dom = np.argmax(bg, axis=0)
+        any_pts = bg.max(axis=0) > 0.5
         img = np.full(g.shape + (3,), 55, np.uint8)
         for i, col in enumerate(_BAND_COLORS):
             img[(dom == i) & any_pts] = col
-        edges = self.mapper.band_counts()["edges_m"] if self.mapper.band_counts() else []
+        edges = snap.get("edges_m") or ()
         return img, {"available": True, "field": "dominant_height_band",
                      # ⚠️ 图例要用 **RGB**（前端写 background:rgb(...)），图里要用 BGR ——
                      # 同一份意图导出两套，见 _BAND_COLORS_RGB 的注释。

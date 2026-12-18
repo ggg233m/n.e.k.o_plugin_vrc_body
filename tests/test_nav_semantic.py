@@ -289,7 +289,7 @@ def test_semantic_vlm_worker_config_and_online_navigator_wiring(tmp_path: Path) 
     from dataclasses import fields
     import time
     import config as plugin_cfg
-    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
     from backend.nav_semantic_vlm import SemanticVlmWorker, encode_rgb_jpeg_data_url, is_dark_frame
     import base64
     import cv2
@@ -428,7 +428,7 @@ def test_semantic_vlm_worker_config_and_online_navigator_wiring(tmp_path: Path) 
 
 def test_local_clearance_and_live_regression_filters() -> None:
     from backend.nav_obb import classify_hazard_level, classify_obb_mode, is_overhead_label
-    from backend.nav_online import local_clearance
+    from neko_anyadance_body.backend.nav_online import local_clearance
 
     # 1) 假暗地板误判与高空标签
     assert classify_obb_mode("dark floor zone", "hazard_zone", navigable=False) == "skip_floor"
@@ -452,7 +452,7 @@ def test_mapping_three_fixes_regressions(tmp_path: Path) -> None:
     from dataclasses import replace
     import cv2
     from backend.nav_loop import LoopCloser, LoopConfig
-    from backend.nav_online import OnlineNavConfig, OnlineNavigator, SessionRecorder
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator, SessionRecorder
 
     # 1) LoopCloser.add_keyframe(feat=None)（refresh 帧）：保留位姿节点，不匹配也不崩溃
     lc = LoopCloser(LoopConfig(world_scale=0.65))
@@ -504,7 +504,7 @@ def test_mapping_three_fixes_regressions(tmp_path: Path) -> None:
 def test_audit_bugfixes_align_landmark_and_loop_off() -> None:
     import threading
     import time
-    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
 
     turns: list[float] = []
     nav = OnlineNavigator(
@@ -548,7 +548,7 @@ def test_audit_bugfixes_align_landmark_and_loop_off() -> None:
 def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
     from backend.nav_grid import FREE, NavGrid
     from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession
-    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
 
     # 1) 走入临时黑块（及其膨胀圈）时自动删块，不自锁
     now = [0.0]
@@ -644,8 +644,10 @@ def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
     nav._clearance = (0.60, 2.40, 0.60)
     nav._control_tick(12.1)
     assert turns == []
+
+
 def test_openvr_frame_timing_rotation_and_read_order() -> None:
-    """回归：OpenVRSensors 必须显式填 m_nSize=sizeof(ft)，在 right.copy() 后、map_rgb() 前读
+    """回归：OpenVRSensors 必须显式填 m_nSize=sizeof(ft)，在 right.copy()+right.flush() 后、map_rgb() 前读
     FrameTiming(0).m_HmdPose；无效/非有限/异常/Map 失败均返回 None 且不残留上一帧旋转。"""
     import ctypes
     from types import SimpleNamespace
@@ -712,6 +714,8 @@ def test_openvr_frame_timing_rotation_and_read_order() -> None:
             self.img: np.ndarray | None = np.zeros((4, 4, 3), dtype=np.uint8)
         def copy(self) -> None:
             events.append(f"{self.tag}.copy")
+        def flush(self) -> None:
+            events.append(f"{self.tag}.flush")
         def map_rgb(self):
             events.append(f"{self.tag}.map")
             return self.img
@@ -729,7 +733,7 @@ def test_openvr_frame_timing_rotation_and_read_order() -> None:
     )
     s._eyes = [_Eye("L"), _Eye("R")]
 
-    # 1) 有效位姿 + 调用顺序：L.copy -> R.copy -> getFrameTiming -> L.map -> R.map
+    # 1) 有效位姿 + 调用顺序：L.copy -> R.copy -> R.flush -> getFrameTiming -> L.map -> R.map
     ang = math.radians(15.0)
     state["mat"] = np.array([
         [math.cos(ang), 0.0, math.sin(ang), 0.0],
@@ -738,7 +742,7 @@ def test_openvr_frame_timing_rotation_and_read_order() -> None:
     ], dtype=np.float32)
     pair = s.read_stereo_rgb()
     assert pair is not None
-    assert events == ["L.copy", "R.copy", "getFrameTiming", "L.map", "R.map"]
+    assert events == ["L.copy", "R.copy", "R.flush", "getFrameTiming", "L.map", "R.map"]
     assert state["sizes"] == [ctypes.sizeof(_FrameTiming)]
     assert s.last_stereo_rotation is not None
     assert np.allclose(s.last_stereo_rotation, state["mat"][:, :3], atol=1e-6)
@@ -847,12 +851,13 @@ def test_frame_timing_pose_split_and_fast_turn_loop_gate() -> None:
     nav2 = OnlineNavigator(
         motion_history=lambda: [], send_move=lambda f, ms: None, send_turn=lambda r: None,
         stop_motion=lambda: None, drive_block_reason=lambda: "test",
-        cfg=OnlineNavConfig(kf_defer_dps=45.0, stereo_prewarm=False, map_min_interval_s=10.0),
+        cfg=OnlineNavConfig(kf_defer_dps=45.0, stereo_prewarm=False, map_min_interval_s=10.0,
+                            world_scale=1.0, kf_still_m=0.1, kf_still_deg=10.0),
     )
     nav2._reset()
     loop_feats: list[tuple[int, object]] = []
-    mem_feats: list[tuple[int, object]] = []
-    xs_feats: list[tuple[int, object]] = []
+    mem_feats: list[tuple[int, object, bool]] = []
+    xs_feats: list[tuple[int, object, bool]] = []
     rec_feats: list[tuple[int, object]] = []
 
     class _FakeLoops:
@@ -869,11 +874,11 @@ def test_frame_timing_pose_split_and_fast_turn_loop_gate() -> None:
     class _FakeMem:
         cfg = SimpleNamespace(thumb_width=16, pose_flush_s=9999.0)
         def keyframe(self, k, feat, thumb, refresh):
-            mem_feats.append((k, feat))
+            mem_feats.append((k, feat, bool(refresh)))
 
     class _FakeXs:
         def on_keyframe(self, k, feat, dist, R_map, refresh):
-            xs_feats.append((k, feat))
+            xs_feats.append((k, feat, bool(refresh)))
             return []
 
     class _FakeRec:
@@ -893,16 +898,19 @@ def test_frame_timing_pose_split_and_fast_turn_loop_gate() -> None:
     nav2._mem_flushed_at = nav2._clock()
     pts = np.zeros((1, 3), dtype=np.float32)
     g = np.zeros((16, 16), dtype=np.uint8)
-    f0, f1, f2 = object(), object(), object()
-    nav2._commit_keyframe(0, pts, np.eye(4), f0, 1.0, "dist", nav2._mem, None, None, (g, g), yaw_rate_dps=20.0)
-    nav2._commit_keyframe(1, pts, np.eye(4), f1, 2.0, "timeout", nav2._mem, None, None, (g, g), yaw_rate_dps=60.0)
-    nav2._commit_keyframe(2, pts, np.eye(4), f2, 3.0, "timeout", nav2._mem, None, None, (g, g), yaw_rate_dps=float("nan"))
+    f0, f1, f2, f3 = object(), object(), object(), object()
+    nav2._commit_keyframe(0, pts, np.eye(4), f0, 1.0, "new", nav2._mem, None, None, (g, g), yaw_rate_dps=20.0)
+    nav2._commit_keyframe(1, pts, np.eye(4), f1, 2.0, "new", nav2._mem, None, None, (g, g), yaw_rate_dps=60.0)
+    nav2._commit_keyframe(2, pts, np.eye(4), f2, 3.0, "new", nav2._mem, None, None, (g, g), yaw_rate_dps=float("nan"))
+    # 相邻位姿在 kf_still_m/kf_still_deg 内，保持 refresh=True；默认 loops 视为上一帧已有特征故传 None
+    nav2._commit_keyframe(3, pts, np.eye(4), f3, 4.0, "refresh", nav2._mem, None, None, (g, g), yaw_rate_dps=10.0)
     nav2._mapping_loop()
 
-    assert loop_feats == [(0, f0), (1, None), (2, None)]
-    assert mem_feats == [(0, f0), (1, None), (2, None)]
-    assert xs_feats == [(0, f0), (1, None), (2, None)]
-    assert rec_feats == [(0, f0), (1, f1), (2, f2)]
+    assert loop_feats == [(0, f0), (1, None), (2, None), (3, None)]
+    assert mem_feats == [(0, f0, False), (1, None, False), (2, None, False), (3, f3, True)]
+    assert xs_feats == [(0, f0, False), (1, None, False), (2, None, False), (3, f3, True)]
+    assert rec_feats == [(0, f0), (1, f1), (2, f2), (3, f3)]
+    assert nav2._kf_refreshed == 1
 
 
 def test_openvr_frame_timing_guards_and_staleness(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1191,6 +1199,483 @@ def test_frame_timing_angle_gate_and_counters() -> None:
     assert st_reset["ft_used"] == 0 and st_reset["ft_fallback"] == 0
 
 
+def test_openvr_read_stereo_left_none_and_missing_compositor() -> None:
+    """FD-7：左眼 map_rgb=None、_compositor/_vr is None 与 read_stereo() 灰度路径。"""
+    import ctypes
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend.nav_online import OpenVRSensors
+
+    class _Mat34(ctypes.Structure):
+        _fields_ = [("m", (ctypes.c_float * 4) * 3)]
+        def __getitem__(self, idx: int):
+            return self.m[idx]
+
+    class _Pose(ctypes.Structure):
+        _fields_ = [
+            ("mDeviceToAbsoluteTracking", _Mat34),
+            ("eTrackingResult", ctypes.c_ulong),
+            ("bPoseIsValid", ctypes.c_ubyte),
+            ("bDeviceIsConnected", ctypes.c_ubyte),
+        ]
+
+    class _FrameTiming(ctypes.Structure):
+        _fields_ = [
+            ("m_nSize", ctypes.c_ulong),
+            ("m_nFrameIndex", ctypes.c_ulong),
+            ("m_flSystemTimeInSeconds", ctypes.c_double),
+            ("m_HmdPose", _Pose),
+        ]
+
+    class _Eye:
+        def __init__(self, img: np.ndarray | None) -> None:
+            self.img = img
+        def copy(self) -> None:
+            pass
+        def flush(self) -> None:
+            pass
+        def map_rgb(self):
+            return self.img
+
+    def _get_ft(ptr, frames_ago: int) -> bool:
+        ft = ptr._obj
+        if int(ft.m_nSize) != ctypes.sizeof(_FrameTiming):
+            return False
+        ft.m_nFrameIndex = 7
+        ft.m_flSystemTimeInSeconds = 10.0
+        ft.m_HmdPose.bDeviceIsConnected = 1
+        ft.m_HmdPose.bPoseIsValid = 1
+        ft.m_HmdPose.eTrackingResult = 200
+        for i in range(3):
+            ft.m_HmdPose.mDeviceToAbsoluteTracking.m[i][i] = 1.0
+        return True
+
+    s = OpenVRSensors(clock=lambda: 10.0)
+    fake_vr = SimpleNamespace(
+        Compositor_FrameTiming=_FrameTiming,
+        TrackingUniverseStanding=1,
+        TrackingResult_Running_OK=200,
+    )
+    fake_comp = SimpleNamespace(
+        getTrackingSpace=lambda: 1,
+        function_table=SimpleNamespace(getFrameTiming=_get_ft),
+    )
+    s._vr = fake_vr
+    s._compositor = fake_comp
+    s._eyes = [_Eye(np.full((4, 4, 3), 100, dtype=np.uint8)), _Eye(np.full((4, 4, 3), 200, dtype=np.uint8))]
+
+    # 左眼 map_rgb=None -> 返回 None 且清空 last_stereo_rotation
+    assert s.read_stereo_rgb() is not None and s.last_stereo_rotation is not None
+    s._eyes[0].img = None
+    assert s.read_stereo_rgb() is None
+    assert s.last_stereo_rotation is None
+
+    # _compositor is None / _vr is None -> 返回 None，不阻塞读图且不残留旧旋转
+    s._eyes[0].img = np.full((4, 4, 3), 100, dtype=np.uint8)
+    assert s.read_stereo_rgb() is not None and s.last_stereo_rotation is not None
+    s._compositor = None
+    assert s._capture_frame_timing_rotation() is None
+    assert s.read_stereo_rgb() is not None and s.last_stereo_rotation is None
+    s._compositor = fake_comp
+    s._vr = None
+    assert s._capture_frame_timing_rotation() is None
+    s._vr = fake_vr
+
+    # read_stereo() 正常返回双目灰度与旋转；左眼失败返回 None 且清空旋转
+    gray_pair = s.read_stereo()
+    assert gray_pair is not None
+    gl, gr = gray_pair
+    assert gl.shape == (4, 4) and gr.shape == (4, 4)
+    assert gl.dtype == np.uint8 and gr.dtype == np.uint8
+    assert int(gl[0, 0]) == 100 and int(gr[0, 0]) == 200
+    assert s.last_stereo_rotation is not None
+    s._eyes[0].img = None
+    assert s.read_stereo() is None
+    assert s.last_stereo_rotation is None
+
+
+def test_real_openvr_compositor_frame_timing_layout() -> None:
+    """FD-7：真实 openvr.Compositor_FrameTiming 结构体大小为 184 字节且关键字段齐备。"""
+    import ctypes
+    openvr = pytest.importorskip("openvr")
+
+    ft_cls = openvr.Compositor_FrameTiming
+    assert ctypes.sizeof(ft_cls) == 184
+    field_map = dict(ft_cls._fields_)
+    for name in ("m_nSize", "m_nFrameIndex", "m_flSystemTimeInSeconds", "m_HmdPose"):
+        assert name in field_map, name
+    pose_fields = {name for name, _ in field_map["m_HmdPose"]._fields_}
+    for name in ("mDeviceToAbsoluteTracking", "eTrackingResult", "bPoseIsValid", "bDeviceIsConnected"):
+        assert name in pose_fields, name
+    assert int(ft_cls().m_nSize) == 0
+
+
+def test_decoupled_false_inline_r_img_and_fast_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FD-7：decoupled=False 内联路径向近距避障与 _commit_keyframe 传递 r_img/T_img 及 fast_turn。"""
+    import threading
+    import neko_anyadance_body.backend.nav_online as nav_online
+    from neko_anyadance_body.backend.nav_online import (
+        OnlineNavConfig,
+        OnlineNavigator,
+        hmd_to_base_rotation,
+    )
+
+    def _ry(deg: float) -> np.ndarray:
+        a = math.radians(deg)
+        return np.array([
+            [math.cos(a), 0.0, math.sin(a)],
+            [0.0, 1.0, 0.0],
+            [-math.sin(a), 0.0, math.cos(a)],
+        ], dtype=float)
+
+    class _FakeMatcher:
+        def describe(self) -> dict[str, str]:
+            return {"kind": "sgbm"}
+        def compute(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+            return np.zeros(left.shape[:2], dtype=np.float32)
+
+    near_rots: list[np.ndarray] = []
+    clr_rots: list[np.ndarray] = []
+    pose_rots: list[np.ndarray] = []
+    nav_holder: list[OnlineNavigator] = []
+    done_ev = threading.Event()
+    t_now = [0.0]
+
+    def _clk() -> float:
+        t_now[0] += 0.01
+        return t_now[0]
+
+    def _fake_near(pts, r_img, **_kw):
+        near_rots.append(r_img.copy())
+        if nav_holder and nav_holder[0]._pose is not None:
+            pose_rots.append(nav_holder[0]._pose[:3, :3].copy())
+        return False, 0
+
+    def _fake_clr(pts, r_img, **_kw):
+        clr_rots.append(r_img.copy())
+        return (3.0, 3.0, 3.0)
+
+    monkeypatch.setattr(nav_online, "make_stereo_backend", lambda *_a, **_kw: _FakeMatcher())
+    monkeypatch.setattr(nav_online, "stereo_points", lambda *_a, **_kw: np.zeros((1, 3), dtype=np.float32))
+    monkeypatch.setattr(nav_online, "near_obstacle", _fake_near)
+    monkeypatch.setattr(nav_online, "local_clearance", _fake_clr)
+
+    class _StubSensors:
+        fx = 300.0; cx = 16.0; cy = 12.0; baseline_m = 0.126; size = (32, 24)
+        def __init__(self) -> None:
+            self.last_stereo_rotation: np.ndarray | None = None
+            self.hmd_calls = 0
+            self.stereo_calls = 0
+        def open(self) -> dict[str, object]:
+            return {"size": [32, 24], "fx": 300.0, "cx": 16.0, "cy": 12.0, "baseline_m": 0.126}
+        def hmd_rotation(self) -> np.ndarray:
+            self.hmd_calls += 1
+            return _ry(30.0 if self.hmd_calls == 1 else 45.0)
+        def read_stereo(self):
+            self.stereo_calls += 1
+            if self.stereo_calls == 1:
+                self.last_stereo_rotation = _ry(10.0)
+                g = np.zeros((24, 32), dtype=np.uint8)
+                return g, g
+            if self.stereo_calls == 2:
+                self.last_stereo_rotation = _ry(35.0)
+                g = np.zeros((24, 32), dtype=np.uint8)
+                return g, g
+            done_ev.set()
+            if nav_holder:
+                nav_holder[0]._stop.set()
+            return None
+        def close(self) -> None:
+            pass
+
+    cfg = OnlineNavConfig(
+        decoupled=False, loop_closure=False, pose_hz=200.0, stereo_period_s=0.005,
+        stereo_prewarm=False, stereo_backend="sgbm",
+        kf_defer_dps=45.0, kf_defer_max_s=0.0, kf_turn_deg=5.0, yaw_jump_dps=9999.0,
+    )
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=cfg, sensors_factory=_StubSensors, clock=_clk,
+    )
+    nav_holder.append(nav)
+    nav._reset()
+    nav._started_at = 0.0
+    th = threading.Thread(target=nav._perception_loop, daemon=True)
+    th.start()
+    assert done_ev.wait(timeout=3.0)
+    th.join(timeout=3.0)
+
+    kf_items = [item for kind, item in nav._pending if kind == "kf"]
+    assert len(kf_items) == 2
+    assert len(near_rots) == 2 and len(clr_rots) == 2
+    r_img0, r_img1 = hmd_to_base_rotation(_ry(10.0)), hmd_to_base_rotation(_ry(35.0))
+    r_ob0, r_ob1 = hmd_to_base_rotation(_ry(30.0)), hmd_to_base_rotation(_ry(45.0))
+    assert np.allclose(pose_rots[0], r_ob0, atol=1e-6)
+    assert np.allclose(pose_rots[1], r_ob1, atol=1e-6)
+    assert np.allclose(near_rots[0], r_img0, atol=1e-6) and np.allclose(clr_rots[0], r_img0, atol=1e-6)
+    assert np.allclose(near_rots[1], r_img1, atol=1e-6) and np.allclose(clr_rots[1], r_img1, atol=1e-6)
+    assert np.allclose(kf_items[0][2][:3, :3], r_img0, atol=1e-6)
+    assert np.allclose(kf_items[1][2][:3, :3], r_img1, atol=1e-6)
+    assert kf_items[0][10] is False
+    assert kf_items[1][10] is True
+    st = nav.status()
+    assert st["ft_used"] == 2 and st["ft_fallback"] == 0
+
+
+def test_fast_turn_boundaries_none_fallback_refresh_and_tuples() -> None:
+    """FD-7：覆盖 ±inf/负值/精确阈值转速、None 回退、OR-15 refresh 降级、旧 10-tuple 兼容与 _stop_session 11-tuple 补写。"""
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    cfg = OnlineNavConfig(
+        kf_defer_dps=45.0, stereo_prewarm=False, map_min_interval_s=10.0,
+        map_max_kf_per_batch=16, world_scale=1.0, kf_still_m=0.1, kf_still_deg=10.0,
+    )
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test", cfg=cfg,
+    )
+    nav._reset()
+
+    loop_feats: list[tuple[int, object]] = []
+    mem_calls: list[tuple[int, object, bool]] = []
+    xs_calls: list[tuple[int, object, bool]] = []
+    rec_feats: list[tuple[int, object]] = []
+    rec_events: list[dict[str, object]] = []
+
+    class _FakeLoops:
+        def add_keyframe(self, k, T, dist, feat):
+            loop_feats.append((k, feat))
+            return []
+        def pose(self, k):
+            return np.eye(4)
+        def status(self):
+            return {}
+        def offset(self):
+            return np.zeros(3)
+
+    class _FakeMem:
+        cfg = SimpleNamespace(thumb_width=16, pose_flush_s=9999.0)
+        def keyframe(self, k, feat, thumb, refresh):
+            mem_calls.append((k, feat, bool(refresh)))
+
+    class _FakeXs:
+        def on_keyframe(self, k, feat, dist, R_map, refresh):
+            xs_calls.append((k, feat, bool(refresh)))
+            return []
+
+    class _FakeRec:
+        images = False
+        img_max_w = 0
+        def keyframe(self, k, pts, T, T_map, dist, feat, **kw):
+            rec_feats.append((k, feat))
+        def line(self, name, payload):
+            if name == "events":
+                rec_events.append(payload)
+        def flush(self):
+            nav._stop.set()
+
+    nav.loops = _FakeLoops()   # type: ignore[assignment]
+    nav._mem = _FakeMem()      # type: ignore[assignment]
+    nav._xs = _FakeXs()        # type: ignore[assignment]
+    nav.recorder = _FakeRec()  # type: ignore[assignment]
+    nav._mem_flushed_at = nav._clock()
+    pts = np.zeros((1, 3), dtype=np.float32)
+    g = np.zeros((16, 16), dtype=np.uint8)
+
+    feats = [object() for _ in range(11)]
+    # 0..4：精确阈值 == ±45.0、负值 -60.0、+inf、-inf
+    rates = [45.0, -45.0, -60.0, float("inf"), float("-inf")]
+    for k, r in enumerate(rates):
+        nav._commit_keyframe(k, pts, np.eye(4), feats[k], float(k + 1), "new",
+                             nav._mem, None, None, (g, g), yaw_rate_dps=r)
+
+    # 5..7：yaw_rate_dps=None 回退 _last_yaw_rate_dps
+    for k, last_r in ((5, 80.0), (6, 10.0), (7, float("nan"))):
+        nav._last_yaw_rate_dps = last_r
+        nav._commit_keyframe(k, pts, np.eye(4), feats[k], float(k + 1), "new",
+                             nav._mem, None, None, (g, g), yaw_rate_dps=None)
+
+    # 8：refresh 位姿超出 kf_still_m -> OR-15 降级为 new（refresh=False）
+    nav._commit_keyframe(8, pts, _pose(x=2.0), feats[8], 9.0, "refresh",
+                         nav._mem, None, None, (g, g), yaw_rate_dps=0.0)
+    # 9：refresh 位姿在 kf_still_m 内 -> 保持 refresh=True
+    nav._commit_keyframe(9, pts, _pose(x=2.05), feats[9], 10.0, "refresh",
+                         nav._mem, None, None, (g, g), yaw_rate_dps=0.0)
+    # 10：旧 10-tuple（无 fast_turn 字段）默认 fast_turn=False
+    nav._pending.append(("kf", (10, pts, _pose(x=3.0), 0.0, feats[10], 11.0, False, None, None, None)))
+
+    nav._mapping_loop()
+
+    expected_fast = {2, 3, 4, 5, 7}
+    for k in range(11):
+        exp_mem_feat = None if k in expected_fast else feats[k]
+        exp_refresh = (k == 9)
+        exp_loop_feat = None if (k in expected_fast or exp_refresh) else feats[k]
+        assert loop_feats[k] == (k, exp_loop_feat), f"k={k}"
+        assert mem_calls[k] == (k, exp_mem_feat, exp_refresh), f"k={k}"
+        assert xs_calls[k] == (k, exp_mem_feat, exp_refresh), f"k={k}"
+        assert rec_feats[k] == (k, feats[k]), f"k={k}"
+    assert rec_events[8]["refresh"] is False and rec_events[9]["refresh"] is True
+    assert nav._kf_refreshed == 1
+
+    # _stop_session 11-tuple backlog 补写（含 sem_payload 非空与 fast_turn=True，仍写入原始 feat）
+    nav_stop = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test", cfg=cfg,
+    )
+    nav_stop._reset()
+
+    class _StopSem:
+        cfg = SemanticConfig(auto_save=False)
+        session_id = "s_stop"
+        def update_poses(self, _poses):
+            return {"rebuilt": False}
+        def close_session(self):
+            self.session_id = "s_stop__closed"
+        def status(self):
+            return {}
+
+    class _StopLoops:
+        def correct(self, T):
+            out = T.copy()
+            out[0, 3] += 10.0
+            return out
+        def poses(self):
+            return {}
+
+    backlog_kfs: list[tuple[int, np.ndarray, object]] = []
+    backlog_events: list[dict[str, object]] = []
+    stop_flags = {"flushed": 0, "closed": 0, "tails": 0}
+
+    class _StopRec:
+        keyframes = dropped = bytes = 0
+        stopped = None
+        images = False
+        img_max_w = 0
+        def keyframe(self, k, pts, T, T_map, dist, feat, **kw):
+            backlog_kfs.append((k, T_map.copy(), feat))
+        def line(self, name, payload):
+            if name == "events":
+                backlog_events.append(payload)
+        def flush(self):
+            stop_flags["flushed"] += 1
+        def close(self, poses):
+            stop_flags["closed"] += 1
+        def write_meta_tail(self, obj):
+            stop_flags["tails"] += 1
+        def status(self):
+            return {}
+
+    nav_stop._semantic = _StopSem()      # type: ignore[assignment]
+    nav_stop.loops = _StopLoops()        # type: ignore[assignment]
+    nav_stop.recorder = _StopRec()       # type: ignore[assignment]
+    rgb = np.full((24, 32, 3), 120, dtype=np.uint8)
+    f_blk = object()
+    nav_stop._commit_keyframe(
+        0, pts, np.eye(4), f_blk, 1.5, "new", None, rgb, None, (g, g),
+        intr=(300.0, 16.0, 12.0, 32, 24), yaw_rate_dps=90.0,
+    )
+    assert len(nav_stop._pending) == 1
+    assert len(nav_stop._pending[0][1]) >= 11
+    assert nav_stop._pending[0][1][9] is not None and nav_stop._pending[0][1][10] is True
+    # 同步验证显式 11-tuple（无新增尾部字段）的 backlog 补写兼容
+    f_blk11 = object()
+    nav_stop._pending.append(("kf", (
+        1, pts, np.eye(4), 0.0, f_blk11, 2.5, False, None, None,
+        (rgb.copy(), (300.0, 16.0, 12.0, 32, 24), 75.0), True,
+    )))
+    assert len(nav_stop._pending[1][1]) == 11
+
+    nav_stop._stop_session(0.5)
+    assert nav_stop._pending == []
+    assert [row[0] for row in backlog_kfs] == [0, 1]
+    assert backlog_kfs[0][1][0, 3] == pytest.approx(10.0)
+    assert backlog_kfs[1][1][0, 3] == pytest.approx(10.0)
+    assert backlog_kfs[0][2] is f_blk and backlog_kfs[1][2] is f_blk11
+    assert [ev["unmapped"] for ev in backlog_events] == ["backlog", "backlog"]
+    assert stop_flags == {"flushed": 1, "closed": 1, "tails": 1}
+
+
+def test_mapping_loop_semantic_payload_and_refresh_skip() -> None:
+    """FD-7：_semantic 在 new 帧接收 sem_payload 送检；refresh=True 时（无论是否带 payload）均不送检仅 update_poses。"""
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    cfg = OnlineNavConfig(
+        loop_closure=False, stereo_prewarm=False, map_min_interval_s=10.0,
+        map_max_kf_per_batch=16, world_scale=1.0, kf_still_m=0.1, kf_still_deg=10.0,
+    )
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test", cfg=cfg,
+    )
+    nav._reset()
+
+    reserved: list[tuple[int, bool, float]] = []
+    submitted: list[int] = []
+    updated: list[dict[int, np.ndarray]] = []
+
+    class _FakeSem:
+        cfg = SemanticConfig(min_luma=10.0, enable_carve=False, auto_save=False)
+        def try_reserve_keyframe(self, k, pts, T_sem, *, refresh=False, yaw_rate_dps=0.0):
+            reserved.append((k, bool(refresh), float(yaw_rate_dps)))
+            return ("ticket", k)
+        def release_ticket(self, tk):
+            pass
+        def update_poses(self, poses):
+            updated.append(dict(poses))
+            return {"rebuilt": False}
+
+    class _FakeVlm:
+        def submit(self, tk, s_rgb, pts, intr_obj, sm, on_committed=None):
+            submitted.append(int(tk[1]))
+            return True
+
+    class _FakeRec:
+        images = False
+        img_max_w = 0
+        def keyframe(self, *a, **kw):
+            pass
+        def line(self, *a, **kw):
+            pass
+        def flush(self):
+            nav._stop.set()
+
+    nav._semantic = _FakeSem()      # type: ignore[assignment]
+    nav._semantic_vlm = _FakeVlm()  # type: ignore[assignment]
+    nav.recorder = _FakeRec()       # type: ignore[assignment]
+
+    pts = np.zeros((1, 3), dtype=np.float32)
+    g = np.zeros((24, 32), dtype=np.uint8)
+    bright = np.full((24, 32, 3), 128, dtype=np.uint8)
+    intr = (300.0, 16.0, 12.0, 32, 24)
+
+    # 0：new 帧 -> _commit_keyframe 拷贝图像并打包 sem_payload -> 送检
+    nav._commit_keyframe(0, pts, np.eye(4), None, 1.0, "new", None, bright, None, (g, g),
+                         intr=intr, yaw_rate_dps=12.5)
+    payload0 = nav._pending[0][1][9]
+    assert payload0 is not None and payload0[0] is not bright and payload0[1] == intr and payload0[2] == 12.5
+
+    # 1：refresh 帧（原地）-> _commit_keyframe 置 sem_payload=None -> 不送检
+    nav._commit_keyframe(1, pts, np.eye(4), None, 2.0, "refresh", None, bright, None, (g, g),
+                         intr=intr, yaw_rate_dps=0.0)
+    assert nav._pending[1][1][9] is None
+
+    # 2：refresh=True（原地）但直接携带非空 sem_payload -> _mapping_loop 仍拒绝送检，仅 update_poses
+    nav._pending.append(("kf", (2, pts, np.eye(4), 0.0, None, 3.0, True, None, None,
+                                (bright.copy(), intr, 0.0), False)))
+
+    # 3：旧 10-tuple 携带非空 sem_payload 且 refresh=False -> 正常送检
+    nav._pending.append(("kf", (3, pts, _pose(x=2.0), 0.0, None, 4.0, False, None, None,
+                                (bright.copy(), intr, 5.0))))
+
+    nav._mapping_loop()
+
+    assert reserved == [(0, False, 12.5), (3, False, 5.0)]
+    assert submitted == [0, 3]
+    assert [set(u.keys()) for u in updated] == [{1}, {2}]
+
+
 def test_xsession_on_keyframe_has_new_guard(tmp_path: Path) -> None:
     """FD-2 配套：XSessionTracker.on_keyframe 仅在有新有效特征且量化成功后才删除 k-1。"""
     from types import SimpleNamespace
@@ -1436,7 +1921,7 @@ def test_stamp_hard_hazards_pit_label_word_boundary(label: str, expected_cls: Te
 def test_navmesh_semantic_keys_hazard_hard_validation_and_passthrough() -> None:
     """SM-1 ③b：NAVMESH_SEMANTIC_KEYS 接收合法 hazard_hard_* 并透传，拒绝越界与错类型。"""
     import config as plugin_cfg
-    from backend.nav_online import OnlineNavConfig
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig
 
     assert plugin_cfg.NAVMESH_SEMANTIC_KEYS["hazard_hard_block"] == (bool, 0, 1)
     assert plugin_cfg.NAVMESH_SEMANTIC_KEYS["hazard_hard_drop_m"] == (float, 0.0, 5.0)

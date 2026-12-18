@@ -49,6 +49,7 @@ _BGRA_FORMATS = {87, 90, 91}   # B8G8R8A8 UNORM / TYPELESS / UNORM_SRGB
 _VTBL_CREATE_SRV = 7                       # ID3D11Device::CreateShaderResourceView
 _VTBL_CONTEXT_COPY_SUBRESOURCE_REGION = 46
 _VTBL_CONTEXT_GENERATE_MIPS = 54
+_VTBL_CONTEXT_FLUSH = 111                  # ID3D11DeviceContext::Flush
 
 _D3D11_USAGE_DEFAULT = 0
 _D3D11_BIND_SHADER_RESOURCE = 0x8
@@ -200,6 +201,11 @@ class MirrorEye:
         _vtbl_call(self._context, _VTBL_CONTEXT_GENERATE_MIPS, None, ctypes.c_void_p)(
             self._context, self._scratch_srv)
         copy_region(self._context, self._staging, 0, 0, 0, 0, self._scratch, self._mip, None)
+
+    def flush(self) -> None:
+        """显式冲刷 D3D11 立即上下文，促使已入队的拷贝命令提交到 GPU。"""
+        if self._context and self._context.value:
+            _vtbl_call(self._context, _VTBL_CONTEXT_FLUSH, None)(self._context)
 
     def map_rgb(self, size: tuple[int, int] | None = None) -> Any:
         """把 staging 读成 RGB ndarray。Map 失败返回 ``None``，不返回半张图。

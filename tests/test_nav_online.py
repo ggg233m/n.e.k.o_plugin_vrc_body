@@ -905,25 +905,109 @@ class SnapshotDevicesTest(unittest.TestCase):
 
 
     def test_backlog_skips_map_throttle(self) -> None:
-        """有积压时建图线程**不再死等** map_min_interval_s。
+        """OR-4：积压时跳过 map_min_interval_s 节流且计数递增；非积压仍节流且不空转。"""
+        pts = ground_and_wall(None)
+        g = np.zeros((4, 4), np.uint8)
 
-        背景（20261029_024332 实测）：服务时间 p50 511 ms 里有 300 ms 是节流器 sleep，
-        真正 compute 只有 186 ms —— 建图线程不是算不过来，是被节流按住。
-        积压时（队列里还有帧在等）等待毫无意义，早一秒建图就早一秒排空。
+        # 1) 批次截断积压：map_max_kf_per_batch=1、map_min_interval_s=5.0，3 帧必须远快于 5 s 全部建完。
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(map_min_interval_s=5.0, map_max_kf_per_batch=1,
+                                loop_closure=False, stereo_backend="sgbm")
+        )
+        for k in range(3):
+            nav._commit_keyframe(k, pts, Batch0OnlineFixesTest._pose(float(k), 0.0),
+                                 None, float(k), "new", None, None, None, (g, g))
+        th = threading.Thread(target=nav._mapping_loop, daemon=True)
+        t0 = time.perf_counter()
+        th.start()
+        try:
+            deadline = time.perf_counter() + 3.0
+            while time.perf_counter() < deadline and nav._map_updates < 3:
+                time.sleep(0.01)
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(nav._map_updates, 3)
+            self.assertLess(elapsed, 2.5)
+            self.assertGreaterEqual(nav._map_throttle_skips, 2)
+        finally:
+            nav._stop.set()
+            nav._map_event.set()
+            th.join(timeout=2.0)
+        self.assertEqual(nav._map_backlog_seen, 0)
+        self.assertEqual(nav._errors, [])
 
-        断言口径：构造「处理能力 < 到达率」的场景，节流自适应后 map_updates 必须显著更多。
-        用真实计时不可靠（依赖机器快慢），所以直接断言**行为**：
-        存在积压时，相邻两次 compute 的间隔不应再被 map_min_interval_s 兜住。
-        """
-        from backend.nav_online import OnlineNavConfig
-        cfg = OnlineNavConfig(map_min_interval_s=0.5)
-        nav = nav_online.OnlineNavigator.__new__(nav_online.OnlineNavigator)
-        nav.cfg = cfg
-        # 直接验证判据逻辑：backlog>0 ⇒ backlogged
-        nav._map_backlog_seen = 0
-        self.assertFalse(nav._map_backlog_seen > 0)
-        nav._map_backlog_seen = 3
-        self.assertTrue(nav._map_backlog_seen > 0)
+        # 2) compute() 期间新帧入队（无截断）：第二轮同样跳过节流。
+        nav_c = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(map_min_interval_s=5.0, map_max_kf_per_batch=4,
+                                loop_closure=False, stereo_backend="sgbm")
+        )
+        orig_compute = nav_c.session.compute
+        calls_c = [0]
+
+        def _compute_push_second(est, snap):
+            calls_c[0] += 1
+            if calls_c[0] == 1:
+                nav_c._commit_keyframe(1, pts, Batch0OnlineFixesTest._pose(1.0, 0.0),
+                                       None, 1.0, "new", None, None, None, (g, g))
+            return orig_compute(est, snap)
+
+        nav_c._commit_keyframe(0, pts, Batch0OnlineFixesTest._pose(0.0, 0.0),
+                               None, 0.0, "new", None, None, None, (g, g))
+        with mock.patch.object(nav_c.session, "compute", side_effect=_compute_push_second):
+            th_c = threading.Thread(target=nav_c._mapping_loop, daemon=True)
+            th_c.start()
+            try:
+                deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < deadline and nav_c._map_updates < 2:
+                    time.sleep(0.01)
+                self.assertEqual(nav_c._map_updates, 2)
+                self.assertGreaterEqual(nav_c._map_throttle_skips, 1)
+            finally:
+                nav_c._stop.set()
+                nav_c._map_event.set()
+                th_c.join(timeout=2.0)
+        self.assertEqual(nav_c._map_backlog_seen, 0)
+
+        # 3) 非积压态：节流窗口内不提前 compute，也不反复 set map_ev 造成 CPU 空转。
+        class _CountingEvent(threading.Event):
+            def __init__(self) -> None:
+                super().__init__()
+                self.waits: list[float | None] = []
+
+            def wait(self, timeout: float | None = None) -> bool:
+                self.waits.append(timeout)
+                return super().wait(timeout)
+
+        nav_t = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(map_min_interval_s=0.35, map_max_kf_per_batch=4,
+                                loop_closure=False, stereo_backend="sgbm")
+        )
+        ev = _CountingEvent()
+        nav_t._map_event = ev
+        nav_t._commit_keyframe(0, pts, Batch0OnlineFixesTest._pose(0.0, 0.0),
+                               None, 0.0, "new", None, None, None, (g, g), map_ev=ev)
+        th_t = threading.Thread(target=nav_t._mapping_loop, args=(nav_t._gen, nav_t._stop, ev), daemon=True)
+        th_t.start()
+        try:
+            deadline = time.perf_counter() + 2.0
+            while time.perf_counter() < deadline and nav_t._map_updates < 1:
+                time.sleep(0.01)
+            self.assertEqual(nav_t._map_updates, 1)
+            waits_before = len(ev.waits)
+            nav_t._commit_keyframe(1, pts, Batch0OnlineFixesTest._pose(1.0, 0.0),
+                                   None, 0.05, "new", None, None, None, (g, g), map_ev=ev)
+            time.sleep(0.15)
+            self.assertEqual(nav_t._map_updates, 1)
+            self.assertFalse(ev.is_set())
+            self.assertLessEqual(len(ev.waits) - waits_before, 3)
+            deadline = time.perf_counter() + 1.5
+            while time.perf_counter() < deadline and nav_t._map_updates < 2:
+                time.sleep(0.01)
+            self.assertEqual(nav_t._map_updates, 2)
+            self.assertEqual(nav_t._map_throttle_skips, 0)
+        finally:
+            nav_t._stop.set()
+            ev.set()
+            th_t.join(timeout=2.0)
 
     def test_throttle_counters_exist_and_reset(self) -> None:
         """两个自适应计数器必须在 _reset 里初始化（否则首次读取 AttributeError）。"""
@@ -3085,6 +3169,477 @@ class Batch1LifecycleTests(unittest.TestCase):
             ret = nav_m._make_matcher(100.0, (4, 4), gen=old_gen, stop_ev=old_stop)
         self.assertIs(ret, stale_matcher)
         self.assertIs(nav_m._matcher, new_matcher)
+
+
+class Batch2OnlineFixesTest(unittest.TestCase):
+    """OR-5 / OR-7 / OR-8 / ST-7 / FD-5 / FD-6 回归测试。"""
+
+    def test_or5_commit_keyframe_uses_captured_dist_m(self) -> None:
+        z = np.zeros((4, 4), np.uint8)
+        pts = np.zeros((1, 3), np.float32)
+
+        # 1) 直接调用 _commit_keyframe：显式 dist_m 覆盖漂移后的 self.dr.dist_m；省略则回退。
+        nav = Batch0OnlineFixesTest._make_nav(cfg=OnlineNavConfig(loop_closure=False, stereo_backend="sgbm"))
+        nav.dr.dist_m = 99.0
+        nav._commit_keyframe(0, pts, np.eye(4), None, 1.0, "new", None, None, None, (z, z), dist_m=1.25)
+        nav._commit_keyframe(1, pts, np.eye(4), None, 2.0, "new", None, None, None, (z, z))
+        self.assertAlmostEqual(nav._pending[0][1][3], 1.25)
+        self.assertAlmostEqual(nav._pending[1][1][3], 99.0)
+
+        # 2) 解耦路径：_stereo_worker_loop 透传 job[13]（并兼容 15/16 元组 rot_src）。
+        for extra, exp_src in ((), "hmd"), (("frame_timing",), "frame_timing"):
+            nav_d = Batch0OnlineFixesTest._make_nav(
+                cfg=OnlineNavConfig(decoupled=True, loop_closure=False,
+                                    stereo_backend="sgbm", stereo_min_period_s=0.0)
+            )
+            nav_d.dr.dist_m = 50.0
+            job = (1, 1.0, z, z, None, None, np.eye(3), 100.0, 2.0, 2.0,
+                   0.126, "new", np.eye(4), 2.5, 0.0) + extra
+            nav_d._stereo_q.put(job)
+            orig_commit = nav_d._commit_keyframe
+
+            def _commit_and_stop(*a, _orig=orig_commit, _nav=nav_d, **kw):
+                _orig(*a, **kw)
+                _nav._stop.set()
+
+            with mock.patch.object(nav_d, "_make_matcher", return_value=_FakeMatcher()), \
+                 mock.patch.object(nav_online, "stereo_points", return_value=pts), \
+                 mock.patch.object(nav_d, "_commit_keyframe", side_effect=_commit_and_stop):
+                nav_d._stereo_worker_loop()
+            self.assertEqual(len(nav_d._pending), 1)
+            self.assertAlmostEqual(nav_d._pending[0][1][3], 2.5)
+            self.assertEqual(nav_d._pending[0][1][11], exp_src)
+
+        # 3) 内联路径：_perception_loop 使用采集拍快照，不受 matcher.compute 期间 dr.dist_m 变化影响。
+        nav_i = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(decoupled=False, loop_closure=False,
+                                stereo_backend="sgbm", stereo_period_s=0.01),
+            clock=lambda: 0.9,
+        )
+        nav_i.dr.dist_m = 3.5
+
+        class _DriftMatcher(_FakeMatcher):
+            def compute(self, left, right):
+                nav_i.dr.dist_m = 88.0
+                return super().compute(left, right)
+
+        with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([1.0, 1.05])), \
+             mock.patch.object(nav_i, "_make_matcher", return_value=_DriftMatcher()), \
+             mock.patch.object(nav_online, "stereo_points", return_value=pts):
+            nav_i._perception_loop()
+        kf_items = [it for kd, it in nav_i._pending if kd == "kf"]
+        self.assertGreaterEqual(len(kf_items), 1)
+        self.assertAlmostEqual(kf_items[0][3], 3.5)
+
+    def test_or7_http_reads_immutable_band_and_surface_snapshots(self) -> None:
+        import base64
+
+        pts = ground_and_wall(None)
+        g = np.zeros((4, 4), np.uint8)
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(map_min_interval_s=0.05, loop_closure=False,
+                                stereo_backend="sgbm", mapper=MapperConfig(hi_bands=True))
+        )
+        # 尚未建图时 status() 不碰活 mapper。
+        with mock.patch.object(nav.mapper, "band_counts", side_effect=AssertionError("live call")), \
+             mock.patch.object(nav.mapper, "band_grid", side_effect=AssertionError("live call")), \
+             mock.patch.object(nav.mapper, "surface_grid", side_effect=AssertionError("live call")):
+            self.assertIsNone(nav.status()["height_bands"])
+
+        nav._commit_keyframe(0, pts, np.eye(4), None, 0.0, "new", None, None, None, (g, g))
+        with mock.patch.object(nav.mapper, "band_counts", wraps=nav.mapper.band_counts) as spy_bc:
+            th = threading.Thread(target=nav._mapping_loop, daemon=True)
+            th.start()
+            try:
+                deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < deadline and nav._map_updates < 1:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(nav._map_updates, 1)
+            finally:
+                nav._stop.set()
+                nav._map_event.set()
+                th.join(timeout=2.0)
+            self.assertEqual(spy_bc.call_count, nav._map_updates)
+
+        ng = nav.session.ng
+        self.assertIsNotNone(ng)
+        self.assertIsNotNone(nav._layer_snap)
+        self.assertFalse(nav._layer_snap["surface"]["mean_h"].flags.writeable)
+        self.assertFalse(nav._layer_snap["bands"].flags.writeable)
+
+        # HTTP 侧调用 status() / grid_view("surface"|"bands") 绝不触碰活 mapper。
+        with mock.patch.object(nav.mapper, "band_counts", side_effect=AssertionError("live call")), \
+             mock.patch.object(nav.mapper, "band_grid", side_effect=AssertionError("live call")), \
+             mock.patch.object(nav.mapper, "surface_grid", side_effect=AssertionError("live call")):
+            st = nav.status()
+            hb = st["height_bands"]
+            self.assertIsNotNone(hb)
+            orig_cells = hb["bands"]["below"]["cells"]
+            hb["bands"]["below"]["cells"] = -999
+            self.assertEqual(nav.status()["height_bands"]["bands"]["below"]["cells"], orig_cells)
+
+            vs = nav.grid_view("surface")
+            vb = nav.grid_view("bands")
+        self.assertIsNotNone(vs)
+        self.assertIsNotNone(vb)
+        self.assertIs(vs["ramp"]["available"], True)
+        self.assertIs(vb["ramp"]["available"], True)
+        self.assertTrue(vb["ramp"]["edges_m"])
+        for view in (vs, vb):
+            img = cv2.imdecode(np.frombuffer(base64.b64decode(view["png_base64"]), np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(img.shape, ng.grid.shape + (3,))
+
+        # hi_bands=False 时返回 None / hi_bands_disabled 且不调活 mapper。
+        nav_off = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(map_min_interval_s=0.05, loop_closure=False,
+                                stereo_backend="sgbm", mapper=MapperConfig(hi_bands=False))
+        )
+        nav_off._commit_keyframe(0, pts, np.eye(4), None, 0.0, "new", None, None, None, (g, g))
+        th_off = threading.Thread(target=nav_off._mapping_loop, daemon=True)
+        th_off.start()
+        try:
+            deadline = time.perf_counter() + 3.0
+            while time.perf_counter() < deadline and nav_off._map_updates < 1:
+                time.sleep(0.01)
+        finally:
+            nav_off._stop.set()
+            nav_off._map_event.set()
+            th_off.join(timeout=2.0)
+        self.assertIsNone(nav_off.status()["height_bands"])
+        self.assertIs(nav_off.grid_view("surface")["ramp"]["available"], False)
+        self.assertIs(nav_off.grid_view("bands")["ramp"]["available"], False)
+
+    def test_or8_loop_offset_atomic_publish_and_bypass_throttle(self) -> None:
+        pts = ground_and_wall(None)
+        g = np.zeros((4, 4), np.uint8)
+        now = [10.0]
+
+        class _FakeLoops:
+            def __init__(self) -> None:
+                self.off = np.zeros(2, dtype=float)
+                self.found: list[dict] = []
+                self._poses: dict[int, np.ndarray] = {}
+
+            def add_keyframe(self, k, T, dist, feat):
+                T_m = np.array(T, dtype=float, copy=True)
+                T_m[0, 3] += self.off[0]
+                T_m[1, 3] += self.off[1]
+                self._poses[k] = T_m
+                return list(self.found)
+
+            def pose(self, k):
+                return self._poses[k]
+
+            def poses(self):
+                return dict(self._poses)
+
+            def offset(self):
+                return self.off.copy()
+
+            def status(self):
+                return {"keyframes": len(self._poses), "loops": len(self.found)}
+
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(map_min_interval_s=10.0, loop_closure=False, stereo_backend="sgbm"),
+            clock=lambda: now[0],
+        )
+        loops = _FakeLoops()
+        nav.loops = loops  # type: ignore[assignment]
+        nav._pose = np.eye(4, dtype=float)
+        nav._pose_at = now[0]
+
+        in_comp2 = threading.Event()
+        rel_comp2 = threading.Event()
+        seen_est: list[dict] = []
+        off_during_apply2: list[np.ndarray] = []
+        orig_compute = nav.session.compute
+        orig_apply = nav.session.apply
+        comp_n = [0]
+
+        def _spy_compute(est, snap):
+            comp_n[0] += 1
+            seen_est.append(dict(est))
+            if comp_n[0] == 2:
+                in_comp2.set()
+                rel_comp2.wait(timeout=3.0)
+            return orig_compute(est, snap)
+
+        def _spy_apply(res):
+            if comp_n[0] == 2:
+                off_during_apply2.append(nav._offset.copy())
+            return orig_apply(res)
+
+        nav._commit_keyframe(0, pts, np.eye(4), None, 10.0, "new", None, None, None, (g, g))
+        with mock.patch.object(nav.session, "compute", side_effect=_spy_compute), \
+             mock.patch.object(nav.session, "apply", side_effect=_spy_apply):
+            th = threading.Thread(target=nav._mapping_loop, daemon=True)
+            th.start()
+            try:
+                deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < deadline and nav._map_updates < 1:
+                    time.sleep(0.01)
+                self.assertEqual(nav._map_updates, 1)
+                ng1 = nav.session.ng
+
+                # 回环发生：在 10 s 节流窗口内立即触发 compute #2。
+                now[0] = 10.1
+                nav._pose_at = now[0]
+                loops.off = np.array([2.0, -3.0], dtype=float)
+                loops.found = [{"a": 0, "b": 1}]
+                nav._commit_keyframe(1, pts, np.eye(4), None, 10.1, "new", None, None, None, (g, g))
+
+                self.assertTrue(in_comp2.wait(timeout=2.0), "回环更新未绕过 map_min_interval_s 节流")
+                # compute() 期间对外 _offset 仍是旧值，但 compute() 收到的是新 pending_offset。
+                np.testing.assert_allclose(nav._offset, [0.0, 0.0])
+                np.testing.assert_allclose(nav._est()["xy"], [0.0, 0.0])
+                np.testing.assert_allclose(seen_est[1]["xy"], [2.0 * S, -3.0 * S])
+                self.assertIs(nav.session.ng, ng1)
+
+                rel_comp2.set()
+                deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < deadline and nav._map_updates < 2:
+                    time.sleep(0.01)
+                self.assertEqual(nav._map_updates, 2)
+                self.assertIsNot(nav.session.ng, ng1)
+                np.testing.assert_allclose(off_during_apply2[0], [0.0, 0.0])
+                np.testing.assert_allclose(nav._offset, [2.0, -3.0])
+                np.testing.assert_allclose(nav._est()["xy"], [2.0 * S, -3.0 * S])
+            finally:
+                rel_comp2.set()
+                nav._stop.set()
+                nav._map_event.set()
+                th.join(timeout=2.0)
+
+        # 未进 compute() 即 stop_ev 退出：pending_offset 不得发布。
+        nav._stop = threading.Event()
+        nav._map_event = threading.Event()
+        loops.off = np.array([9.0, 9.0], dtype=float)
+        loops.found = [{"a": 1, "b": 2}]
+
+        class _StopOnFlush:
+            images = False
+            img_max_w = 0
+            def keyframe(self, *a, **kw): pass
+            def line(self, *a, **kw): pass
+            def flush(self): nav._stop.set()
+
+        nav.recorder = _StopOnFlush()  # type: ignore[assignment]
+        nav._commit_keyframe(2, pts, np.eye(4), None, 10.2, "new", None, None, None, (g, g))
+        nav._mapping_loop()
+        np.testing.assert_allclose(nav._offset, [2.0, -3.0])
+
+    def test_st7_rejects_invalid_baseline_and_sanitizes_nonfinite(self) -> None:
+        from types import SimpleNamespace
+
+        # 1) OpenVRSensors.open() 拒绝 <= 0 / NaN / Inf 基线并调用 shutdown。
+        for lx, rx in ((0.03, 0.03), (0.06, -0.06), (0.0, float("nan")),
+                       (0.0, float("inf")), (float("-inf"), 0.0)):
+            class _Sys:
+                def getEyeToHeadTransform(self, eye, _lx=lx, _rx=rx):
+                    x = _lx if eye == 0 else _rx
+                    return [[1, 0, 0, x], [0, 1, 0, 0], [0, 0, 1, 0]]
+
+            fake_vr = SteamVROpenGuardTest._FakeOpenVR(system=_Sys())
+            sentinel = object()
+            prev = sys.modules.get("openvr", sentinel)
+            sys.modules["openvr"] = fake_vr  # type: ignore[assignment]
+            try:
+                sens = nav_online.OpenVRSensors()
+                with self.assertRaisesRegex(RuntimeError, "invalid stereo baseline_m"):
+                    sens.open()
+                self.assertEqual(fake_vr.shutdown_calls, 1)
+                self.assertEqual(sens.baseline_m, 0.0)
+            finally:
+                if prev is sentinel:
+                    sys.modules.pop("openvr", None)
+                else:
+                    sys.modules["openvr"] = prev
+
+        # 2) check_baseline() 对 NaN/Inf 不输出 nan/inf（可通过 allow_nan=False 序列化）。
+        cfg = OnlineNavConfig()
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            res = check_baseline(bad, cfg)
+            self.assertIs(res["ok"], False)
+            self.assertIsNone(res["measured_m"])
+            json.dumps(res, allow_nan=False)
+
+            res_exp = check_baseline(0.126, OnlineNavConfig(expected_baseline_m=bad))
+            self.assertIsNone(res_exp["ok"])
+            self.assertIsNone(res_exp["expected_m"])
+            json.dumps(res_exp, allow_nan=False)
+
+        res_off = check_baseline(float("nan"), OnlineNavConfig(expected_baseline_m=0.0))
+        self.assertIsNone(res_off["ok"])
+        self.assertIsNone(res_off["measured_m"])
+        json.dumps(res_off, allow_nan=False)
+
+        # 3) _perception_loop 保护 mem.annotate / status() / events 不写入 nan/inf。
+        class _BadSensors(FakeSensors):
+            baseline_m = float("nan")
+            def open(self) -> dict:
+                return {"size": [4, 4], "baseline_m": float("inf")}
+
+        annotated: list[dict] = []
+        rec_lines: list[tuple[str, dict]] = []
+        nav = Batch0OnlineFixesTest._make_nav(
+            sensors_factory=_BadSensors,
+            cfg=OnlineNavConfig(decoupled=False, stereo_backend="sgbm"),
+        )
+        nav._mem = SimpleNamespace(
+            annotate=lambda **kw: annotated.append(kw),
+            status=lambda: {"active": True},
+        )  # type: ignore[assignment]
+        nav.recorder = SimpleNamespace(
+            images=False, line=lambda name, obj: rec_lines.append((name, obj)),
+            status=lambda: {"stopped": None},
+        )  # type: ignore[assignment]
+        class _ImmediateStopPacer:
+            def __init__(self, *a, **kw): pass
+            def reset(self): pass
+            def ticks(self): yield SimpleNamespace(stopped=True, actual=1.0, index=0)
+            def telemetry(self): return {}
+
+        with mock.patch.object(nav_online, "Pacer", _ImmediateStopPacer):
+            nav._perception_loop()
+        self.assertEqual(len(annotated), 1)
+        self.assertIsNone(annotated[0]["baseline_m"])
+        self.assertIsNone(annotated[0]["sensors"]["baseline_m"])
+        self.assertIsNone(annotated[0]["baseline_check"]["measured_m"])
+        json.dumps(annotated[0], allow_nan=False)
+        st = nav.status()
+        self.assertIsNone(st["sensors"]["baseline_m"])
+        self.assertIsNone(st["baseline_check"]["measured_m"])
+        json.dumps({"sensors": st["sensors"], "baseline_check": st["baseline_check"]}, allow_nan=False)
+        self.assertIsNone(rec_lines[0][1]["baseline_m"])
+        json.dumps(rec_lines[0][1], allow_nan=False)
+
+    def test_fd5_read_stereo_rgb_flushes_before_frame_timing(self) -> None:
+        events: list[str] = []
+
+        class _Eye:
+            def __init__(self, tag: str, with_flush: bool = True) -> None:
+                self.tag = tag
+                if with_flush:
+                    self.flush = lambda: events.append(f"{self.tag}.flush")
+
+            def copy(self) -> None:
+                events.append(f"{self.tag}.copy")
+
+            def map_rgb(self) -> np.ndarray:
+                events.append(f"{self.tag}.map")
+                return np.zeros((4, 4, 3), dtype=np.uint8)
+
+        sens = nav_online.OpenVRSensors()
+        sens._eyes = [_Eye("L"), _Eye("R")]
+        rot = np.eye(3, dtype=float)
+        with mock.patch.object(sens, "_capture_frame_timing_rotation",
+                               side_effect=lambda: (events.append("getFrameTiming"), rot)[1]):
+            pair = sens.read_stereo_rgb()
+        self.assertIsNotNone(pair)
+        self.assertEqual(events, ["L.copy", "R.copy", "R.flush", "getFrameTiming", "L.map", "R.map"])
+        self.assertIs(sens.last_stereo_rotation, rot)
+
+        # 旧/无 flush() 的 Eye 桩仍兼容。
+        events.clear()
+        sens._eyes = [_Eye("L", with_flush=False), _Eye("R", with_flush=False)]
+        with mock.patch.object(sens, "_capture_frame_timing_rotation",
+                               side_effect=lambda: (events.append("getFrameTiming"), None)[1]):
+            self.assertIsNotNone(sens.read_stereo_rgb())
+        self.assertEqual(events, ["L.copy", "R.copy", "getFrameTiming", "L.map", "R.map"])
+
+    def test_fd6_policy_uses_r_img_yaw_and_records_fast_turn_rot_src(self) -> None:
+        # 1) policy.decide 在解耦与内联两条路径均使用 r_img 的 yaw（而非 r_ob/T 的 yaw）。
+        r_now_hmd = hmd_yaw(40.0)
+        r_img_hmd = hmd_yaw(15.0)
+        r_img_base = hmd_to_base_rotation(r_img_hmd)
+        exp_yaw = math.atan2(r_img_base[1, 0], r_img_base[0, 0])
+        r_ob_base = hmd_to_base_rotation(r_now_hmd)
+        ob_yaw = math.atan2(r_ob_base[1, 0], r_ob_base[0, 0])
+        self.assertNotAlmostEqual(exp_yaw, ob_yaw)
+
+        for decoupled in (True, False):
+            class _FtSensors(FakeSensors):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.last_stereo_rotation: np.ndarray | None = None
+                    self._calls = 0
+
+                def hmd_rotation(self) -> np.ndarray:
+                    return r_now_hmd.copy()
+
+                def read_stereo(self):
+                    self._calls += 1
+                    self.last_stereo_rotation = r_img_hmd.copy() if self._calls == 1 else None
+                    z = np.zeros((4, 4), np.uint8)
+                    return z, z
+
+            seen_yaws: list[float] = []
+            orig_decide = KeyframePolicy.decide
+
+            def _spy_decide(pol, t, xy, yaw, rate, _orig=orig_decide, _out=seen_yaws):
+                _out.append(float(yaw))
+                return _orig(pol, t, xy, yaw, rate)
+
+            nav = Batch0OnlineFixesTest._make_nav(
+                sensors_factory=_FtSensors,
+                cfg=OnlineNavConfig(decoupled=decoupled, loop_closure=False,
+                                    stereo_backend="sgbm", stereo_period_s=0.05),
+                clock=lambda: 0.9,
+            )
+            with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([1.0, 1.06])), \
+                 mock.patch.object(KeyframePolicy, "decide", _spy_decide), \
+                 mock.patch.object(nav, "_make_matcher", return_value=_FakeMatcher()), \
+                 mock.patch.object(nav_online, "stereo_points", return_value=np.zeros((1, 3), np.float32)):
+                nav._perception_loop()
+            self.assertEqual(len(seen_yaws), 2)
+            self.assertAlmostEqual(seen_yaws[0], exp_yaw, places=6)
+            self.assertAlmostEqual(seen_yaws[1], ob_yaw, places=6)
+            if decoupled:
+                job = nav._stereo_q.get_nowait()
+                self.assertEqual(job[15], "frame_timing")
+            else:
+                kfs = [it for kd, it in nav._pending if kd == "kf"]
+                self.assertEqual(kfs[0][11], "frame_timing")
+
+        # 2) kf_fast_turn 在 status() / meta["final"] 递增，events.jsonl 含 fast_turn 与 rot_src（兼容旧元组）。
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp) / "sess"
+            nav_m = Batch0OnlineFixesTest._make_nav(
+                cfg=OnlineNavConfig(kf_defer_dps=45.0, loop_closure=False,
+                                    map_min_interval_s=10.0, map_max_kf_per_batch=8)
+            )
+            rec = SessionRecorder(rec_dir, 10e6, {"test": True}, images=False)
+            nav_m.recorder = rec
+            pts = np.zeros((1, 3), np.float32)
+            g = np.zeros((4, 4), np.uint8)
+            nav_m._commit_keyframe(0, pts, Batch0OnlineFixesTest._pose(0.0, 0.0), None, 1.0, "new",
+                                   None, None, None, (g, g), yaw_rate_dps=10.0, rot_src="frame_timing")
+            nav_m._commit_keyframe(1, pts, Batch0OnlineFixesTest._pose(1.0, 0.0), None, 2.0, "new",
+                                   None, None, None, (g, g), yaw_rate_dps=80.0, rot_src="hmd")
+            nav_m._commit_keyframe(2, pts, Batch0OnlineFixesTest._pose(2.0, 0.0), None, 3.0, "new",
+                                   None, None, None, (g, g), yaw_rate_dps=float("nan"), rot_src="frame_timing")
+            # 旧 9 元组：缺省 fast_turn=False, rot_src="hmd"。
+            nav_m._pending.append(("kf", (3, pts, Batch0OnlineFixesTest._pose(3.0, 0.0), 0.0,
+                                          None, 4.0, False, None, None)))
+            nav_m._map_event.set()
+            orig_flush = rec.flush
+            with mock.patch.object(nav_m.mapper, "add_keyframe"), \
+                 mock.patch.object(rec, "flush", side_effect=lambda: (orig_flush(), nav_m._stop.set())):
+                nav_m._mapping_loop()
+            self.assertEqual(nav_m.status()["kf_fast_turn"], 2)
+            nav_m._stop_session(0.5)
+            meta = json.loads((rec_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["final"]["kf_fast_turn"], 2)
+            evs = [json.loads(line) for line in (rec_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            kf_evs = [e for e in evs if e["kind"] == "kf"]
+            self.assertEqual([(e["k"], e["fast_turn"], e["rot_src"]) for e in kf_evs], [
+                (0, False, "frame_timing"),
+                (1, True, "hmd"),
+                (2, True, "frame_timing"),
+                (3, False, "hmd"),
+            ])
+            nav_m._reset()
+            self.assertEqual(nav_m.status()["kf_fast_turn"], 0)
 
 
 if __name__ == "__main__":
