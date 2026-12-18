@@ -3869,3 +3869,272 @@ def test_online_avatar_scale_anchors_cam_h_without_mutating_mapper_defaults() ->
     )
     nav2._apply_avatar_scale({"/avatar/eyeheight": 1.0785})
     assert nav2.cfg.mapper.cam_h_default == 1.5 and nav2.cfg.mapper.cam_h_freeze_n == 60
+
+
+def test_explore_frontier_scoring_prefers_wide_forward_corridor_and_far(monkeypatch: pytest.MonkeyPatch) -> None:
+    """explore 前沿打分优先选 >= PREF_EXPLORE_DIST_M、宽阔、前向的前沿，避免反复折返补脚边小灰缝。"""
+    import neko_anyadance_body.backend.nav_mapping as nm
+    from neko_anyadance_body.backend.nav_grid import FREE, GridMeta, NavGrid
+    from neko_anyadance_body.backend.nav_mapping import Frontier, KeyframeGridMapper, MapperConfig, NavSession
+
+    g = np.full((140, 140), FREE, dtype=np.uint8)
+    meta = GridMeta(resolution_m=0.1, origin_xy_m=(-7.0, -7.0), world_scale=1.0)
+    mapper = KeyframeGridMapper(MapperConfig(world_scale=1.0))
+    mapper.add_keyframe(0, np.zeros((1, 3), np.float32), np.eye(4, dtype=float))
+    mapper.rasterize = lambda extra=None: NavGrid(g.copy(), meta)  # type: ignore[method-assign]
+
+    sess = NavSession(mapper, radius_m=0.25)
+    est = {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1}
+
+    # 1) 身后 0.9m 小缝 vs 前方 4.0m 宽走廊 -> 选前方 4.0m 宽走廊
+    monkeypatch.setattr(
+        nm, "frontiers",
+        lambda *_a, **_kw: [
+            Frontier((-0.9, 0.0), 0.9, 0.5),
+            Frontier((4.0, 0.0), 4.0, 2.5),
+        ],
+    )
+    sess.explore()
+    sess.on_map_update(est)
+    assert sess.goal_xy() == pytest.approx((4.0, 0.0), abs=1e-3)
+
+    # 2) 等距等宽，身后 vs 前方 -> 选前方
+    monkeypatch.setattr(
+        nm, "frontiers",
+        lambda *_a, **_kw: [
+            Frontier((-2.0, 0.0), 2.0, 1.0),
+            Frontier((2.0, 0.0), 2.0, 1.0),
+        ],
+    )
+    sess.explore()
+    sess.on_map_update(est)
+    assert sess.goal_xy() == pytest.approx((2.0, 0.0), abs=1e-3)
+
+    # 3) 无 >= PREF_EXPLORE_DIST_M (1.4m) 前沿时，回退选 >= MIN_EXPLORE_DIST_M (0.65m) 的前沿
+    monkeypatch.setattr(
+        nm, "frontiers",
+        lambda *_a, **_kw: [
+            Frontier((0.3, 0.0), 0.3, 0.8),
+            Frontier((0.9, 0.0), 0.9, 0.8),
+        ],
+    )
+    sess.explore()
+    sess.on_map_update(est)
+    assert sess.goal_xy() == pytest.approx((0.9, 0.0), abs=1e-3)
+
+    # 4) keep_m 滞回：已有目标变为极小落后前沿（得分 < 0.45 * best）时放弃滞回，切去前方大走廊
+    monkeypatch.setattr(nm, "frontiers", lambda *_a, **_kw: [Frontier((-2.0, 0.0), 2.0, 0.4)])
+    sess.explore()
+    sess.on_map_update(est)
+    assert sess.goal_xy() == pytest.approx((-2.0, 0.0), abs=1e-3)
+    monkeypatch.setattr(
+        nm, "frontiers",
+        lambda *_a, **_kw: [
+            Frontier((-2.0, 0.0), 2.0, 0.4),
+            Frontier((3.0, 0.0), 3.0, 3.0),
+        ],
+    )
+    sess.on_map_update(est)
+    assert sess.goal_xy() == pytest.approx((3.0, 0.0), abs=1e-3)
+
+
+def test_forward_floor_safe_and_cold_start_blind_spot_exit() -> None:
+    """forward_floor_safe 对虚空/水池/悬崖 fail-closed；explore 冷启动脱盲限距限时且悬崖前只转不迈步。"""
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator, forward_floor_safe
+
+    R = np.eye(3, dtype=np.float32)
+    def _plane(z_rel: float, n: int = 200) -> np.ndarray:
+        xs = np.linspace(1.0, 2.2, n, dtype=np.float32)
+        ys = np.zeros(n, dtype=np.float32)
+        zs = np.full(n, z_rel, dtype=np.float32)
+        return np.column_stack([xs, ys, zs])
+
+    # 平地 / 虚空 / 浅水池 / 深悬崖
+    ok_f, fn, dn, sd = forward_floor_safe(_plane(-1.66), R, cam_h=1.66, scale=1.0, ground_tol_m=0.30)
+    assert ok_f is True and fn >= 80 and dn == 0 and sd is False
+    ok_v, _, _, sd_v = forward_floor_safe(np.zeros((0, 3), np.float32), R, cam_h=1.66, scale=1.0, ground_tol_m=0.30)
+    assert ok_v is False and sd_v is False
+    ok_p, _, _, sd_p = forward_floor_safe(_plane(-2.16), R, cam_h=1.66, scale=1.0, ground_tol_m=0.30)
+    assert ok_p is False and sd_p is False  # -0.50 m 水池：不盲走，但不误判为深悬崖
+    ok_c, _, dn_c, sd_c = forward_floor_safe(_plane(-2.90), R, cam_h=1.66, scale=1.0, ground_tol_m=0.30)
+    assert ok_c is False and dn_c >= 80 and sd_c is True
+
+    moves: list[tuple[float, int]] = []
+    turns: list[float] = []
+    nav = OnlineNavigator(
+        motion_history=lambda: [],
+        send_move=lambda f, ms: moves.append((f, ms)),
+        send_turn=turns.append,
+        stop_motion=lambda: None,
+        drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False, control_hz=10.0, cold_start_exit=True),
+    )
+    pos = [0.0, 0.0]
+    nav._est = lambda: {"state": "localized", "xy": (pos[0], pos[1]), "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav.session.mode = "explore"
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "blocked", "reason": "start_unknown", "forward": 0.0, "turn_rate": 0.0}
+    )
+    nav._stereo_at = 1.0
+    nav._clearance = (2.2, 1.5, 1.5)
+    nav._near = False
+
+    # 1) 面向虚空/水池（floor_ok=False）：绝不前进，原地 30°/s 扫描；超 12 s 后停下
+    nav._floor_safe = (False, 0, 0, False)
+    nav._control_tick(1.0)
+    assert moves == [] and len(turns) == 1 and nav._last_step["reason"] == "start_unknown_scan"
+    nav._stereo_at = 14.0
+    turns.clear()
+    nav._control_tick(14.0)
+    assert nav._blind_exit_used is True and moves == [] and turns == []
+
+    # 2) 重置后朝向平地（floor_ok=True）：以 0.35 缓行，走出 >= 1.6 m 后立刻停止
+    nav._blind_exit_used = False
+    nav._reset_avoid()
+    nav._floor_safe = (True, 500, 0, False)
+    nav._stereo_at = 20.0
+    nav._control_tick(20.0)
+    assert len(moves) == 1 and moves[0][0] == pytest.approx(0.35) and nav._last_step["state"] == "blind_spot_exit"
+    pos[0] = 1.65
+    moves.clear()
+    nav._stereo_at = 22.0
+    nav._control_tick(22.0)
+    assert nav._blind_exit_used is True and moves == []
+
+    # 3) 常规 following 遇到深悬崖（steep_drop=True）：立即刹停
+    nav._blind_exit_used = False
+    nav._reset_avoid()
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
+        if local_stop else {"state": "following", "reason": "ok", "forward": 0.8, "turn_rate": 0.0}
+    )
+    nav._floor_safe = (False, 0, 300, True)
+    nav._stereo_at = 30.0
+    nav._control_tick(30.0)
+    assert nav._avoid_stopped is True and moves == [] and nav._last_step.get("drop_stop") is True
+
+
+def test_fall_detection_respawn_relocalize_and_hazard_stamp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """正常跳跃不误报跌落；掉出地图重生后停车、标悬崖 OCC、屏蔽错位位姿并跨段视觉重定位回出生点。"""
+    from unittest import mock
+    import backend.nav_loop as nl
+    from backend.nav_grid import FREE, OCC, GridMeta, NavGrid
+    from backend.nav_loop import KeyframeFeatures, LoopCloser, LoopConfig
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    def _feat() -> KeyframeFeatures:
+        des = np.ones((60, 32), dtype=np.uint8)
+        uv = np.zeros((60, 2), dtype=np.float32)
+        xyz = np.ones((60, 3), dtype=np.float32)
+        return KeyframeFeatures(uv=uv, des=des, xyz=xyz, des3d=des.copy(),
+                                K=np.eye(3, dtype=np.float32), size=(160, 90), eye_y=0.0)
+
+    # 1) LoopCloser.relocalize + attach_relocalized 无视 outside_drift_radius 与 min_path_m，刚性吸回出生点
+    lc = LoopCloser(LoopConfig(world_scale=1.0, bow_vocab="", bow_candidates=0, min_inliers=20))
+    T0 = np.eye(4)
+    T_far = np.eye(4); T_far[0, 3] = 25.0
+    f0 = _feat()
+    lc.add_keyframe(0, T0, 0.0, f0)
+    lc.add_keyframe(1, T_far, 1.5, _feat())  # dist_m = 1.5 < min_path_m (3.0)，且 dr_xy=25m >> drift_radius
+    monkeypatch.setattr(
+        nl, "relative_pose",
+        lambda fa, fb, cfg: (
+            {"R_ab": np.eye(3), "t_ab": np.array([0.1, -0.05, 0.0]), "inliers": 80, "coverage": 0.4, "reproj_px": 0.8},
+            "ok",
+        ) if fa is f0 else (None, "too_few"),
+    )
+    match = lc.relocalize(T_far, _feat())
+    assert match is not None and match["a"] == 0 and match["inliers"] == 80
+    acc = lc.attach_relocalized(2, T_far, 1.5, _feat(), match)
+    assert len(acc) == 1 and acc[0]["relocalized"] is True and acc[0]["correction_m"] > 20.0
+    assert lc.pose(0)[0, 3] == pytest.approx(0.0, abs=1e-6)  # 旧段零张力
+    assert lc.pose(2)[0, 3] == pytest.approx(0.1, abs=1e-6)
+    assert lc.pose(2)[1, 3] == pytest.approx(-0.05, abs=1e-6)
+    assert lc.offset() == pytest.approx(np.array([-24.9, -0.05]), abs=1e-6)
+
+    # 2) OnlineNavigator 跌落/重生状态机
+    moves: list[tuple[float, int]] = []
+    turns: list[float] = []
+    now_t = [10.0]
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda f, ms: moves.append((f, ms)),
+        send_turn=turns.append, stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False, control_hz=10.0, world_scale=1.0),
+        clock=lambda: now_t[0],
+    )
+    nav.loops = lc
+    nav.mapper.add_keyframe(0, np.zeros((1, 3), np.float32), np.eye(4))
+    nav._started_at = 0.0
+    nav._pose = T_far.copy()
+    nav._pose_at = 10.0
+    nav._stereo_at = 10.0
+    nav.session.mode = "explore"
+
+    # 2a) 正常落地记录位置 + 短暂跳跃（0.45 s, vy=-2.8）不误报跌落
+    nav._vert_grounded, nav._vert_grounded_at = True, 9.0
+    nav._vert_vy, nav._vert_vy_at = 0.0, 9.0
+    nav._update_fall_state(9.0, T_far)
+    nav._vert_grounded, nav._vert_grounded_at = False, 10.0
+    nav._vert_vy, nav._vert_vy_at = -2.8, 10.3
+    nav._update_fall_state(10.0, T_far)
+    nav._update_fall_state(10.45, T_far)
+    nav._vert_grounded, nav._vert_grounded_at = True, 10.46
+    nav._update_fall_state(10.46, T_far)
+    assert nav._fall_active is False and nav._respawn_count == 0
+
+    # 2b) 持续自由落体（1.3 s, vy=-8.0）-> fall_active=True，_control_tick 报 falling
+    nav._vert_grounded, nav._vert_grounded_at = False, 11.0
+    nav._vert_vy, nav._vert_vy_at = -8.0, 12.2
+    nav._update_fall_state(11.0, T_far)
+    nav._update_fall_state(12.3, T_far)
+    assert nav._fall_active is True
+    nav._control_tick(12.3)
+    assert nav._drive_block == "falling" and moves == []
+
+    # 2c) 落地重生 -> 取消 explore、标悬崖危险区、进入 respawn_reloc_pending，_est 返回 unknown，原地 30°/s 扫视
+    nav._vert_grounded, nav._vert_grounded_at = True, 13.0
+    nav._vert_vy, nav._vert_vy_at = 0.0, 13.0
+    nav._update_fall_state(13.0, T_far)
+    assert nav._fall_active is False and nav._respawn_count == 1
+    assert nav._respawn_reloc_pending is True and nav._respawn_reloc_resume_explore is True
+    assert nav.session.mode == "idle"
+    assert len(nav.session._fall_hazards) == 1
+    assert nav._est()["reason"] == "respawn_relocalizing"
+    with mock.patch.object(OnlineNavigator, "running", new_callable=mock.PropertyMock, return_value=True):
+        assert nav.explore()["reason"] == "respawn_relocalizing"
+        assert nav.goto(1.0, 0.0)["reason"] == "respawn_relocalizing"
+    nav._stereo_at = 13.2
+    nav._control_tick(13.2)
+    assert moves == [] and len(turns) == 1 and turns[0] == pytest.approx(3.0)
+    assert nav._last_step["state"] == "relocalizing"
+
+    # 2d) 悬崖危险区刷写为 OCC 且不盖住当前脚下
+    g_hz = np.full((60, 60), FREE, dtype=np.uint8)
+    meta_hz = GridMeta(resolution_m=0.2, origin_xy_m=(20.0, -6.0), world_scale=1.0)
+    ng_hz = NavGrid(g_hz, meta_hz)
+    hx, hy, hr = nav.session._fall_hazards[0]
+    painted = nav.session._stamp_fall_hazards(ng_hz, here=(0.0, 0.0), hazards=nav.session._fall_hazards)
+    assert painted > 0 and ng_hz.grid[ng_hz.to_cell((hx, hy))] == OCC
+    ng_hz2 = NavGrid(np.full((60, 60), FREE, dtype=np.uint8), meta_hz)
+    assert nav.session._stamp_fall_hazards(ng_hz2, here=(hx, hy), hazards=nav.session._fall_hazards) == 0
+
+    # 2e) 14 s 重定位超时 -> respawn_reloc_failed，拒绝盲走
+    nav._stereo_at = 27.5
+    turns.clear()
+    nav._control_tick(27.5)
+    assert nav._respawn_reloc_pending is False and nav._respawn_reloc_failed is True
+    assert nav._drive_block == "respawn_reloc_failed" and turns == []
+    assert nav._est()["reason"] == "respawn_reloc_failed"
+    with mock.patch.object(OnlineNavigator, "running", new_callable=mock.PropertyMock, return_value=True):
+        assert nav.explore()["reason"] == "respawn_reloc_failed"
+
+    # 2f) UDP 丢 Grounded=True 包兜底：vy 从 -8.0 骤停回 0.0 同样触发重生
+    nav._respawn_reloc_failed = False
+    nav._vert_grounded, nav._vert_grounded_at = False, 30.0
+    nav._vert_vy, nav._vert_vy_at = -8.5, 31.0
+    nav._update_fall_state(30.0, T_far)
+    nav._update_fall_state(31.0, T_far)
+    assert nav._fall_active is True
+    nav._vert_vy, nav._vert_vy_at = 0.0, 31.5
+    nav._update_fall_state(31.5, T_far)
+    assert nav._fall_active is False and nav._respawn_count == 2

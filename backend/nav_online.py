@@ -195,6 +195,7 @@ class OnlineNavConfig:
     stop_min_pts: int = 40
     # 基于单帧双目深度（1–4 cm 精度，无全局漂移）的动态速度衰减 + 轻柔侧向避障
     local_avoid: bool = True
+    cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
     radius_m: float = 0.25
     yaw_jump_dps: float = 400.0      # 调度器转向上限 360°/s，留点余量
     yaw_jump_min_deg: float = 10.0
@@ -1606,6 +1607,55 @@ def local_clearance(
     return dc, dl, dr
 
 
+def forward_floor_safe(
+    points_base: np.ndarray,
+    r_ob: np.ndarray,
+    *,
+    cam_h: float,
+    scale: float,
+    ground_tol_m: float,
+    min_ahead_m: float = 0.8,
+    max_ahead_m: float = 2.4,
+    half_width_m: float = 0.35,
+    min_floor_pts: int = 80,
+    drop_tol_m: float = 0.65,
+    steep_drop_tol_m: float = 0.85,
+) -> tuple[bool, int, int, bool]:
+    """检测正前方走廊是否有连续平地以及是否存在明显陡降/悬崖。
+
+    返回 ``(floor_ok, floor_n, drop_n, steep_drop)``：
+    * ``floor_ok``：冷启动跨盲区前移的严格门控（需至少 ``min_floor_pts`` 个 ``|h| <= ground_tol_m`` 平地点，
+      且 ``h < -drop_tol_m`` 的下陷点占比不超过 8%）。默认 fail-closed（空帧/虚空/悬崖/水池均返回 False）。
+    * ``steep_drop``：常规巡航的保守急停门控（前方 ``[0.8, 2.0] m`` 内存在大量 ``h < -steep_drop_tol_m`` 陡降点
+      且多于平地点，用于刹停在真正悬崖/深坑前；平地与 ~0.35 m 浅台阶/水池不误触发）。
+    """
+    if len(points_base) < 12 or not (math.isfinite(cam_h) and math.isfinite(scale) and scale > 0.0):
+        return False, 0, 0, False
+    sub = points_base[::4] if len(points_base) > 4000 else points_base
+    q = np.asarray(sub, np.float32) @ np.asarray(r_ob, np.float32).T
+    fwd = np.array([r_ob[0, 0], r_ob[1, 0]], np.float32)
+    n = float(np.hypot(*fwd))
+    if n < 1e-6:
+        return False, 0, 0, False
+    fwd /= n
+    along = (q[:, 0] * fwd[0] + q[:, 1] * fwd[1]) * float(scale)
+    across = (-q[:, 0] * fwd[1] + q[:, 1] * fwd[0]) * float(scale)
+    h = q[:, 2] + float(cam_h)
+    corridor = (along >= min_ahead_m) & (along <= max_ahead_m) & (np.abs(across) <= half_width_m) & np.isfinite(h)
+    if not bool(corridor.any()):
+        return False, 0, 0, False
+    hm = h[corridor]
+    am = along[corridor]
+    floor_n = int((np.abs(hm) <= ground_tol_m).sum())
+    drop_n = int((hm < -drop_tol_m).sum())
+    floor_ok = (floor_n >= min_floor_pts) and (drop_n <= max(15, int(0.08 * (floor_n + drop_n))))
+    near_hm = hm[am <= min(max_ahead_m, 2.0)]
+    steep_n = int((near_hm < -steep_drop_tol_m).sum()) if len(near_hm) else 0
+    near_floor_n = int((np.abs(near_hm) <= ground_tol_m).sum()) if len(near_hm) else 0
+    steep_drop = (steep_n >= min_floor_pts) and (steep_n > near_floor_n)
+    return bool(floor_ok), floor_n, drop_n, bool(steep_drop)
+
+
 class OnlineNavigator:
     """三条线程：感知（位姿 20 Hz + 双目）、建图（排队的关键帧/轨迹 → 栅格化 + 重规划）、控制 10 Hz。
 
@@ -1730,6 +1780,11 @@ class OnlineNavigator:
         self._near = False
         self._near_pts = 0
         self._clearance: tuple[float, float, float] = (9.9, 9.9, 9.9)
+        self._floor_safe: tuple[bool, int, int, bool] = (False, 0, 0, False)
+        self._blind_exit_origin: tuple[float, float] | None = None
+        self._blind_exit_since = -math.inf
+        self._blind_exit_scan_since = -math.inf
+        self._blind_exit_used = False
         self._avoid_stopped = False
         self._avoid_pivot_sign = 1.0
         self._avoid_pivot_locked = False
@@ -1778,6 +1833,20 @@ class OnlineNavigator:
         self._vert_grounded_at = -math.inf
         self._vert_vy = 0.0
         self._vert_vy_at = -math.inf
+        self._last_grounded_xy: tuple[float, float] | None = None
+        self._last_grounded_fwd: tuple[float, float] | None = None
+        self._ungrounded_since: float | None = None
+        self._fall_min_vy = 0.0
+        self._fall_active = False
+        self._fall_pre_xy: tuple[float, float] | None = None
+        self._fall_pre_fwd: tuple[float, float] | None = None
+        self._fall_hazards_count = 0
+        self._respawn_reloc_pending = False
+        self._respawn_reloc_failed = False
+        self._respawn_reloc_since = -math.inf
+        self._respawn_reloc_resume_explore = False
+        self._respawn_count = 0
+        self._last_respawn: dict[str, Any] | None = None
         # 落盘的关键帧里**位置不重复**的那些（追踪米下与上一帧同点即视为重复）。
         # 为什么必须外显：`kf_max_age_s` 让原地不动也每 3 s 补一帧，于是**长停顿的会话**
         # 会把同一地点反复计成独立关键帧。实测 20260929_045615 的 3014 帧里 1250 帧
@@ -3146,6 +3215,12 @@ class OnlineNavigator:
         with self._state_lock:
             T, at = self._pose, self._pose_at
             off = self._offset if offset is None else offset
+            reloc_pending = self._respawn_reloc_pending
+            reloc_failed = self._respawn_reloc_failed
+        if reloc_pending:
+            return {"state": "unknown", "reason": "respawn_relocalizing"}
+        if reloc_failed:
+            return {"state": "unknown", "reason": "respawn_reloc_failed"}
         # ⚠️ 这里的 max(0.0, ...) **不提供安全性**：max(0.0, 负数) 仍是 0.0，而 0.0 > 阈值
         # 依旧为假 —— 跨域负 age 照样永远判“新鲜”。它只让**报告出来的** age 非负。
         # 真正的防线是两端同域（_pose_at 与 _clock() 都是 perf_counter，见 __init__ 的 clock=
@@ -3261,6 +3336,7 @@ class OnlineNavigator:
         trail_gate.reset(self._clock())
         period = 1.0 / c.pose_hz
         prev_yaw: float | None = None
+        reloc_probe_at = -math.inf
         prev_tick = -math.inf
         none_streak = 0
         rebuild_attempts = 0
@@ -3469,6 +3545,7 @@ class OnlineNavigator:
                         if self._is_stale(gen, stop_ev):
                             break
                         self._pose, self._pose_at = T, tick
+                    self._update_fall_state(tick, T)
                     # trail 挂到「最近一个**已入队**的关键帧」上（_last_committed_kf 由
                     # _commit_keyframe 在同一临界区里发布）。
                     # ⚠️ 两个坑都踩过（2026-10-24）：
@@ -3481,7 +3558,7 @@ class OnlineNavigator:
                             if self._is_stale(gen, stop_ev):
                                 break
                             kid = self._last_committed_kf
-                            if kid >= 0:
+                            if kid >= 0 and not (self._fall_active or self._respawn_reloc_pending or self._respawn_reloc_failed):
                                 self._pending.append(("trail", (kid, T.copy(), self.dr.dist_m, tick)))
                     if gate.due(tick):
                         t0 = time.perf_counter()
@@ -3649,11 +3726,21 @@ class OnlineNavigator:
                                 if undo_seq is not None and undo_seq == last_kf_seq:
                                     policy.undo()
                                     last_kf_seq = None
-                                kf_kind = policy.decide(tick, T[:2, 3], yaw, rate)
-                                if kf_kind is not None and not c.enable_vertical and self._is_airborne(tick):
-                                    policy.undo()
+                                if self._fall_active:
                                     kf_kind = None
-                                    self._kf_airborne_skipped += 1
+                                elif self._respawn_reloc_pending or self._respawn_reloc_failed:
+                                    probe_dt = 0.45 if self._respawn_reloc_pending else 1.5
+                                    if (tick - reloc_probe_at) >= probe_dt:
+                                        kf_kind = "new"
+                                        reloc_probe_at = tick
+                                    else:
+                                        kf_kind = None
+                                else:
+                                    kf_kind = policy.decide(tick, T[:2, 3], yaw, rate)
+                                    if kf_kind is not None and not c.enable_vertical and self._is_airborne(tick):
+                                        policy.undo()
+                                        kf_kind = None
+                                        self._kf_airborne_skipped += 1
                                 self._stereo_seq += 1
                                 # pair[0] 已是左目灰度，job[4] 留 None 避免重复 RGB2GRAY；
                                 # 末尾附带采集时刻的 yaw_rate_dps，避免异步消费时读到 ~80 ms 后的新值。
@@ -3701,15 +3788,28 @@ class OnlineNavigator:
                                 pts, r_img, cam_h=self._cam_h, scale=s,
                                 ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
                                 center_half_w_m=stop_hw)
+                            fsafe = forward_floor_safe(
+                                pts, r_img, cam_h=self._cam_h, scale=s,
+                                ground_tol_m=c.mapper.ground_tol_m)
                             yaw = math.atan2(r_img[1, 0], r_img[0, 0])
                             (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
                             rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
                             self._last_yaw_rate_dps = float(rate)
-                            kf_kind = policy.decide(tick, T[:2, 3], yaw, rate)
-                            if kf_kind is not None and not c.enable_vertical and self._is_airborne(tick):
-                                policy.undo()
+                            if self._fall_active:
                                 kf_kind = None
-                                self._kf_airborne_skipped += 1
+                            elif self._respawn_reloc_pending or self._respawn_reloc_failed:
+                                probe_dt = 0.45 if self._respawn_reloc_pending else 1.5
+                                if (tick - reloc_probe_at) >= probe_dt:
+                                    kf_kind = "new"
+                                    reloc_probe_at = tick
+                                else:
+                                    kf_kind = None
+                            else:
+                                kf_kind = policy.decide(tick, T[:2, 3], yaw, rate)
+                                if kf_kind is not None and not c.enable_vertical and self._is_airborne(tick):
+                                    policy.undo()
+                                    kf_kind = None
+                                    self._kf_airborne_skipped += 1
                             if kf_kind is not None and not stereo_lr_consistent(pair[0], pair[1])[0]:
                                 policy.undo()
                                 kf_kind = None
@@ -3732,6 +3832,7 @@ class OnlineNavigator:
                                     break
                                 self._near, self._near_pts = near, n
                                 self._clearance = clr
+                                self._floor_safe = fsafe
                                 self._stereo_at = tick
                                 self._stereo_ms = near_state[3]
                             if new_kf:
@@ -3836,7 +3937,8 @@ class OnlineNavigator:
             # trail 必须挂这个号，不能挂 _kf_next_id-1（那是**正在提交**的那一帧，
             # mapper 里还没有它，add_trail 会静默丢弃），也不能挂局部 kf_id（解耦路径
             # 永远停在 -1，inline 路径又根本不递增 _kf_next_id）。
-            self._last_committed_kf = int(kf_id)
+            if not (self._fall_active or self._respawn_reloc_pending or self._respawn_reloc_failed):
+                self._last_committed_kf = int(kf_id)
         (self._map_event if map_ev is None else map_ev).set()
 
     def _reset_avoid(self) -> None:
@@ -3851,6 +3953,107 @@ class OnlineNavigator:
         self._avoid_osc_xy = None
         self._avoid_osc_cooldown_until = -math.inf
         self._avoid_bias_ema = 0.0
+        self._blind_exit_origin = None
+        self._blind_exit_since = -math.inf
+        self._blind_exit_scan_since = -math.inf
+
+    def _update_fall_state(self, tick: float, T_dr: np.ndarray) -> None:
+        """检测持续自由落体（掉出地图）与落地/重生事件，避免污染既有地图并触发重定位。
+
+        阈值依据 20261218_103650 实测（781 帧/473 m 正常行走：最长离地 0.478 s、最低 vy = -2.834 m/s）：
+        仅在 ``air_s >= 1.0 且 min_vy <= -4.5`` 或 ``air_s >= 2.0`` 或 ``min_vy <= -6.5`` 时判为跌落，
+        避免把正常跳跃/下台阶误判为掉出地图。
+        """
+        g = self._vert_grounded
+        g_age = tick - self._vert_grounded_at
+        vy = float(self._vert_vy) if math.isfinite(self._vert_vy) else 0.0
+        vy_age = tick - self._vert_vy_at
+        if g is None or g_age < -0.5:
+            return
+        s = self.cfg.world_scale
+        if g is True:
+            if self._fall_active:
+                self._on_respawn_landed(tick)
+                return
+            self._ungrounded_since = None
+            self._fall_min_vy = 0.0
+            if abs(vy) < 1.5 and not (self._respawn_reloc_pending or self._respawn_reloc_failed):
+                with self._state_lock:
+                    off = self._offset
+                wx = float(T_dr[0, 3] + off[0]) * s
+                wy = float(T_dr[1, 3] + off[1]) * s
+                if math.isfinite(wx) and math.isfinite(wy):
+                    self._last_grounded_xy = (wx, wy)
+                    self._last_grounded_fwd = (float(T_dr[0, 0]), float(T_dr[1, 0]))
+            return
+        # g is False（离地）：Grounded 为变化驱动，长下落期间可长达十几秒不重发，
+        # 仅当近期仍在接收 VelocityY 或已处于 fall_active / 3 s 窗内时视为有效。
+        if g_age > 20.0 or (g_age > 3.0 and not self._fall_active and vy_age > 3.0):
+            self._ungrounded_since = None
+            return
+        if self._ungrounded_since is None:
+            self._ungrounded_since = tick
+            self._fall_min_vy = vy
+        else:
+            self._fall_min_vy = min(self._fall_min_vy, vy)
+        air_s = tick - self._ungrounded_since
+        if not self._fall_active:
+            if (air_s >= 1.0 and self._fall_min_vy <= -4.5) or air_s >= 2.0 or self._fall_min_vy <= -6.5:
+                with self._state_lock:
+                    self._fall_active = True
+                    self._fall_pre_xy = self._last_grounded_xy
+                    self._fall_pre_fwd = self._last_grounded_fwd
+        else:
+            # 兜底：若重生瞬间丢了 Grounded=True 的 UDP 包，但 VelocityY 已从高速下落骤停回 0
+            if (air_s >= 1.2 and self._fall_min_vy <= -6.5 and abs(vy) <= 0.3
+                    and self._vert_vy_at > self._ungrounded_since + 0.5):
+                self._vert_grounded = True
+                self._vert_grounded_at = tick
+                self._on_respawn_landed(tick)
+
+    def _on_respawn_landed(self, tick: float) -> None:
+        """跌落后落地/重生：停车、取消旧目标、将跌落前悬崖标为本会话 OCC 危险区，并进入原地视觉重定位。"""
+        pre_xy = self._fall_pre_xy or self._last_grounded_xy
+        pre_fwd = self._fall_pre_fwd or self._last_grounded_fwd
+        min_vy = float(self._fall_min_vy)
+        self._ungrounded_since = None
+        self._fall_min_vy = 0.0
+        with self._nav_lock:
+            was_explore = (self.session.mode == "explore")
+            has_map = len(self.mapper) > 0
+            if pre_xy is not None:
+                fx, fy = pre_fwd if pre_fwd is not None else (0.0, 0.0)
+                fn = math.hypot(fx, fy)
+                r_hz = 0.55
+                off = r_hz + float(self.cfg.radius_m) + 0.15
+                hx = pre_xy[0] + (fx / fn * off if fn > 1e-6 else 0.0)
+                hy = pre_xy[1] + (fy / fn * off if fn > 1e-6 else 0.0)
+                self.session.add_fall_hazard(hx, hy, r_hz)
+            hz_cnt = len(self.session._fall_hazards)
+            self.session.cancel()
+            self._active_landmark = None
+            self._landmark_fallback_tried = False
+            self._avoid_reset_gen += 1
+            with self._state_lock:
+                self._fall_active = False
+                self._fall_hazards_count = hz_cnt
+                self._respawn_count += 1
+                self._yaw_jump_seq += 1
+                can_reloc = bool(self.loops is not None and has_map)
+                self._respawn_reloc_pending = can_reloc
+                self._respawn_reloc_failed = not can_reloc
+                self._respawn_reloc_since = tick
+                self._respawn_reloc_resume_explore = was_explore
+                self._last_respawn = {
+                    "t_s": round(tick - (self._started_at or tick), 2),
+                    "min_vy": round(min_vy, 2),
+                    "pre_xy_m": None if pre_xy is None else [round(pre_xy[0], 2), round(pre_xy[1], 2)],
+                    "state": "relocalizing" if can_reloc else "failed",
+                }
+        self._blind_exit_used = False
+        self._reset_avoid()
+        self._halt()
+        self._request_map_update()
 
     def _is_airborne(self, tick: float) -> bool:
         """enable_vertical=False 时，基于近期 OSC Grounded/VelocityY 判定是否处于离地或剧烈垂向运动。
@@ -3998,6 +4201,9 @@ class OnlineNavigator:
                     pts, r_ob, cam_h=self._cam_h, scale=s,
                     ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
                     center_half_w_m=stop_hw)
+                fsafe = forward_floor_safe(
+                    pts, r_ob, cam_h=self._cam_h, scale=s,
+                    ground_tol_m=c.mapper.ground_tol_m)
                 t3, c3 = time.perf_counter(), time.thread_time()
                 stage = {"disp": t1 - t0, "points": t2 - t1, "near": t3 - t2, "total": t3 - t0,
                          "disp_cpu": c1 - c0, "points_cpu": c2 - c1, "near_cpu": c3 - c2,
@@ -4013,6 +4219,7 @@ class OnlineNavigator:
                         return
                     self._near, self._near_pts = near, n
                     self._clearance = clr
+                    self._floor_safe = fsafe
                     self._stereo_at = tick
                     self._stereo_ms = (t3 - t0) * 1000.0
                     self._stereo_stages.append(stage)
@@ -4191,6 +4398,60 @@ class OnlineNavigator:
                                     valid_refresh = (d_world <= c.kf_still_m and dyaw_deg <= c.kf_still_deg)
                             if not valid_refresh:
                                 refresh = False
+                        if self._fall_active:
+                            continue
+                        if self._respawn_reloc_pending or self._respawn_reloc_failed:
+                            # 重生未重定位前严禁把点云写入既有地图；仅尝试视觉重定位并刚性挂回旧段。
+                            if (self.loops is not None and not fast_turn and feat is not None
+                                    and callable(getattr(self.loops, "relocalize", None))
+                                    and callable(getattr(self.loops, "attach_relocalized", None))):
+                                match = self.loops.relocalize(T, feat)
+                                if match is not None:
+                                    found_r = self.loops.attach_relocalized(k, T, dist, feat, match)
+                                    if found_r:
+                                        T_snap = self.loops.pose(k)
+                                        self.mapper.add_keyframe(k, pts, T_snap, osc_dist_m=dist, t_s=t_kf)
+                                        new_off = np.asarray(self.loops.offset(), dtype=float).copy()
+                                        moved_r = self.mapper.update_poses(self.loops.poses())
+                                        with self._nav_lock:
+                                            with self._state_lock:
+                                                if not self._is_stale(gen, stop_ev):
+                                                    self._offset = new_off
+                                                    self._respawn_reloc_pending = False
+                                                    self._respawn_reloc_failed = False
+                                                    self._last_committed_kf = int(k)
+                                                    self._loop_status = self.loops.status()
+                                                    self._last_respawn = {
+                                                        **(self._last_respawn or {}),
+                                                        "state": "relocalized",
+                                                        "matched_kf": int(match["a"]),
+                                                        "inliers": int(match["inliers"]),
+                                                        "new_xy_m": [
+                                                            round(float(T_snap[0, 3]) * c.world_scale, 3),
+                                                            round(float(T_snap[1, 3]) * c.world_scale, 3),
+                                                        ],
+                                                    }
+                                            resume_exp = self._respawn_reloc_resume_explore
+                                            self._respawn_reloc_resume_explore = False
+                                            if resume_exp and not self._is_stale(gen, stop_ev):
+                                                self.session.explore()
+                                                self._avoid_reset_gen += 1
+                                        self._last_applied_jump_seq = max(self._last_applied_jump_seq, kf_jump_seq)
+                                        self._last_mapped_kf = (int(k), T_arr.copy())
+                                        self._keyframes += 1
+                                        pending_offset = new_off
+                                        loop_updated = True
+                                        dirty = True
+                                        if self._semantic is not None and moved_r > 0.0:
+                                            self._schedule_semantic_pose_update(moved_r * c.world_scale)
+                                        continue
+                            if self._respawn_reloc_pending and (t_kf - self._respawn_reloc_since) >= 14.0:
+                                with self._state_lock:
+                                    if not self._is_stale(gen, stop_ev):
+                                        self._respawn_reloc_pending = False
+                                        self._respawn_reloc_failed = True
+                                        self._last_respawn = {**(self._last_respawn or {}), "state": "failed"}
+                            continue
                         dirty = True
                         found = []
                         if self.loops is None:
@@ -4369,6 +4630,8 @@ class OnlineNavigator:
                         k, T, dist, t_tr = item
                         if rec is not None:
                             rec.line("events", {"kind": "trail", "k": k, "t": t_tr, "dist_m": dist, "T_dr": T})
+                        if self._fall_active or self._respawn_reloc_pending or self._respawn_reloc_failed:
+                            continue
                         if self.loops is not None and k in self.loops:
                             # trail 存成相对关键帧的位姿，用该关键帧的修正量换系即可。
                             T = self.loops.correct_at(k, T)
@@ -4615,6 +4878,50 @@ class OnlineNavigator:
             self._follower_motion_mode = "hold"
             self.policy_hold = False
             return
+        if self._fall_active:
+            self._drive_block = "falling"
+            self._reset_avoid()
+            self._halt()
+            return
+        if self._respawn_reloc_pending:
+            block = self._drive_block_reason()
+            with self._state_lock:
+                stereo_at = self._stereo_at
+            if block is None and self._dashboard_visible:
+                block = "dashboard_visible"
+            if block is None and (stereo_at is None or max(0.0, tick - stereo_at) > c.stereo_stale_s):
+                block = "stereo_stale"
+            if block is not None:
+                self._drive_block = block
+                self._reset_avoid()
+                self._halt()
+                return
+            if (tick - self._respawn_reloc_since) >= 14.0:
+                with self._state_lock:
+                    self._respawn_reloc_pending = False
+                    self._respawn_reloc_failed = True
+                    self._last_respawn = {**(self._last_respawn or {}), "state": "failed"}
+                self._drive_block = "respawn_reloc_failed"
+                self._reset_avoid()
+                self._halt()
+                return
+            scan_rad = math.radians(30.0)
+            self._drive_block = None
+            with self._nav_lock:
+                self._last_step = {
+                    "state": "relocalizing",
+                    "reason": "respawn_reloc",
+                    "forward": 0.0,
+                    "turn_rate": round(scan_rad, 3),
+                }
+            self._moving = True
+            self._send_turn(30.0 / c.control_hz)
+            return
+        if self._respawn_reloc_failed and mode not in ("idle", "done"):
+            self._drive_block = "respawn_reloc_failed"
+            self._reset_avoid()
+            self._halt()
+            return
         if mode in ("idle", "done"):
             # goto 到达后 NavSession 会切回 "idle"（"done" 仅用于 explore 无 frontier）；
             # 用 _last_step["state"] 区分真到达 vs goal_anchor_lost（后者同样回 idle）。
@@ -4668,7 +4975,7 @@ class OnlineNavigator:
         block = self._drive_block_reason()
         est = self._est()
         with self._state_lock:
-            stereo_at, near, clr = self._stereo_at, self._near, self._clearance
+            stereo_at, near, clr, fsafe = self._stereo_at, self._near, self._clearance, self._floor_safe
         if block is None and est.get("state") != "localized":
             block = est.get("reason", "pose_stale")
         # 同 _est()：max(0.0, ...) 只保证报告值为非负，**不**能让跨域错误触发出停车。
@@ -4685,6 +4992,7 @@ class OnlineNavigator:
             self._halt()
             return
         dc, dl, dr = clr
+        floor_ok, _floor_n, _drop_n, steep_drop = fsafe
         cur_xy = (float(est["xy"][0]), float(est["xy"][1])) if est.get("xy") is not None else None
         v_cur = float(np.hypot(*self.dr._v)) if c.local_avoid else 0.0
         # 按当前速度动态拉长急停距离（高速 ~1.6 m，低速 0.70 m），并加 0.20 m 释放滞回防停-走抖动。
@@ -4692,9 +5000,9 @@ class OnlineNavigator:
         prev_stopped = self._avoid_stopped
         if c.local_avoid:
             if prev_stopped:
-                near_eff = bool(near or dc < (dyn_stop + 0.20))
+                near_eff = bool(near or steep_drop or dc < (dyn_stop + 0.20))
             else:
-                near_eff = bool(near or dc < dyn_stop)
+                near_eff = bool(near or steep_drop or dc < dyn_stop)
             self._avoid_stopped = near_eff
             # 实际移动离开旧卡点 >=0.45 m 后才解锁转向方向与振荡计数
             if cur_xy is not None and self._avoid_osc_xy is not None:
@@ -4757,7 +5065,61 @@ class OnlineNavigator:
         self._follower_motion_mode = from_follower_axes(fwd_ax, turn_ax)
         forward = float(out.get("forward") or 0.0)
         turn_rate = float(out.get("turn_rate") or 0.0)
-        if c.local_avoid and dc < 9.0:
+        if steep_drop:
+            step_info["drop_stop"] = True
+        blind_active = False
+        if (mode == "explore" and out.get("state") in ("blocked", "stalled_scan")
+                and out.get("reason") in ("start_unknown", "stall_start_unknown")
+                and c.cold_start_exit and not self._blind_exit_used
+                and not self._is_airborne(tick) and self._vert_grounded is not False
+                and cur_xy is not None):
+            if self._blind_exit_scan_since == -math.inf:
+                self._blind_exit_scan_since = tick
+            if not near_eff and dc >= 1.5 and min(dl, dr) >= 0.45 and floor_ok and not steep_drop:
+                if self._blind_exit_origin is None:
+                    self._blind_exit_origin = cur_xy
+                    self._blind_exit_since = tick
+                moved_b = math.hypot(cur_xy[0] - self._blind_exit_origin[0],
+                                     cur_xy[1] - self._blind_exit_origin[1])
+                if moved_b < 1.6 and (tick - self._blind_exit_since) <= 6.0:
+                    forward = 0.35
+                    turn_rate = 0.0
+                    step_info = {
+                        "state": "blind_spot_exit",
+                        "reason": "start_unknown",
+                        "forward": 0.35,
+                        "turn_rate": 0.0,
+                        "blind_moved_m": round(moved_b, 2),
+                    }
+                    blind_active = True
+                else:
+                    self._blind_exit_used = True
+            else:
+                if (tick - self._blind_exit_scan_since) <= 12.0:
+                    scan_r = math.radians(30.0)
+                    forward = 0.0
+                    turn_rate = scan_r
+                    step_info = {
+                        "state": "stalled_scan",
+                        "reason": "start_unknown_scan",
+                        "forward": 0.0,
+                        "turn_rate": round(scan_r, 3),
+                        "blind_scan": True,
+                    }
+                    blind_active = True
+                else:
+                    self._blind_exit_used = True
+        elif out.get("reason") not in ("start_unknown", "stall_start_unknown"):
+            self._blind_exit_origin = None
+            self._blind_exit_since = -math.inf
+            self._blind_exit_scan_since = -math.inf
+            if out.get("state") in ("following", "turning"):
+                self._blind_exit_used = False
+        if blind_active:
+            with self._nav_lock:
+                if self._avoid_reset_gen == step_avoid_gen:
+                    self._last_step = dict(step_info)
+        elif c.local_avoid and dc < 9.0:
             in_clear = (not near_eff and tick < self._avoid_clear_until
                         and dc >= c.stop_ahead_m + 0.15 and self._avoid_clear_dir != 0.0)
             if in_clear and cur_xy is not None and self._avoid_clear_xy is not None:
@@ -4831,10 +5193,15 @@ class OnlineNavigator:
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
         with self._nav_lock:
+            if self._respawn_reloc_pending:
+                return {"ok": False, "reason": "respawn_relocalizing"}
+            if self._respawn_reloc_failed:
+                return {"ok": False, "reason": "respawn_reloc_failed"}
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
             self._active_landmark = None
             self._landmark_fallback_tried = False
+            self._blind_exit_used = False
             self._avoid_reset_gen += 1
             self.session.goto((float(x), float(y)))
         self._request_map_update()
@@ -4844,8 +5211,13 @@ class OnlineNavigator:
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
         with self._nav_lock:
+            if self._respawn_reloc_pending:
+                return {"ok": False, "reason": "respawn_relocalizing"}
+            if self._respawn_reloc_failed:
+                return {"ok": False, "reason": "respawn_reloc_failed"}
             self._active_landmark = None
             self._landmark_fallback_tried = False
+            self._blind_exit_used = False
             self._avoid_reset_gen += 1
             self.session.explore()
         self._request_map_update()
@@ -4855,6 +5227,7 @@ class OnlineNavigator:
         with self._nav_lock:
             self._active_landmark = None
             self._landmark_fallback_tried = False
+            self._blind_exit_used = False
             self._avoid_reset_gen += 1
             self.session.cancel()
         self._halt()
@@ -4997,8 +5370,13 @@ class OnlineNavigator:
         with self._nav_lock:
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
+            if self._respawn_reloc_pending:
+                return {"ok": False, "reason": "respawn_relocalizing"}
+            if self._respawn_reloc_failed:
+                return {"ok": False, "reason": "respawn_reloc_failed"}
             self._active_landmark = {**chosen_vp, "state": "approaching"}
             self._landmark_fallback_tried = False
+            self._blind_exit_used = False
             self._last_step = {}
             self._avoid_reset_gen += 1
             self.session.goto((gx, gy))
@@ -5313,6 +5691,10 @@ class OnlineNavigator:
             "camera_height_track_m": round(cam_h, 3),
             "near_obstacle": {"stop": near, "points": near_pts, "ahead_m": self.cfg.stop_ahead_m},
             "drive_block": self._drive_block,
+            "falling": bool(self._fall_active),
+            "respawn_count": int(self._respawn_count),
+            "respawn": dict(self._last_respawn) if self._last_respawn is not None else None,
+            "fall_hazards": int(self._fall_hazards_count),
             "last_step": last_step,
             "policy_hold": bool(self.policy_hold),
             "last_plan": last,

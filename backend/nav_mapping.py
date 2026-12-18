@@ -2213,6 +2213,7 @@ class NavSession:
     BLOCK_TTL_S = 30.0          # 临时障碍存活多久（秒）；过期自动消失，不留永久疤痕
     BLOCK_R_M = 0.45            # 标记半径（世界米）；比 radius_m 0.25 宽，留出贴边通过余量
     MIN_EXPLORE_DIST_M = 0.65   # 探索前沿最小路径距离（世界米），避免选到 0.18 m 贴脸点触发 arrived->replan 活锁
+    PREF_EXPLORE_DIST_M = 1.40  # 优先选 >= 1.4 m 的远处/宽阔前沿（无远前沿时再回退到 MIN_EXPLORE_DIST_M），减少原地补小缝
     LOCAL_TURN_ALIGN_RAD = math.radians(20.0)   # local_stop 下仍允许原地转向目标，直到落入前向近距锥（~20°）
     LOCAL_TURN_MAX_S = 4.0                      # 单次 local_stop 原地转向兜底上限（防冻结朝向桩无限转）
     BLOCKED_HEADING_RAD = math.radians(35.0)    # 刚被近距障碍堵死的方向扇区半角；扫开后禁止原地 turning 立刻折返
@@ -2253,6 +2254,8 @@ class NavSession:
         self.prior = prior
         # 在线增量 3D 语义硬危险区刷写器：callable(ng) -> 刷入格数（在 ng.build 之前执行，不改 compute 签名）。
         self.hazard_stamper: Callable[[NavGrid], int] | None = None
+        # 跌落/悬崖记录：[(x_world, y_world, radius_m), ...]，本会话内持久刷为 OCC 且不随临时块撤回，防再次掉同一处。
+        self._fall_hazards: list[tuple[float, float, float]] = []
         # 给了就异步：跟随器要重规划 / 到达 frontier 时只发请求，由建图线程去算；
         # 不给（离线回放、测试）就当场 on_map_update。
         self.request_update = request_update
@@ -2318,6 +2321,47 @@ class NavSession:
     def cancel(self) -> None:
         self._intent("idle")
 
+    def add_fall_hazard(self, x_world: float, y_world: float, radius_m: float = 0.55) -> None:
+        """记录跌落前的悬崖/边缘圆盘（世界米），后续规划不再走回同一落点（上限 16 个）。"""
+        if not (math.isfinite(x_world) and math.isfinite(y_world) and math.isfinite(radius_m) and radius_m > 0.05):
+            return
+        pt = (float(x_world), float(y_world), float(radius_m))
+        for ox, oy, _ in self._fall_hazards:
+            if math.hypot(ox - pt[0], oy - pt[1]) < 0.35:
+                return
+        self._fall_hazards.append(pt)
+        if len(self._fall_hazards) > 16:
+            self._fall_hazards = self._fall_hazards[-16:]
+
+    def _stamp_fall_hazards(self, ng: NavGrid, here: tuple[float, float] | None,
+                            hazards: Sequence[tuple[float, float, float]]) -> int:
+        if not hazards:
+            return 0
+        cw = ng.meta.cell_world_m
+        hx_cur = float(here[0]) if here is not None else 0.0
+        hy_cur = float(here[1]) if here is not None else 0.0
+        painted = 0
+        for x, y, r in hazards:
+            # 绝不盖住当前身体脚下（防止把刚重生的出生点锁死）
+            if here is not None and math.hypot(x - hx_cur, y - hy_cur) <= r + self.radius_m + 0.05:
+                continue
+            rc = ng.to_cell((x, y))
+            if not ng.inside(rc):
+                continue
+            k = max(1, int(math.ceil(r / max(cw, 1e-6))))
+            r0, c0 = max(0, rc[0] - k), max(0, rc[1] - k)
+            r1 = min(ng.grid.shape[0], rc[0] + k + 1)
+            c1 = min(ng.grid.shape[1], rc[1] + k + 1)
+            for rr in range(r0, r1):
+                for cc in range(c0, c1):
+                    if ng.grid[rr, cc] == OCC:
+                        continue
+                    wx, wy = ng.to_world((rr, cc))
+                    if math.hypot(wx - x, wy - y) <= r:
+                        ng.grid[rr, cc] = OCC
+                        painted += 1
+        return painted
+
     def snapshot(self) -> dict[str, Any]:
         """``compute`` 需要的会话意图。调用方在锁里取，``compute`` 在锁外跑。"""
         self._sync_block_ids()
@@ -2328,6 +2372,7 @@ class NavSession:
             "goal_req": self._goal_req,
             "blocks": [b for _, b in self._block_meta],
             "block_ids": [bid for bid, _ in self._block_meta],
+            "fall_hazards": list(self._fall_hazards),
         }
 
     def compute(self, est: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]:
@@ -2374,6 +2419,9 @@ class NavSession:
             except Exception:  # noqa: BLE001 - 语义危险区刷写失败不拖垮建图
                 haz_n = 0
             _t("semantic_hazards", _t0)
+        fall_hz = snap.get("fall_hazards") or ()
+        if fall_hz:
+            self._stamp_fall_hazards(ng, here, fall_hz)
         # 临时障碍在锁外仅操作 snap 副本，不直接改写 self._blocks；删块由 apply() 在锁内按 gen+ID 合并。
         # 若当前位姿已走进某个临时障碍（或膨胀圈），说明该块已被身体证伪，标记待删避免自锁。
         snap_blocks: list[tuple[float, float, float]] = list(snap.get("blocks") or ())
@@ -2422,10 +2470,10 @@ class NavSession:
             info["blocks_retracted"] = True
 
         if mode == "explore":
-            fs = frontiers(ng, here, limit=12)
+            fs = frontiers(ng, here, limit=20)
             if not fs and saved:
                 _retract_blocks()
-                fs = frontiers(ng, here, limit=12)
+                fs = frontiers(ng, here, limit=20)
             info["frontiers"] = len(fs)
             if not fs:
                 if ng.snap_to_center(here, 0.5) is None:
@@ -2447,11 +2495,30 @@ class NavSession:
                 info["accepted"] = False
                 info["reason"] = "frontier_too_close"
                 return res
+            pref_d = float(self.PREF_EXPLORE_DIST_M)
+            pool = [f for f in far if float(f.path_dist_m) >= pref_d] or far
+            th_raw = est.get("theta")
+            cur_th = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
+
+            def _f_score(f: Frontier) -> float:
+                sz = max(0.2, min(float(f.size_m), 4.0))
+                dm = max(min_d, float(f.path_dist_m))
+                turn_pen = 1.0
+                if cur_th is not None:
+                    dx = float(f.goal_xy_m[0]) - float(here[0])
+                    dy = float(f.goal_xy_m[1]) - float(here[1])
+                    if dx * dx + dy * dy > 1e-6:
+                        ang = abs(self._wrap_rad(math.atan2(dy, dx) - cur_th))
+                        turn_pen = 1.0 + 1.2 * (ang / math.pi)
+                return (sz ** 1.15) / ((dm + 1.5) * turn_pen)
+
+            scored = sorted(pool, key=_f_score, reverse=True)
+            pick = scored[0]
+            best_score = _f_score(pick)
             cur = self._resolve(anchor)
-            pick = far[0]
             if cur is not None:
-                near = [f for f in far if math.hypot(f.goal_xy_m[0] - cur[0], f.goal_xy_m[1] - cur[1]) <= self.keep_m]
-                if near:
+                near = [f for f in scored if math.hypot(f.goal_xy_m[0] - cur[0], f.goal_xy_m[1] - cur[1]) <= self.keep_m]
+                if near and _f_score(near[0]) >= 0.45 * best_score:
                     pick = near[0]
             anchor = res["anchor"] = self._anchor_of(pick.goal_xy_m)
         goal = self._resolve(anchor)

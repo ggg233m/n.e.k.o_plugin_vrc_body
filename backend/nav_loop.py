@@ -472,6 +472,186 @@ class LoopCloser:
         if self._order:
             self._break_next = True
 
+    def relocalize(
+        self,
+        T_dr: np.ndarray,
+        feat: KeyframeFeatures | None,
+        *,
+        max_view_deg: float | None = None,
+        min_inliers: int | None = None,
+    ) -> dict[str, Any] | None:
+        """只读全局重定位（用于跌出地图重生/传送后跨段找回已知坐标，不修改位姿图或 BoW）。
+
+        忽略 ``min_path_m`` 与 ``outside_drift_radius``（重生后 DR 位移已失真），但完整保留
+        ``relative_pose``（内点数/覆盖率/重投影误差）、HMD 朝向门（``yaw_tol_deg``）与 ``max_offset_m``。
+        优先搜索 BoW 候选与早期出生点段关键帧。
+        """
+        if feat is None or not len(feat.des) or not self._order:
+            return None
+        c, s = self.cfg, self.cfg.world_scale
+        min_inl = max(int(c.min_inliers), int(min_inliers) if min_inliers is not None else int(c.min_inliers))
+        mv_deg = float(c.max_view_deg if max_view_deg is None else max_view_deg)
+        R_b = np.asarray(T_dr, float)[:3, :3]
+        fb_raw = R_b[:2, 0]
+        fn = float(np.hypot(*fb_raw))
+        if not math.isfinite(fn) or fn <= 1e-9:
+            return None
+        fb = fb_raw / fn
+
+        def _eligible(a: int) -> bool:
+            na = self._nodes.get(a)
+            return na is not None and na.feat is not None and len(na.feat.des3d) >= c.min_inliers
+
+        def _yaw_ok(a: int) -> bool:
+            na = self._nodes[a]
+            fa = na.R[:2, 0] / max(1e-9, float(np.hypot(*na.R[:2, 0])))
+            return math.degrees(math.acos(float(np.clip(fa @ fb, -1.0, 1.0)))) <= mv_deg
+
+        cands: list[int] = []
+        seen: set[int] = set()
+        if self._bow_ready:
+            try:
+                ranked = self._bow.query(feat.des, top_n=max(32, int(c.bow_shortlist)))
+                for a, _score in ranked:
+                    ia = int(a)
+                    if ia not in seen and _eligible(ia) and _yaw_ok(ia):
+                        seen.add(ia)
+                        cands.append(ia)
+                        if len(cands) >= 16:
+                            break
+            except Exception:  # noqa: BLE001
+                self._bow_ready = False
+                self._bow_reason = "query_error"
+
+        # 优先加入出生点附近早期关键帧（重生最常回到开局出生点）
+        for a in self._order[:64]:
+            if a not in seen and _eligible(a) and _yaw_ok(a):
+                seen.add(a)
+                cands.append(a)
+                if len(cands) >= 24:
+                    break
+
+        if len(cands) < 32 and len(self._order) > 64:
+            rest = [a for a in self._order[64:] if a not in seen and _eligible(a) and _yaw_ok(a)]
+            need = 32 - len(cands)
+            if len(rest) > need:
+                step = len(rest) / float(need)
+                rest = [rest[int(i * step)] for i in range(need)]
+            cands.extend(rest)
+
+        best: tuple[tuple[int, float], dict[str, Any]] | None = None
+        for a in cands:
+            na = self._nodes[a]
+            rel, _why = relative_pose(na.feat, feat, c)
+            if rel is None or int(rel.get("inliers", 0)) < min_inl:
+                continue
+            R_err = (na.R @ rel["R_ab"]).T @ R_b
+            yaw_err = rotation_angle_deg(R_err)
+            if not (np.isfinite(R_err).all() and math.isfinite(yaw_err) and yaw_err <= c.yaw_tol_deg):
+                continue
+            t_ab = rel["t_ab"]
+            off = float(np.hypot(*t_ab[:2]))
+            if not (np.isfinite(t_ab).all() and math.isfinite(off) and off <= c.max_offset_m):
+                continue
+            z3 = na.R @ t_ab
+            z = z3 if c.enable_z else z3[:2]
+            sigma = (c.loop_sigma_m + c.loop_sigma_frac * float(np.linalg.norm(t_ab)) * s) / s
+            if not (np.isfinite(z).all() and math.isfinite(sigma) and sigma > 0.0):
+                continue
+            key = (int(rel["inliers"]), -float(rel["reproj_px"]))
+            if best is None or key > best[0]:
+                best = (key, {
+                    "a": int(a),
+                    "z": np.asarray(z, float).copy(),
+                    "sigma": float(sigma),
+                    "inliers": int(rel["inliers"]),
+                    "coverage": float(rel["coverage"]),
+                    "reproj_px": float(rel["reproj_px"]),
+                    "rot_err_deg": round(float(yaw_err), 2),
+                    "offset_m": round(float(off * s), 3),
+                })
+        return None if best is None else best[1]
+
+    def attach_relocalized(
+        self,
+        k: int,
+        T_dr: np.ndarray,
+        dist_m: float,
+        feat: KeyframeFeatures | None,
+        match: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """以断段方式把已重定位关键帧 ``k`` 刚性挂回旧节点 ``match['a']``，旧段零张力、不继承失真里程计。"""
+        k = int(k)
+        a = int(match["a"])
+        if self._order and k <= self._order[-1]:
+            raise ValueError("关键帧 id 必须递增")
+        if a not in self._nodes or a not in self._x:
+            return []
+        c, s = self.cfg, self.cfg.world_scale
+        T_dr = np.asarray(T_dr, float)
+        z = np.asarray(match["z"], float)
+        sigma = float(match["sigma"])
+        if not (np.isfinite(z).all() and math.isfinite(sigma) and sigma > 0.0):
+            return []
+        node = _Node(T_dr[:3, :3].copy(), T_dr[:2, 3].copy(), float(dist_m), feat,
+                     dr_z=float(T_dr[2, 3]) if c.enable_z else 0.0)
+        snapped_x = self._extend(self._x[a] + self._extend(z))
+        corr_m = float(np.linalg.norm((snapped_x - self._extend(node.dr_xy))[:2])) * s
+        info = {
+            "inliers": int(match.get("inliers", 0)),
+            "coverage": float(match.get("coverage", 0.0)),
+            "reproj_px": float(match.get("reproj_px", 0.0)),
+            "rot_err_deg": float(match.get("rot_err_deg", 0.0)),
+            "correction_m": round(corr_m, 3),
+            "offset_m": float(match.get("offset_m", 0.0)),
+            "relocalized": True,
+        }
+        x_prev = {kid: v.copy() for kid, v in self._x.items()}
+        w_prev = [L.weight for L in self.loops]
+        n_loops_prev = len(self.loops)
+        anchored_prev = self._loop_anchored.copy()
+        seg_prev = self._segment_starts.copy()
+        break_prev = self._break_next
+        last_kf_prev = self._last_loop_kf
+        last_idx_prev = self._last_loop_idx
+        last_dist_prev = self._last_loop_dist_m
+
+        self._segment_starts.add(k)
+        self._break_next = False
+        self._x[k] = snapped_x
+        self._nodes[k] = node
+        self._order.append(k)
+        self.loops.append(_Loop(a, k, z.copy(), sigma, info))
+        self._loop_anchored.add(a)
+        self._loop_anchored.add(k)
+        self._last_loop_kf = k
+        self._last_loop_idx = len(self._order) - 1
+        self._last_loop_dist_m = node.dist_m
+        if self.optimize() is False:
+            self._x = x_prev
+            self._nodes.pop(k, None)
+            self._order.pop()
+            del self.loops[n_loops_prev:]
+            for L, w in zip(self.loops, w_prev):
+                L.weight = w
+            self._loop_anchored = anchored_prev
+            self._segment_starts = seg_prev
+            self._break_next = break_prev
+            self._last_loop_kf = last_kf_prev
+            self._last_loop_idx = last_idx_prev
+            self._last_loop_dist_m = last_dist_prev
+            self.rejects["optimize_failed"] = self.rejects.get("optimize_failed", 0) + 1
+            return []
+        if (self._bow_ready and node.feat is not None
+                and len(node.feat.des) and len(node.feat.des3d) >= c.min_inliers):
+            try:
+                self._bow.add(k, node.feat.des)
+                self._bow_docs = len(self._bow)
+            except Exception:  # noqa: BLE001
+                self._bow_ready = False
+                self._bow_reason = "add_error"
+        return [{"a": a, "b": k, **info}]
+
     def _drift_radius(self, path_m: float) -> float:
         c = self.cfg
         return min(c.search_max_m, c.search_base_m + c.search_frac * path_m)
