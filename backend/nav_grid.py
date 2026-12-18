@@ -18,6 +18,7 @@ from __future__ import annotations
 import heapq
 import json
 import math
+import zlib
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -126,6 +127,14 @@ class NavGrid:
         self.terrain_class: np.ndarray | None = None   # uint8，TerrainClass 取值
         self.terrain_conf: np.ndarray | None = None     # float32 0..1，证据强度
         self.terrain_missing: str = "lethal"
+        # 缓存 (refs, sig, array)：任一源数组替换/原地改动、策略/代价表变化或
+        # build()/attach_terrain() 调用时失效。无地形层时不写入缓存，保持与改动前逐位一致。
+        self._cost_cache: tuple[tuple[Any, ...], tuple[Any, ...], np.ndarray] | None = None
+        self._passable_cache: tuple[tuple[Any, ...], tuple[Any, ...], np.ndarray] | None = None
+
+    def _invalidate_cache(self) -> None:
+        self._cost_cache = None
+        self._passable_cache = None
 
     @property
     def has_terrain(self) -> bool:
@@ -164,6 +173,7 @@ class NavGrid:
         self.terrain_class = k.astype(np.uint8, copy=True)
         self.terrain_conf = None if c is None else c.astype(np.float32, copy=True)
         self.terrain_missing = missing
+        self._invalidate_cache()
 
     def terrain_cost_map(self) -> np.ndarray | None:
         """把类别图 + 置信度烘成**纯地形代价**（不含几何项），供离线诊断与门使用。
@@ -174,13 +184,21 @@ class NavGrid:
             return None
         k = self.terrain_class
         out = np.full(k.shape, TERRAIN_COST_MAX, np.float32)
+        finite = np.zeros(k.shape, bool)
         for cls, base in TERRAIN_COST.items():
             if math.isfinite(base):
-                out[k == int(cls)] = float(base)
-        conf = (np.ones(k.shape, np.float32) if self.terrain_conf is None else self.terrain_conf)
-        # 置信越低越往保守值插值。用 lerp 而不是乘法：inf 不能参与乘法
-        # （0*inf=nan），而 PIT/OBSTACLE 恰好是 inf。
-        out = out + (TERRAIN_CONSERVATIVE_COST - out) * (1.0 - conf)
+                m = k == int(cls)
+                out[m] = float(base)
+                finite |= m
+        if self.terrain_conf is not None:
+            conf_raw = np.asarray(self.terrain_conf, np.float32)
+            # 旁路直接写入 NaN/Inf 时按 0 置信（最保守）处理，避免扩散 NaN。
+            conf = np.clip(np.where(np.isfinite(conf_raw), conf_raw, np.float32(0.0)), 0.0, 1.0)
+            # 置信越低越往保守值插值；仅对有限基准代价生效且绝不向下插值。
+            # PIT / OBSTACLE / UNKNOWN（非有限或未入 TERRAIN_COST）在任意 conf（含 0.0）下
+            # 均保持 TERRAIN_COST_MAX，避免低置信度把不可通行格拉低成可穿行（或产生 0*inf=nan）。
+            lerped = out + (TERRAIN_CONSERVATIVE_COST - out) * (np.float32(1.0) - conf)
+            out = np.where(finite, np.maximum(out, lerped), TERRAIN_COST_MAX)
         return np.minimum(out, TERRAIN_COST_MAX).astype(np.float32)
 
     @classmethod
@@ -254,6 +272,7 @@ class NavGrid:
         center |= (line > 0) & passable & (d_occ >= radius_m)
         n, labels = cv2.connectedComponents(center.astype(np.uint8), connectivity=8)
         self.center, self.labels, self.clearance, self.radius_m = center, labels, dt, float(radius_m)
+        self._invalidate_cache()
         areas = np.bincount(labels.ravel(), minlength=n)[1:] * cw * cw
         total = float(center.sum()) * cw * cw
         return {"cell_world_m": round(cw, 4), "avatar_radius_m": radius_m,
@@ -332,6 +351,45 @@ class NavGrid:
         return self._line_ok(self.to_cell(a_xy), self.to_cell(b_xy))
 
     # ---- 内部 ----
+    @staticmethod
+    def _array_crc(a: np.ndarray) -> int:
+        c = np.ascontiguousarray(a)
+        return zlib.crc32(memoryview(c).cast("B"))
+
+    def _terrain_cache_key(self) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        tc = self.terrain_class
+        assert tc is not None
+        tconf = self.terrain_conf
+        refs = (self.center, self.clearance, tc, tconf)
+        sig = (
+            self.terrain_missing,
+            tuple(TERRAIN_COST.items()),
+            TERRAIN_CONSERVATIVE_COST,
+            TERRAIN_COST_MAX,
+            self._array_crc(self.center),
+            self._array_crc(self.clearance),
+            self._array_crc(tc),
+            None if tconf is None else self._array_crc(tconf),
+        )
+        return refs, sig
+
+    @staticmethod
+    def _cache_matches(
+        entry: tuple[tuple[Any, ...], tuple[Any, ...], np.ndarray] | None,
+        refs: tuple[Any, ...],
+        sig: tuple[Any, ...],
+    ) -> bool:
+        if entry is None:
+            return False
+        e_refs, e_sig, _ = entry
+        return (
+            e_refs[0] is refs[0]
+            and e_refs[1] is refs[1]
+            and e_refs[2] is refs[2]
+            and e_refs[3] is refs[3]
+            and e_sig == sig
+        )
+
     def _passable(self) -> np.ndarray:
         """可通行掩码 = 中心区 **且** 代价没被顶到 C_max。
 
@@ -345,33 +403,66 @@ class NavGrid:
         所以这条掩码对既有行为是惰性的，可用 research/tools/mapping_gate 证明。
         """
         if self.terrain_class is None:
+            if self._passable_cache is not None or self._cost_cache is not None:
+                self._invalidate_cache()
             return self.center
-        return self.center & (self._cost() < TERRAIN_COST_MAX)
+        refs, sig = self._terrain_cache_key()
+        cached = self._passable_cache
+        if self._cache_matches(cached, refs, sig):
+            assert cached is not None
+            return cached[2]
+        cost_entry = self._cost_cache
+        if self._cache_matches(cost_entry, refs, sig):
+            assert cost_entry is not None
+            cost = cost_entry[2]
+        else:
+            cost = self._cost()
+        mask = self.center & (cost < TERRAIN_COST_MAX)
+        mask.setflags(write=False)
+        self._passable_cache = (refs, sig, mask)
+        return mask
+
     def _cost(self) -> np.ndarray:
         # 贴墙加价（0.6 m 内线性到 ×3），让路径尽量走中间。
-        base = np.where(self.center, 1.0 + 2.0 * np.clip(0.6 - self.clearance, 0, None) / 0.6, np.inf)
         if self.terrain_class is None:
             # 没有地形层 ⇒ **逐位退回**加地形之前的行为。这条分支是
             # research/tools/mapping_gate 证明"S0 没有动到既有规划"的依据，别在这里"顺手优化"。
-            return base
+            if self._cost_cache is not None or self._passable_cache is not None:
+                self._invalidate_cache()
+            return np.where(self.center, 1.0 + 2.0 * np.clip(0.6 - self.clearance, 0, None) / 0.6, np.inf)
+        refs, sig = self._terrain_cache_key()
+        cached = self._cost_cache
+        if self._cache_matches(cached, refs, sig):
+            assert cached is not None
+            return cached[2]
+        base = np.where(self.center, 1.0 + 2.0 * np.clip(0.6 - self.clearance, 0, None) / 0.6, np.inf)
         t = self.terrain_cost_map()
         if t is None:                       # 不可达，但显式写出来比隐含假设好
             return base
+        t_cap = np.minimum(t, TERRAIN_COST_MAX)
         if self.terrain_missing == "inherit":
             # 只在有类别证据的格上用地形代价；UNKNOWN 格退回几何代价。
+            # 有限继承代价封顶到 TERRAIN_COST_MAX，不覆写不可通行 inf，也不把 NaN 变成有限值。
             known = self.terrain_class != int(TerrainClass.UNKNOWN)
-            return np.where(self.center & known, base * np.minimum(t, TERRAIN_COST_MAX), base)
-        # 默认 "lethal"：UNKNOWN 与 PIT/OBSTACLE 一样，按"实际不可通行"处理。
-        # ⚠️ 注意这里给的是**有限的 C_max，不是 inf**。这是刻意的：
-        #   ① inf 参与任何算术（序列化、哈希、inf-inf）都会变成 nan，难诊断；
-        #   ② 硬阻断会让"正确地图"和"错误地图"给出同一个结果（都过不去），
-        #      下游以能否通行为判据的信号就没有梯度了——见 TerrainClass 的 docstring。
-        #   代价：**地形层本身不硬阻断路径**，只把那条路变贵约 1000 倍。
-        #   真正"不走"的保证要由规划侧的**路径代价预算**给出，那是 S1 的事，
-        #   属于导航行为，本次不动。
-        # 这里**不**用 base * t ——base 在非中心格是 inf，inf * 0 会出 nan。
-        out = np.where(self.center, np.minimum(base * np.minimum(t, TERRAIN_COST_MAX),
-                                               TERRAIN_COST_MAX), np.inf)
+            with np.errstate(invalid="ignore"):
+                prod = base * t_cap
+            capped = np.where(np.isfinite(base), np.minimum(prod, TERRAIN_COST_MAX), base)
+            out = np.where(self.center & known, capped, base)
+        else:
+            # 默认 "lethal"：UNKNOWN 与 PIT/OBSTACLE 一样，按"实际不可通行"处理。
+            # ⚠️ 注意这里给的是**有限的 C_max，不是 inf**。这是刻意的：
+            #   ① inf 参与任何算术（序列化、哈希、inf-inf）都会变成 nan，难诊断；
+            #   ② 硬阻断会让"正确地图"和"错误地图"给出同一个结果（都过不去），
+            #      下游以能否通行为判据的信号就没有梯度了——见 TerrainClass 的 docstring。
+            #   代价：**地形层本身不硬阻断路径**，只把那条路变贵约 1000 倍。
+            #   真正"不走"的保证要由规划侧的**路径代价预算**给出，那是 S1 的事，
+            #   属于导航行为，本次不动。
+            # 这里**不**用 base * t ——base 在非中心格是 inf，inf * 0 会出 nan。
+            with np.errstate(invalid="ignore"):
+                prod = base * t_cap
+            out = np.where(self.center, np.minimum(prod, TERRAIN_COST_MAX), np.inf)
+        out.setflags(write=False)
+        self._cost_cache = (refs, sig, out)
         return out
 
     def _astar(self, s: tuple[int, int], t: tuple[int, int]) -> list[tuple[int, int]] | None:
@@ -409,7 +500,8 @@ class NavGrid:
                     heapq.heappush(pq, (ng + math.hypot(nr - t[0], nc - t[1]), ni))
         return None
 
-    def _line_ok(self, a: Sequence[int], b: Sequence[int]) -> bool:
+    def _line_ok(self, a: Sequence[int], b: Sequence[int],
+                 passable: np.ndarray | None = None) -> bool:
         if not (self.inside(a) and self.inside(b)):
             return False
         # 两处都不能省：
@@ -423,13 +515,17 @@ class NavGrid:
         n = int(abs(b[0] - a[0]) + abs(b[1] - a[1])) + 1
         r = np.floor(np.linspace(a[0], b[0], n) + 1e-9).astype(int)
         c = np.floor(np.linspace(a[1], b[1], n) + 1e-9).astype(int)
-        return bool(self._passable()[r, c].all())
+        mask = self._passable() if passable is None else passable
+        return bool(mask[r, c].all())
 
     def _string_pull(self, path: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        if len(path) <= 2:
+            return list(path)
+        passable = self._passable()
         out, i = [path[0]], 0
         while i < len(path) - 1:
             j = len(path) - 1
-            while j > i + 1 and not self._line_ok(path[i], path[j]):
+            while j > i + 1 and not self._line_ok(path[i], path[j], passable=passable):
                 j -= 1
             out.append(path[j])
             i = j

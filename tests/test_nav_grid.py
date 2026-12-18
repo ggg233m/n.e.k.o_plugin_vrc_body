@@ -5,6 +5,7 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -339,6 +340,251 @@ class TerrainChannelTests(unittest.TestCase):
         p_cost = float(npg.terrain_cost_map()[40, 60])
         self.assertLess(w_cost, p_cost)
         self.assertLess(w_cost, nav_grid.TERRAIN_COST_MAX)
+
+    def test_passable_and_cost_cached_during_plan_and_repeat_calls(self):
+        """有地形层时，plan() 内 _cost/_passable/terrain_cost_map 只算一次，不随 _line_ok O(L^2) 重算。"""
+        ng = make(room())
+        k = np.full(ng.grid.shape, int(TerrainClass.FLAT), np.uint8)
+        k[38:44, 25:35] = int(TerrainClass.WATER)
+        conf = np.ones(ng.grid.shape, np.float32)
+        conf[38:44, 25:35] = 0.85
+        ng.attach_terrain(k, conf)
+        a, b = ng.to_world((15, 20)), ng.to_world((65, 100))
+
+        with mock.patch.object(ng, "_cost", wraps=ng._cost) as m_cost, \
+             mock.patch.object(ng, "_passable", wraps=ng._passable) as m_pass, \
+             mock.patch.object(ng, "terrain_cost_map", wraps=ng.terrain_cost_map) as m_tcm, \
+             mock.patch.object(ng, "_line_ok", wraps=ng._line_ok) as m_line:
+            c1 = ng.plan(a, b)
+            self.assertTrue(c1.accepted, c1.reason)
+            self.assertGreater(m_line.call_count, 5)
+            self.assertEqual(m_cost.call_count, 1)
+            self.assertEqual(m_pass.call_count, 1)
+            self.assertEqual(m_tcm.call_count, 1)
+
+            p1 = ng._passable()
+            p2 = ng._passable()
+            self.assertIs(p1, p2)
+            self.assertEqual(m_cost.call_count, 1)
+            self.assertEqual(m_tcm.call_count, 1)
+
+            c2 = ng.plan(a, b)
+            self.assertEqual(c1.waypoints_xy_m, c2.waypoints_xy_m)
+            self.assertEqual(m_tcm.call_count, 1)
+
+        with self.assertRaises(ValueError):
+            p1[0, 0] = False
+        cost_arr = ng._cost()
+        with self.assertRaises(ValueError):
+            cost_arr[0, 0] = 0.0
+
+    def test_passable_cache_invalidated_on_build_attach_and_failed_attach(self):
+        ng = make(room())
+        k_flat = np.full(ng.grid.shape, int(TerrainClass.FLAT), np.uint8)
+        ng.attach_terrain(k_flat)
+        p1 = ng._passable()
+        self.assertTrue(p1[42, 30])
+
+        # 失败的 attach_terrain 不破坏现有状态与缓存
+        with self.assertRaises(ValueError):
+            ng.attach_terrain(k_flat, np.full(ng.grid.shape, np.nan, np.float32))
+        self.assertIs(ng._passable(), p1)
+
+        # 重新 attach_terrain 必须失效缓存
+        k_pit = k_flat.copy()
+        k_pit[42, 30] = int(TerrainClass.PIT)
+        ng.attach_terrain(k_pit)
+        p2 = ng._passable()
+        self.assertIsNot(p2, p1)
+        self.assertFalse(p2[42, 30])
+        self.assertTrue(p2[42, 35])
+
+        # 修改栅格并重新 build 必须失效缓存
+        ng.grid[42, 35] = OCC
+        ng.build(radius_m=0.25)
+        p3 = ng._passable()
+        self.assertIsNot(p3, p2)
+        self.assertFalse(p3[42, 35])
+
+    def test_passable_cache_invalidated_on_reassignment_inplace_and_cost_table(self):
+        ng = make(room())
+        k = np.full(ng.grid.shape, int(TerrainClass.FLAT), np.uint8)
+        conf = np.ones(ng.grid.shape, np.float32)
+        ng.attach_terrain(k, conf)
+        p1 = ng._passable()
+        self.assertTrue(p1[42, 30])
+
+        # 直接替换数组（如 nav_semantic 单测）与非连续视图
+        k2 = np.asfortranarray(k.copy())
+        k2[42, 30] = int(TerrainClass.PIT)
+        ng.terrain_class = k2
+        p2 = ng._passable()
+        self.assertIsNot(p2, p1)
+        self.assertFalse(p2[42, 30])
+
+        # 原地修改 terrain_class / terrain_conf（如 stamp_hard_hazards）
+        ng.attach_terrain(k, conf)
+        self.assertTrue(ng._passable()[42, 30])
+        ng.terrain_class[42, 30] = int(TerrainClass.OBSTACLE)
+        self.assertFalse(ng._passable()[42, 30])
+
+        c_hi = float(ng._cost()[42, 20])
+        ng.terrain_conf[42, 20] = 0.0
+        self.assertGreater(float(ng._cost()[42, 20]), c_hi * 5.0)
+
+        # 直接切换 terrain_missing
+        ng.terrain_class[42, 25] = int(TerrainClass.UNKNOWN)
+        self.assertFalse(ng._passable()[42, 25])
+        ng.terrain_missing = "inherit"
+        self.assertTrue(ng._passable()[42, 25])
+
+        # 替换代价表
+        ng.terrain_class[42, 22] = int(TerrainClass.WATER)
+        w_before = float(ng._cost()[42, 22])
+        with mock.patch.dict(nav_grid.TERRAIN_COST, {TerrainClass.WATER: 20.0}):
+            self.assertGreater(float(ng._cost()[42, 22]), w_before)
+
+        # 卸载地形层回退为实时 self.center 且清理缓存
+        ng.terrain_class = None
+        self.assertIs(ng._passable(), ng.center)
+        self.assertIsNone(ng._passable_cache)
+        self.assertIsNone(ng._cost_cache)
+
+    def test_impassable_classes_never_interpolate_downward_when_low_conf(self):
+        """PIT/OBSTACLE/UNKNOWN 在任意 conf < 1（含 0.0）下绝不向下插值成可穿行。"""
+        g = np.full((80, 120), FREE, np.uint8)
+        g[0, :], g[-1, :], g[:, 0], g[:, -1] = OCC, OCC, OCC, OCC
+        k = np.full(g.shape, int(TerrainClass.FLAT), np.uint8)
+        k[40, 30] = int(TerrainClass.PIT)
+        k[40, 40] = int(TerrainClass.OBSTACLE)
+        k[40, 50] = int(TerrainClass.UNKNOWN)
+        k[40, 60] = int(TerrainClass.WATER)
+
+        for cv in (0.99, 0.85, 0.5, 0.0):
+            conf = np.full(g.shape, cv, np.float32)
+            ng_l, ng_i = make(g), make(g)
+            ng_l.attach_terrain(k, conf, missing="lethal")
+            ng_i.attach_terrain(k, conf, missing="inherit")
+
+            t = ng_l.terrain_cost_map()
+            self.assertTrue(np.isfinite(t).all(), f"conf={cv} 出现非有限值")
+            for col in (30, 40, 50):
+                self.assertEqual(float(t[40, col]), nav_grid.TERRAIN_COST_MAX, f"conf={cv} col={col}")
+
+            # lethal：PIT/OBSTACLE/UNKNOWN 全部不可通行且等于 C_max
+            cl, pl = ng_l._cost(), ng_l._passable()
+            for col in (30, 40, 50):
+                self.assertEqual(float(cl[40, col]), nav_grid.TERRAIN_COST_MAX)
+                self.assertFalse(bool(pl[40, col]))
+
+            # inherit：PIT/OBSTACLE 仍保持 C_max 不可通行；UNKNOWN 退回纯几何代价
+            ci, pi = ng_i._cost(), ng_i._passable()
+            for col in (30, 40):
+                self.assertEqual(float(ci[40, col]), nav_grid.TERRAIN_COST_MAX)
+                self.assertFalse(bool(pi[40, col]))
+            self.assertLess(float(ci[40, 50]), nav_grid.TERRAIN_COST_MAX)
+            self.assertTrue(bool(pi[40, 50]))
+
+            # 有限类（WATER）仍向上往 TERRAIN_CONSERVATIVE_COST 插值
+            expect_w = 4.0 + (nav_grid.TERRAIN_CONSERVATIVE_COST - 4.0) * (1.0 - cv)
+            self.assertAlmostEqual(float(t[40, 60]), expect_w, places=4)
+
+        # 有限类基准高于保守值时同样不向下插值
+        ng_hi = make(g)
+        ng_hi.attach_terrain(k, np.zeros(g.shape, np.float32))
+        with mock.patch.dict(nav_grid.TERRAIN_COST, {TerrainClass.WATER: 20.0}):
+            self.assertAlmostEqual(float(ng_hi.terrain_cost_map()[40, 60]), 20.0, places=4)
+
+        # 旁路直接写入 NaN 置信度按 0 置信保守处理，不扩散 NaN
+        ng_hi.terrain_conf[40, 30] = np.nan
+        ng_hi.terrain_conf[40, 60] = np.nan
+        t_nan = ng_hi.terrain_cost_map()
+        self.assertTrue(np.isfinite(t_nan).all())
+        self.assertEqual(float(t_nan[40, 30]), nav_grid.TERRAIN_COST_MAX)
+        self.assertAlmostEqual(float(t_nan[40, 60]), nav_grid.TERRAIN_CONSERVATIVE_COST, places=4)
+
+        # 端到端：conf=0.85 与 conf=0.0 的 PIT 块都不被 _string_pull 拉直横穿
+        s, goal = ng_hi.to_world((40, 8)), ng_hi.to_world((40, 112))
+        pit = (38, 43, 52, 68)
+        kp = np.full(g.shape, int(TerrainClass.FLAT), np.uint8)
+        kp[pit[0]:pit[1], pit[2]:pit[3]] = int(TerrainClass.PIT)
+        for cv in (0.85, 0.0):
+            ng_p = make(g)
+            cf = np.ones(g.shape, np.float32)
+            cf[pit[0]:pit[1], pit[2]:pit[3]] = cv
+            ng_p.attach_terrain(kp, cf)
+            plan = ng_p.plan(s, goal)
+            self.assertTrue(plan.accepted, plan.reason)
+            for p, q in zip(plan.waypoints_xy_m, plan.waypoints_xy_m[1:]):
+                a_rc, b_rc = ng_p.to_cell(p), ng_p.to_cell(q)
+                n = int(abs(b_rc[0] - a_rc[0]) + abs(b_rc[1] - a_rc[1])) + 1
+                rr = np.floor(np.linspace(a_rc[0], b_rc[0], n) + 1e-9).astype(int)
+                cc = np.floor(np.linspace(a_rc[1], b_rc[1], n) + 1e-9).astype(int)
+                hit = ((rr >= pit[0]) & (rr < pit[1]) & (cc >= pit[2]) & (cc < pit[3])).any()
+                self.assertFalse(hit, f"conf={cv} 的坑仍被拉直横穿")
+
+    def test_inherit_clamps_finite_cost_without_clobbering_inf_or_nan(self):
+        ng_l = make(room())
+        ng_i = make(room())
+        # 找一个贴墙中心格（clearance < 0.6 => base > 1.0）
+        near = np.argwhere(ng_i.center & (ng_i.clearance < 0.45))
+        self.assertGreater(len(near), 0)
+        r_near, c_near = int(near[0, 0]), int(near[0, 1])
+        base_near = 1.0 + 2.0 * max(0.0, 0.6 - float(ng_i.clearance[r_near, c_near])) / 0.6
+        self.assertGreater(base_near, 1.4)
+
+        k = np.full(ng_i.grid.shape, int(TerrainClass.FLAT), np.uint8)
+        k[r_near, c_near] = int(TerrainClass.PIT)
+        ng_l.attach_terrain(k, missing="lethal")
+        ng_i.attach_terrain(k, missing="inherit")
+        self.assertEqual(float(ng_i._cost()[r_near, c_near]), nav_grid.TERRAIN_COST_MAX)
+        self.assertEqual(float(ng_i._cost()[r_near, c_near]), float(ng_l._cost()[r_near, c_near]))
+
+        # 大有限代价乘 base 同样封顶到 TERRAIN_COST_MAX
+        k[r_near, c_near] = int(TerrainClass.WATER)
+        ng_i.attach_terrain(k, missing="inherit")
+        with mock.patch.dict(nav_grid.TERRAIN_COST, {TerrainClass.WATER: 800.0}):
+            self.assertEqual(float(ng_i._cost()[r_near, c_near]), nav_grid.TERRAIN_COST_MAX)
+
+        # 非中心格保持 inf（不被封顶为有限值）
+        self.assertTrue(math.isinf(float(ng_i._cost()[0, 0])))
+
+        # 中心格 base 为 inf / NaN 时不被覆写或转有限
+        ng_edge = make(room())
+        k_edge = np.full(ng_edge.grid.shape, int(TerrainClass.FLAT), np.uint8)
+        ng_edge.attach_terrain(k_edge, missing="inherit")
+        ng_edge.clearance[42, 20] = -np.inf
+        ng_edge.clearance[42, 21] = np.nan
+        c_edge = ng_edge._cost()
+        self.assertTrue(math.isinf(float(c_edge[42, 20])))
+        self.assertTrue(math.isnan(float(c_edge[42, 21])))
+        self.assertFalse(bool(ng_edge._passable()[42, 20]))
+        self.assertFalse(bool(ng_edge._passable()[42, 21]))
+
+        # terrain_cost_map 返回 NaN 时同样保持 NaN 且不可通行
+        ng_tn = make(room())
+        ng_tn.attach_terrain(k_edge, missing="inherit")
+        t_bad = np.ones(ng_tn.grid.shape, np.float32)
+        t_bad[42, 22] = np.nan
+        with mock.patch.object(ng_tn, "terrain_cost_map", return_value=t_bad):
+            c_tn = ng_tn._cost()
+            self.assertTrue(math.isnan(float(c_tn[42, 22])))
+            self.assertFalse(bool(ng_tn._passable()[42, 22]))
+
+    def test_no_terrain_equivalence_and_short_string_pull(self):
+        ng = make(room())
+        expect = np.where(ng.center,
+                          1.0 + 2.0 * np.clip(0.6 - ng.clearance, 0, None) / 0.6, np.inf)
+        self.assertIs(ng._passable(), ng.center)
+        self.assertTrue(np.array_equal(ng._cost(), expect, equal_nan=True))
+        c = ng.plan(ng.to_world((42, 20)), ng.to_world((42, 100)))
+        self.assertTrue(c.accepted, c.reason)
+        self.assertIsNone(ng._cost_cache)
+        self.assertIsNone(ng._passable_cache)
+        # 短路径不触碰 _passable
+        with mock.patch.object(ng, "_passable", side_effect=AssertionError("should not be called")):
+            self.assertEqual(ng._string_pull([(1, 1)]), [(1, 1)])
+            self.assertEqual(ng._string_pull([(1, 1), (1, 2)]), [(1, 1), (1, 2)])
 
 
 if __name__ == "__main__":
