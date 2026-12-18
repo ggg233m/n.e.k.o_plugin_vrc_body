@@ -1842,5 +1842,362 @@ class RevisitReplaceTests(unittest.TestCase):
         self.assertEqual(value_at(b, (2.25, 0.75)), OCC)
         self.assertNotEqual(value_at(b, (2.05, 0.75)), OCC)
 
+
+class RobustnessGM9Tests(unittest.TestCase):
+    """GM-9：非有限点云（含 p[:, 2] NaN/±Inf）过滤、非有限位姿跳过、极端位姿/栅格跨度上限与未旋转距离闸。"""
+
+    def setUp(self) -> None:
+        self.scene = world_scene()
+
+    @staticmethod
+    def _nm():
+        import neko_anyadance_body.backend.nav_mapping as nm
+        return nm
+
+    @staticmethod
+    def _flat_floor(z_val: float, n: int = 800) -> np.ndarray:
+        rng = np.random.default_rng(42)
+        x = rng.uniform(1.3, 3.5, n)
+        y = rng.uniform(-1.5, 1.5, n)
+        return np.column_stack([x, y, np.full(n, z_val)])
+
+    def test_cap_constants(self) -> None:
+        nm = self._nm()
+        self.assertEqual(nm._MAX_GRID_SIDE, 4096)
+        self.assertEqual(nm._MAX_GRID_CELLS, 4_000_000)
+
+    def test_nonfinite_z_and_xy_filtered_without_warning_or_poison(self) -> None:
+        import warnings
+        nm = self._nm()
+        clean = observe(self.scene, pose(0, 0)).astype(np.float32)
+        bad = np.array([
+            [1.5, 0.0, np.nan],
+            [1.6, 0.1, np.inf],
+            [1.7, -0.1, -np.inf],
+            [np.nan, 0.0, -CAM_H],
+            [0.0, np.inf, -CAM_H],
+            [-np.inf, -np.inf, np.nan],
+        ], dtype=np.float32)
+        dirty32 = np.vstack([clean, bad])
+        dirty64 = np.vstack([clean.astype(np.float64), bad.astype(np.float64),
+                             np.array([[1.8, 0.0, 1e100], [1.8, 0.0, -1e100]], dtype=np.float64)])
+
+        ref = KeyframeGridMapper(MapperConfig(res_m=0.10, hi_bands=True, ray_clear=True))
+        ref.add_keyframe(0, clean, pose(0, 0))
+        ref_ng = ref.rasterize()
+        ref_bands = ref.band_grid()
+        ref_surf = ref.surface_grid()
+
+        for label, pts in (("float32", dirty32), ("float64", dirty64)):
+            with self.subTest(dtype=label), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("error", RuntimeWarning)
+                m = KeyframeGridMapper(MapperConfig(res_m=0.10, hi_bands=True, ray_clear=True))
+                m.add_keyframe(0, pts, pose(0, 0))
+                ng = m.rasterize()
+                self.assertTrue(np.all(np.isfinite(m._pts[0])))
+                np.testing.assert_array_equal(m._pts[0], ref._pts[0])
+                np.testing.assert_array_equal(m._cnt[0], ref._cnt[0])
+                np.testing.assert_array_equal(ng.grid, ref_ng.grid)
+                np.testing.assert_array_equal(m.band_grid(), ref_bands)
+                np.testing.assert_array_equal(m.surface_grid()["n"], ref_surf["n"])
+                np.testing.assert_array_equal(m.surface_grid()["sum_h"], ref_surf["sum_h"])
+                np.testing.assert_array_equal(m.surface_grid()["sum_h2"], ref_surf["sum_h2"])
+                self.assertEqual(m.cam_h, ref.cam_h)
+                self.assertEqual(caught, [])
+
+        # 全是非有限点时不崩溃且不产生伪体素（例如 z = -20971.51 m）。
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            c, w = nm._voxelize(bad, 0.05, 0.02)
+            self.assertEqual(c.shape, (0, 3))
+            self.assertEqual(w.shape, (0,))
+            c_mix, w_mix = nm._voxelize(dirty32, 0.05, 0.02)
+            c_ref, w_ref = nm._voxelize(clean, 0.05, 0.02)
+            np.testing.assert_array_equal(c_mix, c_ref)
+            np.testing.assert_array_equal(w_mix, w_ref)
+
+    def test_ground_model_and_rot_injection_ignore_nonfinite(self) -> None:
+        import warnings
+        nm = self._nm()
+        floor = self._flat_floor(0.20, n=600)   # h ≈ +0.20 m 相对全局 cam_h
+        rxy_clean = floor[:, :2].astype(np.float32)
+        h_clean = floor[:, 2].astype(np.float32)
+        cnt_clean = np.ones(len(floor), dtype=np.int32)
+
+        rxy_bad = np.vstack([rxy_clean, [[np.inf, 0.0], [2.0, np.nan], [2.0, 0.0], [2.0, 0.0]]]).astype(np.float32)
+        h_bad = np.concatenate([h_clean, [0.0, 0.2, np.nan, np.inf]]).astype(np.float32)
+        cnt_bad = np.concatenate([cnt_clean, [1000, 1000, 1000, 1000]]).astype(np.int32)
+
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            off_ref = nm._ground_offset(h_clean, cnt_clean, rxy_clean, 0.5, 1.2)
+            off_bad = nm._ground_offset(h_bad, cnt_bad, rxy_bad, 0.5, 1.2)
+            self.assertEqual(off_bad, off_ref)
+            corr_ref, under_ref = nm._ground_model(h_clean, cnt_clean, rxy_clean, 0.5, 1.2, 15.0, 0.12)
+            corr_bad, under_bad = nm._ground_model(h_bad, cnt_bad, rxy_bad, 0.5, 1.2, 15.0, 0.12)
+            self.assertEqual(under_bad, under_ref)
+            self.assertTrue(np.all(np.isfinite(corr_bad)))
+            np.testing.assert_array_equal(corr_bad[:len(h_clean)], corr_ref)
+
+            # 直接注入非有限值到 _rot[k]（含 repl_clear=True）：_kf_base 与 _kf_ray 保持干净且不破坏索引对齐。
+            m = KeyframeGridMapper(MapperConfig(res_m=0.10, hi_bands=True, ray_clear=True, repl_clear=True))
+            clean = observe(self.scene, pose(0, 0)).astype(np.float32)
+            m.add_keyframe(0, clean, pose(0, 0), t_s=0.0)
+            m.rasterize()
+            rxy0, rel0, cnt0, R0 = m._rot[0]
+            rel_inj = rel0.copy()
+            rxy_inj = rxy0.copy()
+            rel_inj[0] = np.nan
+            rel_inj[1] = np.inf
+            rel_inj[2] = -np.inf
+            rxy_inj[3, 0] = np.inf
+            m._rot[0] = (rxy_inj, rel_inj, cnt0, R0)
+            m._base.pop(0, None)
+            m._ray.pop(0, None)
+            m._dirty.add(0)
+            ng = m.rasterize()
+            self.assertTrue(np.all(np.isfinite(m._acc_g)))
+            self.assertTrue(np.all(np.isfinite(m._acc_o)))
+            self.assertTrue(np.all(np.isfinite(m._acc_sb_h)))
+            self.assertTrue(np.all(np.isfinite(m._acc_sb_h2)))
+            self.assertGreater(ng.grid.size, 0)
+            # _repl_vox 索引仍在 _pts[0] 长度范围内。
+            vi = m._repl_vox[0][0]
+            self.assertTrue(len(vi) == 0 or int(vi.max()) < len(m._pts[0]))
+
+            # _ray_voxels 直接接收非有限输入或超大平移不报错、不警告。
+            hits, miss = nm._ray_voxels(rxy_bad, h_bad, np.array([0.0, 0.0]), CAM_H, m.cfg)
+            self.assertEqual(hits.shape[1], 3)
+            self.assertEqual(miss.shape[1], 3)
+            hits2, miss2 = nm._ray_voxels(rxy_clean, h_clean, np.array([1e20, 0.0]), CAM_H, m.cfg)
+            self.assertEqual(len(hits2), 0)
+            self.assertEqual(len(miss2), 0)
+
+    def test_nonfinite_poses_skipped_cleanly(self) -> None:
+        import warnings
+        pts = observe(self.scene, pose(0, 0))
+        m = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        m.add_keyframe(0, pts, pose(0, 0))
+        ng0 = m.rasterize()
+
+        bad_poses = []
+        for val in (np.nan, np.inf, -np.inf):
+            T_t = pose(1.0, 0.0)
+            T_t[0, 3] = val
+            bad_poses.append(T_t)
+            T_r = pose(1.0, 0.0)
+            T_r[1, 2] = val
+            bad_poses.append(T_r)
+
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            for idx, T_bad in enumerate(bad_poses, start=1):
+                m.add_keyframe(idx, pts, T_bad)
+                self.assertNotIn(idx, m._pts)
+                self.assertNotIn(idx, m._pose)
+            self.assertEqual(len(m), 1)
+            self.assertEqual(m.skipped_poses, len(bad_poses))
+
+            # update_poses 跳过非有限位姿，保留原位姿，moved 为 0。
+            moved = m.update_poses({0: bad_poses[0]})
+            self.assertEqual(moved, 0.0)
+            np.testing.assert_array_equal(m.pose(0), pose(0, 0))
+
+            # add_trail 跳过非有限位姿。
+            before_trail = m.skipped_poses
+            m.add_trail(0, bad_poses[1])
+            self.assertEqual(m.skipped_poses, before_trail + 1)
+            self.assertEqual(len(m._trail.get(0, ())), 0)
+
+            # rasterize(extra_xy) 跳过非有限点，网格逐位不变。
+            ng1 = m.rasterize(extra_xy=np.array([[np.nan, 0.0], [np.inf, -np.inf]]))
+            np.testing.assert_array_equal(ng1.grid, ng0.grid)
+            self.assertEqual(ng1.meta, ng0.meta)
+
+            # drop_points 后用非有限位姿重插同一 id，保留旧位姿。
+            m.drop_points(0)
+            m.add_keyframe(0, pts, bad_poses[0])
+            self.assertNotIn(0, m._pts)
+            np.testing.assert_array_equal(m.pose(0), pose(0, 0))
+
+    def test_extreme_poses_skipped_incremental_and_walked(self) -> None:
+        import warnings
+        pts = observe(self.scene, pose(0, 0))
+        shifted_floor = self._flat_floor(-2.35, n=1200)
+        m = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        m.add_keyframe(0, pts, pose(0, 0))
+        ng0 = m.rasterize()
+        lo0 = m._acc_lo
+        acc_g0 = m._acc_g.copy()
+        acc_o0 = m._acc_o.copy()
+        ray_h0 = m._ray_hit.copy()
+        ray_m0 = m._ray_mis.copy()
+        cam_h0 = m.cam_h
+
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            for idx, x in ((1, 500.0), (2, 1e6), (3, 1e20), (4, 1e308)):
+                m.add_keyframe(idx, shifted_floor, pose(x, 0.0))
+                ng = m.rasterize()
+                np.testing.assert_array_equal(ng.grid, ng0.grid)
+                self.assertEqual(ng.meta, ng0.meta)
+                self.assertEqual(m._acc_lo, lo0)
+                np.testing.assert_array_equal(m._acc_g, acc_g0)
+                np.testing.assert_array_equal(m._acc_o, acc_o0)
+                np.testing.assert_array_equal(m._ray_hit, ray_h0)
+                np.testing.assert_array_equal(m._ray_mis, ray_m0)
+                self.assertEqual(m.cam_h, cam_h0)
+                self.assertNotIn(idx, m._applied)
+                self.assertNotIn(idx, m._ray_applied)
+            self.assertEqual(m.skipped_outliers, 4)
+
+            # 相邻极端位姿对（如 1e6+0.05、1e20+0.05）不得混入 walked 或在 NavGrid.build 中溢出。
+            m.add_keyframe(5, np.zeros((0, 3)), pose(1e6 + 0.05, 0.0))
+            m.add_keyframe(6, np.zeros((0, 3)), pose(1e20 + 0.05, 0.0))
+            m.add_trail(0, pose(1e20, 0.0))
+            ng = m.rasterize(extra_xy=np.array([[1e6, 0.0], [1e20, 0.0], [1e308, 0.0]]))
+            np.testing.assert_array_equal(ng.grid, ng0.grid)
+            walked = m.walked()
+            self.assertEqual(walked, [])
+            stats = ng.build(radius_m=0.25, walked=walked)
+            self.assertGreater(stats["observed_free_m2"], 0.0)
+
+    def test_extreme_poses_skipped_on_cam_h_rebuild_and_cold_build(self) -> None:
+        import warnings
+        pts0 = observe(self.scene, pose(0, 0))
+        pts1 = observe(self.scene, pose(1.0, 0))
+        # 权重须压过 pts0（约 6k 地面点）才会推动 _update_cam_h 的加权中位跨过滞回带。
+        pts_low = np.tile(self._flat_floor(-2.20, n=1000), (12, 1))
+
+        # 增量加入离群帧后，触发 cam_h 变更全量重建：结果必须与仅含合法帧的冷启动逐位一致。
+        m = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        m.add_keyframe(0, pts0, pose(0, 0))
+        m.rasterize()
+        m.add_keyframe(1, pts0, pose(1e6, 0))
+        m.add_keyframe(2, pts0, pose(1e20, 0))
+        m.rasterize()
+        cam_before = m.cam_h
+        m.add_keyframe(3, pts_low, pose(0.5, 0))
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            ng_reb = m.rasterize()
+        self.assertNotEqual(m.cam_h, cam_before)
+        self.assertNotIn(1, m._applied)
+        self.assertNotIn(2, m._applied)
+        self.assertEqual(set(m._applied), {0, 3})
+
+        ref = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        ref.add_keyframe(0, pts0, pose(0, 0))
+        ref.rasterize()
+        ref.add_keyframe(3, pts_low, pose(0.5, 0))
+        ng_ref = ref.rasterize()
+        self.assertEqual(m.cam_h, ref.cam_h)
+        np.testing.assert_array_equal(ng_reb.grid, ng_ref.grid)
+        self.assertEqual(ng_reb.meta, ng_ref.meta)
+
+        # 最小 id 的关键帧被 update_poses 污染到 1e6 且同时发生 cam_h 变更：prev_center 仍保住 1、2。
+        m2 = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        m2.add_keyframe(0, pts0, pose(0, 0))
+        m2.add_keyframe(1, pts1, pose(1.0, 0))
+        m2.add_keyframe(2, observe(self.scene, pose(2.0, 0)), pose(2.0, 0))
+        m2.rasterize()
+        m2.update_poses({0: pose(1e6, 0)})
+        m2.cam_h += 0.3
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            ng2 = m2.rasterize()
+        self.assertEqual(set(m2._applied), {1, 2})
+        self.assertEqual(value_at(ng2, (3.52, -0.8)), OCC)
+        self.assertLessEqual(max(ng2.grid.shape), self._nm()._MAX_GRID_SIDE)
+
+        # 恢复 kf0 位姿后重新纳入累加器。
+        m2.update_poses({0: pose(0, 0)})
+        m2.rasterize()
+        self.assertEqual(set(m2._applied), {0, 1, 2})
+
+        # 冷启动（无先前累加器）且离群帧 id 更小：保留原点附近帧，跳过 1e6。
+        m3 = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        m3.add_keyframe(0, pts0, pose(1e6, 0))
+        m3.add_keyframe(1, pts0, pose(0, 0))
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            ng3 = m3.rasterize()
+        self.assertEqual(set(m3._applied), {1})
+        self.assertEqual(value_at(ng3, (2.0, 0.0)), FREE)
+
+        # 仅含单个 1e20 m 关键帧：不溢出、不告警，返回原点附近小空图。
+        m4 = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        m4.add_keyframe(0, pts0, pose(1e20, 0))
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            ng4 = m4.rasterize()
+        self.assertIsNone(m4._acc_g)
+        self.assertTrue((ng4.grid == UNK).all())
+        self.assertLess(ng4.grid.size, 1000)
+
+    def test_area_cap_grow_acc_and_sync_ray_guard(self) -> None:
+        import warnings
+        nm = self._nm()
+        pts = np.array([[1.0, 0.0, -CAM_H], [1.0, 0.0, -CAM_H + 0.01]], dtype=np.float32)
+        with mock.patch.object(nm, "_MAX_GRID_SIDE", 300), \
+             mock.patch.object(nm, "_MAX_GRID_CELLS", 40_000), \
+             warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            m = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+            m.add_keyframe(0, pts, pose(0, 0))
+            m.rasterize()
+            shape0 = m._acc_g.shape
+            lo0 = m._acc_lo
+            # 对角 12 m × 12 m（120 格 + 2*64 边距 = 248 <= 300，但 248*248 = 61504 > 40000）：触发面积上限。
+            m.add_keyframe(1, pts, pose(12.0, 12.0))
+            m.rasterize()
+            self.assertEqual(m._acc_g.shape, shape0)
+            self.assertEqual(m._acc_lo, lo0)
+            self.assertNotIn(1, m._applied)
+            self.assertEqual(m.skipped_outliers, 1)
+
+            # _grow_acc 直接拒掉超大 Python int 与非法逆序区间。
+            self.assertFalse(m._grow_acc(0, 0, 10**9, 0))
+            self.assertFalse(m._grow_acc(0, 0, 10**30, 0))
+            self.assertFalse(m._grow_acc(10, 0, 5, 0))
+            self.assertEqual(m._acc_g.shape, shape0)
+
+            # _sync_ray 直接收到超上限平移时不扩图、不崩溃。
+            wall = observe(self.scene, pose(0, 0))
+            m_ray = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+            m_ray.add_keyframe(0, wall, pose(0, 0))
+            m_ray.rasterize()
+            rh0 = m_ray._ray_hit.copy()
+            m_ray._pose[0] = pose(50.0, 0.0)
+            m_ray._sync_ray({0})
+            self.assertEqual(m_ray._ray_hit.shape, rh0.shape)
+            self.assertEqual(int(m_ray._ray_hit.sum()), 0)
+            self.assertEqual(int(m_ray._ray_mis.sum()), 0)
+            self.assertNotIn(0, m_ray._ray_applied)
+            self.assertGreaterEqual(m_ray.skipped_outliers, 1)
+
+        # 单帧超大有限 z 叠加俯仰导致 rxy 跨度极大：不触发 MemoryError。
+        m_z = KeyframeGridMapper(MapperConfig(res_m=0.10, ray_clear=True))
+        huge_z = np.vstack([pts, np.array([[1.0, 0.0, 1e38]], dtype=np.float32)])
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("error", RuntimeWarning)
+            m_z.add_keyframe(0, huge_z, pose(0, 0, pitch=math.radians(45)))
+            ng_z = m_z.rasterize()
+        self.assertLessEqual(max(ng_z.grid.shape), nm._MAX_GRID_SIDE)
+
+    def test_unrotated_range_gate_preserved(self) -> None:
+        m = KeyframeGridMapper(MapperConfig(res_m=0.10, range_m=5.0))
+        # (4.0, 0, 4.0) 未旋转水平距离 4.0 <= 5.0 必须保留（即使 +45° 低头旋转后 x = 5.66 > 5.0）。
+        kept_pt = np.array([[4.0, 0.0, 4.0]], dtype=np.float32)
+        m.add_keyframe(0, kept_pt, pose(0, 0, pitch=math.radians(45)))
+        self.assertEqual(len(m._pts[0]), 1)
+        self.assertEqual(int(m._cnt[0].sum()), 1)
+
+        # (5.5, 0, 0.0) 未旋转水平距离 5.5 > 5.0 必须剔除（即使 +60° 俯仰旋转后 x = 2.75 <= 5.0）。
+        drop_pt = np.array([[5.5, 0.0, 0.0]], dtype=np.float32)
+        m.add_keyframe(1, drop_pt, pose(0, 0, pitch=math.radians(60)))
+        self.assertEqual(len(m._pts[1]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

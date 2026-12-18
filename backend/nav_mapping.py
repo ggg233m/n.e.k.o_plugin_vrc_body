@@ -232,8 +232,14 @@ def _voxelize(p: np.ndarray, xy_m: float, z_m: float) -> tuple[np.ndarray, np.nd
     """N×3 → (M×3 体素中心, M 点数)。键打包成 int64 再一维 unique，比 unique(axis=0) 快一个量级。"""
     if not len(p):
         return np.zeros((0, 3), np.float32), np.zeros(0, np.int32)
-    q = np.floor(p / np.array([xy_m, xy_m, z_m], np.float32)).astype(np.int64)
-    q = np.clip(q, -(1 << 20), (1 << 20) - 1) + (1 << 20)
+    finite = np.all(np.isfinite(p), axis=1)
+    if not bool(finite.all()):
+        p = p[finite]
+        if not len(p):
+            return np.zeros((0, 3), np.float32), np.zeros(0, np.int32)
+    with np.errstate(over="ignore"):
+        q = np.floor(p / np.array([xy_m, xy_m, z_m], np.float32))
+    q = np.clip(q, -(1 << 20), (1 << 20) - 1).astype(np.int64) + (1 << 20)
     key = (q[:, 0] << 42) | (q[:, 1] << 21) | q[:, 2]
     u, cnt = np.unique(key, return_counts=True)
     m = (1 << 21) - 1
@@ -244,7 +250,8 @@ def _voxelize(p: np.ndarray, xy_m: float, z_m: float) -> tuple[np.ndarray, np.nd
 
 def _ground_offset(h: np.ndarray, cnt: np.ndarray, rxy: np.ndarray, lim: float, min_r: float) -> float:
     """关键帧地面相对全局 cam_h 的偏移（追踪米）：±lim 内 2 cm 直方图、10 cm 平滑后的众数。"""
-    sel = (np.abs(h) <= lim + 0.1) & (np.hypot(rxy[:, 0], rxy[:, 1]) >= min_r)
+    finite = np.isfinite(h) & np.isfinite(cnt) & np.isfinite(rxy[:, 0]) & np.isfinite(rxy[:, 1])
+    sel = finite & (np.abs(h) <= lim + 0.1) & (np.hypot(rxy[:, 0], rxy[:, 1]) >= min_r)
     tot = float(cnt[sel].sum())
     if tot < 300:
         return 0.0
@@ -270,7 +277,9 @@ def _ground_model(h: np.ndarray, cnt: np.ndarray, rxy: np.ndarray, lim: float, m
     off = _ground_offset(h, cnt, rxy, lim, min_r)
     if max_deg <= 0.0:
         return off, off
-    sel = np.flatnonzero((np.abs(h - off) <= band) & (np.hypot(rxy[:, 0], rxy[:, 1]) >= min_r))
+    finite_xy = np.isfinite(rxy[:, 0]) & np.isfinite(rxy[:, 1])
+    finite = finite_xy & np.isfinite(h) & np.isfinite(cnt)
+    sel = np.flatnonzero(finite & (np.abs(h - off) <= band) & (np.hypot(rxy[:, 0], rxy[:, 1]) >= min_r))
     if float(cnt[sel].sum()) < 300:
         return off, off
     sol = None
@@ -280,12 +289,19 @@ def _ground_model(h: np.ndarray, cnt: np.ndarray, rxy: np.ndarray, lim: float, m
         A = np.column_stack([np.ones(len(sel)), rxy[sel].astype(np.float64)])
         w = np.sqrt(cnt[sel].astype(np.float64))
         sol = np.linalg.lstsq(A * w[:, None], (h[sel] - off) * w, rcond=None)[0]
+        if not bool(np.all(np.isfinite(sol))):
+            return off, off
         sel = sel[np.abs(h[sel] - off - A @ sol) <= 0.06]
     grad = math.hypot(sol[1], sol[2])
     cap = math.tan(math.radians(max_deg))
     if grad > cap:
         sol[1:] *= cap / grad
-    corr = off + sol[0] + sol[1] * rxy[:, 0] + sol[2] * rxy[:, 1]
+    if bool(finite_xy.all()):
+        corr = off + sol[0] + sol[1] * rxy[:, 0] + sol[2] * rxy[:, 1]
+    else:
+        rx = np.where(finite_xy, rxy[:, 0], 0.0)
+        ry = np.where(finite_xy, rxy[:, 1], 0.0)
+        corr = off + sol[0] + sol[1] * rx + sol[2] * ry
     return np.clip(corr, -lim, lim).astype(np.float32), float(np.clip(off + sol[0], -lim, lim))
 
 
@@ -297,6 +313,17 @@ def _ray_voxels(rxy: np.ndarray, h: np.ndarray, t: np.ndarray, cam_h: float, cfg
     扣掉本帧自己打中的。端点先按 10 cm 去重：同一方向的一簇点只追一条线。"""
     res, tol, top, zb = cfg.res_m, cfg.ground_tol_m, cfg.obst_top_m, cfg.ray_z_m
     empty = np.zeros((0, 3), np.int64)
+    if not len(rxy) or not (_pose_xy_ok(t, res) and math.isfinite(cam_h)):
+        return empty, empty
+    finite = np.isfinite(rxy[:, 0]) & np.isfinite(rxy[:, 1]) & np.isfinite(h)
+    if not bool(finite.all()):
+        rxy, h = rxy[finite], h[finite]
+        if not len(rxy):
+            return empty, empty
+    with np.errstate(over="ignore", invalid="ignore"):
+        if not _xy_span_ok(float(rxy[:, 0].min()) + float(t[0]), float(rxy[:, 1].min()) + float(t[1]),
+                           float(rxy[:, 0].max()) + float(t[0]), float(rxy[:, 1].max()) + float(t[1]), res):
+            return empty, empty
 
     def cells(xy: np.ndarray, hh: np.ndarray) -> np.ndarray:
         # 一次分配写三列。column_stack + astype(int64) 会多出两次整块拷贝，
@@ -436,6 +463,75 @@ _ACC_SLOTS: tuple[tuple[int, str], ...] = (
     (19, "_acc_ob_h"), (20, "_acc_ob_h2"),
 )
 _ACC_NAMES: tuple[str, ...] = tuple(name for _slot, name in _ACC_SLOTS)
+
+# GM-9：稠密累加器与输出栅格的硬上限（272 B/格）。实测大图 539×429 ≈ 23.1 万格，
+# 4096 边长 / 400 万格留有 >17× 余量，同时阻断异常极端位姿（如 1e5–1e20 m）触发 MemoryError 或整型溢出。
+_MAX_GRID_SIDE: int = 4096
+_MAX_GRID_CELLS: int = 4_000_000
+# 单个格下标的绝对值上限（2^29 ≈ 5.37e8，res=0.10 m 下约 5.37e7 m）：保证两坐标之差与
+# floor/int64/int32（含 NavGrid.walked_mask 与 cv2.polylines）均不溢出。
+_MAX_CELL_COORD: int = 1 << 29
+_ACC_MARGIN: int = 64
+
+
+def _grid_shape_ok(w: int, h: int) -> bool:
+    return 0 < w <= _MAX_GRID_SIDE and 0 < h <= _MAX_GRID_SIDE and w * h <= _MAX_GRID_CELLS
+
+
+def _xy_coord_ok(x: float, y: float, res_m: float) -> bool:
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(res_m) and res_m > 0.0):
+        return False
+    limit_m = _MAX_CELL_COORD * res_m
+    return abs(x) <= limit_m and abs(y) <= limit_m
+
+
+def _pose_xy_ok(t: np.ndarray, res_m: float) -> bool:
+    return _xy_coord_ok(float(t[0]), float(t[1]), res_m)
+
+
+def _xy_span_ok(lo_x: float, lo_y: float, hi_x: float, hi_y: float, res_m: float) -> bool:
+    """在浮点米域先校验坐标有限性、格下标范围与跨度/格数上限，再允许做 floor / int 转换。"""
+    if not (math.isfinite(lo_x) and math.isfinite(lo_y)
+            and math.isfinite(hi_x) and math.isfinite(hi_y)
+            and math.isfinite(res_m) and res_m > 0.0):
+        return False
+    if lo_x > hi_x or lo_y > hi_y:
+        return False
+    limit_m = _MAX_CELL_COORD * res_m
+    if max(abs(lo_x), abs(hi_x), abs(lo_y), abs(hi_y)) > limit_m:
+        return False
+    span_x = hi_x - lo_x
+    span_y = hi_y - lo_y
+    max_span_m = _MAX_GRID_SIDE * res_m
+    if not (math.isfinite(span_x) and math.isfinite(span_y)
+            and span_x <= max_span_m and span_y <= max_span_m):
+        return False
+    return (math.ceil(span_x / res_m) + 1) * (math.ceil(span_y / res_m) + 1) <= _MAX_GRID_CELLS
+
+
+def _grow_box(
+    cur: tuple[int, int, int, int] | None,
+    xmin: int, ymin: int, xmax: int, ymax: int,
+) -> tuple[int, int, int, int] | None:
+    """计算将 [xmin, xmax] × [ymin, ymax] 纳入累加器后的新半开范围 (x0, y0, x1, y1)；超限返回 None。"""
+    if xmin > xmax or ymin > ymax:
+        return None
+    if (abs(xmin) > _MAX_CELL_COORD or abs(xmax) > _MAX_CELL_COORD
+            or abs(ymin) > _MAX_CELL_COORD or abs(ymax) > _MAX_CELL_COORD):
+        return None
+    m = _ACC_MARGIN
+    if cur is None:
+        nx0, ny0 = xmin - m, ymin - m
+        nx1, ny1 = xmax + 1 + m, ymax + 1 + m
+        return (nx0, ny0, nx1, ny1) if _grid_shape_ok(nx1 - nx0, ny1 - ny0) else None
+    x0, y0, x1, y1 = cur
+    if xmin >= x0 and ymin >= y0 and xmax < x1 and ymax < y1:
+        return cur
+    nx0 = xmin - m if xmin < x0 else x0
+    ny0 = ymin - m if ymin < y0 else y0
+    nx1 = xmax + 1 + m if xmax >= x1 else x1
+    ny1 = ymax + 1 + m if ymax >= y1 else y1
+    return (nx0, ny0, nx1, ny1) if _grid_shape_ok(nx1 - nx0, ny1 - ny0) else None
 
 
 def label_cells(cfg: "MapperConfig", base_occ: np.ndarray, n_g: np.ndarray, n_o: np.ndarray,
@@ -616,9 +712,51 @@ class KeyframeGridMapper:
         self._repl_seen: set[int] = set()
         self._repl_vox: dict[int, tuple] = {}
         self.repl_dropped_vox = 0
+        # GM-9：被跳过的非有限位姿计数、因超跨度/坐标上限未写入累加器的离群关键帧集合与计数。
+        self._outlier_keys: set[int] = set()
+        self.skipped_poses = 0
+        self.skipped_outliers = 0
 
     def __len__(self) -> int:
         return len(self._pts)
+
+    def _acc_box(self) -> tuple[int, int, int, int] | None:
+        if self._acc_g is None:
+            return None
+        (x0, y0), (H, W) = self._acc_lo, self._acc_g.shape
+        return (x0, y0, x0 + W, y0 + H)
+
+    def _pose_usable(self, k: int) -> bool:
+        T = self._pose.get(k)
+        return T is not None and bool(np.all(np.isfinite(T))) and _pose_xy_ok(T[:2, 3], self.cfg.res_m)
+
+    def _pose_far_from_box(self, k: int, box: tuple[int, int, int, int]) -> bool:
+        """保守判定：仅当 k 旋转后没有任何点可能落入 ``box`` 的栅格跨度上限内时返回 True。"""
+        T = self._pose[k]
+        tx, ty = float(T[0, 3]), float(T[1, 3])
+        res = self.cfg.res_m
+        pts = self._pts.get(k)
+        if pts is not None and len(pts):
+            with np.errstate(over="ignore", invalid="ignore"):
+                reach = 3.0 * float(np.abs(pts).max()) * float(np.abs(T[:3, :3]).max())
+            if not math.isfinite(reach):
+                return False
+        else:
+            reach = 0.0
+        x0, y0, x1, y1 = box
+        dx = max(0.0, x0 * res - (tx + reach), (tx - reach) - x1 * res)
+        dy = max(0.0, y0 * res - (ty + reach), (ty - reach) - y1 * res)
+        return dx > (_MAX_GRID_SIDE + _ACC_MARGIN) * res or dy > (_MAX_GRID_SIDE + _ACC_MARGIN) * res
+
+    @staticmethod
+    def _xy_near_box(x: float, y: float, box: tuple[int, int, int, int], res: float) -> bool:
+        x0, y0, x1, y1 = box
+        return _xy_span_ok(min(x, x0 * res), min(y, y0 * res),
+                           max(x, x1 * res), max(y, y1 * res), res)
+
+    def _empty_base(self, t: np.ndarray) -> tuple[Any, ...]:
+        z = np.zeros(0, np.int64)
+        return (z, z, z, z, t, self.cam_h, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
 
     def add_keyframe(self, node_id: int, points_base: np.ndarray, pose_map_base: np.ndarray,
                      osc_dist_m: float | None = None, t_s: float | None = None) -> None:
@@ -629,10 +767,28 @@ class KeyframeGridMapper:
             # 与 LoopCloser.add_keyframe 同口径的廉价防御：重复 id 会静默覆盖点云与位姿。
             # drop_points(k) 之后再 add_keyframe(k) 不算重复（点云已摘掉），refresh 走的正是这条路。
             raise ValueError("关键帧 id 必须递增")
-        p = np.asarray(points_base, np.float32).reshape(-1, 3)
+        T = np.array(pose_map_base, np.float64).reshape(4, 4)
+        if not bool(np.all(np.isfinite(T))):
+            self.skipped_poses += 1
+            return
+        raw = np.asarray(points_base)
+        if raw.dtype == np.float32:
+            p = raw.reshape(-1, 3)
+        else:
+            raw = raw.reshape(-1, 3)
+            if np.issubdtype(raw.dtype, np.floating):
+                fmax = np.finfo(np.float32).max
+                ok = np.all(np.isfinite(raw) & (np.abs(raw) <= fmax), axis=1)
+                if not bool(ok.all()):
+                    raw = raw[ok]
+            p = raw.astype(np.float32, copy=False)
+        finite = np.all(np.isfinite(p), axis=1)
+        if not bool(finite.all()):
+            p = p[finite]
         p = p[np.hypot(p[:, 0], p[:, 1]) <= self.cfg.range_m]
         self._pts[k], self._cnt[k] = _voxelize(p, self.cfg.vox_xy_m, self.cfg.vox_z_m)
-        self._pose[k] = np.array(pose_map_base, np.float64).reshape(4, 4)
+        self._pose[k] = T
+        self._outlier_keys.discard(k)
         self._drop_cache(k)
         self._dirty.add(k)
         self._ver += 1
@@ -680,11 +836,15 @@ class KeyframeGridMapper:
         if c is not None and (c[3] is R or np.array_equal(c[3], R)):
             return c
         self._drop_cache(k)
-        q = self._pts[k] @ R.T.astype(np.float32)
+        with np.errstate(over="ignore", invalid="ignore"):
+            q = self._pts[k] @ R.T.astype(np.float32)
         c = (q[:, :2].copy(), q[:, 2].copy(), self._cnt[k], R.copy())
         self._rot[k] = c
         lo, hi = self.cfg.cam_h_band
         band = (c[1] < -lo) & (c[1] > -hi)
+        finite = np.all(np.isfinite(q), axis=1) & np.isfinite(c[2])
+        if not bool(finite.all()):
+            band &= finite
         b = np.clip(((-c[1][band] - lo) / 0.01).astype(np.int64), 0, len(self._hist_sum) - 1)
         h = np.bincount(b, c[2][band], minlength=len(self._hist_sum)).astype(np.int64)
         self._hist[k] = h
@@ -750,10 +910,13 @@ class KeyframeGridMapper:
         # _base[k] 重算会采用当前平移 t 与 cam_h，同步失效 _ray[k] 避免 t0/cam_h 失同步。
         self._ray.pop(k, None)
         t = self._pose[k][:2, 3].copy()
+        if not (_pose_xy_ok(t, c.res_m) and math.isfinite(self.cam_h)):
+            return self._empty_base(t)
         rxy, rel, cnt, _R = self._rot[k]
-        h = rel + np.float32(self.cam_h)
-        h = h - np.float32(_ground_correction(h, cnt, rxy, c.ground_offset_max_m, c.ground_offset_min_range_m,
-                                              c.ground_plane_max_deg, c.ground_plane_band_m))
+        with np.errstate(over="ignore", invalid="ignore"):
+            h = rel + np.float32(self.cam_h)
+            h = h - np.float32(_ground_correction(h, cnt, rxy, c.ground_offset_max_m, c.ground_offset_min_range_m,
+                                                  c.ground_plane_max_deg, c.ground_plane_band_m))
         g = np.abs(h) <= c.ground_tol_m
         o_all = (h > c.ground_tol_m) & (h < c.obst_top_m)
         # 重访替换作废的体素只去掉障碍票；sel 仍按未作废的口径取，没有作废时与改动前逐格相同。
@@ -769,21 +932,33 @@ class KeyframeGridMapper:
         else:
             hb = np.full(len(h), -2, np.int8)
         sel = g | o_all | (hb >= 0)
+        finite = np.isfinite(rxy[:, 0]) & np.isfinite(rxy[:, 1]) & np.isfinite(h) & np.isfinite(cnt)
+        if not bool(finite.all()):
+            sel &= finite
         if not sel.any():
-            z = np.zeros(0, np.int64)
-            out = (z, z, z, z, t, self.cam_h, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
+            out = self._empty_base(t)
             if c.repl_clear:
+                z = out[0]
                 self._repl_vox[k] = (z, z, z, t, self.cam_h)
             self._base[k] = out
             return out
-        xy = rxy[sel].astype(np.float64) + t
+        with np.errstate(over="ignore", invalid="ignore"):
+            xy = rxy[sel].astype(np.float64) + t
+        if not bool(np.all(np.isfinite(xy))):
+            return self._empty_base(t)
+        if not _xy_span_ok(float(xy[:, 0].min()), float(xy[:, 1].min()),
+                           float(xy[:, 0].max()), float(xy[:, 1].max()), c.res_m):
+            return self._empty_base(t)
         ix = np.floor(xy[:, 0] / c.res_m).astype(np.int64)
         iy = np.floor(xy[:, 1] / c.res_m).astype(np.int64)
         # 关键帧只覆盖 range_m 半径的小方块：在局部稠密方块里 bincount 去重，比 np.unique（排序）快一个量级。
         x0, y0 = int(ix.min()), int(iy.min())
+        bx = int(ix.max()) - x0 + 1
         bw = int(iy.max()) - y0 + 1
+        if not _grid_shape_ok(bx, bw):
+            return self._empty_base(t)
         flat = (ix - x0) * bw + (iy - y0)
-        size = (int(ix.max()) - x0 + 1) * bw
+        size = bx * bw
         w = cnt[sel]
         sg, so, shb = g[sel], o[sel], hb[sel]
         hh = h[sel].astype(np.float64)
@@ -851,44 +1026,205 @@ class KeyframeGridMapper:
         d = (self._pose[k][:2, 3] - base[4]) / self.cfg.res_m
         return int(round(float(d[0]))), int(round(float(d[1])))
 
-    def _sync_acc(self, keys: set[int]) -> set[int]:
-        """全局累加器只处理 (base, 整格平移) 变了的关键帧：旧贡献负权、新贡献正权，一次 bincount。
-        ``keys``：要重查的关键帧；cam_h 变了会清空重建，此时改查全部。返回实际查过的集合（射线同用）。"""
-        if self._acc_cam_h != self.cam_h:
-            # ⚠️ cam_h 一变，**所有**关键帧的高度判据都失效（地面/障碍的分界跟着动），
-            # 必须全量重投。610 帧规模下这一遍实测 ~30 s（2026-10-26 实机：面板「建图耗时
-            # 29551 ms」）。根治办法是让 cam_h **别在中后期再变**，见 _update_cam_h；
-            # 这里保持一次性重投（试过分批搬，实测更慢：每批都有与图面积成正比的固定
-            # 开销，4 批 20.0 s vs 1 批 16.7 s）。
-            for name in _ACC_NAMES:
-                setattr(self, name, None)
-            self._ray_hit = self._ray_mis = None
-            self._applied.clear()
-            self._ray_applied.clear()
-            self._ray.clear()
-            self._acc_cam_h = self.cam_h
-            keys = set(self._pts)
-        work: list[tuple[tuple, int, int, float]] = []
+    def _anchor_ref(
+        self,
+        usable: list[int],
+        cur_box: tuple[int, int, int, int] | None,
+        prev_center: tuple[float, float] | None,
+    ) -> tuple[float, float]:
+        if cur_box is not None:
+            x0, y0, x1, y1 = cur_box
+            return ((x0 + 0.5 * (x1 - x0)) * self.cfg.res_m, (y0 + 0.5 * (y1 - y0)) * self.cfg.res_m)
+        if prev_center is not None:
+            return prev_center
+        if len(usable) >= 3:
+            xs = [float(self._pose[k][0, 3]) for k in usable]
+            ys = [float(self._pose[k][1, 3]) for k in usable]
+            return (float(np.median(xs)), float(np.median(ys)))
+        return (0.0, 0.0)
+
+    def _plan_sync_acc_bounded(
+        self,
+        keys: set[int],
+        cur_box: tuple[int, int, int, int] | None,
+        prev_center: tuple[float, float] | None,
+    ) -> tuple[list[tuple[tuple, int, int, float]], tuple[int, int, int, int] | None]:
+        res = self.cfg.res_m
+        usable: list[int] = []
+        rejected: set[int] = set()
         for k in keys:
+            if k not in self._pts:
+                continue
+            if not self._pose_usable(k):
+                rejected.add(k)
+            else:
+                usable.append(k)
+        if usable:
+            ref = self._anchor_ref(usable, cur_box, prev_center)
+            usable.sort(key=lambda k: (
+                math.hypot(float(self._pose[k][0, 3]) - ref[0], float(self._pose[k][1, 3]) - ref[1]),
+                k,
+            ))
+        raw_box: tuple[int, int, int, int] | None = None
+        accepted: dict[int, tuple[tuple, int, int]] = {}
+        for k in usable:
+            eff_box = cur_box if raw_box is None else _grow_box(cur_box, *raw_box)
+            if eff_box is not None and self._pose_far_from_box(k, eff_box):
+                rejected.add(k)
+                continue
+            if k not in self._rot:
+                self._rotated(k)
             base = self._kf_base(k)
             sx, sy = self._shift(k, base)
+            if not len(base[0]):
+                if eff_box is not None and not self._xy_near_box(
+                    float(self._pose[k][0, 3]), float(self._pose[k][1, 3]), eff_box, res
+                ):
+                    rejected.add(k)
+                else:
+                    accepted[k] = (base, sx, sy)
+                continue
+            kxmin = int(base[0].min()) + sx
+            kymin = int(base[1].min()) + sy
+            kxmax = int(base[0].max()) + sx
+            kymax = int(base[1].max()) + sy
+            cand_raw = (kxmin, kymin, kxmax, kymax) if raw_box is None else (
+                min(raw_box[0], kxmin), min(raw_box[1], kymin),
+                max(raw_box[2], kxmax), max(raw_box[3], kymax),
+            )
+            if _grow_box(cur_box, *cand_raw) is None:
+                rejected.add(k)
+            else:
+                raw_box = cand_raw
+                accepted[k] = (base, sx, sy)
+        work: list[tuple[tuple, int, int, float]] = []
+        add_box: tuple[int, int, int, int] | None = None
+        for k in sorted(accepted):
+            base, sx, sy = accepted[k]
             prev = self._applied.get(k)
+            self._outlier_keys.discard(k)
             if prev is not None and prev[0] is base and prev[1] == sx and prev[2] == sy:
                 continue
             if prev is not None and len(prev[0][0]):
                 work.append((*prev, -1.0))
             if len(base[0]):
                 work.append((base, sx, sy, 1.0))
+                kxmin = int(base[0].min()) + sx
+                kymin = int(base[1].min()) + sy
+                kxmax = int(base[0].max()) + sx
+                kymax = int(base[1].max()) + sy
+                add_box = (kxmin, kymin, kxmax, kymax) if add_box is None else (
+                    min(add_box[0], kxmin), min(add_box[1], kymin),
+                    max(add_box[2], kxmax), max(add_box[3], kymax),
+                )
             self._applied[k] = (base, sx, sy)
+        for k in sorted(rejected):
+            prev = self._applied.pop(k, None)
+            if prev is not None and len(prev[0][0]):
+                work.append((*prev, -1.0))
+            self._drop_cache(k)
+            self._outlier_keys.add(k)
+            self.skipped_outliers += 1
         for k in [k for k in self._applied if k not in self._pts]:
             prev = self._applied.pop(k)
             if len(prev[0][0]):
                 work.append((*prev, -1.0))
+        return work, add_box
+
+    def _sync_acc(self, keys: set[int]) -> set[int]:
+        """全局累加器只处理 (base, 整格平移) 变了的关键帧：旧贡献负权、新贡献正权，一次 bincount。
+        ``keys``：要重查的关键帧；cam_h 变了会清空重建，此时改查全部。返回实际查过的集合（射线同用）。"""
+        prev_outliers = set(self._outlier_keys)
+        prev_center: tuple[float, float] | None = None
+        if self._acc_cam_h != self.cam_h:
+            # ⚠️ cam_h 一变，**所有**关键帧的高度判据都失效（地面/障碍的分界跟着动），
+            # 必须全量重投。610 帧规模下这一遍实测 ~30 s（2026-10-26 实机：面板「建图耗时
+            # 29551 ms」）。根治办法是让 cam_h **别在中后期再变**，见 _update_cam_h；
+            # 这里保持一次性重投（试过分批搬，实测更慢：每批都有与图面积成正比的固定
+            # 开销，4 批 20.0 s vs 1 批 16.7 s）。
+            if self._acc_g is not None:
+                (ax0, ay0), (aH, aW) = self._acc_lo, self._acc_g.shape
+                prev_center = ((ax0 + 0.5 * aW) * self.cfg.res_m, (ay0 + 0.5 * aH) * self.cfg.res_m)
+            for name in _ACC_NAMES:
+                setattr(self, name, None)
+            self._ray_hit = self._ray_mis = None
+            self._applied.clear()
+            self._ray_applied.clear()
+            self._ray.clear()
+            self._outlier_keys.clear()
+            self._acc_cam_h = self.cam_h
+            keys = set(self._pts)
+        res = self.cfg.res_m
+        cur_box = self._acc_box()
+        fast = True
+        t_lo_x = t_lo_y = math.inf
+        t_hi_x = t_hi_y = -math.inf
+        for k in keys:
+            if k not in self._pts or k not in self._rot or not self._pose_usable(k):
+                fast = False
+                break
+            tx, ty = float(self._pose[k][0, 3]), float(self._pose[k][1, 3])
+            if tx < t_lo_x:
+                t_lo_x = tx
+            if tx > t_hi_x:
+                t_hi_x = tx
+            if ty < t_lo_y:
+                t_lo_y = ty
+            if ty > t_hi_y:
+                t_hi_y = ty
+        if fast and keys and not _xy_span_ok(t_lo_x, t_lo_y, t_hi_x, t_hi_y, res):
+            fast = False
+        if fast and keys and cur_box is not None:
+            bx0, by0, bx1, by1 = cur_box
+            if not _xy_span_ok(min(t_lo_x, bx0 * res), min(t_lo_y, by0 * res),
+                               max(t_hi_x, bx1 * res), max(t_hi_y, by1 * res), res):
+                fast = False
+        work: list[tuple[tuple, int, int, float]] = []
+        add_box: tuple[int, int, int, int] | None = None
+        if fast:
+            pending: list[tuple[int, tuple, int, int]] = []
+            for k in keys:
+                base = self._kf_base(k)
+                sx, sy = self._shift(k, base)
+                prev = self._applied.get(k)
+                if prev is not None and prev[0] is base and prev[1] == sx and prev[2] == sy:
+                    self._outlier_keys.discard(k)
+                    continue
+                if prev is not None and len(prev[0][0]):
+                    work.append((*prev, -1.0))
+                if len(base[0]):
+                    work.append((base, sx, sy, 1.0))
+                    kxmin = int(base[0].min()) + sx
+                    kymin = int(base[1].min()) + sy
+                    kxmax = int(base[0].max()) + sx
+                    kymax = int(base[1].max()) + sy
+                    add_box = (kxmin, kymin, kxmax, kymax) if add_box is None else (
+                        min(add_box[0], kxmin), min(add_box[1], kymin),
+                        max(add_box[2], kxmax), max(add_box[3], kymax),
+                    )
+                pending.append((k, base, sx, sy))
+            if add_box is not None and _grow_box(cur_box, *add_box) is None:
+                fast = False
+                work.clear()
+                add_box = None
+            if fast:
+                for k, base, sx, sy in pending:
+                    self._applied[k] = (base, sx, sy)
+                    self._outlier_keys.discard(k)
+                for k in [k for k in self._applied if k not in self._pts]:
+                    prev = self._applied.pop(k)
+                    if len(prev[0][0]):
+                        work.append((*prev, -1.0))
+        if not fast:
+            work, add_box = self._plan_sync_acc_bounded(keys, cur_box, prev_center)
+        if self._outlier_keys != prev_outliers:
+            self._walked_cache = None
         if not work:
+            return keys
+        if add_box is not None and not self._grow_acc(*add_box):
             return keys
         ix = np.concatenate([b[0] + sx for b, sx, _sy, _g in work])
         iy = np.concatenate([b[1] + sy for b, _sx, sy, _g in work])
-        self._grow_acc(int(ix.min()), int(iy.min()), int(ix.max()), int(iy.max()))
         (x0, y0), (H, W) = self._acc_lo, self._acc_g.shape
         flat = (iy - y0) * W + (ix - x0)
         # 🔴 2026-10-29：权重**写进预分配缓冲**，不再每槽 concatenate 1216 个临时数组。
@@ -918,25 +1254,25 @@ class KeyframeGridMapper:
         c = self.cfg
         return int(math.ceil((c.obst_top_m - c.ground_tol_m) / c.ray_z_m))
 
-    def _grow_acc(self, xmin: int, ymin: int, xmax: int, ymax: int) -> None:
-        m = 64                                   # 每次多留 6.4 m，边走边长不必每帧重分配
-        if self._acc_g is None:
-            x0, y0 = xmin - m, ymin - m
-            shape = (ymax + 1 + m - y0, xmax + 1 + m - x0)
+    def _grow_acc(self, xmin: int, ymin: int, xmax: int, ymax: int) -> bool:
+        cur = self._acc_box()
+        nxt = _grow_box(cur, xmin, ymin, xmax, ymax)
+        if nxt is None:
+            return False
+        nx0, ny0, nx1, ny1 = nxt
+        if cur is None:
+            shape = (ny1 - ny0, nx1 - nx0)
             for name in _ACC_NAMES:
                 setattr(self, name, np.zeros(shape))
-            self._acc_lo = (x0, y0)
+            self._acc_lo = (nx0, ny0)
             if self.cfg.ray_clear:
                 self._ray_hit = np.zeros((self._ray_z(), *shape), np.int32)
                 self._ray_mis = np.zeros((self._ray_z(), *shape), np.int32)
-            return
-        (x0, y0), (H, W) = self._acc_lo, self._acc_g.shape
-        if xmin >= x0 and ymin >= y0 and xmax < x0 + W and ymax < y0 + H:
-            return
-        nx0 = xmin - m if xmin < x0 else x0
-        ny0 = ymin - m if ymin < y0 else y0
-        nx1 = xmax + 1 + m if xmax >= x0 + W else x0 + W
-        ny1 = ymax + 1 + m if ymax >= y0 + H else y0 + H
+            return True
+        if nxt == cur:
+            return True
+        x0, y0, x1, y1 = cur
+        W, H = x1 - x0, y1 - y0
         for name in _ACC_NAMES + ("_ray_hit", "_ray_mis"):
             old = getattr(self, name)
             if old is None:
@@ -945,6 +1281,7 @@ class KeyframeGridMapper:
             new[..., y0 - ny0:y0 - ny0 + H, x0 - nx0:x0 - nx0 + W] = old
             setattr(self, name, new)
         self._acc_lo = (nx0, ny0)
+        return True
 
     def _kf_ray(self, k: int) -> list:
         """关键帧 k 的射线体素；依赖 _rot 条目、cam_h 与对应 _base[k] 的 t0（回环纯平移且 base 未重算时复用）。
@@ -957,12 +1294,35 @@ class KeyframeGridMapper:
                 and (t_ref is None or np.array_equal(c[1], t_ref))):
             return c
         cfg = self.cfg
-        rxy, rel, cnt, _R = rot
-        h = rel + np.float32(self.cam_h)
-        corr, under = _ground_model(h, cnt, rxy, cfg.ground_offset_max_m, cfg.ground_offset_min_range_m,
-                                    cfg.ground_plane_max_deg, cfg.ground_plane_band_m)
-        h = h - np.float32(corr)
         t = (self._pose[k][:2, 3] if t_ref is None else t_ref).copy()
+        empty = np.zeros((0, 3), np.int64)
+        if not (_pose_xy_ok(t, cfg.res_m) and math.isfinite(self.cam_h)):
+            return [rot, t, None, empty, empty, None, self.cam_h]
+        rxy, rel, cnt, _R = rot
+        finite = np.isfinite(rxy[:, 0]) & np.isfinite(rxy[:, 1]) & np.isfinite(rel) & np.isfinite(cnt)
+        if not bool(finite.all()):
+            rxy, rel, cnt = rxy[finite], rel[finite], cnt[finite]
+        if not len(rxy):
+            c = [rot, t, None, empty, empty, None, self.cam_h]
+            self._ray[k] = c
+            return c
+        with np.errstate(over="ignore", invalid="ignore"):
+            h = rel + np.float32(self.cam_h)
+            corr, under = _ground_model(h, cnt, rxy, cfg.ground_offset_max_m, cfg.ground_offset_min_range_m,
+                                        cfg.ground_plane_max_deg, cfg.ground_plane_band_m)
+            h = h - np.float32(corr)
+        finite_h = np.isfinite(h)
+        if not bool(finite_h.all()):
+            rxy, h = rxy[finite_h], h[finite_h]
+        if not len(rxy) or not math.isfinite(self.cam_h - under):
+            c = [rot, t, None, empty, empty, None, self.cam_h]
+            self._ray[k] = c
+            return c
+        with np.errstate(over="ignore", invalid="ignore"):
+            if not _xy_span_ok(float(rxy[:, 0].min()) + float(t[0]), float(rxy[:, 1].min()) + float(t[1]),
+                               float(rxy[:, 0].max()) + float(t[0]), float(rxy[:, 1].max()) + float(t[1]),
+                               cfg.res_m):
+                return [rot, t, None, empty, empty, None, self.cam_h]
         hits, miss = _ray_voxels(rxy, h, t, self.cam_h - under, cfg)
         Z = self._ray_z()
         hits = hits[(hits[:, 2] >= 0) & (hits[:, 2] < Z)]
@@ -1003,26 +1363,80 @@ class KeyframeGridMapper:
         if not self.cfg.ray_clear or self._ray_hit is None:
             return
         res = self.cfg.res_m
+        cur_box = self._acc_box()
         work: list[tuple[list, int, int, int]] = []
+        pending_add: list[tuple[int, list, int, int, tuple[list, int, int] | None]] = []
+        pending_del: list[tuple[int, tuple[list, int, int]]] = []
         for k in keys:
-            if k not in self._pts:
+            if k not in self._pts or k in self._outlier_keys or k not in self._rot or not self._pose_usable(k):
+                prev = self._ray_applied.get(k)
+                if prev is not None:
+                    pending_del.append((k, prev))
                 continue
             ray = self._kf_ray(k)
+            if not _pose_xy_ok(ray[1], res):
+                prev = self._ray_applied.get(k)
+                if prev is not None:
+                    pending_del.append((k, prev))
+                continue
             d = (self._pose[k][:2, 3] - ray[1]) / res
             sx, sy = int(round(float(d[0]))), int(round(float(d[1])))
             prev = self._ray_applied.get(k)
             if prev is not None and prev[0] is ray and prev[1] == sx and prev[2] == sy:
                 continue
-            if prev is not None:
-                work.append((*prev, -1))
-            work.append((ray, sx, sy, 1))
-            self._ray_applied[k] = (ray, sx, sy)
+            pending_add.append((k, ray, sx, sy, prev))
+        all_rboxes = [
+            (r[2][0] + min(sx, 0), r[2][1] + min(sy, 0), r[2][2] + max(sx, 0), r[2][3] + max(sy, 0))
+            for _k, r, sx, sy, _prev in pending_add if r[2] is not None
+        ]
+        fast = True
+        if all_rboxes:
+            if _grow_box(cur_box,
+                         min(b[0] for b in all_rboxes), min(b[1] for b in all_rboxes),
+                         max(b[2] for b in all_rboxes), max(b[3] for b in all_rboxes)) is None:
+                fast = False
+        for k, prev in pending_del:
+            self._ray_applied.pop(k, None)
+            work.append((*prev, -1))
+        if fast:
+            for k, ray, sx, sy, prev in pending_add:
+                if prev is not None:
+                    work.append((*prev, -1))
+                work.append((ray, sx, sy, 1))
+                self._ray_applied[k] = (ray, sx, sy)
+        else:
+            raw_box: tuple[int, int, int, int] | None = None
+            for k, ray, sx, sy, prev in sorted(pending_add, key=lambda item: item[0]):
+                rb = ray[2]
+                if rb is None:
+                    if prev is not None:
+                        work.append((*prev, -1))
+                    work.append((ray, sx, sy, 1))
+                    self._ray_applied[k] = (ray, sx, sy)
+                    continue
+                b0, b1 = rb[0] + min(sx, 0), rb[1] + min(sy, 0)
+                b2, b3 = rb[2] + max(sx, 0), rb[3] + max(sy, 0)
+                cand_raw = (b0, b1, b2, b3) if raw_box is None else (
+                    min(raw_box[0], b0), min(raw_box[1], b1),
+                    max(raw_box[2], b2), max(raw_box[3], b3),
+                )
+                if _grow_box(cur_box, *cand_raw) is None:
+                    if prev is not None:
+                        self._ray_applied.pop(k, None)
+                        work.append((*prev, -1))
+                    self.skipped_outliers += 1
+                else:
+                    raw_box = cand_raw
+                    if prev is not None:
+                        work.append((*prev, -1))
+                    work.append((ray, sx, sy, 1))
+                    self._ray_applied[k] = (ray, sx, sy)
         for k in [k for k in self._ray_applied if k not in self._pts]:
             work.append((*self._ray_applied.pop(k), -1))
             self._ray.pop(k, None)
         if not work:
             return
-        if len(work) > len(self._ray_applied):
+        if fast and len(work) > len(self._ray_applied):
             # 大半关键帧都挪了（回环）：清零后只加一遍，比逐个"减旧加新"少一半写入。
             self._ray_hit[...] = 0
             self._ray_mis[...] = 0
@@ -1030,9 +1444,9 @@ class KeyframeGridMapper:
         # 平移后的包围盒要装得下；t0 的也要（编码下标以 t0 为准，换布局解码要求它在累加器内）。
         boxes = np.array([(r[2][0] + min(sx, 0), r[2][1] + min(sy, 0), r[2][2] + max(sx, 0), r[2][3] + max(sy, 0))
                           for r, sx, sy, g in work if g > 0 and r[2] is not None], np.int64).reshape(-1, 4)
-        if len(boxes):
-            self._grow_acc(int(boxes[:, 0].min()), int(boxes[:, 1].min()),
-                           int(boxes[:, 2].max()), int(boxes[:, 3].max()))
+        if len(boxes) and not self._grow_acc(int(boxes[:, 0].min()), int(boxes[:, 1].min()),
+                                             int(boxes[:, 2].max()), int(boxes[:, 3].max())):
+            return
         W = self._acc_g.shape[1]
         for r, _sx, _sy, _g in work:
             self._encode_ray(r)
@@ -1134,7 +1548,12 @@ class KeyframeGridMapper:
             line = np.zeros((H, W), np.uint8)
             k = 1.0 / (c.world_scale * c.res_m)
             for q in walked:
-                p = np.column_stack([np.floor(q[:, 0] * k) - x0, np.floor(q[:, 1] * k) - y0]).astype(np.int32)
+                qa = np.asarray(q, float)
+                if not len(qa) or not bool(np.all(np.isfinite(qa))):
+                    continue
+                if float(np.abs(qa).max()) * abs(k) > _MAX_CELL_COORD:
+                    continue
+                p = np.column_stack([np.floor(qa[:, 0] * k) - x0, np.floor(qa[:, 1] * k) - y0]).astype(np.int32)
                 cv2.polylines(line, [p.reshape(-1, 1, 2)], False, 1, 1)
             mis += line.reshape(-1)[cand].astype(np.float32) * np.float32(c.ray_walk_w)
         veto.reshape(-1)[cand] = (hit > 0).any(axis=0) & ~((hit > 0) & (mis < c.ray_beta * hit)).any(axis=0)
@@ -1151,9 +1570,20 @@ class KeyframeGridMapper:
         """关键帧之间的逐帧位姿（地图系，追踪米）挂到最近的前一个关键帧上，存成相对位姿，
         回环后跟着关键帧走。关键帧 1 Hz 时一跳可达 4 m，只靠关键帧连线门控会被尺度误差误断。"""
         k = int(node_id)
-        if k not in self._pose:
+        if k not in self._pose or not self._pose_usable(k):
             return
-        rel = np.linalg.inv(self._pose[k]) @ np.asarray(pose_map_frame, np.float64).reshape(4, 4)
+        Tf = np.asarray(pose_map_frame, np.float64).reshape(4, 4)
+        if not bool(np.all(np.isfinite(Tf))):
+            self.skipped_poses += 1
+            return
+        try:
+            rel = np.linalg.inv(self._pose[k]) @ Tf
+        except np.linalg.LinAlgError:
+            self.skipped_poses += 1
+            return
+        if not bool(np.all(np.isfinite(rel))):
+            self.skipped_poses += 1
+            return
         self._trail.setdefault(k, []).append((rel[:3, 3].copy(), rel[:2, :2].copy(),
                                               None if osc_dist_m is None else float(osc_dist_m)))
         self._trail_arr.pop(k, None)
@@ -1184,11 +1614,19 @@ class KeyframeGridMapper:
 
     def _walked(self, gate_m: float, gate_frac: float, max_hop_m: float) -> list[np.ndarray]:
         s = self.cfg.world_scale
+        res = self.cfg.res_m
         keys = sorted(self._pose)
         if not keys:
             return []
         # 每个关键帧先放自己，再放挂在它上面的轨迹点；位姿批量套，1200 帧时逐帧 Python 循环要 15 ms。
-        Ts = np.array([self._pose[k] for k in keys])
+        cur_box = self._acc_box()
+        bad_set = {
+            k for k in keys
+            if k in self._outlier_keys or not self._pose_usable(k)
+            or (cur_box is not None and not self._xy_near_box(
+                float(self._pose[k][0, 3]), float(self._pose[k][1, 3]), cur_box, res))
+        }
+        Ts = np.array([np.eye(4) if k in bad_set else self._pose[k] for k in keys])
         tr = [self._trail_xy_d(k) for k in keys]
         n = np.array([1 + len(t[0]) for t in tr])
         owner = np.repeat(np.arange(len(keys)), n)
@@ -1201,8 +1639,25 @@ class KeyframeGridMapper:
         if tail.any():
             rel[tail] = np.concatenate([t[0] for t in tr])
             d[tail] = np.concatenate([t[1] for t in tr])
-        p = (Ts[owner, :2, 3] + np.einsum("nij,nj->ni", Ts[owner, :2, :3], rel)) * s
-        step = np.hypot(*(p[1:] - p[:-1]).T)
+        with np.errstate(over="ignore", invalid="ignore"):
+            p_trk = Ts[owner, :2, 3] + np.einsum("nij,nj->ni", Ts[owner, :2, :3], rel)
+            p = p_trk * s
+        if bad_set:
+            bad_owner = np.array([k in bad_set for k in keys], bool)
+            p[bad_owner[owner]] = np.nan
+        limit_m = _MAX_CELL_COORD * res
+        valid_p = (np.isfinite(p_trk[:, 0]) & np.isfinite(p_trk[:, 1])
+                   & (np.abs(p_trk[:, 0]) <= limit_m) & (np.abs(p_trk[:, 1]) <= limit_m)
+                   & np.isfinite(p[:, 0]) & np.isfinite(p[:, 1]))
+        if cur_box is not None:
+            bx0, by0, bx1, by1 = cur_box
+            max_span_m = _MAX_GRID_SIDE * res
+            valid_p &= ((np.maximum(p_trk[:, 0], bx1 * res) - np.minimum(p_trk[:, 0], bx0 * res)) <= max_span_m)
+            valid_p &= ((np.maximum(p_trk[:, 1], by1 * res) - np.minimum(p_trk[:, 1], by0 * res)) <= max_span_m)
+        if not bool(valid_p.all()):
+            p[~valid_p] = np.nan
+        with np.errstate(over="ignore", invalid="ignore"):
+            step = np.hypot(*(p[1:] - p[:-1]).T)
         dd = d[1:] - d[:-1]                        # 任一端没有 OSC 路程 → NaN → 退回硬门限
         limit = np.where(np.isnan(dd), max_hop_m * s, np.nan_to_num(dd) * (1 + gate_frac) + gate_m)
         cuts = np.flatnonzero(~(step <= limit)) + 1
@@ -1214,10 +1669,17 @@ class KeyframeGridMapper:
         for k, T in poses.items():
             if k in self._pose:
                 T = np.array(T, np.float64).reshape(4, 4)
+                if not bool(np.all(np.isfinite(T))):
+                    self.skipped_poses += 1
+                    continue
                 if np.array_equal(T, self._pose[k]):
                     continue
-                moved = max(moved, float(np.linalg.norm(T[:3, 3] - self._pose[k][:3, 3])))
+                with np.errstate(over="ignore", invalid="ignore"):
+                    step = float(np.linalg.norm(T[:3, 3] - self._pose[k][:3, 3]))
+                if math.isfinite(step):
+                    moved = max(moved, step)
                 self._pose[k] = T
+                self._outlier_keys.discard(k)
                 self._dirty.add(k)
                 self._ver += 1
         return moved
@@ -1237,7 +1699,13 @@ class KeyframeGridMapper:
         if not self._pose:
             return None
         p = np.asarray(xy_track, float)
-        k = min(self._pose, key=lambda i: float(np.hypot(*(self._pose[i][:2, 3] - p))))
+        if not bool(np.all(np.isfinite(p))):
+            return None
+        cands = [i for i in self._pose if i not in self._outlier_keys and self._pose_usable(i)]
+        if not cands:
+            return None
+        px, py = float(p[0]), float(p[1])
+        k = min(cands, key=lambda i: math.hypot(float(self._pose[i][0, 3]) - px, float(self._pose[i][1, 3]) - py))
         T = self._pose[k]
         yaw = math.atan2(T[1, 0], T[0, 0])
         d = p - T[:2, 3]
@@ -1247,11 +1715,85 @@ class KeyframeGridMapper:
     def resolve(self, anc: tuple[int, tuple[float, float]]) -> tuple[float, float] | None:
         k, (lx, ly) = anc
         T = self._pose.get(k)
-        if T is None:
+        if T is None or not bool(np.all(np.isfinite(T))):
             return None
         yaw = math.atan2(T[1, 0], T[0, 0])
         c, s = math.cos(yaw), math.sin(yaw)
         return float(T[0, 3] + c * lx - s * ly), float(T[1, 3] + s * lx + c * ly)
+
+    def _grid_dims(self, lo_x: float, lo_y: float, hi_x: float, hi_y: float,
+                   *, pad_override: float | None = None
+                   ) -> tuple[np.ndarray, np.ndarray, int, int] | None:
+        c = self.cfg
+        pad = float(c.pad_m if pad_override is None else pad_override)
+        if not (math.isfinite(pad) and pad >= 0.0 and _xy_span_ok(lo_x, lo_y, hi_x, hi_y, c.res_m)):
+            return None
+        with np.errstate(over="ignore", invalid="ignore"):
+            p_lo_x, p_lo_y = lo_x - pad, lo_y - pad
+            p_hi_x, p_hi_y = hi_x + pad, hi_y + pad
+        if not _xy_span_ok(p_lo_x, p_lo_y, p_hi_x, p_hi_y, c.res_m):
+            return None
+        lo_i = np.floor(np.array([p_lo_x, p_lo_y], float) / c.res_m).astype(np.int64)
+        lo = lo_i * c.res_m
+        hi = np.array([p_hi_x, p_hi_y], float)
+        wh = np.ceil((hi - lo) / c.res_m).astype(np.int64) + 1
+        w, h = int(wh[0]), int(wh[1])
+        return (lo_i, lo, w, h) if _grid_shape_ok(w, h) else None
+
+    def _bounded_grid_frame(
+        self,
+        allxy: np.ndarray,
+        seen_box: tuple[float, float, float, float] | None,
+        extra_xy: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, int, int]:
+        # 原点对齐到 res 整数倍：图长大时旧格子编号含义不变，调试时两帧可以直接逐格比。
+        if bool(np.all(np.isfinite(allxy))):
+            mn = allxy.min(axis=0)
+            mx = allxy.max(axis=0)
+            fast = self._grid_dims(float(mn[0]), float(mn[1]), float(mx[0]), float(mx[1]))
+            if fast is not None:
+                return fast
+        res = self.cfg.res_m
+        cur: tuple[float, float, float, float] | None = None
+        pad_override: float | None = None
+        if seen_box is not None:
+            if self._grid_dims(*seen_box) is not None:
+                cur = seen_box
+            elif self._grid_dims(*seen_box, pad_override=0.0) is not None:
+                cur = seen_box
+                pad_override = 0.0
+        pose_keys = [k for k in self._pose if k not in self._outlier_keys and self._pose_usable(k)]
+        if pose_keys:
+            if cur is None:
+                ref = self._anchor_ref(pose_keys, self._acc_box(), None)
+                pose_keys.sort(key=lambda k: (
+                    math.hypot(float(self._pose[k][0, 3]) - ref[0], float(self._pose[k][1, 3]) - ref[1]),
+                    k,
+                ))
+            else:
+                pose_keys.sort()
+        cands: list[tuple[float, float]] = [
+            (float(self._pose[k][0, 3]), float(self._pose[k][1, 3])) for k in pose_keys
+        ]
+        if extra_xy is not None:
+            for row in np.asarray(extra_xy, float).reshape(-1, 2):
+                cands.append((float(row[0]), float(row[1])))
+        for ax, ay in cands:
+            if not _xy_coord_ok(ax, ay, res):
+                continue
+            cand = (ax, ay, ax, ay) if cur is None else (
+                min(cur[0], ax), min(cur[1], ay), max(cur[2], ax), max(cur[3], ay)
+            )
+            if self._grid_dims(*cand, pad_override=pad_override) is not None:
+                cur = cand
+        if cur is not None:
+            dims = self._grid_dims(*cur, pad_override=pad_override)
+            if dims is not None:
+                return dims
+        dims = self._grid_dims(0.0, 0.0, 0.0, 0.0)
+        if dims is not None:
+            return dims
+        return np.zeros(2, np.int64), np.zeros(2, float), 1, 1
 
     def rasterize(self, extra_xy: np.ndarray | None = None) -> NavGrid:
         """当前全部关键帧 → NavGrid（未 build）。``extra_xy``：还要包进图里的点（追踪米，如当前位姿）。
@@ -1260,7 +1802,11 @@ class KeyframeGridMapper:
         朝向或 cam_h 变了才重投。输出只裁剪累加器，不再每次拼接全部关键帧的格。"""
         c = self.cfg
         dirty, self._dirty = {k for k in self._dirty if k in self._pts}, set()
+        cur_box = self._acc_box()
         for k in dirty:
+            if not self._pose_usable(k) or (cur_box is not None and self._pose_far_from_box(k, cur_box)):
+                self._drop_cache(k)
+                continue
             self._rotated(k)
         self._update_cam_h()
         if c.repl_clear:
@@ -1268,24 +1814,23 @@ class KeyframeGridMapper:
         self._sync_ray(self._sync_acc(dirty))
         veto = self._ray_veto(self.walked()) if self.cfg.ray_clear else None
         pts = []
+        seen_box: tuple[float, float, float, float] | None = None
         if self._acc_g is not None:
             seen = (self._acc_g > 0.5) | (self._acc_o > 0.5)
             rows, cols = np.flatnonzero(seen.any(axis=1)), np.flatnonzero(seen.any(axis=0))
             if len(rows):
                 x0, y0 = self._acc_lo
-                pts.append(np.array([[x0 + cols[0], y0 + rows[0]], [x0 + cols[-1], y0 + rows[-1]]], float)
-                           * c.res_m + 0.5 * c.res_m)
-        anchors = [T[:2, 3] for T in self._pose.values()]
+                sb = np.array([[x0 + cols[0], y0 + rows[0]], [x0 + cols[-1], y0 + rows[-1]]], float) \
+                    * c.res_m + 0.5 * c.res_m
+                pts.append(sb)
+                seen_box = (float(sb[0, 0]), float(sb[0, 1]), float(sb[1, 0]), float(sb[1, 1]))
+        anchors = [T[:2, 3] for k, T in self._pose.items() if k not in self._outlier_keys]
         if extra_xy is not None:
             anchors += list(np.asarray(extra_xy, float).reshape(-1, 2))
         if anchors:
             pts.append(np.array(anchors, float))
         allxy = np.vstack(pts) if pts else np.zeros((1, 2))
-        # 原点对齐到 res 整数倍：图长大时旧格子编号含义不变，调试时两帧可以直接逐格比。
-        lo_i = np.floor((allxy.min(axis=0) - c.pad_m) / c.res_m).astype(np.int64)
-        lo = lo_i * c.res_m
-        hi = allxy.max(axis=0) + c.pad_m
-        w, h = (np.ceil((hi - lo) / c.res_m).astype(int) + 1)
+        lo_i, lo, w, h = self._bounded_grid_frame(allxy, seen_box, extra_xy)
         n_g, n_o, o_n, o_m, g_n, o_mk = (np.zeros((h, w)) for _ in range(6))
         if self._acc_g is not None:
             (x0, y0), (H, W) = self._acc_lo, self._acc_g.shape
@@ -1325,10 +1870,15 @@ class KeyframeGridMapper:
 
         因果：只用新帧入图那一刻的位姿。返回被改了作废掩码的旧关键帧（要重算 base、重新入累加器）。"""
         c = self.cfg
-        new = sorted((k for k in dirty if k in self._t and k not in self._repl_seen), key=lambda k: self._t[k])
+        new = sorted((k for k in dirty if k in self._t and k in self._rot
+                      and k not in self._repl_seen and k not in self._outlier_keys
+                      and self._pose_usable(k)), key=lambda k: self._t[k])
         if not new:
             return set()
-        ids = np.array([k for k in self._pts if k in self._t], np.int64)
+        ids = np.array([k for k in self._pts if k in self._t and k not in self._outlier_keys
+                        and self._pose_usable(k)], np.int64)
+        if not len(ids):
+            return set()
         ts = np.array([self._t[k] for k in ids])
         xy = np.array([self._pose[k][:2, 3] for k in ids]).reshape(-1, 2)
         reach = c.range_m + c.repl_r_m + 2.0 * c.res_m
@@ -1343,7 +1893,10 @@ class KeyframeGridMapper:
             ux, uy = b[0][u] + sx, b[1][u] + sy
             mg = int(c.repl_margin_cells)
             bx, by = int(ux.min()) - mg, int(uy.min()) - mg
-            mask = np.zeros((int(ux.max()) - bx + 1 + mg, int(uy.max()) - by + 1 + mg), bool)
+            mw, mh = int(ux.max()) - bx + 1 + mg, int(uy.max()) - by + 1 + mg
+            if not _grid_shape_ok(mw, mh):
+                continue
+            mask = np.zeros((mw, mh), bool)
             mask[ux - bx, uy - by] = True
             if mg > 0:
                 # 新帧自己的障碍格膨胀 mg 格，从否决格里扣掉（新帧还没被否决过，b[3] 就是全量口径）。
@@ -1361,10 +1914,14 @@ class KeyframeGridMapper:
                 j = int(j)
                 vox = self._repl_vox.get(j)
                 if vox is None or vox[4] != self.cam_h:
+                    if j not in self._rot:
+                        continue
                     self._kf_base(j)
-                    vox = self._repl_vox[j]
+                    vox = self._repl_vox.get(j)
+                    if vox is None:
+                        continue
                 vi, vx, vy, t0, _h = vox
-                if not len(vi):
+                if not len(vi) or not _pose_xy_ok(t0, c.res_m):
                     continue
                 d = (self._pose[j][:2, 3] - t0) / c.res_m
                 cx = vx + (int(round(float(d[0]))) - bx)
