@@ -4183,6 +4183,61 @@ def test_explore_reports_start_unknown_on_isolated_walked_unk_island() -> None:
     assert "frontiers" in sess.last_timing
 
 
+def test_frontiers_and_explore_ignore_unk_walked_strip_near_outer_free() -> None:
+    """复现 s6：脱盲缓行中途 walked UNK 细条距外圈 FREE < reach_m（含 0 格或 1 格杂 FREE）时，仍报 start_unknown 且不落 UNK 目标。"""
+    from backend.nav_grid import FREE, UNK, GridMeta, NavGrid
+    from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession, frontiers
+
+    meta = GridMeta(resolution_m=0.1, origin_xy_m=(-4.0, -4.0), world_scale=1.0)
+    g_base = np.full((80, 80), UNK, dtype=np.uint8)
+    probe = NavGrid(g_base.copy(), meta)
+    for r in range(80):
+        for c in range(80):
+            wx, wy = probe.to_world((r, c))
+            if 1.6 <= math.hypot(wx, wy) <= 3.2:
+                g_base[r, c] = FREE
+
+    # walked 从 (0, 0) 走到 (1.0, 0.0)：距外圈 FREE（1.6 m）仅 0.6 m <= reach_m，但中间仍隔 UNK 沟壑
+    walked_strip = [np.column_stack([np.linspace(0.0, 1.0, 11), np.zeros(11)])]
+    m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    m.add_keyframe(0, np.zeros((1, 3), np.float32), np.eye(4))
+    m.walked = lambda: walked_strip  # type: ignore[method-assign]
+    m.rasterize = lambda extra=None: NavGrid(g_base.copy(), meta)  # type: ignore[method-assign]
+    ng0 = NavGrid(g_base.copy(), meta)
+    ng0.build(radius_m=0.32, walked=walked_strip)
+    assert frontiers(ng0, (1.0, 0.0), limit=20) == []
+
+    sess = NavSession(m, radius_m=0.32)
+    sess.explore()
+    info0 = sess.on_map_update({"state": "localized", "xy": (1.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert sess.mode == "explore" and info0["accepted"] is False
+    assert info0["reason"] == "start_unknown" and info0["frontiers"] == 0
+
+    # 细条前端贴到 1 格杂 FREE（< 0.25 m²）仍未连通外圈主 FREE：继续报 start_unknown，不误报 frontier_too_close 或拉回原点
+    g_one = g_base.copy()
+    sn_tip = ng0.snap_to_center((1.0, 0.0), 0.2)
+    assert sn_tip is not None
+    g_one[sn_tip[0]] = FREE
+    m.rasterize = lambda extra=None: NavGrid(g_one.copy(), meta)  # type: ignore[method-assign]
+    info1 = sess.on_map_update({"state": "localized", "xy": (1.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert sess.mode == "explore" and info1["accepted"] is False
+    assert info1["reason"] == "start_unknown" and info1["frontiers"] == 0
+
+    # 走出盲区连上外圈 FREE（走到 2.1 m 处）：立刻返回 ok，且每个 frontier 目标格本身都是 FREE
+    walked_out = [np.column_stack([np.linspace(0.0, 2.1, 22), np.zeros(22)])]
+    m.walked = lambda: walked_out  # type: ignore[method-assign]
+    ng2 = NavGrid(g_base.copy(), meta)
+    ng2.build(radius_m=0.32, walked=walked_out)
+    fs2 = frontiers(ng2, (2.1, 0.0), limit=20)
+    assert len(fs2) > 0
+    for f in fs2:
+        rc = ng2.to_cell(f.goal_xy_m)
+        assert rc is not None and ng2.grid[rc] == FREE
+    m.rasterize = lambda extra=None: NavGrid(g_base.copy(), meta)  # type: ignore[method-assign]
+    info2 = sess.on_map_update({"state": "localized", "xy": (2.1, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert info2["accepted"] is True and info2["reason"] == "ok" and info2["frontiers"] > 0
+
+
 def test_geodesic_and_frontiers_fast_matches_heapq_and_edges() -> None:
     """scipy 测地距离与 ROI 裁剪 frontiers 与纯 Python heapq 回退语义一致（含 mask[start]=False 与四边边界）。"""
     import cv2

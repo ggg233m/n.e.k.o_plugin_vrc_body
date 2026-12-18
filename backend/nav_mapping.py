@@ -2214,6 +2214,8 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     if rr_e.size == 0:
         return []
     reach = ng.center & (ng.labels == ng.labels[s])
+    if not bool((reach & (g == FREE)).any()):
+        return []
     geo = _geodesic(reach, s)
     fin_geo = np.isfinite(geo)
     k = max(1, int(math.ceil(reach_m / cw)))
@@ -2242,7 +2244,7 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
         c_hi = min(W, int(cs.max()) + k + 1)
         m = np.zeros((r_hi - r_lo, c_hi - c_lo), np.uint8)
         m[rs - r_lo, cs - c_lo] = 1
-        cand = (cv2.dilate(m, ker) > 0) & fin_geo[r_lo:r_hi, c_lo:c_hi]
+        cand = (cv2.dilate(m, ker) > 0) & fin_geo[r_lo:r_hi, c_lo:c_hi] & (g[r_lo:r_hi, c_lo:c_hi] == FREE)
         if not cand.any():
             continue
         rr, cc = np.nonzero(cand)
@@ -2543,32 +2545,44 @@ class NavSession:
             _t0 = time.perf_counter()
             fs = frontiers(ng, here, limit=20)
             _t("frontiers", _t0)
-            if not fs and saved:
+
+            def _is_unk_island() -> tuple[Any, bool]:
+                sn_cur = ng.snap_to_center(here, 0.5)
+                if sn_cur is None:
+                    return None, False
+                lbl_cur = int(ng.labels[sn_cur[0]])
+                if lbl_cur <= 0:
+                    return sn_cur, True
+                comp_free = int(((ng.labels == lbl_cur) & (ng.grid == FREE)).sum())
+                if comp_free == 0:
+                    return sn_cur, True
+                cw2 = float(ng.meta.cell_world_m) ** 2
+                if comp_free * cw2 < 0.25:
+                    tot_free = int((ng.grid == FREE).sum())
+                    if tot_free * cw2 >= 2.0 and comp_free * 20 < tot_free:
+                        return sn_cur, True
+                return sn_cur, False
+
+            sn, in_unk_island = _is_unk_island()
+            if (not fs or in_unk_island) and saved:
                 _t0 = time.perf_counter()
                 _retract_blocks()
                 _t("build", _t0)
                 _t0 = time.perf_counter()
                 fs = frontiers(ng, here, limit=20)
                 _t("frontiers", _t0)
+                sn, in_unk_island = _is_unk_island()
+            if sn is None or in_unk_island:
+                # 起点不在已观测可走中心区，或连通分量仅含 walked 踩出的 UNK 细条（0 格或 < 0.25 m²
+                # 且远小于外部主 FREE 区）：保持 explore 并报 start_unknown / start_<kind>，
+                # 既不误报 no_frontier，也不让跨 UNK 沟壑的残留前沿触发 frontier_too_close 中断脱盲。
+                res["anchor"] = None
+                info["frontiers"] = 0
+                info["accepted"] = False
+                info["reason"] = "start_unknown" if in_unk_island else f"start_{ng.classify(here)}"
+                return res
             info["frontiers"] = len(fs)
             if not fs:
-                sn = ng.snap_to_center(here, 0.5)
-                in_unk_island = False
-                if sn is not None:
-                    lbl = int(ng.labels[sn[0]])
-                    # 冷启动重复 (0, 0) walked 点会被 NavGrid.build 画成 1 格 center，
-                    # 但其整个连通分量内不含任何已观测 FREE 格（仍困在 UNK 盲区里）；
-                    # 不能把这种孤立 walked 岛误判为「全图已探完 no_frontier」。
-                    in_unk_island = lbl <= 0 or not bool(
-                        ((ng.labels == lbl) & (ng.grid == FREE)).any()
-                    )
-                if sn is None or in_unk_island:
-                    # 起点不在已观测可走中心区（例如冷启动站在脚下 ~1.3 m 双目盲区里）：
-                    # 保持 explore 模式并明确报 start_<kind>，不要误报为「已探完 no_frontier」。
-                    res["anchor"] = None
-                    info["accepted"] = False
-                    info["reason"] = "start_unknown" if in_unk_island else f"start_{ng.classify(here)}"
-                    return res
                 res["mode"], res["anchor"] = "done", None
                 info["reason"] = "no_frontier"
                 return res
