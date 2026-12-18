@@ -584,15 +584,24 @@ if ($("worldSet")) $("worldSet").onclick = async () => {
   const key = $("worldKeyInput").value.trim() || $("worldPick").value;
   if (!key) { $("msg").textContent = "先选一个已记录的世界，或填 world_key。"; return; }
   $("msg").textContent = "设置世界身份…";
+  let rejectNote = "";
   try {
     const res = await command("/worldmodel/world", {world_key: key});
     const bad = res.accepted === false;
-    $("msg").textContent = bad ? `设置世界身份被拒：${res.reason || ""}` : "世界身份已设置";
-    $("worldHint").textContent = bad
-      ? `被拒：${res.reason || ""}`
-      : "已设置。正在跑的这场会话拿不到它（tracker 在启动时才建）：点「停止」再「启动」，之后跨会话检索与世界先验才会生效。";
+    const detail = res.error || res.reason || "";
+    $("msg").textContent = bad ? `设置世界身份被拒：${detail}` : "世界身份已设置";
+    if (bad) {
+      rejectNote = `⚠️ 被拒：${detail}`;
+      $("worldHint").textContent = rejectNote;
+    } else {
+      $("worldHint").textContent = "已设置。下次启动建图时将按该世界身份加载地点记忆与先验。";
+    }
   } catch (e) { $("msg").textContent = `设置世界身份失败：${e.message}`; }
   await loadWorldIdentity();
+  if (rejectNote) {
+    const cur = $("worldHint").textContent;
+    $("worldHint").textContent = cur ? `${rejectNote}｜ ${cur}` : rejectNote;
+  }
 };
 
 // 切图层：立刻重画，不必等下一拍。也清掉 lastPng，否则同一张图会不刷新。

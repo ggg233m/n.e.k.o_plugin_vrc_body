@@ -201,6 +201,32 @@ class WorldModel:
             self._save_identity()
             return self._identity_payload()
 
+    def set_world_if_same_key(
+        self,
+        world_key: Any,
+        world_name: Any = None,
+        *,
+        reason: str,
+        error: str,
+    ) -> dict[str, Any]:
+        """仅当归一化后的 ``world_key`` 与当前一致时更新（如补写 ``world_name``），否则原样拒绝。
+
+        在 ``self._lock`` 内原子完成归一化比较与拒绝快照，不修改状态也不落盘。
+        """
+        with self._lock:
+            normalized_key, _ = self._normalize(world_key, world_name)
+            if normalized_key == self._world_key:
+                return self.set_world(world_key, world_name)
+            payload = self._identity_payload()
+            payload.update({
+                "accepted": False,
+                "reason": reason,
+                "error": error,
+                "world_name": self._world_name,
+                "memory_partition": self._memory_partition_locked(),
+            })
+            return payload
+
     def _identity_payload(self) -> dict[str, Any]:
         """构造 POST ``/worldmodel/world`` 的响应体。调用方已持有锁。"""
         source = self._world_source

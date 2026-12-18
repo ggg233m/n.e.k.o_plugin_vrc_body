@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from collections import deque
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -537,6 +538,9 @@ class BackendService:
         # policy 头要左目 RGB 才让感知循环多采一路彩色。必须在 navmesh 会话 start 之前
         # 设置（need_rgb 在感知循环入口算一次）。
         self.navmesh.policy_frames = self._policy_enabled()
+        # 串行化 navmesh_start 与 world_model_set_world（锁序：_navmesh_world_lock →
+        # navmesh.life_lock → world_model._lock），避免判完未运行就并发启动的竞态。
+        self._navmesh_world_lock = threading.Lock()
         self._control_metrics_lock = threading.Lock()
         self._control_metrics = {
             "count": 0,
@@ -648,9 +652,11 @@ class BackendService:
 
     def navmesh_start(self, record: bool = False, record_images: bool = False,
                       semantic: bool | None = None) -> dict[str, Any]:
-        if not self._started:
-            return {**self.navmesh.status(), "ok": False, "reason": "backend_not_started"}
-        return {**self.navmesh.start(record=record, record_images=record_images, semantic=semantic), "ok": True}
+        with self._navmesh_world_lock:
+            if not self._started:
+                return {**self.navmesh.status(), "ok": False, "reason": "backend_not_started"}
+            res = self.navmesh.start(record=record, record_images=record_images, semantic=semantic)
+            return {"ok": True, **res}
 
     def navmesh_semantic_landmarks(self, query: str | None = None, category: str | None = None,
                                    navigable_only: bool = False, include_overhead: bool = False) -> dict[str, Any]:
@@ -666,7 +672,7 @@ class BackendService:
         )
 
     def navmesh_stop(self) -> dict[str, Any]:
-        return {**self.navmesh.stop(), "ok": True}
+        return {"ok": True, **self.navmesh.stop()}
 
     def navmesh_goto(self, x: Any, y: Any) -> dict[str, Any]:
         try:
@@ -2314,8 +2320,22 @@ class BackendService:
 
         世界身份不依赖子系统运行：即使未 start() 甚至 disabled 也允许设置，
         因为「知道自己在哪个世界」是记忆分区的根，比子系统是否跑起来更底层。
+        但建图（navmesh）运行中（含 stop 超时仍有存活线程）禁止切换到不同世界键，
+        要求用户先手动停止后再切换；同世界键幂等提交（如仅补 world_name）仍允许。
         """
-        return self.world_model.set_world(world_key, world_name)
+        with self._navmesh_world_lock:
+            nav = self.navmesh
+            life_lock = getattr(nav, "life_lock", None) if nav is not None else None
+            guard = life_lock if (life_lock is not None and hasattr(life_lock, "__enter__")) else nullcontext()
+            with guard:
+                if nav is not None and nav.running:
+                    return self.world_model.set_world_if_same_key(
+                        world_key,
+                        world_name,
+                        reason="navmesh_running",
+                        error="建图正在运行中，请先手动停止后再切换世界身份",
+                    )
+                return self.world_model.set_world(world_key, world_name)
 
     # ---- 动作时间轴（路线历史通道） ----------------------------------------
 

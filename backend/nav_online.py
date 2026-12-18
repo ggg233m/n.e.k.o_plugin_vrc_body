@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import json
 import math
 import queue
@@ -230,6 +231,9 @@ class OnlineNavConfig:
             self.loop = replace(self.loop, world_scale=self.world_scale)
         if self.semantic.world_scale != self.world_scale:
             self.semantic = replace(self.semantic, world_scale=self.world_scale)
+        if self.xsession.loop.world_scale != self.world_scale:
+            self.xsession = replace(self.xsession,
+                                    loop=replace(self.xsession.loop, world_scale=self.world_scale))
 
     @classmethod
     def from_plugin(cls, nav: Any) -> "OnlineNavConfig":
@@ -341,7 +345,7 @@ class KeyframePolicy:
         moved = d >= c.kf_dist_m or dyaw >= c.kf_turn_deg
         if not moved and t - self.at < c.kf_max_age_s:
             return None
-        if abs(yaw_rate_dps) > c.kf_defer_dps:
+        if not (abs(yaw_rate_dps) <= c.kf_defer_dps):
             if self.defer_since is None:
                 self.defer_since = t
             if t - self.defer_since < c.kf_defer_max_s and d < c.kf_defer_max_m:
@@ -459,7 +463,8 @@ class SessionRecorder:
             self._check_size_locked()
 
     def keyframe(self, k: int, pts: np.ndarray, T_dr: np.ndarray, T_map: np.ndarray, dist_m: float,
-                 feat: Any, images: tuple[np.ndarray, np.ndarray] | None = None) -> None:
+                 feat: Any, images: tuple[np.ndarray, np.ndarray] | None = None,
+                 *, copy_images: bool = True) -> None:
         """排队落盘（2026-10-29 起异步）：本函数在**建图线程**里被调，只做拷贝+入队，
         np.savez/2×PNG 的 146 ms 全部移交专职写线程（见 __init__ 注释）。
         停止后仍可安全调用（直接丢弃）——与旧同步行为一致。
@@ -474,8 +479,8 @@ class SessionRecorder:
                           size=np.array(feat.size), eye_y=np.array(feat.eye_y))
         imgs = None
         if images is not None and self.images:
-            # 拷贝必须在调用线程做：感知线程下一拍就会复用这块缓冲。
-            imgs = [np.array(img, copy=True) for img in images]
+            # 外部调用默认拷贝防复用；若调用方（如 _commit_keyframe）已独占拷贝则直接转交。
+            imgs = [np.array(img, copy=True) for img in images] if copy_images else list(images)
         with self._lock:
             if self.stopped is not None:
                 return
@@ -903,6 +908,13 @@ def _steamvr_failed(exc: BaseException | None) -> str:
     return f"打开 SteamVR 失败（{raw or '未知原因'}）。{_STEAMVR_TIPS}"
 
 
+# FrameTiming(0) 位姿护栏阈值：
+# - (m_nFrameIndex, m_flSystemTimeInSeconds) 超过 _FT_STALE_S 未推进视为停滞，回退 hmd_rotation()；
+# - 与本拍 hmd_rotation() 相对旋转角超过 _FT_MAX_ANGLE_DEG 视为异常帧，回退 hmd_rotation()。
+_FT_STALE_S = 0.4
+_FT_MAX_ANGLE_DEG = 45.0
+
+
 class OpenVRSensors:
     """同一个 OpenVR Background 会话里取 HMD 姿态和镜像双目。
 
@@ -910,13 +922,18 @@ class OpenVRSensors:
     ``openvr`` 惰性导入：没装 / SteamVR 没开时 ``open()`` 抛出，不影响 backend 其他部分。
     """
 
-    def __init__(self, target_width: int = 720) -> None:
+    def __init__(self, target_width: int = 720, *, clock: Callable[[], float] | None = None) -> None:
         self.target_width = int(target_width)
+        self._clock: Callable[[], float] = time.perf_counter if clock is None else clock
         self._vr: Any = None
         self._system: Any = None
+        self._compositor: Any = None
         self._inited = False          # init 成功过才允许 shutdown（见 close）
         self._device = self._context = None
         self._eyes: list[Any] = []
+        self.last_stereo_rotation: np.ndarray | None = None
+        self._ft_last_key: tuple[int, float] | None = None
+        self._ft_last_advance_at: float | None = None
         self._poses: Any = None
         self._dev_props: dict[int, dict[str, Any]] = {}
         self.fx = self.cx = self.cy = 0.0
@@ -924,6 +941,8 @@ class OpenVRSensors:
         self.size = (0, 0)
 
     def open(self) -> dict[str, Any]:
+        self._ft_last_key = None
+        self._ft_last_advance_at = None
         import openvr
 
         from .openvr_mirror import MirrorEye, create_device, projection_intrinsics
@@ -945,6 +964,7 @@ class OpenVRSensors:
             self.baseline_m = float(eye_x[1] - eye_x[0])
             self._device, self._context = create_device()
             compositor = openvr.VRCompositor()
+            self._compositor = compositor
             for eye in (openvr.Eye_Left, openvr.Eye_Right):
                 self._eyes.append(MirrorEye(compositor, self._device, self._context, eye,
                                             gpu_downscale=(self.target_width, 1)))
@@ -983,16 +1003,80 @@ class OpenVRSensors:
         # estimate. But first we must check whether VRChat stick locomotion moves
         # the HMD in the tracking universe at all (it moves the avatar, not the
         # play area), so this line only RECORDS; it changes no behaviour.
+        rot = np.array([[m[i][j] for j in range(3)] for i in range(3)], float)
+        if not np.all(np.isfinite(rot)):
+            return None
         self.last_hmd_position = np.array([m[0][3], m[1][3], m[2][3]], float)
-        return np.array([[m[i][j] for j in range(3)] for i in range(3)], float)
+        return rot
+
+    def _capture_frame_timing_rotation(self) -> np.ndarray | None:
+        """读取合成器最近一帧的 HMD 旋转（OpenVR 站立系 3×3）。
+
+        注意：``pyopenvr`` 的封装 ``comp.getFrameTiming(0)`` 不会初始化
+        ``Compositor_FrameTiming.m_nSize``（默认 0，应为 ``sizeof(ft)``），
+        OpenVR 原生层会直接拒掉并返回 False；必须显式填入 ``m_nSize`` 后直调
+        ``function_table.getFrameTiming``。不可用或无效时返回 ``None``，
+        由上层回退到 ``hmd_rotation()``（predict=0.0）。
+        """
+        comp = self._compositor
+        vr = self._vr
+        if comp is None or vr is None:
+            return None
+        try:
+            if comp.getTrackingSpace() != vr.TrackingUniverseStanding:
+                return None
+            ft = vr.Compositor_FrameTiming()
+            ft.m_nSize = ctypes.sizeof(ft)
+            ok = comp.function_table.getFrameTiming(ctypes.byref(ft), 0)
+            pose = ft.m_HmdPose
+            if (not ok or not pose.bDeviceIsConnected or not pose.bPoseIsValid
+                    or pose.eTrackingResult != vr.TrackingResult_Running_OK):
+                return None
+            m = pose.mDeviceToAbsoluteTracking
+            rot = np.array([[float(m[i][j]) for j in range(3)] for i in range(3)], float)
+            if not np.all(np.isfinite(rot)):
+                return None
+            if not (abs(float(np.linalg.det(rot)) - 1.0) < 1e-2):
+                return None
+            if not (float(np.max(np.abs(rot.T @ rot - np.eye(3)))) < 1e-2):
+                return None
+            ft_idx = int(ft.m_nFrameIndex)
+            ft_ts = float(ft.m_flSystemTimeInSeconds)
+            if not math.isfinite(ft_ts):
+                return None
+            now = float(self._clock())
+            if self._ft_last_key is None:
+                self._ft_last_key = (ft_idx, ft_ts)
+                self._ft_last_advance_at = now
+                return rot
+            prev_idx, prev_ts = self._ft_last_key
+            if ft_idx < prev_idx or ft_ts < prev_ts:
+                return None
+            if ft_idx > prev_idx or ft_ts > prev_ts:
+                self._ft_last_key = (ft_idx, ft_ts)
+                self._ft_last_advance_at = now
+                return rot
+            if self._ft_last_advance_at is None or (now - self._ft_last_advance_at) > _FT_STALE_S:
+                return None
+            return rot
+        except Exception:                                 # noqa: BLE001 - 回退到 predict=0.0
+            return None
 
     def read_stereo_rgb(self) -> tuple[np.ndarray, np.ndarray] | None:
         """两眼同帧 RGB（记忆缩略图要彩色）；``read_stereo`` 是它的灰度版。"""
-        from .openvr_mirror import read_stereo
-
-        left, right = read_stereo(self._eyes[0], self._eyes[1])
+        self.last_stereo_rotation = None
+        left_eye, right_eye = self._eyes[0], self._eyes[1]
+        # 与 openvr_mirror.read_stereo 相同：两眼 CopyResource 连着入队再统一 Map；
+        # 在 right.copy() 后立刻采样合成器最近一帧的 m_HmdPose（不把 Map 阻塞算进来），
+        # 以匹配镜像纹理的实际渲染时刻（实测空闲滞后 ~18 ms、LAS2 负载 ~64 ms，
+        # FrameTiming(0).m_HmdPose 与画面锁帧到 ~0.1–0.5°）。
+        left_eye.copy()
+        right_eye.copy()
+        rot = self._capture_frame_timing_rotation()
+        left, right = left_eye.map_rgb(), right_eye.map_rgb()
         if left is None or right is None:
             return None
+        self.last_stereo_rotation = rot
         return left, right
 
     def read_stereo(self) -> tuple[np.ndarray, np.ndarray] | None:
@@ -1045,6 +1129,10 @@ class OpenVRSensors:
             except Exception:  # noqa: BLE001 - 关闭路径尽力而为
                 pass
         self._eyes = []
+        self._compositor = None
+        self.last_stereo_rotation = None
+        self._ft_last_key = None
+        self._ft_last_advance_at = None
         if self._context is not None:
             _release(self._context)
         if self._device is not None:
@@ -1118,9 +1206,10 @@ def local_clearance(
     cv_a = across[valid]
     # 抽稀后用下限阈值 5..min_pts 过滤单点飞噪
     req = max(5, min_pts // 2)
+    side_in = max(0.18, float(center_half_w_m) - 0.04)
     c_pts = av[np.abs(cv_a) <= center_half_w_m]
-    l_pts = av[(cv_a > 0.18) & (cv_a <= side_outer_w_m)]
-    r_pts = av[(cv_a < -0.18) & (cv_a >= -side_outer_w_m)]
+    l_pts = av[(cv_a > side_in) & (cv_a <= side_outer_w_m)]
+    r_pts = av[(cv_a < -side_in) & (cv_a >= -side_outer_w_m)]
     dc = float(np.percentile(c_pts, 8.0)) if len(c_pts) >= req else hi
     dl = float(np.percentile(l_pts, 8.0)) if len(l_pts) >= req else hi
     dr = float(np.percentile(r_pts, 8.0)) if len(r_pts) >= req else hi
@@ -1210,6 +1299,9 @@ class OnlineNavigator:
         # 旧双目线程编完那一帧时可能已经换了会话 ⇒ 它要据此丢掉结果，不能写进新会话的图。
         self._gen = 0
         self._threads: list[threading.Thread] = []
+        # stop() 因建图线程存活超时而跳过收尾时置 True；待旧线程退出后在下次 stop()/start() 补齐收尾，
+        # 避免 NavMemoryStore._active 长期残留 session_already_active 或泄漏 SessionRecorder 写线程。
+        self._finalize_pending = False
         self._reset()
 
     def _clock_domain_name(self) -> str:
@@ -1218,6 +1310,7 @@ class OnlineNavigator:
         return name if name in ("perf_counter", "monotonic") else "custom"
 
     def _reset(self) -> None:
+        self._rescaling = False
         c = self.cfg
         self.mapper = KeyframeGridMapper(c.mapper)
         self.session = NavSession(self.mapper, radius_m=c.radius_m, request_update=self._request_map_update)
@@ -1243,11 +1336,26 @@ class OnlineNavigator:
         self._near = False
         self._near_pts = 0
         self._clearance: tuple[float, float, float] = (9.9, 9.9, 9.9)
+        self._avoid_stopped = False
+        self._avoid_pivot_sign = 1.0
+        self._avoid_pivot_locked = False
+        self._avoid_pivot_since = -math.inf
+        self._avoid_pivot_used = False
+        self._avoid_clear_until = -math.inf
+        self._avoid_clear_dir = 0.0
+        self._avoid_clear_xy: tuple[float, float] | None = None
+        self._avoid_osc_times: deque[float] = deque(maxlen=6)
+        self._avoid_osc_xy: tuple[float, float] | None = None
+        self._avoid_osc_cooldown_until = -math.inf
+        self._avoid_bias_ema = 0.0
+        self._avoid_reset_gen = 0
+        self._avoid_seen_gen = 0
         # 解耦双目：交接槽（maxsize=1，满则丢最新，绝不阻塞位姿线程）。
         self._stereo_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
         # 帧序号（仅用于日志/调试）与关键帧编号。解耦线程与位姿线程共享这些计数器，所以取号要在
         # _state_lock 下（否则两边都能分到同一个 kf_id）。
         self._stereo_seq = 0
+        self._policy_undo_seq: int | None = None
         # 交接槽计数（见 _offer_stereo）：kf = 关键帧没送进去（已撤销策略，下一拍重判）；
         # frame = 普通帧让路给槽里的关键帧；replaced = 槽里的旧普通帧被新帧顶掉；
         # busy = LAS2 子进程还在编译/上一帧没回来（StereoBusy）——丢帧，但不记错误。
@@ -1265,6 +1373,13 @@ class OnlineNavigator:
         # 位姿冻结（OSC 静默 > osc_zoh_max_s）期间落盘的关键帧数。见 _pose_gap_s 的文档串：
         # 这些帧的画面在变、位姿不变 ⇒ 同一个点会被叠上多份点云，且离线看不出差别。
         self._kf_frozen = 0
+        self._kf_airborne_skipped = 0
+        self._ft_used = 0
+        self._ft_fallback = 0
+        self._vert_grounded: bool | None = None
+        self._vert_grounded_at = -math.inf
+        self._vert_vy = 0.0
+        self._vert_vy_at = -math.inf
         # 落盘的关键帧里**位置不重复**的那些（追踪米下与上一帧同点即视为重复）。
         # 为什么必须外显：`kf_max_age_s` 让原地不动也每 3 s 补一帧，于是**长停顿的会话**
         # 会把同一地点反复计成独立关键帧。实测 20260929_045615 的 3014 帧里 1250 帧
@@ -1273,6 +1388,7 @@ class OnlineNavigator:
         # 以及位姿图里那串补帧边的 σ（path=0 ⇒ σ 取最小）。**只在建图线程写。**
         self._kf_unique = 0
         self._kf_last_xy: np.ndarray | None = None
+        self._last_mapped_kf: tuple[int, np.ndarray] | None = None
         self._kf_policy: KeyframePolicy | None = None
         self._map_updates = 0
         # 2026-10-29：节流**自适应**的两个观测（只在建图线程写）。
@@ -1335,11 +1451,26 @@ class OnlineNavigator:
         self._semantic_carve_seq = 0
         self._semantic_reproj_busy = False
         self._semantic_pose_dirty = False
+        self._semantic_moved_accum_m = 0.0
+        self._semantic_reproj_thread: threading.Thread | None = None
 
     # ---- 生命周期 ----
     @property
+    def life_lock(self) -> threading.RLock:
+        """暴露生命周期锁供服务层串行化 ``world_model_set_world`` 与启停/缩放重开。"""
+        return self._life_lock
+
+    def _has_alive_threads(self) -> bool:
+        with self._state_lock:
+            threads = list(self._threads)
+        return any(t.is_alive() for t in threads)
+
+    def _is_stale(self, gen: int, stop_ev: threading.Event) -> bool:
+        return stop_ev.is_set() or gen != self._gen
+
+    @property
     def running(self) -> bool:
-        return any(t.is_alive() for t in self._threads)
+        return self._has_alive_threads()
 
     def start(self, record: bool = False, record_images: bool = False,
               semantic: bool | None = None) -> dict[str, Any]:
@@ -1350,9 +1481,30 @@ class OnlineNavigator:
             return self._start(record, record_images, semantic)
 
     def _start(self, record: bool, record_images: bool, semantic: bool | None = None) -> dict[str, Any]:
-        if self.running:
-            return self.status()
-        self._stop.clear()
+        with self._state_lock:
+            still_alive = [t for t in self._threads if t.is_alive()]
+            self._threads = still_alive
+        if still_alive:
+            names = [t.name for t in still_alive]
+            if self._stop.is_set():
+                self._fail("start", RuntimeError(
+                    f"previous session threads still alive: {', '.join(names)}"))
+                return {**self.status(), "ok": False, "started": False,
+                        "reason": "previous_session_threads_alive", "still_alive": names}
+            return {**self.status(), "ok": False, "started": False,
+                    "reason": "already_running", "still_alive": names}
+        if self._finalize_pending:
+            # 上次 stop() 因建图线程未退出跳过了收尾；此刻所有旧线程均已退出，先补齐收尾再开新会话。
+            self._finalize_stopped_session()
+            self._finalize_pending = False
+        # 先递增代号并分配全新的每会话事件对象，再 _reset()；绝不清空旧会话的 stop_ev。
+        with self._state_lock:
+            self._gen += 1
+            gen = self._gen
+            stop_ev = threading.Event()
+            map_ev = threading.Event()
+            self._stop = stop_ev
+            self._map_event = map_ev
         self._start_args = {"record": bool(record), "record_images": bool(record_images),
                             "semantic": None if semantic is None else bool(semantic)}
         try:
@@ -1361,6 +1513,8 @@ class OnlineNavigator:
             avatar = {"error": f"{type(exc).__name__}: {exc}"}
         self._apply_avatar_scale(avatar)
         self._reset()
+        stereo_q: queue.Queue[Any] = queue.Queue(maxsize=1)
+        self._stereo_q = stereo_q
         self._started_at = self._clock()
         self.recorder = None
         if record:
@@ -1382,22 +1536,25 @@ class OnlineNavigator:
                         images=record_images)
                 except (OSError, TypeError) as exc:
                     self._fail("recorder", exc)
-        self._gen += 1
         self._mem_rows = {}
         self._mem_flushed_at = -math.inf
         self._begin_memory()
         self._begin_xsession()
         self._begin_semantic(semantic)
-        loops = [("perception", self._perception_loop),
-                 ("mapping", self._mapping_loop),
-                 ("control", self._control_loop),
-                 ("scale", self._scale_loop)]
+        loops: list[tuple[str, Callable[..., Any], tuple[Any, ...]]] = [
+            ("perception", self._perception_loop, (gen, stop_ev, stereo_q, map_ev)),
+            ("mapping", self._mapping_loop, (gen, stop_ev, map_ev)),
+            ("control", self._control_loop, (gen, stop_ev)),
+            ("scale", self._scale_loop, (gen, stop_ev)),
+        ]
         if self.cfg.decoupled:
             # 双目解耦线程：位姿线程只交接采集帧，重活在这里做。
-            loops.insert(1, ("stereo", self._stereo_worker_loop))
-        self._threads = [threading.Thread(target=fn, name=f"navmesh-{name}", daemon=True)
-                         for name, fn in loops]
-        for t in self._threads:
+            loops.insert(1, ("stereo", self._stereo_worker_loop, (gen, stop_ev, stereo_q, map_ev)))
+        threads = [threading.Thread(target=fn, args=args, name=f"navmesh-{name}", daemon=True)
+                   for name, fn, args in loops]
+        with self._state_lock:
+            self._threads = threads
+        for t in threads:
             t.start()
         return self.status()
 
@@ -1429,22 +1586,31 @@ class OnlineNavigator:
         changed = src != "none" and abs(now / info["factor"] - 1.0) > _RESCALE_TOL
         return {**info, "current_factor": round(now, 4), "current_source": src, "changed": changed}
 
-    def _scale_loop(self) -> None:
-        while not self._stop.is_set():
+    def _scale_loop(self, gen: int | None = None, stop_ev: threading.Event | None = None) -> None:
+        with self._state_lock:
+            if gen is None:
+                gen = self._gen
+            if stop_ev is None:
+                stop_ev = self._stop
+        while not self._is_stale(gen, stop_ev):
             try:
-                self._watch_avatar_scale(self._clock())
+                self._watch_avatar_scale(self._clock(), gen=gen, stop_ev=stop_ev)
             except Exception as exc:  # noqa: BLE001 - 缩放监视坏了导航照常
-                self._fail("avatar_scale", exc)
-            self._stop.wait(_RESCALE_CHECK_S)
+                self._fail_if_current("avatar_scale", exc, gen, stop_ev)
+            stop_ev.wait(_RESCALE_CHECK_S)
 
-    def _watch_avatar_scale(self, tick: float) -> None:
+    def _watch_avatar_scale(self, tick: float, gen: int | None = None,
+                            stop_ev: threading.Event | None = None) -> None:
         """缩放线程每秒查一次；偏离开头读数 >1% 且稳住 2 s ⇒ 另起线程 stop()+start() 重开。
 
         不能在本线程里直接 stop()（它要 join 本线程）。重开后旧会话照常收尾
         （录制关闭、记忆落盘 complete），新会话按新眼高定 world_scale。"""
         if self._rescaling:
             return
-        st = self._scale_view = self._read_avatar_scale()
+        st = self._read_avatar_scale()
+        if gen is not None and stop_ev is not None and self._is_stale(gen, stop_ev):
+            return
+        self._scale_view = st
         if not st or not st.get("changed"):
             self._scale_pending = None
             return
@@ -1453,84 +1619,96 @@ class OnlineNavigator:
             self._scale_pending = (tick, cur)
             return
         if tick - p[0] >= _RESCALE_SETTLE_S:
+            if gen is not None and stop_ev is not None and self._is_stale(gen, stop_ev):
+                return
             self._rescaling = True
-            threading.Thread(target=self._rescale_restart, args=(st,), name="navmesh-rescale", daemon=True).start()
+            threading.Thread(target=self._rescale_restart, args=(st, gen),
+                             name="navmesh-rescale", daemon=True).start()
 
-    def _rescale_restart(self, st: dict[str, Any]) -> None:
+    def _rescale_restart(self, st: dict[str, Any], gen: int | None = None) -> None:
+        owned = gen is None
         try:
             with self._life_lock:
+                if gen is not None and gen != self._gen:
+                    return
+                owned = True
                 if self._stop.is_set() or not self.running:      # 期间用户已经停了：不替他开
                     return
                 args = dict(self._start_args)
-                self.stop()
-                self.start(**args)
+                stop_res = self.stop()
+                if (isinstance(stop_res, dict) and stop_res.get("still_alive")) or self._has_alive_threads():
+                    names = list(stop_res.get("still_alive") or []) if isinstance(stop_res, dict) else []
+                    self._fail("avatar_rescale", RuntimeError(
+                        f"stop timed out; threads still alive: {', '.join(names)}"))
+                    return
+                start_res = self.start(**args)
+                if isinstance(start_res, dict) and start_res.get("ok") is False:
+                    return
                 self._rescales = (self._rescales + [{
                     "wall": round(time.time(), 1), "from_factor": st["factor"],
                     "to_factor": (self._avatar_scale or {}).get("factor"),
                     "world_scale": self.cfg.world_scale}])[-20:]
         except Exception as exc:  # noqa: BLE001 - 重开失败要留痕
-            self._fail("avatar_rescale", exc)
+            if owned:
+                self._fail("avatar_rescale", exc)
         finally:
-            self._rescaling = False
+            if owned:
+                self._rescaling = False
 
     def stop(self, timeout_s: float = 2.0) -> dict[str, Any]:
         with self._life_lock:
             return self._stop_session(timeout_s)
 
-    def _stop_session(self, timeout_s: float) -> dict[str, Any]:
-        self._stop.set()
-        self._map_event.set()
-        threads, self._threads = self._threads, []
-        for t in threads:
-            t.join(timeout=timeout_s)
-        self._halt()
-        with self._nav_lock:
-            self.session.cancel()
+    def _finalize_stopped_session(self) -> None:
+        """建图线程确认退出后的收尾：补写未映射录制积压、关录制、收语义/记忆/跨会话索引。"""
         # 停止前把 _pending 里剩下的关键帧写进录制（不过图、不进回环）：建图线程停在两帧之间时
         # 会把没处理的放回 _pending（见 _mapping_loop）。只写 kf/*.npz + events 行（``unmapped``），
         # 停止不再被积压拖几十秒，录制也不再在积压起点断掉。
         rec = self.recorder
-        mapping_alive = any(t.name == "navmesh-mapping" and t.is_alive() for t in threads)
-        if rec is not None and mapping_alive:
-            # join 超时：建图线程还在跑（单帧卡住），这时再碰 loops/录制是竞争 ⇒ 不补写，记一笔。
-            self._fail("record_flush", RuntimeError("mapping thread still running at stop"))
-        elif rec is not None:
+        if rec is not None:
             with self._state_lock:
                 pending, self._pending = self._pending, []
-            for kind, item in pending:
-                if kind == "kf":
-                    k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item[:9]
-                    # T_map 没进位姿图：按最后一个入图关键帧的修正量平移（与逐帧 trail 同口径）。
-                    T_map = T if self.loops is None else self.loops.correct(T)
-                    rec.keyframe(k, pts, T, T_map, dist, feat, images=imgs)
-                    _gap, _frozen = self._pose_trust(t_kf)
-                    rec.line("events", {"kind": "kf", "k": k, "t": t_kf, "dist_m": dist,
-                                        "loops": [], "refresh": refresh, "done_t": None,
-                                        # 原因码（饱和文档 §六·2）：这条路径 = 会话停止时还在 _pending
-                                        # 队列里没被建图线程吃掉 ⇒ backlog（积压）。旧录制是 bool true，
-                                        # 读侧 `not e.get("unmapped")` 对字符串同样成立，向后兼容。
-                                        "unmapped": "backlog",
-                                        "img_w": (int(rec.img_max_w) if rec.images else 0),
-                                        "pose_gap_s": None if _gap is None else round(_gap, 3),
-                                        "pose_frozen": _frozen})
-                elif kind == "trail":
-                    k, T_dr, dist, t_tr = item
-                    rec.line("events", {"kind": "trail", "k": k, "t": t_tr, "dist_m": dist, "T_dr": T_dr})
-            rec.flush()
-        if rec is not None:
-            rec.close(None if self.loops is None else self.loops.poses())
-        # 终态统计进 meta.json（饱和文档 §六·1）：stereo_drops 此前只在 status() 内存里，
-        # 从不落盘 —— 掉帧率只能靠回放猜。现在停止时定格写进 meta['final']。
-        if rec is not None:
+            try:
+                for kind, item in pending:
+                    if kind == "kf":
+                        k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item[:9]
+                        # T_map 没进位姿图：按最后一个入图关键帧的修正量平移（与逐帧 trail 同口径）。
+                        T_map = T if self.loops is None else self.loops.correct(T)
+                        rec.keyframe(k, pts, T, T_map, dist, feat, images=imgs, copy_images=False)
+                        _gap, _frozen = self._pose_trust(t_kf)
+                        rec.line("events", {"kind": "kf", "k": k, "t": t_kf, "dist_m": dist,
+                                            "loops": [], "refresh": refresh, "done_t": None,
+                                            # 原因码（饱和文档 §六·2）：这条路径 = 会话停止时还在 _pending
+                                            # 队列里没被建图线程吃掉 ⇒ backlog（积压）。旧录制是 bool true，
+                                            # 读侧 `not e.get("unmapped")` 对字符串同样成立，向后兼容。
+                                            "unmapped": "backlog",
+                                            "img_w": (int(rec.img_max_w) if rec.images else 0),
+                                            "pose_gap_s": None if _gap is None else round(_gap, 3),
+                                            "pose_frozen": _frozen})
+                    elif kind == "trail":
+                        k, T_dr, dist, t_tr = item
+                        rec.line("events", {"kind": "trail", "k": k, "t": t_tr, "dist_m": dist, "T_dr": T_dr})
+                rec.flush()
+            except Exception as exc:  # noqa: BLE001
+                self._fail("record_flush", exc)
+            try:
+                rec.close(None if self.loops is None else self.loops.poses())
+            except Exception as exc:  # noqa: BLE001
+                self._fail("record_close", exc)
+            # 终态统计进 meta.json（饱和文档 §六·1）：stereo_drops 此前只在 status() 内存里，
+            # 从不落盘 —— 掉帧率只能靠回放猜。现在停止时定格写进 meta['final']。
             try:
                 rec.write_meta_tail({
                     "stereo_drops": dict(self._stereo_drops),
                     "keyframes": int(self._keyframes),
                     "kf_frozen": int(self._kf_frozen),
+                    "kf_airborne_skipped": int(self._kf_airborne_skipped),
                     "kf_unique": int(self._kf_unique),
                     "kf_refreshed": int(self._kf_refreshed),
                     "map_updates": int(self._map_updates),
                     "map_throttle_skips": int(self._map_throttle_skips),
+                    "ft_used": int(self._ft_used),
+                    "ft_fallback": int(self._ft_fallback),
                     # 回环覆盖（2026-10-29）：末段未锚定路程。060258 实测 423 m / 48%
                     # —— 那段只有纯航位推算，漂移 5–19 m。导出/导航据此判断哪些区域不可信。
                     "loop_coverage": (None if self._loop_status is None else
@@ -1550,7 +1728,61 @@ class OnlineNavigator:
         self._end_semantic()
         self._end_memory()
         self._end_xsession(None if mem is None else str(mem.session_id))
-        return self.status()
+
+    def _stop_session(self, timeout_s: float) -> dict[str, Any]:
+        # 入口立即递增代号并触发本会话 stop_ev/map_ev，不提前清空 self._threads。
+        with self._state_lock:
+            self._gen += 1
+            stop_ev = self._stop
+            map_ev = self._map_event
+            threads = list(self._threads)
+        stop_ev.set()
+        map_ev.set()
+        for t in threads:
+            if t is not threading.current_thread():
+                t.join(timeout=timeout_s)
+        still_alive = [t for t in threads if t.is_alive()]
+        with self._state_lock:
+            self._threads = still_alive
+        still_names = [t.name for t in still_alive]
+        mapping_alive = any(t.name == "navmesh-mapping" for t in still_alive)
+        perception_alive = any(t.name == "navmesh-perception" for t in still_alive)
+        self._halt()
+        if still_names:
+            lock_wait = min(0.5, max(0.0, float(timeout_s)))
+            if self._nav_lock.acquire(timeout=lock_wait):
+                try:
+                    self.session.cancel()
+                finally:
+                    self._nav_lock.release()
+            self._fail("stop", RuntimeError(
+                f"threads still alive after stop timeout: {', '.join(still_names)}"))
+        else:
+            with self._nav_lock:
+                self.session.cancel()
+        if mapping_alive:
+            # join 超时：建图线程仍在跑（可能正在无锁读写 loops / _mem_rows / recorder /
+            # _semantic / _xs）。跳过无锁收尾并保留存活线程，待其退出后由后续 stop()/start() 补齐。
+            self._finalize_pending = True
+            st = self.status()
+            st["still_alive"] = still_names
+            st["mapping_alive"] = True
+            if perception_alive:
+                st["perception_alive"] = True
+            st["ok"] = False
+            st["reason"] = "threads_still_alive"
+            return st
+        self._finalize_stopped_session()
+        self._finalize_pending = False
+        st = self.status()
+        if still_names:
+            st["still_alive"] = still_names
+            st["mapping_alive"] = False
+            if perception_alive:
+                st["perception_alive"] = True
+            st["ok"] = False
+            st["reason"] = "threads_still_alive"
+        return st
 
     def shutdown(self) -> None:
         """后端收工：关掉 LAS2 子进程（可重复调）。``stop()`` 是**会话**停止，不碰它。
@@ -1610,6 +1842,7 @@ class OnlineNavigator:
 
     def _begin_semantic(self, override: bool | None = None) -> None:
         self._semantic = None
+        self._semantic_reproj_busy = False
         self._semantic_vlm = None
         self._semantic_save_path_str = None
         self._semantic_dark_skipped = 0
@@ -1617,6 +1850,8 @@ class OnlineNavigator:
         self._semantic_loop_at = -math.inf
         self._semantic_carve_seq = 0
         self._semantic_pose_dirty = False
+        self._semantic_moved_accum_m = 0.0
+        self._semantic_last_hazards = 0
         scfg = self.cfg.semantic
         enabled = scfg.enabled if override is None else bool(override)
         if not enabled:
@@ -1653,7 +1888,14 @@ class OnlineNavigator:
             self._semantic_saved_at = self._clock()
             self._semantic_saved_rev = sm.revision
             if eff_scfg.stamp_hazards:
-                self.session.hazard_stamper = sm.stamp_hard_hazards
+                def _stamp_haz(ng: Any) -> int:
+                    w_list = list(self.mapper.walked())
+                    cur = self.session._last_xy
+                    if cur is not None:
+                        w_list.append(np.asarray([cur, cur], dtype=np.float64))
+                    return sm.stamp_hard_hazards(ng, walked=w_list,
+                                                 walked_half_m=max(0.20, float(self.cfg.radius_m)))
+                self.session.hazard_stamper = _stamp_haz
         except Exception as exc:  # noqa: BLE001 - 语义建图坏了导航照常
             self._semantic = None
             self._semantic_vlm = None
@@ -1697,6 +1939,10 @@ class OnlineNavigator:
                 worker.shutdown(wait=False)
             except Exception as exc:  # noqa: BLE001
                 self._fail("semantic_stop", exc)
+        reproj_th = self._semantic_reproj_thread
+        if reproj_th is not None and reproj_th.is_alive() and reproj_th is not threading.current_thread():
+            reproj_th.join(timeout=2.0)
+        self._semantic_reproj_thread = None
         if sm is not None:
             if self.loops is not None:
                 try:
@@ -1707,23 +1953,27 @@ class OnlineNavigator:
             sm.close_session()
         self.session.hazard_stamper = None
         self._active_landmark = None
+        self._semantic_last_hazards = 0
 
     def _schedule_semantic_pose_update(self, moved_world_m: float = 0.0) -> None:
-        """回环发生明显位移（>=0.12 m）时在后台线程合并异步重投影语义地图，不阻塞建图/A* 线程。"""
+        """回环累计发生明显位移（>=0.12 m）时在后台线程合并异步重投影语义地图，不阻塞建图/A* 线程。"""
         sm = self._semantic
         if sm is None or self.loops is None:
             return
-        if moved_world_m >= 0.12:
+        if math.isfinite(moved_world_m) and moved_world_m > 0.0:
+            self._semantic_moved_accum_m += float(moved_world_m)
+        if self._semantic_moved_accum_m >= 0.12:
             self._semantic_pose_dirty = True
         if not self._semantic_pose_dirty:
             return
         now = self._clock()
         if self._semantic_reproj_busy or (now - self._semantic_loop_at) < 2.5:
             return
+        poses_copy = {int(k): np.asarray(v, dtype=np.float64).copy() for k, v in self.loops.poses().items()}
         self._semantic_pose_dirty = False
+        self._semantic_moved_accum_m = 0.0
         self._semantic_reproj_busy = True
         self._semantic_loop_at = now
-        poses_copy = {int(k): np.asarray(v, dtype=np.float64).copy() for k, v in self.loops.poses().items()}
 
         def _run() -> None:
             try:
@@ -1733,9 +1983,18 @@ class OnlineNavigator:
             except Exception as exc:  # noqa: BLE001
                 self._fail("semantic_loop", exc)
             finally:
-                self._semantic_reproj_busy = False
+                if self._semantic is sm:
+                    self._semantic_reproj_busy = False
 
-        threading.Thread(target=_run, name="navmesh-sem-reproj", daemon=True).start()
+        th = threading.Thread(target=_run, name="navmesh-sem-reproj", daemon=True)
+        self._semantic_reproj_thread = th
+        try:
+            th.start()
+        except Exception as exc:  # noqa: BLE001
+            if self._semantic is sm:
+                self._semantic_reproj_busy = False
+                self._semantic_reproj_thread = None
+            self._fail("semantic_loop", exc)
 
     def _refresh_landmark_goal(self) -> None:
         """回环或语义合并后刷新当前 ``goto_landmark`` 的观赏站位点（仅当位移 > 0.15 m 时重发）。"""
@@ -1863,33 +2122,40 @@ class OnlineNavigator:
         except Exception as exc:  # noqa: BLE001
             self._fail("memory_end", exc)
 
-    def _make_matcher(self, fx: float, shape: tuple[int, int] | None = None) -> Any:
+    def _make_matcher(self, fx: float, shape: tuple[int, int] | None = None, *,
+                      gen: int | None = None, stop_ev: threading.Event | None = None) -> Any:
         """按 ``cfg.stereo_backend`` 建视差后端；LAS2 载不起来就记错误并退回 SGBM。
 
         ``shape`` 只给 las2 子进程用：共享内存按采集尺寸开，不给就由它按 capture_width 的
         默认档猜。SGBM 两样都不吃，别往里塞（保持调用干净）。
         """
         kind = self.cfg.stereo_backend
+        decoupled = self.cfg.decoupled
+        subproc = self.cfg.stereo_subprocess
+        degraded = self._stereo_degraded
         try:
-            if kind != "sgbm" and not self.cfg.decoupled:
+            if kind != "sgbm" and not decoupled:
                 # 内联路径上首帧编译会把位姿线程卡住几分钟。
                 raise RuntimeError(f"stereo_backend={kind!r} requires decoupled=True")
             if kind == "sgbm":
                 m = make_stereo_backend("sgbm", fx=fx)
-            elif self._stereo_degraded:
+            elif degraded:
                 # 本会话的 las2 子进程已经崩过一次：同一个子进程重建只会再崩一次，直接建 SGBM。
                 # 崩溃现场由 _stereo_worker_loop 记在 stereo_worker 下，这里只补"为什么降级"；
                 # 建出来的就是 SGBM，matcher 不再为 None，所以本会话只会记这一次。
-                self._fail("stereo_backend", StereoWorkerError("las2 子进程本会话崩过，改用 SGBM"))
+                self._fail_if_current("stereo_backend",
+                                      StereoWorkerError("las2 子进程本会话崩过，改用 SGBM"), gen, stop_ev)
                 m = make_stereo_backend("sgbm", fx=fx)
             else:
-                m = make_stereo_backend(kind, fx=fx, subprocess=self.cfg.stereo_subprocess, shape=shape)
+                m = make_stereo_backend(kind, fx=fx, subprocess=subproc, shape=shape)
         except Exception as exc:  # noqa: BLE001 - 缺 torch / XPU / 权重：退回 SGBM，不能丢掉双目
             if kind == "sgbm":
                 raise
-            self._fail("stereo_backend", exc)
+            self._fail_if_current("stereo_backend", exc, gen, stop_ev)
             m = make_stereo_backend("sgbm", fx=fx)
-        self._matcher = m
+        with self._state_lock:
+            if gen is None or stop_ev is None or not self._is_stale(gen, stop_ev):
+                self._matcher = m
         return m
 
     def prewarm_shape(self) -> tuple[int, int]:
@@ -1954,9 +2220,18 @@ class OnlineNavigator:
             out.update(d)
         return out
 
+    def _fail_locked(self, where: str, exc: BaseException) -> None:
+        self._errors = (self._errors + [f"{where}: {type(exc).__name__}: {exc}"[:300]])[-5:]
+
     def _fail(self, where: str, exc: BaseException) -> None:
         with self._state_lock:
-            self._errors = (self._errors + [f"{where}: {type(exc).__name__}: {exc}"[:300]])[-5:]
+            self._fail_locked(where, exc)
+
+    def _fail_if_current(self, where: str, exc: BaseException,
+                         gen: int | None, stop_ev: threading.Event | None) -> None:
+        with self._state_lock:
+            if gen is None or stop_ev is None or not self._is_stale(gen, stop_ev):
+                self._fail_locked(where, exc)
 
     def _halt(self) -> None:
         if self._moving:
@@ -1984,19 +2259,40 @@ class OnlineNavigator:
                 "theta": math.atan2(T[1, 0], T[0, 0]), "sigma_m": self.cfg.dr_sigma_m}
 
     # ---- 感知线程 ----
-    def _perception_loop(self) -> None:
+    def _perception_loop(self, gen: int | None = None, stop_ev: threading.Event | None = None,
+                         stereo_q: queue.Queue[Any] | None = None,
+                         map_ev: threading.Event | None = None) -> None:
+        with self._state_lock:
+            if gen is None:
+                gen = self._gen
+            if stop_ev is None:
+                stop_ev = self._stop
+            if stereo_q is None:
+                stereo_q = self._stereo_q
+            if map_ev is None:
+                map_ev = self._map_event
         c = self.cfg
         s = c.world_scale
         try:
             sensors = self._sensors_factory()
             info = sensors.open()
         except Exception as exc:  # noqa: BLE001 - SteamVR 没开 / openvr 没装：如实报，不崩 backend
-            self._fail("sensors_open", exc)
+            self._fail_if_current("sensors_open", exc, gen, stop_ev)
             return
         bl = check_baseline(float(sensors.baseline_m), c)
         with self._state_lock:
-            self._sensor_info = info
-            self._baseline_check = bl
+            if self._is_stale(gen, stop_ev):
+                stale_open = True
+            else:
+                stale_open = False
+                self._sensor_info = info
+                self._baseline_check = bl
+        if stale_open:
+            try:
+                sensors.close()
+            except Exception as exc:  # noqa: BLE001
+                self._fail_if_current("sensors_close", exc, gen, stop_ev)
+            return
         mem = self._mem
         if mem is not None:
             # 基线不对的会话也记，但带实测基线：跨会话重定位只拿同基线的记忆比。
@@ -2010,9 +2306,9 @@ class OnlineNavigator:
                     or self._semantic is not None)
         read_rgb = getattr(sensors, "read_stereo_rgb", None) if need_rgb else None
         if bl["ok"] is False:
-            self._fail("baseline_mismatch", RuntimeError(
+            self._fail_if_current("baseline_mismatch", RuntimeError(
                 f"measured {bl['measured_m']} m, expected {bl['expected_m']}±{bl['tol_m']} m "
-                "(SteamVR 注册的 AnyaDance 驱动不是自编版？)"))
+                "(SteamVR 注册的 AnyaDance 驱动不是自编版？)"), gen, stop_ev)
         rec = self.recorder
         # 关键帧拍上的全部设备位姿 → devices.jsonl（只在录制时）。必须在感知线程读：
         # `_poses` 是本拍 hmd_rotation() 刚填的，与同拍双目帧同一时刻；交给双目线程就晚了。
@@ -2022,15 +2318,20 @@ class OnlineNavigator:
                                 "cx": sensors.cx, "cy": sensors.cy, "baseline_m": sensors.baseline_m})
         osc_seen = -math.inf
         vert_seen = -math.inf
+        vert_start = self._started_at if self._started_at is not None else -math.inf
         param_seen = 0
         matcher = None
         orb = None
         kf_id = -1
-        policy = self._kf_policy = KeyframePolicy(c)
+        policy = KeyframePolicy(c)
+        with self._state_lock:
+            if not self._is_stale(gen, stop_ev):
+                self._kf_policy = policy
+        last_kf_seq: int | None = None
         yaw_hist: list[tuple[float, float]] = []    # 近 ~0.25 s 的 (时刻, 展开 yaw)，算转速
         # 节拍器：绝对截止点，tick 取自 Tick.actual（perf_counter 域，与 self._clock 同域）。
         # 为什么不用 while + Event.wait：那会回到 62 ms（Event.wait 向上取整到 15.625 ms tick）。
-        pacer = Pacer(hz=c.pose_hz, clock=self._clock, stop=self._stop, name="pose")
+        pacer = Pacer(hz=c.pose_hz, clock=self._clock, stop=stop_ev, name="pose")
         pacer.reset()
         # 双目门：绝对累加。相对累加（tick + period）在以实际 tick 为锚时，49.9 ms 的
         # 周期会把 0.1 s 向上取整成 3 个 tick = 6.73 Hz；绝对累加与 tick 无关，实测恒定 10.0 Hz。
@@ -2045,17 +2346,21 @@ class OnlineNavigator:
         prev_tick = -math.inf
         try:
             for _tk in pacer.ticks():
-                if _tk.stopped:
+                if _tk.stopped or self._is_stale(gen, stop_ev):
                     break
                 tick = _tk.actual
                 self._rate_pose.mark(tick)
                 # 每 20 拍刷新一次遥测：status() 要在运行中就能读到，不能只在退出时写。
                 if _tk.index % 20 == 0:
                     with self._state_lock:
+                        if self._is_stale(gen, stop_ev):
+                            break
                         self._pacer_telemetry["pose"] = pacer.telemetry()
                         self._pacer_telemetry["stereo_gate"] = gate.telemetry()
                         self._pacer_telemetry["trail_gate"] = trail_gate.telemetry()
                 r = sensors.hmd_rotation()
+                if self._is_stale(gen, stop_ev):
+                    break
                 if r is not None:
                     r_ob = hmd_to_base_rotation(r)
                     hist = self._motion_history()
@@ -2065,22 +2370,6 @@ class OnlineNavigator:
                             if ts > osc_seen:
                                 osc_seen = ts
                                 rec.line("osc", {"t": ts, "vx": o.get("velocity_x"), "vz": o.get("velocity_z")})
-                        for o in self._vertical_history():
-                            ts = float(o.get("timestamp", -math.inf))
-                            if ts > vert_seen:
-                                vert_seen = ts
-                                rec.line("vert", {"t": ts, "src": o.get("source"), "vy": o.get("velocity_y"),
-                                                  "g": o.get("grounded")})
-                            # 喂给 DeadReckoner 的竖向积分（enable_vertical 时）
-                            vy = o.get("velocity_y")
-                            gr = o.get("grounded")
-                            if self.dr.enable_vertical and vy is not None and gr is not None:
-                                self.dr._advance_z(max(min(float(ts), self._clock()),
-                                                       self.dr.vy_at or float(ts)),
-                                                   float(vy) * self.dr.k)
-                                self.dr.vy = float(vy) * self.dr.k
-                                self.dr.vy_at = float(ts)
-                                self.dr._grounded = bool(gr)
                         # 同一 bundle 的参数共用接收时刻，按 seq 去重。
                         for o in self._param_history():
                             seq = int(o.get("seq", 0))
@@ -2095,6 +2384,33 @@ class OnlineNavigator:
                         if _hp is not None:
                             _hmd["p"] = np.round(_hp, 6).tolist()
                         rec.line("hmd", _hmd)
+                    # 无论是否录制都消费竖向历史：enable_vertical=False 时供离地门控跳过跳跃关键帧，
+                    # enable_vertical=True 时喂给 DeadReckoner；落盘仅保留本会话开始后的新样本。
+                    for o in self._vertical_history():
+                        ts = float(o.get("timestamp", -math.inf))
+                        if not math.isfinite(ts) or ts <= vert_seen:
+                            continue
+                        vert_seen = ts
+                        src = o.get("source")
+                        vy = o.get("velocity_y")
+                        gr = o.get("grounded")
+                        if src in ("Grounded", None) and gr is not None:
+                            self._vert_grounded = bool(gr)
+                            self._vert_grounded_at = ts
+                        if src in ("VelocityY", None) and vy is not None:
+                            vy_f = float(vy)
+                            if math.isfinite(vy_f):
+                                self._vert_vy = vy_f
+                                self._vert_vy_at = ts
+                        if rec is not None and ts >= vert_start:
+                            rec.line("vert", {"t": ts, "src": src, "vy": vy, "g": gr})
+                        if self.dr.enable_vertical and vy is not None and gr is not None:
+                            self.dr._advance_z(max(min(float(ts), self._clock()),
+                                                   self.dr.vy_at or float(ts)),
+                                               float(vy) * self.dr.k)
+                            self.dr.vy = float(vy) * self.dr.k
+                            self.dr.vy_at = float(ts)
+                            self.dr._grounded = bool(gr)
                     # 先喂朝向历史再积分：本帧 yaw 入历史后，区间中点一定能插到值
                     # （否则每帧都会退回"当前朝向"，等于没改）。
                     self.heading_track.push(tick, math.atan2(r_ob[1, 0], r_ob[0, 0]))
@@ -2105,6 +2421,8 @@ class OnlineNavigator:
                         dyaw = math.degrees(_wrap(yaw_now - prev_yaw))
                         if abs(dyaw) > c.yaw_jump_dps * max(tick - prev_tick, period) + c.yaw_jump_min_deg:
                             with self._state_lock:
+                                if self._is_stale(gen, stop_ev):
+                                    break
                                 self._yaw_jumps = (self._yaw_jumps + [{
                                     "t_s": round(tick - (self._started_at or tick), 2),
                                     # 用已入队的号：局部 kf_id 在解耦分支永不递增，会永远记 -1
@@ -2120,6 +2438,8 @@ class OnlineNavigator:
                         yaw_hist.pop(0)
                     prev_yaw, prev_tick = yaw_now, tick
                     with self._state_lock:
+                        if self._is_stale(gen, stop_ev):
+                            break
                         self._pose, self._pose_at = T, tick
                     # trail 挂到「最近一个**已入队**的关键帧」上（_last_committed_kf 由
                     # _commit_keyframe 在同一临界区里发布）。
@@ -2130,6 +2450,8 @@ class OnlineNavigator:
                     #      且 inline 路径根本不递增 _kf_next_id，kid 恒为 -1 ⇒ 一条都不写。
                     if trail_gate.due(tick):
                         with self._state_lock:
+                            if self._is_stale(gen, stop_ev):
+                                break
                             kid = self._last_committed_kf
                             if kid >= 0:
                                 self._pending.append(("trail", (kid, T.copy(), self.dr.dist_m, tick)))
@@ -2150,6 +2472,8 @@ class OnlineNavigator:
                             pair = sensors.read_stereo()
                         if left_rgb is not None:
                             with self._state_lock:
+                                if self._is_stale(gen, stop_ev):
+                                    break
                                 self._policy_hist.append((tick, left_rgb))
                             # 训练混合 VLA 时必须知道“当时 A* 给了什么先验”，不能在
                             # 离线阶段用未来真实轨迹倒推一条看似正确的路径。和图像共用
@@ -2176,7 +2500,28 @@ class OnlineNavigator:
                                     })
                                 except Exception as exc:  # noqa: BLE001 - 录制不能拖垮感知
                                     self._fail("record_astar_guidance", exc)
+                        if self._is_stale(gen, stop_ev):
+                            break
                         if pair is not None:
+                            # 双目/关键帧优先用与镜像纹理同帧的合成器 m_HmdPose 旋转，
+                            # 不可用或与本拍 r_ob 夹角超过 _FT_MAX_ANGLE_DEG 时回退到 hmd_rotation()（predict=0.0）；
+                            # DeadReckoner / self._pose / 控制回路仍保持最新 r_ob / T。
+                            r_img_raw = getattr(sensors, "last_stereo_rotation", None)
+                            r_img = None
+                            if r_img_raw is not None:
+                                cand = hmd_to_base_rotation(r_img_raw)
+                                raw_cos = 0.5 * (float(np.trace(cand.T @ r_ob)) - 1.0)
+                                if np.all(np.isfinite(cand)) and math.isfinite(raw_cos):
+                                    cos_a = max(-1.0, min(1.0, raw_cos))
+                                    if math.degrees(math.acos(cos_a)) <= _FT_MAX_ANGLE_DEG:
+                                        r_img = cand
+                            if r_img is not None:
+                                self._ft_used += 1
+                            else:
+                                r_img = r_ob
+                                self._ft_fallback += 1
+                            T_img = T.copy()
+                            T_img[:3, :3] = r_img
                             if c.decoupled:
                                 # 只交接，不在这里算视差（见 _stereo_worker_loop）。
                                 # 关键帧判定也在这里做：它按 tick 算位移/转角/时长，
@@ -2185,44 +2530,75 @@ class OnlineNavigator:
                                 (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
                                 rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
                                 self._last_yaw_rate_dps = float(rate)
+                                with self._state_lock:
+                                    if self._is_stale(gen, stop_ev):
+                                        break
+                                    undo_seq = self._policy_undo_seq
+                                    if undo_seq is not None:
+                                        self._policy_undo_seq = None
+                                if undo_seq is not None and undo_seq == last_kf_seq:
+                                    policy.undo()
+                                    last_kf_seq = None
                                 kf_kind = policy.decide(tick, T[:2, 3], yaw, rate)
+                                if kf_kind is not None and not c.enable_vertical and self._is_airborne(tick):
+                                    policy.undo()
+                                    kf_kind = None
+                                    self._kf_airborne_skipped += 1
                                 self._stereo_seq += 1
+                                # pair[0] 已是左目灰度，job[4] 留 None 避免重复 RGB2GRAY；
+                                # 末尾附带采集时刻的 yaw_rate_dps，避免异步消费时读到 ~80 ms 后的新值。
                                 job = (self._stereo_seq, tick, pair[0], pair[1],
-                                       cv2.cvtColor(rgb[0], cv2.COLOR_RGB2GRAY) if rgb is not None else None,
-                                       rgb, r_ob, sensors.fx, sensors.cx, sensors.cy,
-                                       sensors.baseline_m, kf_kind, T.copy(), self.dr.dist_m)
-                                if self._offer_stereo(job, kf_kind is not None):
-                                    # devices 行只给真送进双目线程的关键帧写：被丢的拍不留孤行。
-                                    if kf_kind is not None and snap_devices is not None:
-                                        snap_devices = self._record_devices(rec, snap_devices, tick)
+                                       None,
+                                       rgb, r_img, sensors.fx, sensors.cx, sensors.cy,
+                                       sensors.baseline_m, kf_kind, T_img, self.dr.dist_m,
+                                       float(rate))
+                                if self._is_stale(gen, stop_ev):
+                                    break
+                                if self._offer_stereo(job, kf_kind is not None, stereo_q=stereo_q):
+                                    if kf_kind is not None:
+                                        last_kf_seq = self._stereo_seq
+                                        # devices 行只给真送进双目线程的关键帧写：被丢的拍不留孤行。
+                                        if snap_devices is not None:
+                                            snap_devices = self._record_devices(rec, snap_devices, tick)
                                 elif kf_kind is not None:
                                     policy.undo()     # 没送到 ⇒ 当没取过，下一拍再判
                                 self._rate_stereo.mark(tick)
                                 continue
                             if matcher is None:
-                                matcher = self._make_matcher(sensors.fx)
+                                if self._is_stale(gen, stop_ev):
+                                    break
+                                matcher = self._make_matcher(sensors.fx, gen=gen, stop_ev=stop_ev)
+                                if self._is_stale(gen, stop_ev):
+                                    break
                             # 内联路径实际只跑 SGBM（_make_matcher 不许 las2 走内联），分支留着防配置漂移。
                             if rgb is not None and matcher.describe()["kind"] == "las2":
                                 disp = matcher.compute(rgb[0], rgb[1])
                             else:
                                 disp = matcher.compute(pair[0], pair[1])
+                            if self._is_stale(gen, stop_ev):
+                                break
                             # 深度上限 = 建图视距：水平半径 ≥ 前向深度，再远的点建图也会丢。
                             pts = stereo_points(pair[0], pair[1], fx=sensors.fx, cx=sensors.cx, cy=sensors.cy,
                                                 baseline_m=sensors.baseline_m, disp=disp,
                                                 max_range_m=c.mapper.range_m)
+                            stop_hw = min(c.radius_m, 0.26) if c.local_avoid else c.radius_m
                             near, n = near_obstacle(
-                                pts, r_ob, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
-                                half_width_m=c.radius_m, ground_tol_m=c.mapper.ground_tol_m,
+                                pts, r_img, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
+                                half_width_m=stop_hw, ground_tol_m=c.mapper.ground_tol_m,
                                 top_m=c.mapper.obst_top_m, min_pts=c.stop_min_pts)
                             clr = local_clearance(
-                                pts, r_ob, cam_h=self._cam_h, scale=s,
+                                pts, r_img, cam_h=self._cam_h, scale=s,
                                 ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
-                                center_half_w_m=max(0.30, c.radius_m))
+                                center_half_w_m=stop_hw)
                             yaw = math.atan2(T[1, 0], T[0, 0])
                             (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
                             rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
                             self._last_yaw_rate_dps = float(rate)
                             kf_kind = policy.decide(tick, T[:2, 3], yaw, rate)
+                            if kf_kind is not None and not c.enable_vertical and self._is_airborne(tick):
+                                policy.undo()
+                                kf_kind = None
+                                self._kf_airborne_skipped += 1
                             new_kf = kf_kind is not None
                             if new_kf and snap_devices is not None:
                                 snap_devices = self._record_devices(rec, snap_devices, tick)
@@ -2237,31 +2613,35 @@ class OnlineNavigator:
                             near_state = (near, n, tick, (time.perf_counter() - t0) * 1000.0)
                             self._rate_stereo.mark(tick)
                             with self._state_lock:
+                                if self._is_stale(gen, stop_ev):
+                                    break
                                 self._near, self._near_pts = near, n
                                 self._clearance = clr
                                 self._stereo_at = tick
                                 self._stereo_ms = near_state[3]
                             if new_kf:
-                                self._commit_keyframe(kf_id, pts, T, feat, tick, kf_kind,
+                                self._commit_keyframe(kf_id, pts, T_img, feat, tick, kf_kind,
                                                       mem, left_rgb, rgb, pair,
                                                       intr=(float(sensors.fx), float(sensors.cx), float(sensors.cy),
                                                             int(pair[0].shape[1]), int(pair[0].shape[0])),
-                                                      yaw_rate_dps=float(rate))
+                                                      yaw_rate_dps=float(rate),
+                                                      gen=gen, stop_ev=stop_ev, map_ev=map_ev)
                                 kf_id += 1
         except OSError as exc:  # noqa: BLE001 - 原生层崩（SteamVR 被关掉/退出）走这里
             # 本地 VR 上下文已失效，本场不可能自愈：把话说到"该怎么办"，并保留原始错误文本。
-            self._fail("perception", RuntimeError(_steamvr_failed(exc)))
+            self._fail_if_current("perception", RuntimeError(_steamvr_failed(exc)), gen, stop_ev)
         except Exception as exc:  # noqa: BLE001 - 线程死了控制线程会因位姿过期而停车
-            self._fail("perception", exc)
+            self._fail_if_current("perception", exc, gen, stop_ev)
         finally:
             with self._state_lock:
-                self._pacer_telemetry["pose"] = pacer.telemetry()
-                self._pacer_telemetry["stereo_gate"] = gate.telemetry()
-                self._pacer_telemetry["trail_gate"] = trail_gate.telemetry()
+                if not self._is_stale(gen, stop_ev):
+                    self._pacer_telemetry["pose"] = pacer.telemetry()
+                    self._pacer_telemetry["stereo_gate"] = gate.telemetry()
+                    self._pacer_telemetry["trail_gate"] = trail_gate.telemetry()
             try:
                 sensors.close()
             except Exception as exc:  # noqa: BLE001
-                self._fail("sensors_close", exc)
+                self._fail_if_current("sensors_close", exc, gen, stop_ev)
 
     def _record_devices(self, rec: "SessionRecorder", snap: Any, tick: float) -> Any:
         """写一行 devices.jsonl；``t`` 与该关键帧 events.jsonl 的 ``t`` 逐位相同（同一个 tick），按它配对。
@@ -2281,9 +2661,13 @@ class OnlineNavigator:
     def _commit_keyframe(self, kf_id: int, pts: Any, T: np.ndarray, feat: Any, tick: float,
                          kf_kind: str, mem: Any, left_rgb: Any, rgb: Any, pair: Any,
                          *, intr: tuple[float, float, float, int, int] | None = None,
-                         yaw_rate_dps: float | None = None) -> None:
+                         yaw_rate_dps: float | None = None,
+                         gen: int | None = None, stop_ev: threading.Event | None = None,
+                         map_ev: threading.Event | None = None) -> None:
         """关键帧入队。内联与解耦两条路径共用，保证行为逐位相同。"""
         with self._state_lock:
+            if gen is not None and stop_ev is not None and self._is_stale(gen, stop_ev):
+                return
             thumb = None
             if mem is not None:
                 src = left_rgb if left_rgb is not None else pair[0]
@@ -2292,21 +2676,50 @@ class OnlineNavigator:
             if self.recorder is not None and self.recorder.images:
                 imgs = ((rgb[0].copy(), rgb[1].copy()) if rgb is not None
                         else (pair[0].copy(), pair[1].copy()))
+            yr_val = self._last_yaw_rate_dps if yaw_rate_dps is None else float(yaw_rate_dps)
+            fast_turn = (not math.isfinite(yr_val)) or abs(yr_val) > float(self.cfg.kf_defer_dps)
             sem_payload = None
             if self._semantic is not None and kf_kind != "refresh":
                 s_rgb = left_rgb if left_rgb is not None else (rgb[0] if rgb is not None else None)
                 if s_rgb is not None and intr is not None:
-                    yr = self._last_yaw_rate_dps if yaw_rate_dps is None else float(yaw_rate_dps)
-                    sem_payload = (s_rgb.copy(), intr, yr)
+                    sem_payload = (s_rgb.copy(), intr, yr_val)
             self._pending.append(("kf", (kf_id, pts, T.copy(), self.dr.dist_m, feat, tick,
-                                         kf_kind == "refresh", thumb, imgs, sem_payload)))
+                                         kf_kind == "refresh", thumb, imgs, sem_payload, fast_turn)))
             # 发布「已入队」的关键帧号：它与上面的 append 在同一个临界区里，且排在任何
             # 后续 trail 入队之前 ⇒ 建图线程按 _pending 顺序必先见到 kf、再见 trail。
             # trail 必须挂这个号，不能挂 _kf_next_id-1（那是**正在提交**的那一帧，
             # mapper 里还没有它，add_trail 会静默丢弃），也不能挂局部 kf_id（解耦路径
             # 永远停在 -1，inline 路径又根本不递增 _kf_next_id）。
             self._last_committed_kf = int(kf_id)
-        self._map_event.set()
+        (self._map_event if map_ev is None else map_ev).set()
+
+    def _reset_avoid(self) -> None:
+        self._avoid_stopped = False
+        self._avoid_pivot_locked = False
+        self._avoid_pivot_since = -math.inf
+        self._avoid_pivot_used = False
+        self._avoid_clear_until = -math.inf
+        self._avoid_clear_dir = 0.0
+        self._avoid_clear_xy = None
+        self._avoid_osc_times.clear()
+        self._avoid_osc_xy = None
+        self._avoid_osc_cooldown_until = -math.inf
+        self._avoid_bias_ema = 0.0
+
+    def _is_airborne(self, tick: float) -> bool:
+        """enable_vertical=False 时，基于近期 OSC Grounded/VelocityY 判定是否处于离地或剧烈垂向运动。
+
+        设有限时间窗（Grounded=False 有效 3.0 s、|vy|>0.5 有效 0.35 s，容忍 0.5 s 亚拍偏移），
+        避免丢 UDP 落地包或陈旧样本永久锁死关键帧；连续下落时 VelocityY 会持续刷新时间戳。
+        """
+        g_age = tick - self._vert_grounded_at
+        if self._vert_grounded is False and -0.5 <= g_age <= 3.0:
+            return True
+        vy = self._vert_vy
+        vy_age = tick - self._vert_vy_at
+        if math.isfinite(vy) and abs(vy) > 0.5 and -0.5 <= vy_age <= 0.35:
+            return True
+        return False
 
     def _pose_gap_s(self, t_kf: float) -> float | None:
         """这一帧采集时，OSC 速度已静默多久（秒）；None = 还没收到过样本。"""
@@ -2337,33 +2750,37 @@ class OnlineNavigator:
         v = float(np.hypot(*self.dr._v))          # 最后一个样本的速度（世界米/秒）
         return gap, bool(gap > self.cfg.osc_zoh_max_s and v > 0.1)
 
-    def _offer_stereo(self, job: tuple, is_keyframe: bool) -> bool:
+    def _offer_stereo(self, job: tuple, is_keyframe: bool,
+                      stereo_q: queue.Queue[Any] | None = None) -> bool:
         """非阻塞地把一帧交给双目线程；返回这一帧是否进了队列。
 
         槽满时按「关键帧优先、其余取最新」处理：槽里是普通帧 ⇒ 换成这一帧（更新鲜，近距判定
         也更及时）；槽里是关键帧 ⇒ 它不能丢（devices 行已写、策略状态已推进），这一帧让路。
         只有感知线程一个生产者，所以 get_nowait/put_nowait 之间不会有别人往里放。
         """
+        q = self._stereo_q if stereo_q is None else stereo_q
         try:
-            self._stereo_q.put_nowait(job)
+            q.put_nowait(job)
             return True
         except queue.Full:
             pass
         try:
-            held = self._stereo_q.get_nowait()
+            held = q.get_nowait()
         except queue.Empty:                       # 双目线程刚好取走了
-            self._stereo_q.put_nowait(job)
+            q.put_nowait(job)
             return True
         if held[11] is not None:                  # 槽里是关键帧：放回去，这一帧丢
-            self._stereo_q.put_nowait(held)
+            q.put_nowait(held)
             self._stereo_drops["kf" if is_keyframe else "frame"] += 1
             return False
-        self._stereo_q.put_nowait(job)
+        q.put_nowait(job)
         self._stereo_drops["replaced"] += 1
         return True
 
     # ---- 双目解耦线程 ----
-    def _stereo_worker_loop(self) -> None:
+    def _stereo_worker_loop(self, gen: int | None = None, stop_ev: threading.Event | None = None,
+                            stereo_q: queue.Queue[Any] | None = None,
+                            map_ev: threading.Event | None = None) -> None:
         """独立线程：视差 → 点云 → 近距判定 → 关键帧。
 
         **只做重活，不碰采集**：采集留在感知线程，因为 D3D11 立即上下文
@@ -2372,43 +2789,60 @@ class OnlineNavigator:
         关键帧判定（KeyframePolicy）仍在感知线程做 —— 它按 tick 算位移/转角/时长，
         必须在位姿镜的时钟上；这里只消费已经算好的 kf_kind。
         """
+        with self._state_lock:
+            if gen is None:
+                gen = self._gen
+            if stop_ev is None:
+                stop_ev = self._stop
+            if stereo_q is None:
+                stereo_q = self._stereo_q
+            if map_ev is None:
+                map_ev = self._map_event
         c = self.cfg
         s = c.world_scale
-        gen = self._gen
         matcher = None
         orb = None
-        while not self._stop.is_set():
+        while not self._is_stale(gen, stop_ev):
             try:
-                job = self._stereo_q.get(timeout=0.1)
+                job = stereo_q.get(timeout=0.1)
             except queue.Empty:
                 continue
-            (seq, tick, left, right, left_gray, rgb, r_ob,
-             fx, cx, cy, baseline_m, kf_kind, T, dist_m) = job
+            if self._is_stale(gen, stop_ev):
+                return
+            (seq, tick, left, right, _left_gray, rgb, r_ob,
+             fx, cx, cy, baseline_m, kf_kind, T, dist_m) = job[:14]
+            job_yaw_rate = float(job[14]) if len(job) > 14 else self._last_yaw_rate_dps
             t0 = time.perf_counter()
             c0 = time.thread_time()
+            kf_failed = False
             try:
                 if matcher is None:
+                    if self._is_stale(gen, stop_ev):
+                        return
                     # shape 给子进程开共享内存用：采集尺寸（H, W）只有到帧这里才真的知道。
-                    matcher = self._make_matcher(fx, left.shape[:2])
+                    matcher = self._make_matcher(fx, left.shape[:2], gen=gen, stop_ev=stop_ev)
+                    if self._is_stale(gen, stop_ev):
+                        return
                 # LAS2 喂 RGB（比 gray3 EPE 低 5.5–9.5%）；传感器没给 RGB 就退回灰度。SGBM 只吃灰度。
                 if rgb is not None and matcher.describe()["kind"] == "las2":
                     disp = matcher.compute(rgb[0], rgb[1])
                 else:
                     disp = matcher.compute(left, right)
                 t1, c1 = time.perf_counter(), time.thread_time()
-                if gen != self._gen:
-                    return                        # 编译期间会话已换（见 _gen）：这一帧不属于新会话
+                if self._is_stale(gen, stop_ev):
+                    return                        # 编译/计算期间会话已停或已换：这一帧不属于新会话
                 pts = stereo_points(left, right, fx=fx, cx=cx, cy=cy, baseline_m=baseline_m,
                                     disp=disp, max_range_m=c.mapper.range_m)
                 t2, c2 = time.perf_counter(), time.thread_time()
+                stop_hw = min(c.radius_m, 0.26) if c.local_avoid else c.radius_m
                 near, n = near_obstacle(
                     pts, r_ob, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
-                    half_width_m=c.radius_m, ground_tol_m=c.mapper.ground_tol_m,
+                    half_width_m=stop_hw, ground_tol_m=c.mapper.ground_tol_m,
                     top_m=c.mapper.obst_top_m, min_pts=c.stop_min_pts)
                 clr = local_clearance(
                     pts, r_ob, cam_h=self._cam_h, scale=s,
                     ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
-                    center_half_w_m=max(0.30, c.radius_m))
+                    center_half_w_m=stop_hw)
                 t3, c3 = time.perf_counter(), time.thread_time()
                 stage = {"disp": t1 - t0, "points": t2 - t1, "near": t3 - t2, "total": t3 - t0,
                          "disp_cpu": c1 - c0, "points_cpu": c2 - c1, "near_cpu": c3 - c2,
@@ -2420,6 +2854,8 @@ class OnlineNavigator:
                     stage.update({f"las2_{k}": v for k, v in lt.items()})
                 stage["n_pts"] = float(len(pts))
                 with self._state_lock:
+                    if self._is_stale(gen, stop_ev):
+                        return
                     self._near, self._near_pts = near, n
                     self._clearance = clr
                     self._stereo_at = tick
@@ -2427,6 +2863,8 @@ class OnlineNavigator:
                     self._stereo_stages.append(stage)
                 if kf_kind is None:
                     continue
+                if self._is_stale(gen, stop_ev):
+                    return
                 feat = None
                 if self.loops is not None or self._mem is not None:
                     if orb is None:
@@ -2435,45 +2873,76 @@ class OnlineNavigator:
                                             baseline_m=baseline_m, orb=orb,
                                             max_depth_m=c.loop.max_depth_m)
                 with self._state_lock:
+                    if self._is_stale(gen, stop_ev):
+                        return
                     kid = self._kf_next_id
                     self._kf_next_id += 1
-                self._commit_keyframe(kid, pts, T, feat, tick, kf_kind, self._mem,
+                    mem_ref = self._mem
+                self._commit_keyframe(kid, pts, T, feat, tick, kf_kind, mem_ref,
                                       rgb[0] if rgb is not None else None, rgb, (left, right),
                                       intr=(float(fx), float(cx), float(cy),
                                             int(left.shape[1]), int(left.shape[0])),
-                                      yaw_rate_dps=self._last_yaw_rate_dps)
+                                      yaw_rate_dps=job_yaw_rate,
+                                      gen=gen, stop_ev=stop_ev, map_ev=map_ev)
             except StereoBusy:
                 # 子进程还在载入/编译，或上一帧没回来。这是**预期状态**：编译期每 ~100 ms
                 # 就有一帧到这里，记错误会把 _errors 刷爆、把真正的故障挤掉。只计数。
-                self._stereo_drops["busy"] += 1
+                with self._state_lock:
+                    if self._is_stale(gen, stop_ev):
+                        return
+                    self._stereo_drops["busy"] += 1
+                kf_failed = True
             except StereoWorkerError as exc:
                 # 子进程起不来 / 崩了 / 预热失败：本会话不再重建（重建只会再崩），下一帧走 SGBM。
-                self._fail("stereo_worker", exc)
-                self._stereo_degraded = True
+                with self._state_lock:
+                    if self._is_stale(gen, stop_ev):
+                        return
+                    self._fail_locked("stereo_worker", exc)
+                    self._stereo_degraded = True
                 matcher = None
+                kf_failed = True
             except Exception as exc:  # noqa: BLE001 - 单帧失败不能带走整个线程
-                self._fail("stereo", exc)
+                with self._state_lock:
+                    if self._is_stale(gen, stop_ev):
+                        return
+                    self._fail_locked("stereo", exc)
+                kf_failed = True
             finally:
-                # 这个 worker 的两端本来就用 perf_counter；旧写法 Event.wait(20 ms) 实测 30.95 ms
-                # （向上取整到 2 个 15.625 ms tick）。sleep_until 不受 tick 影响。
-                deadline = t0 + c.stereo_min_period_s
-                if deadline > time.perf_counter():
-                    sleep_until(deadline, clock=time.perf_counter, stop=self._stop, spin_s=0.0)
+                if kf_failed and kf_kind is not None:
+                    with self._state_lock:
+                        if not self._is_stale(gen, stop_ev):
+                            self._policy_undo_seq = seq
+                if not self._is_stale(gen, stop_ev):
+                    # 这个 worker 的两端本来就用 perf_counter；旧写法 Event.wait(20 ms) 实测 30.95 ms
+                    # （向上取整到 2 个 15.625 ms tick）。sleep_until 不受 tick 影响。
+                    deadline = t0 + c.stereo_min_period_s
+                    if deadline > time.perf_counter():
+                        sleep_until(deadline, clock=time.perf_counter, stop=stop_ev, spin_s=0.0)
 
     # ---- 建图线程 ----
-    def _mapping_loop(self) -> None:
+    def _mapping_loop(self, gen: int | None = None, stop_ev: threading.Event | None = None,
+                      map_ev: threading.Event | None = None) -> None:
+        with self._state_lock:
+            if gen is None:
+                gen = self._gen
+            if stop_ev is None:
+                stop_ev = self._stop
+            if map_ev is None:
+                map_ev = self._map_event
         c = self.cfg
         dirty = False
         last_update = -math.inf
         timeout = c.map_min_interval_s
         rec = self.recorder
-        while not self._stop.is_set():
-            self._map_event.wait(timeout=timeout)
-            self._map_event.clear()
-            if self._stop.is_set():
+        while not self._is_stale(gen, stop_ev):
+            map_ev.wait(timeout=timeout)
+            map_ev.clear()
+            if self._is_stale(gen, stop_ev):
                 return
             timeout = c.map_min_interval_s
             with self._state_lock:
+                if self._is_stale(gen, stop_ev):
+                    return
                 pending, self._pending = self._pending, []
             # 每轮先清零：本轮若把队列处理空了，compute 后的检查会把它设回 0；
             # 若这时还没 compute 就退出（异常/停止），下一轮不该沿用陈旧值。
@@ -2493,26 +2962,62 @@ class OnlineNavigator:
                     if kind == "kf":
                         if _kf_seen >= c.map_max_kf_per_batch:
                             # 放回队首（保持顺序），本轮到此为止。
-                            # 同时记下还剩多少 kf 没吃：下一轮据此判断是否跳过节流（自适应）。
+                            # 仅在仍属本会话（self._stop is stop_ev）时放回，绝不污染新会话 _pending。
                             with self._state_lock:
-                                self._pending[:0] = pending[i:]
+                                if not self._is_stale(gen, stop_ev):
+                                    self._pending[:0] = pending[i:]
+                                else:
+                                    if self._stop is stop_ev:
+                                        self._pending[:0] = pending[i:]
+                                    return
                             break
                         _kf_seen += 1
-                    if self._stop.is_set():
+                    if self._is_stale(gen, stop_ev):
                         # 停止：没处理的原样放回 _pending 队首，交给 _stop_session 只写录制。
                         # 积压时一批能有几十帧（20261025_202630 末尾 28 s），整批跑完 join 会超时。
                         with self._state_lock:
-                            self._pending[:0] = pending[i:]
+                            if self._stop is stop_ev:
+                                self._pending[:0] = pending[i:]
                         return
                     if kind == "kf":
                         k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item[:9]
                         sem_payload = item[9] if len(item) > 9 else None
+                        fast_turn = bool(item[10]) if len(item) > 10 else False
+                        refresh = bool(refresh)
+                        T_arr = np.asarray(T, float)
+                        if refresh:
+                            prev_kf = self._last_mapped_kf
+                            valid_refresh = False
+                            if prev_kf is not None and prev_kf[0] == int(k) - 1:
+                                T_prev = prev_kf[1]
+                                if (T_arr.shape == (4, 4) and T_prev.shape == (4, 4)
+                                        and np.all(np.isfinite(T_arr)) and np.all(np.isfinite(T_prev))):
+                                    d_world = math.hypot(float(T_arr[0, 3] - T_prev[0, 3]),
+                                                         float(T_arr[1, 3] - T_prev[1, 3])) * c.world_scale
+                                    yaw_cur = math.atan2(float(T_arr[1, 0]), float(T_arr[0, 0]))
+                                    yaw_prev = math.atan2(float(T_prev[1, 0]), float(T_prev[0, 0]))
+                                    dyaw_deg = abs(math.degrees(_wrap(yaw_cur - yaw_prev)))
+                                    valid_refresh = (d_world <= c.kf_still_m and dyaw_deg <= c.kf_still_deg)
+                            if not valid_refresh:
+                                refresh = False
                         dirty = True
                         found = []
                         if self.loops is None:
                             self.mapper.add_keyframe(k, pts, T, osc_dist_m=dist, t_s=t_kf)
                         else:
-                            found = self.loops.add_keyframe(k, T, dist, feat)
+                            # refresh 为原地补帧、fast_turn 为快转超时强落帧（|yaw_rate| > kf_defer_dps）：
+                            # fast_turn 一律屏蔽 feat（含下方 _xs / mem），避免快转残留偏角帧污染词袋；
+                            # refresh 仅在上一关键帧已有特征时跳过 feat，上一帧缺失（如曾被 fast_turn 跳过）时
+                            # 允许静止 refresh 补回特征（绝不绕过本帧 fast_turn）。
+                            if fast_turn:
+                                loop_feat = None
+                            elif refresh:
+                                has_fn = getattr(self.loops, "has_features", None)
+                                prev_has_feat = bool(has_fn(int(k) - 1)) if callable(has_fn) else True
+                                loop_feat = None if prev_has_feat else feat
+                            else:
+                                loop_feat = feat
+                            found = self.loops.add_keyframe(k, T, dist, loop_feat)
                             # 关键帧按修正后的位姿入图；回环后所有关键帧整体换位姿。
                             self.mapper.add_keyframe(k, pts, self.loops.pose(k), osc_dist_m=dist, t_s=t_kf)
                         if refresh:
@@ -2528,20 +3033,22 @@ class OnlineNavigator:
                         mem = self._mem
                         if mem is not None:
                             self._mem_rows[k] = (T.copy(), float(dist), t_kf - (self._started_at or t_kf))
-                            mem.keyframe(k, feat, thumb, refresh)
+                            mem.keyframe(k, None if fast_turn else feat, thumb, refresh)
                         if self._xs is not None:
                             try:
                                 # 跨会话查询+验证；T 的旋转来自 HMD（yaw 门的外部真值）。
                                 # 返回值 = 本帧确认的约束 —— 先验消费拿它当 gauge 的原料。
-                                confirmed = self._xs.on_keyframe(k, feat, float(dist), T[:3, :3], refresh)
+                                confirmed = self._xs.on_keyframe(k, None if fast_turn else feat, float(dist), T[:3, :3], refresh)
                                 if confirmed and self._prior is not None:
                                     self._prior.add_constraints(confirmed)
                             except Exception as exc:  # noqa: BLE001 - 检索出错禁用自身，不杀建图线程
-                                self._fail("xsession", exc)
-                                self._xs = None
+                                with self._state_lock:
+                                    if not self._is_stale(gen, stop_ev):
+                                        self._fail_locked("xsession", exc)
+                                        self._xs = None
                         if rec is not None:
                             rec.keyframe(k, pts, T, T if self.loops is None else self.loops.pose(k), dist, feat,
-                                         images=imgs)
+                                         images=imgs, copy_images=False)
                             # done_t（饱和文档 §六·3）：建图线程**消费**这一帧的时刻。
                             # 异步落盘后它不再等于「文件写完」，而是「位姿/入图/回环已处理完」——
                             # 队列延迟 = done_t − t（采集时刻），这才是饱和分析要的量，
@@ -2587,22 +3094,23 @@ class OnlineNavigator:
                                             ):
                                                 sm.release_ticket(tk)
                                     self._semantic_carve_seq += 1
-                                    if sm.cfg.enable_carve and (self._semantic_carve_seq % 4 == 0) and sm.status()["observations"] > 0:
+                                    if sm.cfg.enable_carve and not fast_turn and (self._semantic_carve_seq % 4 == 0) and sm.status()["observations"] > 0:
                                         sm.carve_free_space(k, pts[::4] if len(pts) > 8000 else pts, T_sem, intr_obj)
-                                    if self._semantic_pose_dirty:
-                                        self._schedule_semantic_pose_update(0.0)
                                 else:
                                     sm.update_poses({k: T_sem})
                             except Exception as exc:  # noqa: BLE001 - 语义入帧失败不拖垮建图
-                                self._fail("semantic_kf", exc)
-                        loop_status = self.loops.status()
-                        with self._state_lock:
-                            self._offset = self.loops.offset()
-                            self._loop_status = loop_status
+                                self._fail_if_current("semantic_kf", exc, gen, stop_ev)
+                        if self.loops is not None:
+                            loop_status = self.loops.status()
+                            with self._state_lock:
+                                if not self._is_stale(gen, stop_ev):
+                                    self._offset = self.loops.offset()
+                                    self._loop_status = loop_status
                         self._rate_kf.mark(self._clock())
                         self._keyframes += 1
                         if self._pose_trust(t_kf)[1]:
                             self._kf_frozen += 1
+                        self._last_mapped_kf = (int(k), T_arr.copy())
                     elif kind == "trail":
                         k, T, dist, t_tr = item
                         if rec is not None:
@@ -2613,11 +3121,19 @@ class OnlineNavigator:
                         self.mapper.add_trail(k, T, osc_dist_m=dist)
                     else:                   # kick：换了目标，立刻重规划
                         dirty = True
+                if self._is_stale(gen, stop_ev):
+                    return
                 if rec is not None:
                     rec.flush()
+                if self._is_stale(gen, stop_ev):
+                    return
+                if self._semantic is not None and self._semantic_pose_dirty:
+                    self._schedule_semantic_pose_update(0.0)
                 if (self._semantic is not None and self._semantic.cfg.auto_save
                         and self._clock() - self._semantic_saved_at >= self._semantic.cfg.save_interval_s):
                     self._save_semantic()
+                if self._is_stale(gen, stop_ev):
+                    return
                 mem = self._mem
                 # ⚠️ 录制**自带** `kf/<id>.npz`（且是权威副本：位置去重、终态位姿都从它算），
                 # 而会话侧的位姿表会覆盖同一批文件。有录制器时这个周期转存跳过：
@@ -2630,10 +3146,10 @@ class OnlineNavigator:
                     else:
                         # 位姿整表写：回环会改之前所有帧的位姿，逐帧写的会过期。
                         table = self._mem_table()
-                        if table is not None:
+                        if table is not None and not self._is_stale(gen, stop_ev):
                             mem.poses(table)
                             self._mem_flushed_at = self._clock()
-                if dirty and len(self.mapper) and not self._stop.is_set():
+                if dirty and len(self.mapper) and not self._is_stale(gen, stop_ev):
                     # 🔴 2026-10-29 节流自适应：**有积压就不等**。
                     #
                     # 背景（20261029_024332 实测）：服务时间 p50 511 ms 里有 300 ms 是这里
@@ -2669,9 +3185,15 @@ class OnlineNavigator:
                         # 否则替换 compute 的测试/诊断代码会 TypeError）。
                         seg.update(getattr(self.session, "last_timing", None) or {})
                         t_comp = time.perf_counter()
+                        if self._is_stale(gen, stop_ev):
+                            return
                         with self._nav_lock:
+                            if self._is_stale(gen, stop_ev):
+                                return
                             self.session.apply(res)
                         t_apply = time.perf_counter()
+                        if self._is_stale(gen, stop_ev):
+                            return
                         # 括号外的等待（GIL / 锁）单独记：rasterize+build 只要 100 ms 量级，
                         # 若总和远超它，差就出在等锁或等 GIL，不在算法。
                         _measured = sum(seg.values())      # compute 内部各阶段（rasterize/build/plan…）
@@ -2693,10 +3215,12 @@ class OnlineNavigator:
                         # map_throttle_skips 全程 0。真实积压信号是「这一轮处理完后队列里还有」。
                         # 与批次上限无关：只要有帧在等，节流就没有意义。
                         with self._state_lock:
+                            if self._is_stale(gen, stop_ev):
+                                return
                             self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
                         self._update_coverage(res)
             except Exception as exc:  # noqa: BLE001
-                self._fail("mapping", exc)
+                self._fail_if_current("mapping", exc, gen, stop_ev)
 
     def _request_map_update(self) -> None:
         with self._state_lock:
@@ -2704,7 +3228,12 @@ class OnlineNavigator:
         self._map_event.set()
 
     # ---- 控制线程 ----
-    def _control_loop(self) -> None:
+    def _control_loop(self, gen: int | None = None, stop_ev: threading.Event | None = None) -> None:
+        with self._state_lock:
+            if gen is None:
+                gen = self._gen
+            if stop_ev is None:
+                stop_ev = self._stop
         c = self.cfg
         period = 1.0 / c.control_hz
         # 与感知循环同一个道理：Event.wait 被 15.625 ms tick 量化，100 ms 的周期实测 109 ms
@@ -2713,24 +3242,29 @@ class OnlineNavigator:
         # 为什么刻意关掉自旋：两个循环同时自旋时（switchinterval=5 ms），位姿的
         # late_p99 会从 0.02 ms 涨到 4.16 ms（双峰，最差 8.10 ms）—— 另一个线程的
         # 自旋抢 GIL。控制环不值得为 0.79 ms 的精度付这个代价。
-        pacer = Pacer(hz=c.control_hz, clock=self._clock, stop=self._stop, name="control", spin_s=0.0)
+        pacer = Pacer(hz=c.control_hz, clock=self._clock, stop=stop_ev, name="control", spin_s=0.0)
         pacer.reset()
         for _tk in pacer.ticks():
-            if _tk.stopped:
+            if _tk.stopped or self._is_stale(gen, stop_ev):
                 break
             tick = _tk.actual
             try:
                 self._control_tick(tick)
             except Exception as exc:  # noqa: BLE001 - 控制出错先停车
-                self._fail("control", exc)
-                self._halt()
+                self._fail_if_current("control", exc, gen, stop_ev)
+                if self._stop is stop_ev:
+                    self._halt()
             # 运行中也要能读到（旧写法只在 finally 写 ⇒ 活着的会话里 pacer.control 永远缺失）。
             if _tk.index % 10 == 0:
                 with self._state_lock:
+                    if self._is_stale(gen, stop_ev):
+                        break
                     self._pacer_telemetry["control"] = pacer.telemetry()
         with self._state_lock:
-            self._pacer_telemetry["control"] = pacer.telemetry()
-        self._halt()
+            if not self._is_stale(gen, stop_ev):
+                self._pacer_telemetry["control"] = pacer.telemetry()
+        if self._stop is stop_ev:
+            self._halt()
 
     def _control_tick(self, tick: float) -> None:
         c = self.cfg
@@ -2738,11 +3272,17 @@ class OnlineNavigator:
         self.policy_hold = False
         with self._nav_lock:
             mode = self.session.mode
+            avoid_gen = self._avoid_reset_gen
+            act_snap = self._active_landmark
+        if avoid_gen != self._avoid_seen_gen:
+            self._reset_avoid()
+            self._avoid_seen_gen = avoid_gen
         # VLA 是独立控制器时，navmesh 只保留感知/近距安全数据，不执行 A*、
         # PathFollower、turn_rate 或 policy_hold。否则 A* 会从另一条线程继续发转向，
         # 形成两个控制源互相覆盖。
         if not self.drive_enabled:
             self._drive_block = None
+            self._reset_avoid()
             self._last_step = {
                 "state": "external_policy",
                 "reason": "external_policy_owner",
@@ -2754,33 +3294,41 @@ class OnlineNavigator:
             self.policy_hold = False
             return
         if mode in ("idle", "done"):
-            # 到达 goto_landmark 观赏站位点后：若自主已武装且无阻塞，温和转向目标朝向（<= 45°/s）
-            if mode == "done" and self._active_landmark is not None:
+            # goto 到达后 NavSession 会切回 "idle"（"done" 仅用于 explore 无 frontier）；
+            # 用 _last_step["state"] 区分真到达 vs goal_anchor_lost（后者同样回 idle）。
+            if act_snap is not None:
                 with self._nav_lock:
+                    if self.session.mode not in ("idle", "done") or self._active_landmark is not act_snap:
+                        return
                     act = self._active_landmark
                     if act is not None and act.get("state") == "approaching":
-                        block = self._drive_block_reason()
-                        est = self._est()
-                        self._drive_block = block
-                        if block is None and est.get("state") == "localized":
-                            ex, ey = float(act["entity_xy_world"][0]), float(act["entity_xy_world"][1])
-                            px, py = float(est["xy"][0]), float(est["xy"][1])
-                            tgt_yaw = (math.atan2(ey - py, ex - px)
-                                       if math.hypot(ex - px, ey - py) > 0.25
-                                       else math.radians(float(act["view_yaw_deg"])))
-                            err_deg = math.degrees(_wrap(tgt_yaw - float(est["theta"])))
-                            if abs(err_deg) <= 12.0:
-                                act["state"] = "arrived"
-                            else:
-                                step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
-                                self._send_turn(step_deg)
-                                self._last_step = {"state": "align_landmark", "reason": str(act["label"]),
-                                                   "forward": 0.0,
-                                                   "turn_rate": round(math.radians(step_deg * c.control_hz), 3)}
-                                return
-                        elif block is not None:
-                            act["state"] = "arrived_view"
+                        last_st = str((self._last_step or {}).get("state") or "")
+                        if last_st not in ("arrived", "align_landmark"):
+                            act["state"] = "aborted"
+                        else:
+                            block = self._drive_block_reason()
+                            est = self._est()
+                            self._drive_block = block
+                            if block is None and est.get("state") == "localized":
+                                ex, ey = float(act["entity_xy_world"][0]), float(act["entity_xy_world"][1])
+                                px, py = float(est["xy"][0]), float(est["xy"][1])
+                                tgt_yaw = (math.atan2(ey - py, ex - px)
+                                           if math.hypot(ex - px, ey - py) > 0.25
+                                           else math.radians(float(act["view_yaw_deg"])))
+                                err_deg = math.degrees(_wrap(tgt_yaw - float(est["theta"])))
+                                if abs(err_deg) <= 12.0:
+                                    act["state"] = "arrived"
+                                else:
+                                    step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
+                                    self._send_turn(step_deg)
+                                    self._last_step = {"state": "align_landmark", "reason": str(act["label"]),
+                                                       "forward": 0.0,
+                                                       "turn_rate": round(math.radians(step_deg * c.control_hz), 3)}
+                                    return
+                            elif block is not None:
+                                act["state"] = "arrived_view"
             self._drive_block = None
+            self._reset_avoid()
             self._halt()
             return
         block = self._drive_block_reason()
@@ -2796,19 +3344,71 @@ class OnlineNavigator:
             block = "stereo_stale"
         self._drive_block = block
         if block is not None:
+            self._reset_avoid()
             self._halt()
             return
         dc, dl, dr = clr
+        cur_xy = (float(est["xy"][0]), float(est["xy"][1])) if est.get("xy") is not None else None
         v_cur = float(np.hypot(*self.dr._v)) if c.local_avoid else 0.0
-        # 按当前速度动态拉长急停距离（补偿 LAS2 + 控制 + OSC ≈ 0.32–0.36 s 反应滞后）
-        dyn_stop = max(c.stop_ahead_m, 0.50 + 0.32 * v_cur) if c.local_avoid else c.stop_ahead_m
-        near_eff = bool(near or (c.local_avoid and dc < dyn_stop))
+        # 按当前速度动态拉长急停距离（高速 ~1.6 m，低速 0.70 m），并加 0.20 m 释放滞回防停-走抖动。
+        dyn_stop = max(c.stop_ahead_m, 0.45 + 0.30 * v_cur) if c.local_avoid else c.stop_ahead_m
+        prev_stopped = self._avoid_stopped
+        if c.local_avoid:
+            if prev_stopped:
+                near_eff = bool(near or dc < (dyn_stop + 0.20))
+            else:
+                near_eff = bool(near or dc < dyn_stop)
+            self._avoid_stopped = near_eff
+            # 实际移动离开旧卡点 >=0.45 m 后才解锁转向方向与振荡计数
+            if cur_xy is not None and self._avoid_osc_xy is not None:
+                if math.hypot(cur_xy[0] - self._avoid_osc_xy[0], cur_xy[1] - self._avoid_osc_xy[1]) >= 0.45:
+                    self._avoid_osc_times.clear()
+                    self._avoid_osc_xy = None
+                    self._avoid_pivot_locked = False
+            if not prev_stopped and near_eff:
+                # 刹停上升沿：锁死本次转向方向（绝不在中途左右反悔），并检测 8 s 内是否原地反复拉锯
+                self._avoid_clear_until = -math.inf
+                if cur_xy is not None:
+                    if self._avoid_osc_xy is None:
+                        self._avoid_osc_xy = cur_xy
+                    self._avoid_osc_times.append(tick)
+                    if (len(self._avoid_osc_times) >= 3
+                            and (tick - self._avoid_osc_times[-3]) <= 8.0
+                            and math.hypot(cur_xy[0] - self._avoid_osc_xy[0],
+                                           cur_xy[1] - self._avoid_osc_xy[1]) < 0.45):
+                        self._avoid_osc_cooldown_until = tick + 10.0
+                if not self._avoid_pivot_locked:
+                    if dc < 9.0:
+                        if dl >= dr + 0.15:
+                            self._avoid_pivot_sign = 1.0
+                        elif dr >= dl + 0.15:
+                            self._avoid_pivot_sign = -1.0
+                    self._avoid_pivot_locked = True
+                self._avoid_pivot_since = tick
+                self._avoid_pivot_used = False
+            elif prev_stopped and not near_eff:
+                # 刚通过 pivot 把障碍转出检测锥：锁定 1.0 s 短暂直行切过障碍边缘，
+                # 防止 PathFollower 下一拍立刻把头转回障碍侧形成左右摆头死循环。
+                if (self._avoid_pivot_used and dc >= dyn_stop + 0.20
+                        and tick >= self._avoid_osc_cooldown_until):
+                    self._avoid_clear_until = tick + 1.0
+                    self._avoid_clear_dir = self._avoid_pivot_sign
+                    self._avoid_clear_xy = cur_xy
+                self._avoid_pivot_used = False
+            elif not near_eff and self._avoid_pivot_locked and (tick - self._avoid_pivot_since) > 4.0:
+                self._avoid_pivot_locked = False
+        else:
+            near_eff = bool(near)
+            self._reset_avoid()
         with self._nav_lock:
             out = self.session.step(est, local_stop=near_eff)
-        self._last_step = {k: out.get(k) for k in
-                           ("state", "reason", "forward", "turn_rate")}
-        if c.local_avoid and dc < 9.0:
-            self._last_step["clearance_m"] = [round(dc, 2), round(dl, 2), round(dr, 2)]
+            step_info = {k: out.get(k) for k in
+                         ("state", "reason", "forward", "turn_rate")}
+            if c.local_avoid and dc < 9.0:
+                step_info["clearance_m"] = [round(dc, 2), round(dl, 2), round(dr, 2)]
+            step_avoid_gen = self._avoid_reset_gen
+            self._last_step = dict(step_info)
+        step_base_len = len(step_info)
         # 跟随器**本拍本可以**给出的前进轴（0..1）。VLA 接管时它不发，但值是真的 ——
         # 策略的「不许比跟随器差」下限（policy_executor.SafetyGate.floor_frac）要用它。
         # 注意单位：这是 OSC 轴值，不是 m/s；换算在 policy_executor.mps_to_axes 里。
@@ -2820,20 +3420,58 @@ class OnlineNavigator:
         self._follower_motion_mode = from_follower_axes(fwd_ax, turn_ax)
         forward = float(out.get("forward") or 0.0)
         turn_rate = float(out.get("turn_rate") or 0.0)
-        if c.local_avoid and forward > 0.0 and not near_eff:
-            # 2.6 m 内提前线性减速（避免 4 m/s 满速逼近墙角来不及刹）
-            if dc < 2.6:
-                slow = float(np.clip((dc - dyn_stop) / max(0.45, 2.6 - dyn_stop), 0.25, 1.0))
-                forward *= slow
-                self._last_step["avoid_slow"] = round(slow, 2)
-            # 2.1 m 内遇偏置墙角时，按左右余隙差轻柔转向更空旷一侧（+ 左 / - 右）
-            side_min = min(dl, dr)
-            if (dc < 2.1 or side_min < 0.85) and abs(dl - dr) > 0.25:
-                closeness = float(np.clip((2.1 - min(dc, side_min + 0.70)) / 1.40, 0.0, 1.0))
-                bias = float(np.clip((dl - dr) / 1.20, -1.0, 1.0))
-                max_tr = math.radians(95.0)
-                turn_rate = float(np.clip(turn_rate + closeness * bias * 0.95, -max_tr, max_tr))
-                self._last_step["avoid_turn"] = round(turn_rate, 3)
+        if c.local_avoid and dc < 9.0:
+            in_clear = (not near_eff and tick < self._avoid_clear_until
+                        and dc >= c.stop_ahead_m + 0.15 and self._avoid_clear_dir != 0.0)
+            if in_clear and cur_xy is not None and self._avoid_clear_xy is not None:
+                if math.hypot(cur_xy[0] - self._avoid_clear_xy[0], cur_xy[1] - self._avoid_clear_xy[1]) >= 0.50:
+                    self._avoid_clear_until = -math.inf
+                    in_clear = False
+            if in_clear and out.get("state") in ("following", "turning"):
+                # 脱困切过窗口：即使 PathFollower 要求原地 turning 往回拐，也先向前缓行半步、
+                # 并禁止朝刚绕开的障碍侧回转，直到该侧也空旷或已前进 0.50 m。
+                forward = float(np.clip(max(forward, 0.35), 0.35, 0.50))
+                blocked_side = dr if self._avoid_clear_dir > 0.0 else dl
+                if turn_rate * self._avoid_clear_dir < 0.0 and blocked_side < 1.8:
+                    turn_rate = 0.0
+                step_info["avoid_clear"] = True
+            elif forward > 0.0 and not near_eff:
+                # 2.2 m 内提前线性减速（避免 4 m/s 满速逼近墙角来不及刹）
+                if dc < 2.2:
+                    slow = float(np.clip((dc - dyn_stop) / max(0.45, 2.2 - dyn_stop), 0.25, 1.0))
+                    forward *= slow
+                    step_info["avoid_slow"] = round(slow, 2)
+                # 窄通道（两侧都在 1.2 m 内）：主动限速 <=0.45，避免加速触发动态急停反复停-走
+                narrow = (dl < 1.2 and dr < 1.2)
+                if narrow and forward > 0.45:
+                    forward = 0.45
+                    step_info["avoid_narrow"] = True
+                # 2.0 m 内或窄通道内：用 EMA 平滑后的左右余隙差轻柔居中，避免深度噪声引发摆头
+                side_min = min(dl, dr)
+                diff_thr = 0.22 if narrow else 0.30
+                if (dc < 2.0 or side_min < 0.95) and abs(dl - dr) > diff_thr:
+                    closeness = float(np.clip((2.0 - min(dc, side_min + 0.65)) / 1.35, 0.2, 1.0))
+                    raw_bias = float(np.clip((dl - dr) / 1.00, -1.0, 1.0)) * closeness
+                    self._avoid_bias_ema = 0.55 * self._avoid_bias_ema + 0.45 * raw_bias
+                    max_tr = math.radians(95.0)
+                    turn_rate = float(np.clip(turn_rate + self._avoid_bias_ema * 0.65, -max_tr, max_tr))
+                    step_info["avoid_turn"] = round(turn_rate, 3)
+                else:
+                    self._avoid_bias_ema *= 0.5
+            elif (near_eff and out.get("state") == "stopped" and out.get("reason") == "local_obstacle"
+                  and turn_rate == 0.0 and v_cur < 0.9 and (near or dc < c.stop_ahead_m + 0.05)
+                  and tick >= self._avoid_osc_cooldown_until
+                  and (tick - self._avoid_pivot_since) <= 2.2):
+                # 使用上升沿已锁死的 _avoid_pivot_sign 单向旋转最多 2.2 s，绝不在 U 型角落左右反悔；
+                # 超过 2.2 s 仍未脱困或进入拉锯冷却期，则交回 _stall_scan + A* 重规划。
+                if self._avoid_pivot_used or max(dl, dr) > 1.25 or (abs(dl - dr) > 0.15 and max(dl, dr) > 0.85):
+                    self._avoid_pivot_used = True
+                    turn_rate = self._avoid_pivot_sign * math.radians(45.0)
+                    step_info["avoid_pivot"] = round(turn_rate, 3)
+            if len(step_info) != step_base_len:
+                with self._nav_lock:
+                    if self._avoid_reset_gen == step_avoid_gen:
+                        self._last_step = dict(step_info)
         if forward <= 0.0 and turn_rate == 0.0:
             self._halt()
             return
@@ -2854,6 +3492,7 @@ class OnlineNavigator:
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
             self._active_landmark = None
+            self._avoid_reset_gen += 1
             self.session.goto((float(x), float(y)))
         self._request_map_update()
         return {"ok": True, "mode": "goto", "goal_xy_m": [float(x), float(y)]}
@@ -2863,6 +3502,7 @@ class OnlineNavigator:
             return {"ok": False, "reason": "navmesh_not_running"}
         with self._nav_lock:
             self._active_landmark = None
+            self._avoid_reset_gen += 1
             self.session.explore()
         self._request_map_update()
         return {"ok": True, "mode": "explore"}
@@ -2870,6 +3510,7 @@ class OnlineNavigator:
     def cancel(self) -> dict[str, Any]:
         with self._nav_lock:
             self._active_landmark = None
+            self._avoid_reset_gen += 1
             self.session.cancel()
         self._halt()
         return {"ok": True, "mode": "idle"}
@@ -2959,7 +3600,7 @@ class OnlineNavigator:
                                 near_lbl = f"{e['label']} ({d:.1f}m)"
                         f_list.append({
                             "goal_xy_m": [round(fx_f, 2), round(fy_f, 2)],
-                            "dist_m": round(float(fr.dist_m), 2),
+                            "dist_m": round(float(fr.path_dist_m), 2),
                             "size_m": round(float(fr.size_m), 2),
                             "near": near_lbl,
                         })
@@ -3001,6 +3642,8 @@ class OnlineNavigator:
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
             self._active_landmark = {**vp, "state": "approaching"}
+            self._last_step = {}
+            self._avoid_reset_gen += 1
             self.session.goto((vx, vy))
         self._request_map_update()
         return {"ok": True, "mode": "goto_landmark", "landmark": dict(vp), "goal_xy_m": [vx, vy]}
@@ -3214,6 +3857,7 @@ class OnlineNavigator:
             goal = self.session.goal_xy()
             last = dict(self.session.last)
             mode = self.session.mode
+            last_step = dict(self._last_step)
         cam_h = self._cam_h
         loop = None if loop_status is None else {**loop_status, "last": last_loop}
         now = self._clock()
@@ -3276,6 +3920,7 @@ class OnlineNavigator:
                 "standing_still_refresh" if self._kf_refreshed >= 0.1 * (self._keyframes - self._kf_unique)
                 else "refresh_and_repeat"),
             "keyframes_deferred": 0 if self._kf_policy is None else self._kf_policy.deferred,
+            "kf_airborne_skipped": int(self._kf_airborne_skipped),
             "map_updates": self._map_updates,
             # 节流自适应（2026-10-29）：跳过节流的次数，与上一轮看到的积压帧数。
             # 判读：skips>0 且 backlog 经常 >0 = 采集确实快于建图，节流在没有意义地拖后腿
@@ -3289,6 +3934,8 @@ class OnlineNavigator:
             "stereo_stages": self._stage_summary(),
             "stereo_backend": self.stereo_backend_status(),
             "stereo_age_s": None if stereo_at is None else round(now - stereo_at, 2),
+            "ft_used": int(self._ft_used),
+            "ft_fallback": int(self._ft_fallback),
             "rates": self._rate_summary(),
             # cam_h 是**追踪米**（双目单位），而 status 的对外契约是导航系世界米（见模块
             # docstring）。两个口径都给出、键名自带单位，避免"读到 1.7 就当成世界米"——
@@ -3297,7 +3944,7 @@ class OnlineNavigator:
             "camera_height_track_m": round(cam_h, 3),
             "near_obstacle": {"stop": near, "points": near_pts, "ahead_m": self.cfg.stop_ahead_m},
             "drive_block": self._drive_block,
-            "last_step": dict(self._last_step),
+            "last_step": last_step,
             "policy_hold": bool(self.policy_hold),
             "last_plan": last,
             "sensors": info,

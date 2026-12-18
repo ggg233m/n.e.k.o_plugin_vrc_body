@@ -251,15 +251,38 @@ def test_loop_closure_snapback_stable_eid_topk_carve_saveload_and_hazards(tmp_pa
     grid = NavGrid(np.full((100, 100), FREE, dtype=np.uint8), meta)
     grid.terrain_class = np.full((100, 100), int(TerrainClass.FLAT), dtype=np.uint8)
     grid.terrain_conf = np.ones((100, 100), dtype=np.float32)
-    # 默认 hazard_min_kfs=2：单帧未证实的蓝池不刷入 NavGrid，显式 min_kfs=1 时才刷
-    assert sm2.stamp_hard_hazards(grid, into_grid=True) == 0
+    from backend.nav_grid import OCC
+    # 默认 hazard_min_kfs=2：单帧未证实的蓝池不刷入 NavGrid
+    assert sm2.stamp_hard_hazards(grid) == 0
+    # 平地蓝池（无 >=0.35 m 实测落差）：即使 into_grid=True 也绝不写硬墙 OCC，只写软代价 WATER
     stamped = sm2.stamp_hard_hazards(grid, into_grid=True, min_kfs=1)
     assert stamped > 0
-    # 蓝池对应位置（y < 0, x > 0）应有 OCC / PIT；草坪对应位置（y < 0, x < 0）保持 FREE
+    assert int(np.count_nonzero(grid.grid == OCC)) == 0
+    assert int(np.count_nonzero(grid.terrain_class == int(TerrainClass.WATER))) == stamped
     pool_ents = sm2.query_landmark("pool")
     grass_ents = sm2.query_landmark("grass")
     assert pool_ents and pool_ents[0]["blocks_nav"] is True
     assert grass_ents and grass_ents[0]["blocks_nav"] is False
+    # 仅当实测 3D 落差 <= -0.35 m 且 into_grid=True 时才写硬墙 OCC
+    pe = sm2._entities[pool_ents[0]["entity_id"]]
+    orig_h = pe.min_height_m
+    pe.min_height_m = -0.60
+    grid_deep = NavGrid(np.full((100, 100), FREE, dtype=np.uint8), meta)
+    assert sm2.stamp_hard_hazards(grid_deep, into_grid=False, min_kfs=1) > 0
+    assert int(np.count_nonzero(grid_deep.grid == OCC)) == 0
+    assert sm2.stamp_hard_hazards(grid_deep, into_grid=True, min_kfs=1) > 0
+    assert int(np.count_nonzero(grid_deep.grid == OCC)) > 0
+    pe.min_height_m = orig_h
+    # 身体踩过一票否决：walked 经过蓝池中心后永久撤销 blocks_nav，且 save/load 保留
+    cx_p, cy_p = pe.center_map_world[0], pe.center_map_world[1]
+    grid_w = NavGrid(np.full((100, 100), FREE, dtype=np.uint8), meta)
+    assert sm2.stamp_hard_hazards(grid_w, into_grid=True, min_kfs=1, walked=[np.array([[cx_p, cy_p], [cx_p + 0.1, cy_p]])]) == 0
+    assert int(np.count_nonzero(grid_w.grid == OCC)) == 0
+    assert pe.blocks_nav is False and pe.hazard_level == "soft"
+    sp_w = tmp_path / "walked_veto.json"
+    sm2.save(sp_w)
+    sm3 = IncrementalSemanticMap.load(sp_w)
+    assert sm3._entities[pe.entity_id].blocks_nav is False and sm3.status()["hard_hazards"] == 0
 
 
 def test_semantic_vlm_worker_config_and_online_navigator_wiring(tmp_path: Path) -> None:
@@ -423,4 +446,1051 @@ def test_local_clearance_and_live_regression_filters() -> None:
     ]).astype(np.float32)
     dc, dl, dr = local_clearance(right_wall, np.eye(3, dtype=np.float32), cam_h=1.26, scale=1.0, ground_tol_m=0.3, top_m=2.0)
     assert 1.0 <= dr <= 1.2 and dl >= 2.7 and dc >= 2.7
+
+
+def test_mapping_three_fixes_regressions(tmp_path: Path) -> None:
+    from dataclasses import replace
+    import cv2
+    from backend.nav_loop import LoopCloser, LoopConfig
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator, SessionRecorder
+
+    # 1) LoopCloser.add_keyframe(feat=None)（refresh 帧）：保留位姿节点，不匹配也不崩溃
+    lc = LoopCloser(LoopConfig(world_scale=0.65))
+    assert lc.add_keyframe(0, np.eye(4), 0.0, None) == []
+    assert lc.add_keyframe(1, np.eye(4), 0.0, None) == []
+    assert np.allclose(lc.pose(1), np.eye(4))
+    assert set(lc.poses().keys()) == {0, 1}
+
+    # 2) OnlineNavConfig.__post_init__ 同步 xsession.loop.world_scale
+    cfg = OnlineNavConfig(world_scale=0.6474)
+    assert cfg.xsession.loop.world_scale == 0.6474
+    cfg2 = replace(cfg, world_scale=0.512)
+    assert cfg2.xsession.loop.world_scale == 0.512
+
+    # 3) _is_airborne 时间窗（Grounded=False 3s、|vy|>0.5 0.35s、容忍 0.5s 亚拍偏移）
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda *a: None, send_turn=lambda *a: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "off", cfg=cfg,
+    )
+    assert nav._is_airborne(100.0) is False
+    nav._vert_grounded, nav._vert_grounded_at = False, 100.002  # 亚拍略超前
+    assert nav._is_airborne(100.0) is True
+    assert nav._is_airborne(102.5) is True
+    assert nav._is_airborne(103.5) is False  # 超 3.0s 失效防永久锁死
+    nav._vert_grounded, nav._vert_grounded_at = True, 104.0
+    nav._vert_vy, nav._vert_vy_at = -1.2, 104.0
+    assert nav._is_airborne(104.2) is True
+    assert nav._is_airborne(104.5) is False
+
+    # 4) SessionRecorder.keyframe copy_images 开关（默认拷贝、False 直接转交且仍写 PNG）
+    rdir = tmp_path / "rec"
+    rec = SessionRecorder(rdir, max_bytes=10e6, meta={}, images=True)
+    try:
+        img_l = np.full((16, 16, 3), 123, dtype=np.uint8)
+        img_r = np.full((16, 16, 3), 45, dtype=np.uint8)
+        pts = np.zeros((10, 3), dtype=np.float32)
+        queued: list[Any] = []
+        orig_put = rec._q.put
+        rec._q.put = lambda item: (queued.append(item), orig_put(item))
+        rec.keyframe(0, pts, np.eye(4), np.eye(4), 0.0, None, images=(img_l, img_r), copy_images=False)
+        rec.keyframe(1, pts, np.eye(4), np.eye(4), 0.0, None, images=(img_l, img_r), copy_images=True)
+        assert queued[0][2][0] is img_l and queued[1][2][0] is not img_l
+    finally:
+        rec.close(None)
+    p0 = rdir / "kf_img" / "000000_L.png"
+    assert p0.is_file() and int(cv2.imread(str(p0), cv2.IMREAD_UNCHANGED)[0, 0, 0]) == 123
+
+
+def test_audit_bugfixes_align_landmark_and_loop_off() -> None:
+    import threading
+    import time
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    turns: list[float] = []
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda *a: None, send_turn=turns.append,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False, control_hz=10.0),
+    )
+    assert nav.loops is None
+    nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+
+    # 1) goto 到达后 mode=="idle" + _last_step["state"]=="arrived" -> 触发 align_landmark 转向
+    nav.session.mode = "idle"
+    nav._last_step = {"state": "arrived", "reason": "ok", "forward": 0.0, "turn_rate": 0.0}
+    nav._active_landmark = {"label": "sofa", "state": "approaching", "entity_xy_world": [0.0, 2.0], "view_yaw_deg": 90.0}
+    nav._control_tick(1.0)
+    assert len(turns) == 1 and turns[0] > 0.0
+    assert nav._last_step["state"] == "align_landmark"
+
+    # 2) 已在 ±12° 内 -> state 转为 arrived
+    nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": np.deg2rad(85.0), "sigma_m": 0.2}  # type: ignore[method-assign]
+    nav._control_tick(1.1)
+    assert nav._active_landmark["state"] == "arrived"
+
+    # 3) 非 arrived 回到 idle（如 goal_anchor_lost）-> 标为 aborted，不乱转
+    turns.clear()
+    nav._last_step = {"state": "following", "reason": "ok", "forward": 0.5, "turn_rate": 0.0}
+    nav._active_landmark = {"label": "sofa", "state": "approaching", "entity_xy_world": [0.0, 2.0], "view_yaw_deg": 90.0}
+    nav._control_tick(1.2)
+    assert turns == [] and nav._active_landmark["state"] == "aborted"
+
+    # 4) _end_semantic 等待 _semantic_reproj_thread 结束
+    done = threading.Event()
+    th = threading.Thread(target=lambda: (time.sleep(0.05), done.set()), daemon=True)
+    th.start()
+    nav._semantic_reproj_thread = th
+    nav._semantic_last_hazards = 3
+    nav._end_semantic()
+    assert done.is_set() and nav._semantic_reproj_thread is None and nav._semantic_last_hazards == 0
+
+
+def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
+    from backend.nav_grid import FREE, NavGrid
+    from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    # 1) 走入临时黑块（及其膨胀圈）时自动删块，不自锁
+    now = [0.0]
+    m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    sess = NavSession(m, radius_m=0.32, clock=lambda: now[0])
+    sess._blocks = [(1.0, 0.0, 30.0), (5.0, 0.0, 30.0)]
+    from backend.nav_grid import GridMeta
+    ng = NavGrid(np.full((80, 80), FREE, dtype=np.uint8), GridMeta(resolution_m=0.1, origin_xy_m=(-1.0, -1.0), world_scale=1.0))
+    sess._stamp_blocks(ng, here=(1.2, 0.1))
+    assert len(sess._blocks) == 1 and sess._blocks[0][0] == 5.0
+
+    # 2) _intent() 清空临时黑块并重置 _scan_budget 与 _block_marked_for
+    sess._scan_budget = 0
+    sess._block_marked_for = ("stopped", "local_obstacle")
+    sess._stuck_key = ("stopped", "local_obstacle")
+    sess.goto((2.0, 0.0))
+    assert sess._scan_budget == sess.STALL_SCAN_TURNS
+    assert sess._block_marked_for is None and sess._stuck_key is None and sess._blocks == []
+
+    # 3) wait_map / blocked 额度用尽时不再往空地上拍假黑块
+    sess._last_xy, sess._last_fwd = (0.0, 0.0), (1.0, 0.0)
+    sess._scan_budget = 0
+    sess._stuck_key, sess._stuck_since = ("blocked", "no_path"), 0.0
+    now[0] = sess.STALL_S + 1.0
+    sess._stall_scan({"state": "localized", "xy": (0.0, 0.0)}, "blocked", "no_path", {"forward": 0.0, "turn_rate": 0.0})
+    assert sess._blocks == []
+
+    # 4) 近距障碍滞回 + 刹停自动转向空旷侧 + 窄通道限速居中
+    moves: list[tuple[float, int]] = []
+    turns: list[float] = []
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda f, ms: moves.append((f, ms)), send_turn=turns.append,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(radius_m=0.32, stop_ahead_m=0.70, local_avoid=True, control_hz=10.0),
+    )
+    nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+    nav.session.mode = "goto"
+    nav._stereo_at = 1.0
+    nav._near = False
+    # 4a) 正前方 0.60 m 遇障、左侧 2.4 m 空旷 -> 刹停且立即左转（+）
+    nav._clearance = (0.60, 2.40, 0.60)
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
+        if local_stop else {"state": "following", "forward": 1.0, "turn_rate": 0.0}
+    )
+    nav._control_tick(1.0)
+    assert nav._avoid_stopped is True and moves == [] and len(turns) == 1 and turns[0] > 0.0
+    # 4b) 仅退出到 0.78 m（< 0.70 + 0.20 滞回带）仍保持停止，不抖动
+    turns.clear()
+    nav._clearance = (0.78, 2.40, 0.60)
+    nav._control_tick(1.1)
+    assert nav._avoid_stopped is True and moves == []
+    # 4b2) U 型角落里 dl/dr 突然反转 -> 仍锁死左转（+），绝不中途左右反悔
+    turns.clear()
+    nav._clearance = (0.60, 0.55, 2.40)
+    nav._control_tick(1.15)
+    assert len(turns) == 1 and turns[0] > 0.0
+    # 4c) 刚脱困且 PathFollower 要求原地 turning 往回右转 -> 先缓行直行并抑制回转
+    turns.clear()
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
+        if local_stop else {"state": "turning", "forward": 0.0, "turn_rate": -1.5}
+    )
+    nav._clearance = (1.50, 2.20, 0.90)
+    nav._control_tick(1.2)
+    assert nav._avoid_stopped is False and len(moves) == 1 and moves[0][0] >= 0.35 and turns == []
+    # 4d) 过完 1.0 s 脱困窗且进入窄通道（左右都在 1.2 m 内）-> 限速 <= 0.45 并向空旷右侧微调
+    moves.clear(); turns.clear()
+    nav._stereo_at = 2.5
+    nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 1.0, "turn_rate": 0.0}  # type: ignore[method-assign]
+    nav._clearance = (2.50, 0.65, 1.05)
+    nav._control_tick(2.5)
+    assert len(moves) == 1 and moves[0][0] <= 0.45 and turns[-1] < 0.0
+    # 4e) 8 s 内原地连续触发 3 次 stopped -> 进入 10 s 拉锯冷却期，停止 pivot
+    nav._reset_avoid()
+    nav._est = lambda: {"state": "localized", "xy": (1.0, 1.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
+        if local_stop else {"state": "following", "forward": 1.0, "turn_rate": 0.0}
+    )
+    for i in range(3):
+        t_s = 10.0 + i * 1.0
+        nav._stereo_at = t_s
+        nav._clearance = (0.60, 2.40, 0.60)
+        nav._control_tick(t_s)
+        if i < 2:
+            nav._stereo_at = t_s + 0.5
+            nav._clearance = (2.00, 2.40, 2.40)
+            nav._control_tick(t_s + 0.5)
+    assert nav._avoid_osc_cooldown_until > 12.0
+    turns.clear()
+    nav._stereo_at = 12.1
+    nav._clearance = (0.60, 2.40, 0.60)
+    nav._control_tick(12.1)
+    assert turns == []
+def test_openvr_frame_timing_rotation_and_read_order() -> None:
+    """回归：OpenVRSensors 必须显式填 m_nSize=sizeof(ft)，在 right.copy() 后、map_rgb() 前读
+    FrameTiming(0).m_HmdPose；无效/非有限/异常/Map 失败均返回 None 且不残留上一帧旋转。"""
+    import ctypes
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend.nav_online import OpenVRSensors
+
+    class _Mat34(ctypes.Structure):
+        _fields_ = [("m", (ctypes.c_float * 4) * 3)]
+        def __getitem__(self, idx: int):
+            return self.m[idx]
+
+    class _Pose(ctypes.Structure):
+        _fields_ = [
+            ("mDeviceToAbsoluteTracking", _Mat34),
+            ("eTrackingResult", ctypes.c_ulong),
+            ("bPoseIsValid", ctypes.c_ubyte),
+            ("bDeviceIsConnected", ctypes.c_ubyte),
+        ]
+
+    class _FrameTiming(ctypes.Structure):
+        _fields_ = [
+            ("m_nSize", ctypes.c_ulong),
+            ("m_nFrameIndex", ctypes.c_ulong),
+            ("m_flSystemTimeInSeconds", ctypes.c_double),
+            ("m_HmdPose", _Pose),
+        ]
+
+    state = {
+        "ok": True,
+        "valid": True,
+        "connected": True,
+        "result": 200,
+        "space": 1,
+        "idx": 100,
+        "ts": 1000.0,
+        "mat": np.eye(3, 4, dtype=np.float32),
+        "raise": False,
+        "sizes": [],
+    }
+    events: list[str] = []
+
+    def _get_ft(ptr, frames_ago: int) -> bool:
+        assert frames_ago == 0
+        events.append("getFrameTiming")
+        if state["raise"]:
+            raise RuntimeError("compositor busy")
+        ft = ptr._obj
+        state["sizes"].append(int(ft.m_nSize))
+        # 模拟 OpenVR 原生契约：未设 m_nSize 直接拒掉
+        if int(ft.m_nSize) != ctypes.sizeof(_FrameTiming):
+            return False
+        ft.m_nFrameIndex = int(state["idx"])
+        ft.m_flSystemTimeInSeconds = float(state["ts"])
+        ft.m_HmdPose.bDeviceIsConnected = int(bool(state["connected"]))
+        ft.m_HmdPose.bPoseIsValid = int(bool(state["valid"]))
+        ft.m_HmdPose.eTrackingResult = int(state["result"])
+        for i in range(3):
+            for j in range(4):
+                ft.m_HmdPose.mDeviceToAbsoluteTracking.m[i][j] = float(state["mat"][i, j])
+        return bool(state["ok"])
+
+    class _Eye:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.img: np.ndarray | None = np.zeros((4, 4, 3), dtype=np.uint8)
+        def copy(self) -> None:
+            events.append(f"{self.tag}.copy")
+        def map_rgb(self):
+            events.append(f"{self.tag}.map")
+            return self.img
+
+    now = [10.0]
+    s = OpenVRSensors(clock=lambda: now[0])
+    s._vr = SimpleNamespace(
+        Compositor_FrameTiming=_FrameTiming,
+        TrackingUniverseStanding=1,
+        TrackingResult_Running_OK=200,
+    )
+    s._compositor = SimpleNamespace(
+        getTrackingSpace=lambda: state["space"],
+        function_table=SimpleNamespace(getFrameTiming=_get_ft),
+    )
+    s._eyes = [_Eye("L"), _Eye("R")]
+
+    # 1) 有效位姿 + 调用顺序：L.copy -> R.copy -> getFrameTiming -> L.map -> R.map
+    ang = math.radians(15.0)
+    state["mat"] = np.array([
+        [math.cos(ang), 0.0, math.sin(ang), 0.0],
+        [0.0, 1.0, 0.0, 1.5],
+        [-math.sin(ang), 0.0, math.cos(ang), 0.0],
+    ], dtype=np.float32)
+    pair = s.read_stereo_rgb()
+    assert pair is not None
+    assert events == ["L.copy", "R.copy", "getFrameTiming", "L.map", "R.map"]
+    assert state["sizes"] == [ctypes.sizeof(_FrameTiming)]
+    assert s.last_stereo_rotation is not None
+    assert np.allclose(s.last_stereo_rotation, state["mat"][:, :3], atol=1e-6)
+
+    # 2) 无效 pose / ok=False / 非有限值 / 异常均返回 None，不复用上一帧
+    for mut in (
+        {"valid": False},
+        {"valid": True, "ok": False},
+        {"ok": True, "mat": np.full((3, 4), np.nan, dtype=np.float32)},
+        {"mat": np.eye(3, 4, dtype=np.float32), "raise": True},
+    ):
+        state.update(mut)
+        assert s.read_stereo_rgb() is not None
+        assert s.last_stereo_rotation is None
+
+    # 3) Map 失败时返回 None 且清空 last_stereo_rotation
+    state.update({"raise": False, "ok": True, "valid": True})
+    assert s.read_stereo_rgb() is not None and s.last_stereo_rotation is not None
+    s._eyes[1].img = None
+    assert s.read_stereo_rgb() is None
+    assert s.last_stereo_rotation is None
+
+
+def test_frame_timing_pose_split_and_fast_turn_loop_gate() -> None:
+    """回归：
+    1) 感知线程用 FrameTiming 旋转填充双目 job 的 r_img/T_img，同时保留 DeadReckoner 最新 r_ob/T；
+    2) |yaw_rate_dps| > kf_defer_dps 或非有限值时，loops.add_keyframe / mem.keyframe / _xs.on_keyframe
+       均收到 feat=None，仅 rec 保留原始 feat；正常转速关键帧照常送入。
+    """
+    import threading
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend.nav_online import (
+        OnlineNavConfig,
+        OnlineNavigator,
+        hmd_to_base_rotation,
+    )
+
+    def _ry(deg: float) -> np.ndarray:
+        a = math.radians(deg)
+        return np.array([
+            [math.cos(a), 0.0, math.sin(a)],
+            [0.0, 1.0, 0.0],
+            [-math.sin(a), 0.0, math.cos(a)],
+        ], dtype=float)
+
+    r_now_hmd = _ry(30.0)
+    r_img_hmd = _ry(10.0)
+    done_ev = threading.Event()
+    nav_holder: list[OnlineNavigator] = []
+    t_now = [0.0]
+
+    def _clk() -> float:
+        t_now[0] += 0.01
+        return t_now[0]
+
+    class _StubSensors:
+        fx = 300.0; cx = 16.0; cy = 12.0; baseline_m = 0.126; size = (32, 24)
+        def __init__(self) -> None:
+            self.last_stereo_rotation: np.ndarray | None = None
+            self.calls = 0
+        def open(self) -> dict:
+            return {"size": [32, 24], "fx": 300.0, "cx": 16.0, "cy": 12.0, "baseline_m": 0.126}
+        def hmd_rotation(self) -> np.ndarray:
+            return r_now_hmd.copy()
+        def read_stereo_rgb(self):
+            self.calls += 1
+            if self.calls == 1:
+                self.last_stereo_rotation = r_img_hmd.copy()
+                img = np.zeros((24, 32, 3), dtype=np.uint8)
+                return img, img
+            done_ev.set()
+            if nav_holder:
+                nav_holder[0]._stop.set()
+            return None
+        def read_stereo(self):
+            p = self.read_stereo_rgb()
+            return None if p is None else (p[0][:, :, 0], p[1][:, :, 0])
+        def close(self) -> None:
+            pass
+
+    cfg = OnlineNavConfig(decoupled=True, pose_hz=200.0, stereo_period_s=0.005, stereo_prewarm=False,
+                          stereo_backend="sgbm")
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda f, ms: None, send_turn=lambda r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=cfg, sensors_factory=_StubSensors, clock=_clk,
+    )
+    nav_holder.append(nav)
+    nav._reset()
+    nav._started_at = 0.0
+    th = threading.Thread(target=nav._perception_loop, daemon=True)
+    th.start()
+    assert done_ev.wait(timeout=3.0)
+    th.join(timeout=3.0)
+
+    job = nav._stereo_q.get_nowait()
+    r_ob_exp = hmd_to_base_rotation(r_now_hmd)
+    r_img_exp = hmd_to_base_rotation(r_img_hmd)
+    assert nav._pose is not None and np.allclose(nav._pose[:3, :3], r_ob_exp, atol=1e-6)
+    assert np.allclose(job[6], r_img_exp, atol=1e-6)
+    assert np.allclose(job[12][:3, :3], r_img_exp, atol=1e-6)
+    st = nav.status()
+    assert st["ft_used"] == 1 and st["ft_fallback"] == 0
+
+    # Part 2: fast_turn gate in _commit_keyframe -> _mapping_loop
+    nav2 = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda f, ms: None, send_turn=lambda r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(kf_defer_dps=45.0, stereo_prewarm=False, map_min_interval_s=10.0),
+    )
+    nav2._reset()
+    loop_feats: list[tuple[int, object]] = []
+    mem_feats: list[tuple[int, object]] = []
+    xs_feats: list[tuple[int, object]] = []
+    rec_feats: list[tuple[int, object]] = []
+
+    class _FakeLoops:
+        def add_keyframe(self, k, T, dist, feat):
+            loop_feats.append((k, feat))
+            return []
+        def pose(self, k):
+            return np.eye(4)
+        def status(self):
+            return {}
+        def offset(self):
+            return np.zeros(3)
+
+    class _FakeMem:
+        cfg = SimpleNamespace(thumb_width=16, pose_flush_s=9999.0)
+        def keyframe(self, k, feat, thumb, refresh):
+            mem_feats.append((k, feat))
+
+    class _FakeXs:
+        def on_keyframe(self, k, feat, dist, R_map, refresh):
+            xs_feats.append((k, feat))
+            return []
+
+    class _FakeRec:
+        images = False
+        img_max_w = 0
+        def keyframe(self, k, pts, T, T_map, dist, feat, **kw):
+            rec_feats.append((k, feat))
+        def line(self, name, payload):
+            pass
+        def flush(self):
+            nav2._stop.set()
+
+    nav2.loops = _FakeLoops()  # type: ignore[assignment]
+    nav2._mem = _FakeMem()     # type: ignore[assignment]
+    nav2._xs = _FakeXs()       # type: ignore[assignment]
+    nav2.recorder = _FakeRec() # type: ignore[assignment]
+    nav2._mem_flushed_at = nav2._clock()
+    pts = np.zeros((1, 3), dtype=np.float32)
+    g = np.zeros((16, 16), dtype=np.uint8)
+    f0, f1, f2 = object(), object(), object()
+    nav2._commit_keyframe(0, pts, np.eye(4), f0, 1.0, "dist", nav2._mem, None, None, (g, g), yaw_rate_dps=20.0)
+    nav2._commit_keyframe(1, pts, np.eye(4), f1, 2.0, "timeout", nav2._mem, None, None, (g, g), yaw_rate_dps=60.0)
+    nav2._commit_keyframe(2, pts, np.eye(4), f2, 3.0, "timeout", nav2._mem, None, None, (g, g), yaw_rate_dps=float("nan"))
+    nav2._mapping_loop()
+
+    assert loop_feats == [(0, f0), (1, None), (2, None)]
+    assert mem_feats == [(0, f0), (1, None), (2, None)]
+    assert xs_feats == [(0, f0), (1, None), (2, None)]
+    assert rec_feats == [(0, f0), (1, f1), (2, f2)]
+
+
+def test_openvr_frame_timing_guards_and_staleness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FD-1：FrameTiming 追踪系、位姿状态、SO(3)、大纪元偏置、倒退、停滞与 open/close 复位。"""
+    import ctypes
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend import openvr_mirror
+    from neko_anyadance_body.backend.nav_online import OpenVRSensors
+
+    class _Mat34(ctypes.Structure):
+        _fields_ = [("m", (ctypes.c_float * 4) * 3)]
+        def __getitem__(self, idx: int):
+            return self.m[idx]
+
+    class _Pose(ctypes.Structure):
+        _fields_ = [
+            ("mDeviceToAbsoluteTracking", _Mat34),
+            ("eTrackingResult", ctypes.c_ulong),
+            ("bPoseIsValid", ctypes.c_ubyte),
+            ("bDeviceIsConnected", ctypes.c_ubyte),
+        ]
+
+    class _FrameTiming(ctypes.Structure):
+        _fields_ = [
+            ("m_nSize", ctypes.c_ulong),
+            ("m_nFrameIndex", ctypes.c_ulong),
+            ("m_flSystemTimeInSeconds", ctypes.c_double),
+            ("m_HmdPose", _Pose),
+        ]
+
+    eye34 = np.eye(3, 4, dtype=np.float32)
+    state: dict[str, object] = {
+        "ok": True, "connected": True, "valid": True, "result": 200, "space": 1,
+        "space_raise": False, "idx": 50, "ts": 694941.0, "mat": eye34.copy(),
+    }
+
+    def _get_space() -> int:
+        if state["space_raise"]:
+            raise RuntimeError("space unavailable")
+        return int(state["space"])  # type: ignore[arg-type]
+
+    def _get_ft(ptr, frames_ago: int) -> bool:
+        ft = ptr._obj
+        if int(ft.m_nSize) != ctypes.sizeof(_FrameTiming):
+            return False
+        ft.m_nFrameIndex = int(state["idx"])  # type: ignore[arg-type]
+        ft.m_flSystemTimeInSeconds = float(state["ts"])  # type: ignore[arg-type]
+        ft.m_HmdPose.bDeviceIsConnected = int(bool(state["connected"]))
+        ft.m_HmdPose.bPoseIsValid = int(bool(state["valid"]))
+        ft.m_HmdPose.eTrackingResult = int(state["result"])  # type: ignore[arg-type]
+        mat = state["mat"]
+        assert isinstance(mat, np.ndarray)
+        for i in range(3):
+            for j in range(4):
+                ft.m_HmdPose.mDeviceToAbsoluteTracking.m[i][j] = float(mat[i, j])
+        return bool(state["ok"])
+
+    fake_vr = SimpleNamespace(
+        Compositor_FrameTiming=_FrameTiming,
+        TrackingUniverseStanding=1,
+        TrackingResult_Running_OK=200,
+    )
+    fake_comp = SimpleNamespace(
+        getTrackingSpace=_get_space,
+        function_table=SimpleNamespace(getFrameTiming=_get_ft),
+    )
+    now = [0.0]
+    s = OpenVRSensors(clock=lambda: now[0])
+    s._vr = fake_vr
+    s._compositor = fake_comp
+
+    # 1) 与 perf_counter 差 +694941 s 的大纪元偏置必须正常通过（严禁跨时钟相减）
+    r0 = s._capture_frame_timing_rotation()
+    assert r0 is not None and np.allclose(r0, np.eye(3), atol=1e-6)
+    base_key = (50, 694941.0)
+    assert s._ft_last_key == base_key
+
+    # 2) 脏帧（追踪系、连接/追踪状态、SO(3) 异常、非有限时间戳、倒退）一律拒掉且不覆盖 _ft_last_key
+    refl = eye34.copy()
+    refl[0, 0] = -1.0
+    dirty_cases = [
+        {"space": 0, "idx": 999, "ts": 999999.0},
+        {"space": 2, "idx": 999, "ts": 999999.0},
+        {"space_raise": True, "idx": 999, "ts": 999999.0},
+        {"connected": False, "idx": 999, "ts": 999999.0},
+        {"result": 101, "idx": 999, "ts": 999999.0},
+        {"mat": np.zeros((3, 4), dtype=np.float32), "idx": 999, "ts": 999999.0},
+        {"mat": refl, "idx": 999, "ts": 999999.0},
+        {"mat": eye34 * 2.0, "idx": 999, "ts": 999999.0},
+        {"ts": float("nan"), "idx": 999},
+        {"ts": float("inf"), "idx": 999},
+        {"ts": float("-inf"), "idx": 999},
+        {"idx": 49, "ts": 694942.0},   # 帧号倒退
+        {"idx": 51, "ts": 694940.5},   # 时间戳倒退
+    ]
+    clean_base = dict(state)
+    for mut in dirty_cases:
+        state.clear()
+        state.update(clean_base)
+        state.update(mut)
+        assert s._capture_frame_timing_rotation() is None, f"should reject {mut}"
+        assert s._ft_last_key == base_key, f"dirty frame polluted key: {mut}"
+
+    # 3) (idx, ts) 停滞：<= 0.4 s 通过，> 0.4 s 拒绝，再推进后恢复
+    state.clear()
+    state.update(clean_base)
+    now[0] = 0.25
+    assert s._capture_frame_timing_rotation() is not None
+    now[0] = 0.4
+    assert s._capture_frame_timing_rotation() is not None
+    now[0] = 0.401
+    assert s._capture_frame_timing_rotation() is None
+
+    state["idx"] = 51
+    now[0] = 1.0
+    assert s._capture_frame_timing_rotation() is not None
+    assert s._ft_last_key == (51, 694941.0)
+    assert s._ft_last_advance_at == 1.0
+    now[0] = 1.401
+    assert s._capture_frame_timing_rotation() is None
+
+    # 4) close() 清空停滞与水位状态，允许重新接受更小的新会话 (idx, ts)
+    s.close()
+    assert s._ft_last_key is None and s._ft_last_advance_at is None
+    s._vr = fake_vr
+    s._compositor = fake_comp
+    state.update({"idx": 1, "ts": 5.0})
+    now[0] = 2.0
+    assert s._capture_frame_timing_rotation() is not None
+    assert s._ft_last_key == (1, 5.0)
+
+    # 5) open() 同样清空 _ft_last_key / _ft_last_advance_at
+    class _StubSys:
+        def getEyeToHeadTransform(self, eye: int):
+            m = [[0.0] * 4 for _ in range(3)]
+            m[0][3] = -0.063 if eye == 0 else 0.063
+            return m
+
+    class _StubMirrorEye:
+        def __init__(self, comp, dev, ctx, eye, gpu_downscale=None) -> None:
+            self.desc = {"Width": 32, "Height": 24}
+            self.gpu_size = (32, 24)
+        def close(self) -> None:
+            pass
+
+    open_vr = SimpleNamespace(
+        isHmdPresent=lambda: True,
+        isRuntimeInstalled=lambda: True,
+        VRApplication_Background=1,
+        Eye_Left=0,
+        Eye_Right=1,
+        k_unMaxTrackedDeviceCount=2,
+        TrackedDevicePose_t=_Pose,
+        Compositor_FrameTiming=_FrameTiming,
+        TrackingUniverseStanding=1,
+        TrackingResult_Running_OK=200,
+        init=lambda app: _StubSys(),
+        VRCompositor=lambda: fake_comp,
+        shutdown=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "openvr", open_vr)
+    monkeypatch.setattr(openvr_mirror, "create_device", lambda: (None, None))
+    monkeypatch.setattr(openvr_mirror, "MirrorEye", _StubMirrorEye)
+    monkeypatch.setattr(openvr_mirror, "projection_intrinsics", lambda *a, **kw: (300.0, 300.0, 16.0, 12.0))
+    s.open()
+    try:
+        assert s._ft_last_key is None and s._ft_last_advance_at is None
+        state.update({"idx": 0, "ts": 0.5})
+        now[0] = 3.0
+        assert s._capture_frame_timing_rotation() is not None
+    finally:
+        s.close()
+
+
+def test_frame_timing_angle_gate_and_counters() -> None:
+    """FD-1：相对 r_ob <= 45° 采用 FrameTiming，> 45° / None / NaN 回退 r_ob，并校验计数暴露。"""
+    import threading
+    from neko_anyadance_body.backend.nav_online import (
+        OnlineNavConfig,
+        OnlineNavigator,
+        hmd_to_base_rotation,
+    )
+
+    def _ry(deg: float) -> np.ndarray:
+        a = math.radians(deg)
+        return np.array([
+            [math.cos(a), 0.0, math.sin(a)],
+            [0.0, 1.0, 0.0],
+            [-math.sin(a), 0.0, math.cos(a)],
+        ], dtype=float)
+
+    r_now_hmd = _ry(30.0)
+    r_ob_exp = hmd_to_base_rotation(r_now_hmd)
+    cases: list[tuple[np.ndarray | None, bool]] = [
+        (_ry(10.0), True),                         # 20° <= 45°
+        (_ry(74.0), True),                         # 44° <= 45°
+        (_ry(76.0), False),                        # 46° > 45°
+        (None, False),                             # None
+        (np.full((3, 3), np.nan), False),          # NaN（避免 min/max 吞 NaN）
+    ]
+    captured: list[tuple[np.ndarray, np.ndarray]] = []
+    done_ev = threading.Event()
+    nav_holder: list[OnlineNavigator] = []
+    t_now = [0.0]
+
+    def _clk() -> float:
+        t_now[0] += 0.01
+        return t_now[0]
+
+    class _StubSensors:
+        fx = 300.0; cx = 16.0; cy = 12.0; baseline_m = 0.126; size = (32, 24)
+        def __init__(self) -> None:
+            self.last_stereo_rotation: np.ndarray | None = None
+            self.idx = 0
+        def open(self) -> dict:
+            return {"size": [32, 24], "fx": 300.0, "cx": 16.0, "cy": 12.0, "baseline_m": 0.126}
+        def hmd_rotation(self) -> np.ndarray:
+            return r_now_hmd.copy()
+        def _drain(self) -> None:
+            if nav_holder:
+                while not nav_holder[0]._stereo_q.empty():
+                    job = nav_holder[0]._stereo_q.get_nowait()
+                    captured.append((job[6].copy(), job[12][:3, :3].copy()))
+        def read_stereo_rgb(self):
+            self._drain()
+            if self.idx < len(cases):
+                cand, _ = cases[self.idx]
+                self.idx += 1
+                self.last_stereo_rotation = None if cand is None else cand.copy()
+                img = np.zeros((24, 32, 3), dtype=np.uint8)
+                return img, img
+            done_ev.set()
+            if nav_holder:
+                nav_holder[0]._stop.set()
+            return None
+        def read_stereo(self):
+            p = self.read_stereo_rgb()
+            return None if p is None else (p[0][:, :, 0], p[1][:, :, 0])
+        def close(self) -> None:
+            self._drain()
+
+    cfg = OnlineNavConfig(decoupled=True, pose_hz=200.0, stereo_period_s=0.005, stereo_prewarm=False,
+                          stereo_backend="sgbm")
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda f, ms: None, send_turn=lambda r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=cfg, sensors_factory=_StubSensors, clock=_clk,
+    )
+    nav_holder.append(nav)
+    nav._reset()
+    nav._started_at = 0.0
+    th = threading.Thread(target=nav._perception_loop, daemon=True)
+    th.start()
+    assert done_ev.wait(timeout=3.0)
+    th.join(timeout=3.0)
+    while not nav._stereo_q.empty():
+        job = nav._stereo_q.get_nowait()
+        captured.append((job[6].copy(), job[12][:3, :3].copy()))
+
+    assert len(captured) == len(cases)
+    for (cand, expect_ft), (r_img, t_rot) in zip(cases, captured):
+        exp = hmd_to_base_rotation(cand) if (expect_ft and cand is not None) else r_ob_exp
+        assert np.allclose(r_img, exp, atol=1e-6)
+        assert np.allclose(t_rot, exp, atol=1e-6)
+
+    st = nav.status()
+    assert st["ft_used"] == 2 and st["ft_fallback"] == 3
+
+    tails: list[dict] = []
+    class _StubRec:
+        keyframes = dropped = bytes = 0
+        stopped = None
+        images = False
+        img_max_w = 0
+        def flush(self) -> None: pass
+        def close(self, poses) -> None: pass
+        def write_meta_tail(self, obj: dict) -> None: tails.append(obj)
+        def status(self) -> dict: return {}
+
+    nav.recorder = _StubRec()  # type: ignore[assignment]
+    nav._stop_session(0.5)
+    assert tails and tails[0]["ft_used"] == 2 and tails[0]["ft_fallback"] == 3
+
+    nav._reset()
+    st_reset = nav.status()
+    assert st_reset["ft_used"] == 0 and st_reset["ft_fallback"] == 0
+
+
+def test_xsession_on_keyframe_has_new_guard(tmp_path: Path) -> None:
+    """FD-2 配套：XSessionTracker.on_keyframe 仅在有新有效特征且量化成功后才删除 k-1。"""
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend.nav_xsession import XSessionConfig, XSessionTracker
+
+    class _FakeVocab:
+        def __init__(self) -> None:
+            self.fail = False
+        def transform(self, des: np.ndarray) -> np.ndarray:
+            if self.fail:
+                raise RuntimeError("vocab failed")
+            return np.arange(len(des), dtype=np.int32)
+
+    tr = XSessionTracker(XSessionConfig(enabled=False), tmp_path, "s_guard")
+    vocab = _FakeVocab()
+    tr._vocab = vocab  # type: ignore[assignment]
+
+    f0 = SimpleNamespace(des3d=np.ones((3, 32), dtype=np.uint8))
+    assert tr.on_keyframe(0, f0, 0.0, np.eye(3), False) == []
+    w0 = tr._words[0].copy()
+    assert np.array_equal(w0, np.array([0, 1, 2], dtype=np.int16))
+
+    # feat=None -> 保留 k-1
+    assert tr.on_keyframe(1, None, 0.0, np.eye(3), True) == []
+    assert 0 in tr._words and np.array_equal(tr._words[0], w0) and 1 not in tr._words
+
+    # 空 des3d -> 保留 k-1
+    f_empty = SimpleNamespace(des3d=np.empty((0, 32), dtype=np.uint8))
+    assert tr.on_keyframe(1, f_empty, 0.0, np.eye(3), True) == []
+    assert 0 in tr._words and np.array_equal(tr._words[0], w0) and 1 not in tr._words
+
+    # transform 失败 -> 保留 k-1
+    vocab.fail = True
+    f1 = SimpleNamespace(des3d=np.ones((5, 32), dtype=np.uint8))
+    assert tr.on_keyframe(1, f1, 0.0, np.eye(3), True) == []
+    assert 0 in tr._words and np.array_equal(tr._words[0], w0) and 1 not in tr._words
+    vocab.fail = False
+
+    # _vocab is None -> 保留 k-1
+    tr._vocab = None
+    assert tr.on_keyframe(1, f1, 0.0, np.eye(3), True) == []
+    assert 0 in tr._words and np.array_equal(tr._words[0], w0) and 1 not in tr._words
+
+    # 有效 feat -> 替换 k-1 并写入 k
+    tr._vocab = vocab  # type: ignore[assignment]
+    assert tr.on_keyframe(1, f1, 0.0, np.eye(3), True) == []
+    assert 0 not in tr._words and 1 in tr._words
+    assert np.array_equal(tr._words[1], np.array([0, 1, 2, 3, 4], dtype=np.int16))
+
+
+def _make_flat_grid(res_m: float = 0.05, origin: tuple[float, float] = (-2.0, -2.0), size: int = 80) -> NavGrid:
+    meta = GridMeta(resolution_m=res_m, origin_xy_m=origin, world_scale=1.0)
+    grid = NavGrid(np.full((size, size), FREE, dtype=np.uint8), meta)
+    grid.terrain_class = np.full((size, size), int(TerrainClass.FLAT), dtype=np.uint8)
+    grid.terrain_conf = np.ones((size, size), dtype=np.float32)
+    return grid
+
+
+def _make_hazard_entity(
+    label: str = "glowing blue pool",
+    *,
+    entity_id: str = "ent_00001",
+    x0: float = 0.25,
+    x1: float = 0.65,
+    y0: float = -0.15,
+    y1: float = 0.15,
+    min_height_m: float = -0.60,
+    obs_ids: list[str] | None = None,
+    kf_ids: list[int] | None = None,
+) -> "SemanticEntity":
+    from backend.nav_semantic import SemanticEntity
+
+    fp = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    c8 = [[x, y, -1.86] for x, y in fp] + [[x, y, -1.26] for x, y in fp]
+    oids = list(obs_ids) if obs_ids is not None else ["obs_0_1"]
+    kids = list(kf_ids) if kf_ids is not None else [0]
+    return SemanticEntity(
+        entity_id=entity_id,
+        label=label,
+        canonical_family="pool",
+        category="hazard_zone",
+        hazard_level="hard",
+        blocks_nav=True,
+        navigable=False,
+        fit_mode="floor_patch",
+        best_kf_id=kids[0],
+        best_obs_id=oids[0],
+        obs_ids=oids,
+        kf_ids=kids,
+        center_map_world=[(x0 + x1) * 0.5, (y0 + y1) * 0.5, -1.56],
+        size_lwh=[x1 - x0, y1 - y0, 0.60],
+        footprint_map_world=fp,
+        corners_8_map_world=c8,
+        confidence=0.90,
+        last_seen_t=1.0,
+        is_overhead=False,
+        min_height_m=min_height_m,
+    )
+
+
+def _make_hazard_obs(obs_id: str, kf_id: int, label: str = "glowing blue pool") -> "LocalObservation":
+    from backend.nav_semantic import LocalObservation
+
+    fp = [[1.0, -0.5], [2.0, -0.5], [2.0, 0.5], [1.0, 0.5]]
+    c8 = [[x, y, -1.30] for x, y in fp] + [[x, y, -1.22] for x, y in fp]
+    return LocalObservation(
+        obs_id=obs_id,
+        kf_id=kf_id,
+        frame_yaw_deg=0.0,
+        pitch_up_deg=0.0,
+        floor_z=-1.26,
+        label=label,
+        canonical_family="pool",
+        category="hazard_zone",
+        fit_mode="floor_patch",
+        hazard_level="hard",
+        blocks_nav=True,
+        coverage=0.8,
+        quality_score=0.9,
+        clipped=False,
+        cam_dist_m=1.5,
+        created_t=float(kf_id + 1),
+        local_corners_lvl_world=c8,
+        local_size_lwh=[1.0, 1.0, 0.08],
+        local_pts_lvl_world=[],
+        local_z_lvl_range=[-1.30, -1.22],
+    )
+
+
+def test_reset_session_clears_walked_cleared_obs_and_keeps_any_semantics() -> None:
+    """SM-1 ①：reset_session 清空 _walked_cleared_obs；同会话内保留 any() 一票否决语义。"""
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0, max_obs_per_entity=8), session_id="s1")
+    sm._poses[0] = _pose()
+    sm._observations["obs_0_1"] = _make_hazard_obs("obs_0_1", 0)
+    sm.update_poses({0: _pose()}, force_rebuild=True)
+    ents = sm.list_landmarks()
+    assert len(ents) == 1 and ents[0]["blocks_nav"] is True
+
+    # 踩过一次 -> 撤销 blocks_nav 并记录 obs_0_1
+    grid = _make_flat_grid(res_m=0.1, origin=(-1.0, -2.0), size=60)
+    assert sm.stamp_hard_hazards(grid, into_grid=True, min_kfs=1, walked=[np.array([[1.5, 0.0], [1.6, 0.0]])]) == 0
+    assert "obs_0_1" in sm._walked_cleared_obs
+    assert sm.list_landmarks()[0]["blocks_nav"] is False
+
+    # 同一会话内再补 5 条远景/新观测（共 1 踩过 + 5 新）-> any() 仍保留，保持非 blocks_nav
+    for k in range(1, 6):
+        oid = f"obs_{k}_{k + 1}"
+        sm._poses[k] = _pose()
+        sm._observations[oid] = _make_hazard_obs(oid, k)
+    sm.update_poses({k: _pose() for k in range(6)}, force_rebuild=True)
+    ents_same = sm.list_landmarks()
+    assert len(ents_same) == 1 and len(ents_same[0]["obs_ids"]) == 6
+    assert ents_same[0]["blocks_nav"] is False and ents_same[0]["hazard_level"] == "soft"
+
+    # 重置会话 -> _walked_cleared_obs 被清空，即使新会话复用同一 obs_id 也不泄漏免除状态
+    sm.reset_session("s2")
+    assert sm._walked_cleared_obs == set()
+    sm._poses[0] = _pose()
+    sm._observations["obs_0_1"] = _make_hazard_obs("obs_0_1", 0)
+    sm.update_poses({0: _pose()}, force_rebuild=True)
+    ents_new = sm.list_landmarks()
+    assert len(ents_new) == 1 and ents_new[0]["blocks_nav"] is True
+
+
+@pytest.mark.parametrize(
+    "walked_here",
+    [
+        [np.array([[0.0, 0.0], [0.0, 0.0]])],
+        [np.array([[0.0, 0.0]])],
+    ],
+    ids=["two_point", "single_point"],
+)
+def test_stamp_hard_hazards_walked_half_m_radius(walked_here: list[np.ndarray]) -> None:
+    """SM-1 ②：walked_half_m=0.32 覆盖 0.25 m 处危险区，默认 0.20 不触发；非有限回退 0.20，0.0 不崩溃。"""
+    sm_default = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+    sm_default._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", x0=0.25, x1=0.65)
+    grid_default = _make_flat_grid(res_m=0.05)
+    # 仅关键字参数检查
+    with pytest.raises(TypeError):
+        sm_default.stamp_hard_hazards(grid_default, True)  # type: ignore[misc]
+
+    stamped_def = sm_default.stamp_hard_hazards(grid_default, into_grid=True, min_kfs=1, walked=walked_here)
+    assert stamped_def > 0
+    assert int(np.count_nonzero(grid_default.grid == OCC)) == stamped_def
+    assert sm_default._entities["ent_1"].blocks_nav is True
+
+    sm_wide = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+    sm_wide._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", x0=0.25, x1=0.65)
+    grid_wide = _make_flat_grid(res_m=0.05)
+    stamped_wide = sm_wide.stamp_hard_hazards(
+        grid_wide, into_grid=True, min_kfs=1, walked=walked_here, walked_half_m=0.32
+    )
+    assert stamped_wide == 0
+    assert int(np.count_nonzero(grid_wide.grid == OCC)) == 0
+    assert sm_wide._entities["ent_1"].blocks_nav is False
+
+    # 非有限值（含 -inf）回退 0.20：0.25 m 不触发，0.10 m 触发
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        sm_far = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+        sm_far._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", x0=0.25, x1=0.65)
+        assert sm_far.stamp_hard_hazards(_make_flat_grid(0.05), into_grid=True, min_kfs=1, walked=walked_here, walked_half_m=bad) > 0
+        sm_near = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+        sm_near._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", x0=0.10, x1=0.50)
+        assert sm_near.stamp_hard_hazards(_make_flat_grid(0.05), into_grid=True, min_kfs=1, walked=walked_here, walked_half_m=bad) == 0
+
+    # walked_half_m=0.0 / 负值钳为 0.0：0.10 m 不触发，但直接踩在中心仍触发
+    for zeroish in (0.0, -0.5):
+        sm_z = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+        sm_z._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", x0=0.10, x1=0.50)
+        assert sm_z.stamp_hard_hazards(_make_flat_grid(0.05), into_grid=True, min_kfs=1, walked=walked_here, walked_half_m=zeroish) > 0
+        sm_in = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+        sm_in._entities["ent_1"] = _make_hazard_entity(entity_id="ent_1", x0=-0.10, x1=0.30)
+        assert sm_in.stamp_hard_hazards(_make_flat_grid(0.05), into_grid=True, min_kfs=1, walked=walked_here, walked_half_m=zeroish) == 0
+
+
+@pytest.mark.parametrize(
+    ("label", "expected_cls"),
+    [
+        ("water pool", TerrainClass.PIT),
+        ("deep pit", TerrainClass.PIT),
+        ("Lava", TerrainClass.PIT),
+        ("avoid", TerrainClass.OBSTACLE),
+        ("cockpit", TerrainClass.OBSTACLE),
+        ("hospital", TerrainClass.OBSTACLE),
+        ("carpool", TerrainClass.OBSTACLE),
+        ("lavatory", TerrainClass.OBSTACLE),
+        ("spit", TerrainClass.OBSTACLE),
+    ],
+)
+def test_stamp_hard_hazards_pit_label_word_boundary(label: str, expected_cls: TerrainClass) -> None:
+    """SM-1 ③a：_PIT_LABEL_RE 词边界大小写不敏感匹配，避免子串误判为 PIT。"""
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+    sm._entities["ent_1"] = _make_hazard_entity(label=label, entity_id="ent_1", min_height_m=-0.60)
+    grid = _make_flat_grid(res_m=0.05)
+    stamped = sm.stamp_hard_hazards(grid, into_grid=True, min_kfs=1)
+    assert stamped > 0
+    assert grid.terrain_class is not None
+    other_cls = TerrainClass.OBSTACLE if expected_cls is TerrainClass.PIT else TerrainClass.PIT
+    assert int(np.count_nonzero(grid.terrain_class == int(expected_cls))) == stamped
+    assert int(np.count_nonzero(grid.terrain_class == int(other_cls))) == 0
+
+
+def test_navmesh_semantic_keys_hazard_hard_validation_and_passthrough() -> None:
+    """SM-1 ③b：NAVMESH_SEMANTIC_KEYS 接收合法 hazard_hard_* 并透传，拒绝越界与错类型。"""
+    import config as plugin_cfg
+    from backend.nav_online import OnlineNavConfig
+
+    assert plugin_cfg.NAVMESH_SEMANTIC_KEYS["hazard_hard_block"] == (bool, 0, 1)
+    assert plugin_cfg.NAVMESH_SEMANTIC_KEYS["hazard_hard_drop_m"] == (float, 0.0, 5.0)
+
+    # 默认省略保持安全关闭与 0.35 m
+    oc_def = OnlineNavConfig.from_plugin(plugin_cfg.PluginConfig.from_mapping({}).navmesh)
+    assert oc_def.semantic.hazard_hard_block is False
+    assert oc_def.semantic.hazard_hard_drop_m == pytest.approx(0.35)
+
+    for blk, drop in ((True, 0.5), (False, 0.0), (True, 5.0)):
+        nav = plugin_cfg.PluginConfig.from_mapping(
+            {"navmesh": {"semantic": {"hazard_hard_block": blk, "hazard_hard_drop_m": drop}}}
+        ).navmesh
+        oc = OnlineNavConfig.from_plugin(nav)
+        assert oc.semantic.hazard_hard_block is blk
+        assert oc.semantic.hazard_hard_drop_m == pytest.approx(drop)
+
+    for bad_drop in (-0.01, 5.01, float("nan"), float("inf"), float("-inf"), True, "bad"):
+        with pytest.raises(ValueError):
+            plugin_cfg._navmesh_overrides(
+                {"hazard_hard_drop_m": bad_drop},
+                plugin_cfg.NAVMESH_SEMANTIC_KEYS,
+                prefix="navmesh.semantic",
+            )
+
+    for bad_blk in (1, 0, 1.0, "maybe", []):
+        with pytest.raises(ValueError):
+            plugin_cfg._navmesh_overrides(
+                {"hazard_hard_block": bad_blk},
+                plugin_cfg.NAVMESH_SEMANTIC_KEYS,
+                prefix="navmesh.semantic",
+            )
+
+
+def test_try_reserve_keyframe_rejects_nan_yaw_rate_and_pitch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FD-4：try_reserve_keyframe 遇 NaN/Inf 转速或俯仰角必须拦截而非绕过门控。"""
+    import backend.nav_semantic as nav_sem
+
+    rng = np.random.default_rng(42)
+    pts_ok = _make_scene_pts(rng)
+    sm = IncrementalSemanticMap(
+        SemanticConfig(world_scale=1.0, default_eye_height_m=1.26, min_points_for_vlm=2000),
+        session_id="s_nan",
+    )
+
+    for idx, bad_rate in enumerate((float("nan"), float("inf"), float("-inf"))):
+        assert sm.try_reserve_keyframe(idx, pts_ok, _pose(), yaw_rate_dps=bad_rate, now_s=float(idx + 1)) is None
+    assert sm.status()["skip_counts"]["fast_turn"] == 3
+
+    with monkeypatch.context() as mp:
+        mp.setattr(nav_sem, "_pose_yaw_pitch_deg", lambda _T: (0.0, float("nan")))
+        assert sm.try_reserve_keyframe(10, pts_ok, _pose(), yaw_rate_dps=0.0, now_s=11.0) is None
+    assert sm.status()["skip_counts"]["pitch"] == 1
+
+    # 同一帧在合法转速与姿态下应正常放行
+    assert sm.try_reserve_keyframe(20, pts_ok, _pose(), yaw_rate_dps=0.0, now_s=21.0) is not None
 
