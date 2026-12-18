@@ -35,6 +35,7 @@ Python，每次重取都要等满 Windows 定时器量化后的超时（15.625 m
 10–12 UPLOAD/     numpy→XPU+pad / 前向返回 / .cpu() 同步 三段 ms（诊断用）
       LAUNCH/
       SYNC
+13    MAIN_HEARTBEAT 子进程主线程每 100 ms（空闲）及每帧完成后自增（区分主线程卡死与心跳线程存活）
 16    CTRL         父进程写 1.0 = 请求退出
 ===== ============ =========================================================
 
@@ -76,7 +77,7 @@ H_IX, W_IX, VERSION_IX = 6, 7, 8
 # 两个进程是父子关系、argv 完全相同。terminate() 只会杀掉包装层，真正在算的那个变孤儿。
 # 所以 worker 一进来就把自己的 pid 写进控制块，父进程按这个 pid 收尸。
 WORKER_PID = 9
-UPLOAD_MS, LAUNCH_MS, SYNC_MS, CTRL = 10, 11, 12, 16
+UPLOAD_MS, LAUNCH_MS, SYNC_MS, MAIN_HEARTBEAT, CTRL = 10, 11, 12, 13, 16
 ERR_OFFSET = CTRL_FLOATS * 4      # 128
 
 PHASE_EXITED, PHASE_FAILED = -2.0, -1.0
@@ -185,29 +186,28 @@ class _ParentGone(RuntimeError):
     """父进程没了：别再算，也别留着占 XPU。"""
 
 
-def _start_heartbeat(ctrl: np.ndarray, alive: Any) -> threading.Event:
+def _start_heartbeat(ctrl: np.ndarray, alive: Any) -> tuple[threading.Event, threading.Thread]:
     """起一个独立线程持续推心跳，直到 stop 事件被 set。
 
     为什么必须是独立线程：引擎载入（实测 79 s）和 torch.compile（70–330 s）都是**阻塞调用**，
     主线程卡在里面没法自己推心跳。父进程看 HEARTBEAT 不动，只能按超时判失败 ——
     2026-10-26 实机就是这样误报的：``载入失败 62 s · LAS2 worker 60.0s 内没完成握手
     ({'state': 'loading'})``。心跳一断，「还在载入」和「已经卡死」就分不开了。
+
+    启动后 `ctrl[HEARTBEAT]` 仅由本线程写入，避免与主线程并发无锁读写；主线程进度另写
+    `ctrl[MAIN_HEARTBEAT]`。
     """
     stop = threading.Event()
 
     def beat() -> None:
-        last = time.perf_counter()
-        while not stop.wait(0.0):
-            time.sleep(HEARTBEAT_S)
-            if stop.is_set():
-                return
+        while not stop.wait(HEARTBEAT_S):
             if not alive():
                 return
             ctrl[HEARTBEAT] = float(ctrl[HEARTBEAT]) + 1.0
-            last = time.perf_counter()
 
-    threading.Thread(target=beat, name="stereo-heartbeat", daemon=True).start()
-    return stop
+    thread = threading.Thread(target=beat, name="stereo-heartbeat", daemon=True)
+    thread.start()
+    return stop, thread
 
 
 def run(spec: dict[str, Any]) -> int:
@@ -234,6 +234,7 @@ def run(spec: dict[str, Any]) -> int:
     ctrl[H_IX], ctrl[W_IX], ctrl[VERSION_IX] = h, w, PROTOCOL_VERSION
     ctrl[WORKER_PID] = float(os.getpid())     # 父进程按这个 pid 杀，见 WORKER_PID 的注释
     ctrl[HEARTBEAT] = 1.0        # 进程已经起来了：从 1 开始，之后按 HEARTBEAT_S 递增
+    ctrl[MAIN_HEARTBEAT] = 1.0   # 主线程进度心跳：仅由主线程写，进入就绪主循环后持续递推
     ctrl[PHASE] = PHASE_LOADING
 
     def alive() -> bool:
@@ -241,107 +242,115 @@ def run(spec: dict[str, Any]) -> int:
 
     # 心跳线程从载入一直跑到进程退出：载入 79 s + 编译最长 330 s 都是阻塞调用，
     # 主线程没法自己推心跳，而父进程正是靠它区分「在忙」和「死了」。
-    beat_stop = _start_heartbeat(ctrl, alive)
+    beat_stop, beat_thread = _start_heartbeat(ctrl, alive)
     try:
-        if engine_name == "echo":
-            engine: Any = EchoEngine(delay_s)
-        else:
-            engine = _load_las2(fx)
+        try:
+            if engine_name == "echo":
+                engine: Any = EchoEngine(delay_s)
+            else:
+                engine = _load_las2(fx)
 
-        # 预热：跑一帧全零图。torch.compile 的 70–330 s 冷编译就发生在这里，父进程
-        # 靠轮询 PHASE 看进度（而不是等 compute 超时）。
-        ctrl[PHASE] = PHASE_COMPILING
-        _warmup(engine, h, w, alive, ctrl)
-        if engine.compiled is False:
-            # 编译失败退回 eager（慢一倍但结果相同）。原因要留给父进程：否则 status 里只有
-            # 一个 "eager"，没人知道是缺 cl、缺 PYTHONUTF8 还是 inductor 炸了。
-            _set_error(shm_disp.buf, f"compile fallback: {engine.compile_error or 'unknown'}"[:ERR_BYTES - 1])
-            ctrl[PHASE] = PHASE_EAGER
-        else:
-            ctrl[PHASE] = PHASE_READY
-        print(f"stereo_worker: ready (engine={engine_name}, {h}x{w}, pid={os.getpid()})",
-              file=sys.stderr, flush=True)
-    except _ParentGone:
-        beat_stop.set()
-        return 0
-    except BaseException as exc:  # noqa: BLE001 - 载不起来要如实报给父进程
-        ctrl[PHASE] = PHASE_FAILED
-        _set_error(shm_disp.buf, f"{type(exc).__name__}: {exc}"[:ERR_BYTES - 1])
-        print(f"stereo_worker: 预热失败：{traceback.format_exc()}", file=sys.stderr, flush=True)
-        beat_stop.set()
-        return 1
+            # 预热：跑一帧全零图。torch.compile 的 70–330 s 冷编译就发生在这里，父进程
+            # 靠轮询 PHASE 看进度（而不是等 compute 超时）。
+            ctrl[PHASE] = PHASE_COMPILING
+            _warmup(engine, h, w, alive, ctrl)
+            if engine.compiled is False:
+                # 编译失败退回 eager（慢一倍但结果相同）。原因要留给父进程：否则 status 里只有
+                # 一个 "eager"，没人知道是缺 cl、缺 PYTHONUTF8 还是 inductor 炸了。
+                _set_error(shm_disp.buf, f"compile fallback: {engine.compile_error or 'unknown'}"[:ERR_BYTES - 1])
+                ctrl[MAIN_HEARTBEAT] = float(ctrl[MAIN_HEARTBEAT]) + 1.0
+                ctrl[PHASE] = PHASE_EAGER
+            else:
+                ctrl[MAIN_HEARTBEAT] = float(ctrl[MAIN_HEARTBEAT]) + 1.0
+                ctrl[PHASE] = PHASE_READY
+            print(f"stereo_worker: ready (engine={engine_name}, {h}x{w}, pid={os.getpid()})",
+                  file=sys.stderr, flush=True)
+        except _ParentGone:
+            return 0
+        except BaseException as exc:  # noqa: BLE001 - 载不起来要如实报给父进程
+            ctrl[PHASE] = PHASE_FAILED
+            _set_error(shm_disp.buf, f"{type(exc).__name__}: {exc}"[:ERR_BYTES - 1])
+            print(f"stereo_worker: 预热失败：{traceback.format_exc()}", file=sys.stderr, flush=True)
+            return 1
 
-    frames = 0
-    last_beat = time.perf_counter()
-    # terminate() 兜底：被 SIGTERM 打断时先把 PHASE 标成「已退出」再走，父进程看得到。
-    with_signal = hasattr(signal, "SIGTERM")
-    if with_signal:
-        signal.signal(signal.SIGTERM, lambda *_: (_set_phase(ctrl, PHASE_EXITED), os._exit(0)))
+        frames = 0
+        last_beat = time.perf_counter()
+        # terminate() 兜底：被 SIGTERM 打断时先把 PHASE 标成「已退出」再走，父进程看得到。
+        with_signal = hasattr(signal, "SIGTERM")
+        if with_signal:
+            signal.signal(signal.SIGTERM, lambda *_: (_set_phase(ctrl, PHASE_EXITED), os._exit(0)))
 
-    while True:
-        # 用带超时的 acquire 而不是无限等：空闲期（父进程还没送帧）也要维持心跳，否则父
-        # 进程没法把「在编译」和「已经卡死」分开 —— 这正是 HEARTBEAT 存在的理由。
-        if not sem_ready.acquire(HEARTBEAT_S):
-            last_beat = _beat(ctrl, last_beat)
+        while True:
+            # 用带超时的 acquire 而不是无限等：空闲期（父进程还没送帧）也要推主线程心跳，
+            # 这样父进程可以把「主线程在 XPU 死锁」和「心跳线程仍活着」区分开。
+            if not sem_ready.acquire(HEARTBEAT_S):
+                last_beat = _beat(ctrl, last_beat)
+                if not alive():
+                    break
+                continue
+            # 父进程要退出：CTRL 置 1 并 release ready（见模块文档「退出」）。
+            if float(ctrl[CTRL]) != 0.0:
+                break
+            seq_req = int(ctrl[SEQ_REQ])
+            if delay_s > 0:
+                time.sleep(delay_s)
+            try:
+                out, timing = engine.compute(left, right)
+            except _ParentGone:
+                break
+            except BaseException as exc:  # noqa: BLE001 - 单帧失败只记，不带走进程
+                _set_error(shm_disp.buf, f"{type(exc).__name__}: {exc}"[:ERR_BYTES - 1])
+                print(f"stereo_worker: 推理失败：{traceback.format_exc()}", file=sys.stderr, flush=True)
+                # 仍要把 done 交回去，否则父进程会白等满 timeout。
+                ctrl[MAIN_HEARTBEAT] = float(ctrl[MAIN_HEARTBEAT]) + 1.0
+                last_beat = time.perf_counter()
+                ctrl[SEQ_DONE] = float(seq_req)
+                sem_done.release()
+                continue
+            # 每帧都查一次父进程：父进程被强杀（任务管理器 / job_kill / 崩溃）时，
+            # 子进程收不到任何信号，只能靠主动探测。
             if not alive():
                 break
-            continue
-        # 父进程要退出：CTRL 置 1 并 release ready（见模块文档「退出」）。
-        if float(ctrl[CTRL]) != 0.0:
-            break
-        seq_req = int(ctrl[SEQ_REQ])
-        if delay_s > 0:
-            time.sleep(delay_s)
-        try:
-            out, timing = engine.compute(left, right)
-        except _ParentGone:
-            break
-        except BaseException as exc:  # noqa: BLE001 - 单帧失败只记，不带走进程
-            _set_error(shm_disp.buf, f"{type(exc).__name__}: {exc}"[:ERR_BYTES - 1])
-            print(f"stereo_worker: 推理失败：{traceback.format_exc()}", file=sys.stderr, flush=True)
-            # 仍要把 done 交回去，否则父进程会白等满 timeout。
+            disp[:] = out
+            frames += 1
+            # 成功帧清掉错误标记：否则父进程分不清「本帧失败」和「历史上失败过」。
+            _set_error(shm_disp.buf, "")
+            # 先写结果与序号、再 release：父进程看到 done 时数据已经就绪。
+            ctrl[MAIN_HEARTBEAT] = float(ctrl[MAIN_HEARTBEAT]) + 1.0
+            last_beat = time.perf_counter()
             ctrl[SEQ_DONE] = float(seq_req)
+            ctrl[FRAMES] = float(frames)
+            ctrl[LAST_MS] = float(timing.get("launch", 0.0) + timing.get("sync", 0.0))
+            ctrl[UPLOAD_MS] = float(timing.get("upload", 0.0))
+            ctrl[LAUNCH_MS] = float(timing.get("launch", 0.0))
+            ctrl[SYNC_MS] = float(timing.get("sync", 0.0))
             sem_done.release()
-            continue
-        # 每帧都查一次父进程：父进程被强杀（任务管理器 / job_kill / 崩溃）时，
-        # 子进程收不到任何信号，只能靠主动探测。
-        if not alive():
-            break
-        disp[:] = out
-        frames += 1
-        # 成功帧清掉错误标记：否则父进程分不清「本帧失败」和「历史上失败过」。
-        _set_error(shm_disp.buf, "")
-        # 先写结果与序号、再 release：父进程看到 done 时数据已经就绪。
-        ctrl[SEQ_DONE] = float(seq_req)
-        ctrl[FRAMES] = float(frames)
-        ctrl[LAST_MS] = float(timing.get("launch", 0.0) + timing.get("sync", 0.0))
-        ctrl[UPLOAD_MS] = float(timing.get("upload", 0.0))
-        ctrl[LAUNCH_MS] = float(timing.get("launch", 0.0))
-        ctrl[SYNC_MS] = float(timing.get("sync", 0.0))
-        sem_done.release()
-        if exit_after and frames >= exit_after:
-            # 测试用：模拟原生崩溃/被杀（不走清理路径，就是要看父进程能不能认出来）。
-            os._exit(9)
+            if exit_after and frames >= exit_after:
+                # 测试用：模拟原生崩溃/被杀（不走清理路径，就是要看父进程能不能认出来）。
+                os._exit(9)
 
-    _set_phase(ctrl, PHASE_EXITED)
-    # numpy 视图持有 mmap 的 memoryview ⇒ 不先丢掉引用，SharedMemory.close() 会抛
-    # BufferError（Windows 上还表现为命名对象不消失，父进程 close 后再也清不掉）。
-    del ctrl, disp, left, right
-    for shm in (shm_left, shm_right, shm_disp):
-        try:
-            shm.close()
-        except BufferError:
-            pass
-    sem_ready.close()
-    sem_done.close()
-    return 0
+        _set_phase(ctrl, PHASE_EXITED)
+        return 0
+    finally:
+        # 先停并等待心跳线程退出，确保它释放对 ctrl（shm_disp.buf）的引用，否则
+        # SharedMemory.close() 会因残留 memoryview 抛 BufferError。
+        beat_stop.set()
+        beat_thread.join(timeout=1.0)
+        del ctrl, disp, left, right
+        for shm in (shm_left, shm_right, shm_disp):
+            try:
+                shm.close()
+            except BufferError:
+                pass
+        sem_ready.close()
+        sem_done.close()
 
 
-def _beat(ctrl: np.ndarray, last_beat: float) -> float:
-    """空闲心跳：到点就 +1，返回新的上次时刻。父进程看它区分「在忙」和「死了」。"""
+def _beat(ctrl: np.ndarray, last_beat: float, *, index: int = MAIN_HEARTBEAT) -> float:
+    """主线程空闲心跳：到点就 +1，返回新的上次时刻。与心跳线程（`HEARTBEAT`）分槽写入。"""
     now = time.perf_counter()
     if now - last_beat >= HEARTBEAT_S:
-        ctrl[HEARTBEAT] = float(ctrl[HEARTBEAT]) + 1.0
+        ctrl[index] = float(ctrl[index]) + 1.0
         return now
     return last_beat
 
@@ -397,10 +406,8 @@ def _warmup(engine: Any, h: int, w: int, alive: Any, ctrl: np.ndarray) -> None:
             done.set()
 
     threading.Thread(target=worker, name="las2-warmup", daemon=True).start()
-    last_beat = time.perf_counter()
     while not done.wait(HEARTBEAT_S):
-        # 编译期最长 5 min，父进程要靠心跳把「还在编」和「已经死了」分开。
-        last_beat = _beat(ctrl, last_beat)
+        # 编译期由独立心跳线程推进 HEARTBEAT，这里仅探测父进程存活，避免双写 HEARTBEAT。
         if not alive():
             raise _ParentGone()
     if "err" in box:

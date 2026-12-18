@@ -50,6 +50,13 @@ _VTBL_CREATE_SRV = 7                       # ID3D11Device::CreateShaderResourceV
 _VTBL_CONTEXT_COPY_SUBRESOURCE_REGION = 46
 _VTBL_CONTEXT_GENERATE_MIPS = 54
 _VTBL_CONTEXT_FLUSH = 111                  # ID3D11DeviceContext::Flush
+# ID3D11Device::GetDeviceRemovedReason（Windows SDK 10.0.22000.0 d3d11.h ID3D11DeviceVtbl 槽 39）。
+_VTBL_DEVICE_GET_REMOVED_REASON = 39
+
+_DXGI_ERROR_DEVICE_REMOVED = 0x887A0005
+_DXGI_ERROR_DEVICE_RESET = 0x887A0007
+_DEVICE_REMOVED_HRS = (_DXGI_ERROR_DEVICE_REMOVED, _DXGI_ERROR_DEVICE_RESET)
+_DESC_COMPARE_FIELDS = ("Width", "Height", "Format", "SampleDescCount", "MipLevels", "ArraySize")
 
 _D3D11_USAGE_DEFAULT = 0
 _D3D11_BIND_SHADER_RESOURCE = 0x8
@@ -59,6 +66,32 @@ _D3D11_RESOURCE_MISC_GENERATE_MIPS = 0x1
 # GenerateMips 要求**有类型**的格式；TYPELESS 不能建 RTV。同族转换是位兼容的，
 # CopySubresourceRegion 允许跨同族格式拷贝。
 _TYPED_FORMAT = {27: 28, 90: 87}
+
+
+class D3D11DeviceRemovedError(RuntimeError):
+    """D3D11 设备丢失或被重置（如 DXGI_ERROR_DEVICE_REMOVED / DEVICE_RESET）。"""
+
+    def __init__(self, message: str = "", hr: int = 0, reason: int | None = None) -> None:
+        self.hr = int(hr)
+        self.reason = None if reason is None else int(reason)
+        if not message:
+            reason_s = f"0x{self.reason & 0xFFFFFFFF:08x}" if self.reason is not None else "None"
+            message = f"D3D11 device removed (hr=0x{self.hr & 0xFFFFFFFF:08x}, reason={reason_s})"
+        super().__init__(message)
+
+
+class MirrorDescChangedError(RuntimeError):
+    """OpenVR 镜像源纹理的 D3D11 描述发生变化。"""
+
+
+def _has_ptr(ptr: Any) -> bool:
+    if ptr is None:
+        return False
+    if isinstance(ptr, ctypes.c_void_p):
+        return bool(ptr.value)
+    if isinstance(ptr, int):
+        return ptr != 0
+    return bool(getattr(ptr, "value", ptr))
 
 
 def _mip_for(width: int, height: int, target: tuple[int, int]) -> int:
@@ -83,6 +116,8 @@ class MirrorEye:
         self._context = context
         self.eye = eye
         self._device = device
+        self.last_hr = 0
+        self._closed = False
         self._scratch = ctypes.c_void_p()
         self._scratch_srv = ctypes.c_void_p()
         self._mip = 0
@@ -207,6 +242,26 @@ class MirrorEye:
         if self._context and self._context.value:
             _vtbl_call(self._context, _VTBL_CONTEXT_FLUSH, None)(self._context)
 
+    def device_removed_reason(self) -> int:
+        """调用 ID3D11Device::GetDeviceRemovedReason；设备指针为空/0 时返回 0。"""
+        dev = getattr(self, "_device", None)
+        if not _has_ptr(dev):
+            return 0
+        return int(_vtbl_call(dev, _VTBL_DEVICE_GET_REMOVED_REASON, ctypes.c_long)(dev))
+
+    def desc_changed(self) -> bool:
+        """调用 ID3D11Texture2D::GetDesc 检测源纹理关键字段是否变化；空/已关闭返回 False。"""
+        if getattr(self, "_closed", False):
+            return False
+        tex = getattr(self, "_texture", None)
+        if not _has_ptr(tex):
+            return False
+        cur = _D3D11_TEXTURE2D_DESC()
+        _vtbl_call(tex, _VTBL_TEXTURE2D_GET_DESC, None,
+                   ctypes.POINTER(_D3D11_TEXTURE2D_DESC))(tex, ctypes.byref(cur))
+        orig = self.desc
+        return any(int(getattr(cur, f)) != int(orig[f]) for f in _DESC_COMPARE_FIELDS)
+
     def map_rgb(self, size: tuple[int, int] | None = None) -> Any:
         """把 staging 读成 RGB ndarray。Map 失败返回 ``None``，不返回半张图。
 
@@ -223,7 +278,21 @@ class MirrorEye:
                         ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
                         ctypes.POINTER(_D3D11_MAPPED_SUBRESOURCE))(
             self._context, self._staging, 0, _D3D11_MAP_READ, 0, ctypes.byref(mapped))
-        if hr != 0 or not mapped.pData:
+        hr_int = int(hr)
+        self.last_hr = hr_int
+        if hr_int != 0:
+            reason_code = self.device_removed_reason()
+            if (hr_int & 0xFFFFFFFF) in _DEVICE_REMOVED_HRS or reason_code != 0:
+                reason = reason_code if reason_code != 0 else None
+                reason_s = f"0x{reason & 0xFFFFFFFF:08x}" if reason is not None else "unknown"
+                raise D3D11DeviceRemovedError(
+                    f"eye={getattr(self, 'eye', '?')}: Map 失败，D3D11 设备已丢失/重置 "
+                    f"(hr=0x{hr_int & 0xFFFFFFFF:08x}, reason={reason_s})",
+                    hr=hr_int,
+                    reason=reason,
+                )
+            return None
+        if not mapped.pData:
             return None
         # staging 可能已经是 GPU 缩过的尺寸，不能用源纹理的 desc。
         width, height = self._stage_size
@@ -248,11 +317,16 @@ class MirrorEye:
         return self.map_rgb()
 
     def close(self) -> None:
+        self._closed = True
         _release(self._scratch_srv)
+        self._scratch_srv = ctypes.c_void_p()
         _release(self._scratch)
+        self._scratch = ctypes.c_void_p()
         _release(self._staging)
+        self._staging = ctypes.c_void_p()
         _release(self._texture)
-        if self._srv.value:
+        self._texture = ctypes.c_void_p()
+        if self._srv and self._srv.value:
             # 按文档用 ReleaseMirrorTextureD3D11，而不是对 SRV 直接 Release。
             self._compositor.function_table.releaseMirrorTextureD3D11(self._srv)
             self._srv = ctypes.c_void_p()
@@ -305,4 +379,11 @@ def projection_intrinsics(system: Any, eye: int, out_size: tuple[int, int],
     return fx, fy, cx, cy
 
 
-__all__ = ["MirrorEye", "create_device", "projection_intrinsics", "read_stereo"]
+__all__ = [
+    "D3D11DeviceRemovedError",
+    "MirrorDescChangedError",
+    "MirrorEye",
+    "create_device",
+    "projection_intrinsics",
+    "read_stereo",
+]

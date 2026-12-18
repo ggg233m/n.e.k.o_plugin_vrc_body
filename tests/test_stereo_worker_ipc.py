@@ -1056,6 +1056,27 @@ class LeakTest(_WorkerCase):
         self.assertGreater(real, 0, "real_pid 没写进控制块（WORKER_PID）")
         self.assertTrue(_pid_alive(real), f"real_pid={real} 不活着")
 
+    def test_close_las2_before_wait_prewarm_thread_during_compile_is_fast(self) -> None:
+        """ST-4：编译期间先 close_las2() 再 wait_prewarm_thread() 必须在 3 s 内收干净。"""
+        stereo_backend.las2_prewarm(
+            (self.H, self.W), subprocess=True, engine="echo", spec_extra={"delay_s": 5.0})
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            st = stereo_backend.las2_prewarm_status()
+            if st.get("state") == "compiling" and stereo_backend._sub is not None:
+                break
+            time.sleep(0.02)
+        sub = stereo_backend._sub
+        self.assertIsNotNone(sub)
+        real = int(sub.real_pid)
+        t0 = time.monotonic()
+        stereo_backend.close_las2()
+        joined = stereo_backend.wait_prewarm_thread(2.0)
+        spent = time.monotonic() - t0
+        self.assertTrue(joined, "las2-prewarm 线程未在 close_las2() 后及时退出")
+        self.assertLess(spent, 3.0, f"shutdown 路径耗时 {spent:.2f}s，超出 3.0 s 预算")
+        self.assertTrue(_wait_dead(real, 5.0), f"close_las2 后 worker (pid={real}) 仍在运行")
+
 
 if __name__ == "__main__":
     unittest.main()

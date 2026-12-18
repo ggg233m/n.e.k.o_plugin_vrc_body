@@ -369,6 +369,449 @@ class ChildEnvIsolationTest(unittest.TestCase):
         self.assertEqual(env.get("PYTHONUTF8"), "1")
 
 
+class _FakeShm:
+    """带 BufferError 模拟的共享内存替身：未先清 numpy 视图就 close() 会抛 BufferError。"""
+
+    def __init__(self, size: int) -> None:
+        self._raw = bytearray(size)
+        self.buf = memoryview(self._raw)
+        self.closed = False
+        self.unlinked = False
+        self.close_errors = 0
+
+    def close(self) -> None:
+        try:
+            self.buf.release()
+        except BufferError:
+            self.close_errors += 1
+            raise
+        self.closed = True
+
+    def unlink(self) -> None:
+        self.unlinked = True
+
+
+class _FakeSem:
+    """基于 threading.Semaphore 的内存信号量，支持真阻塞与 release 唤醒。"""
+
+    def __init__(self, maximum: int = 1) -> None:
+        self._sem = threading.BoundedSemaphore(maximum)
+        self._sem.acquire(blocking=False)
+        self.closed = False
+        self.releases = 0
+
+    def release(self, count: int = 1) -> bool:
+        if self.closed:
+            return False
+        self.releases += int(count)
+        for _ in range(int(count)):
+            try:
+                self._sem.release()
+            except ValueError:
+                return False
+        return True
+
+    def acquire(self, timeout_s: float | None = None) -> bool:
+        if self.closed:
+            return False
+        return self._sem.acquire(timeout=timeout_s)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeStderr:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def readline(self) -> bytes:
+        return b""
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeProc:
+    def __init__(self, *, pid: int = 0, rc: int | None = None) -> None:
+        self.pid = pid
+        self.returncode = rc
+        self.stderr = _FakeStderr()
+        self.killed = False
+        self.waits: list[float | None] = []
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waits.append(timeout)
+        if self.returncode is None:
+            import subprocess
+            raise subprocess.TimeoutExpired("fake", timeout or 0.0)
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
+def _make_fake_adapter(
+    *,
+    h: int = 8,
+    w: int = 12,
+    phase: float = stereo_backend.PHASE_READY,
+    timeout_s: float = 0.05,
+    rc: int | None = None,
+    job: int | None = None,
+    main_hb: float = 1.0,
+) -> stereo_backend._LAS2SubprocessAdapter:
+    shm_l = _FakeShm(h * w * 3)
+    shm_r = _FakeShm(h * w * 3)
+    shm_d = _FakeShm(stereo_backend.CTRL_BYTES + h * w * 4)
+    ctrl = stereo_backend.control(shm_d.buf)
+    ctrl[stereo_backend.PHASE] = phase
+    ctrl[stereo_backend.HEARTBEAT] = 1.0
+    ctrl[stereo_backend.MAIN_HEARTBEAT] = main_hb
+    del ctrl
+    return stereo_backend._LAS2SubprocessAdapter(
+        shape_hw=(h, w), fx=202.5, proc=_FakeProc(pid=0, rc=rc),
+        shm_left=shm_l, shm_right=shm_r, shm_disp=shm_d,
+        sem_ready=_FakeSem(), sem_done=_FakeSem(),
+        timeout_s=timeout_s, engine="echo", job=job,
+    )
+
+
+class LAS2LifecycleGuardsTest(unittest.TestCase):
+    """ST-1..ST-4 回归测试（进程内替身，快速且确定）。"""
+
+    def setUp(self) -> None:
+        stereo_backend.close_las2()
+        stereo_backend._closing.clear()
+        stereo_backend._closing_depth = 0
+        self.addCleanup(stereo_backend.close_las2)
+
+    def test_st1_prewarm_state_checks_alive_before_non_terminal_phases(self) -> None:
+        for phase in (stereo_backend.PHASE_COMPILING, stereo_backend.PHASE_READY, stereo_backend.PHASE_EAGER):
+            m = _make_fake_adapter(phase=phase, rc=137)
+            self.addCleanup(m.close)
+            st = m.prewarm_state()
+            self.assertEqual(st["state"], "failed", f"phase={phase} got {st}")
+            self.assertIn("137", st["error"] or "")
+
+        # _closed 与 PHASE_EXITED 仍返回 exited；PHASE_FAILED 保留共享内存错误信息。
+        m_ex = _make_fake_adapter(phase=stereo_backend.PHASE_EXITED, rc=0)
+        self.addCleanup(m_ex.close)
+        self.assertEqual(m_ex.prewarm_state()["state"], "exited")
+        m_cl = _make_fake_adapter(phase=stereo_backend.PHASE_READY, rc=None)
+        m_cl.close()
+        self.assertEqual(m_cl.prewarm_state()["state"], "exited")
+
+    def test_st1_poll_prewarm_bounds_stall_hard_timeout_closing_and_dead(self) -> None:
+        # 1) 心跳停跳
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_COMPILING)
+        self.addCleanup(m.close)
+        with mock.patch.object(stereo_backend, "HANDSHAKE_STALL_S", 0.06), \
+                mock.patch.object(stereo_backend, "HANDSHAKE_HARD_TIMEOUT_S", 5.0):
+            t0 = time.monotonic()
+            with self.assertRaises(stereo_backend.StereoWorkerError):
+                stereo_backend._poll_prewarm(m, 8, 12)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertTrue(m._closed)
+
+        # 2) 心跳持续推进但超过硬上限
+        m2 = _make_fake_adapter(phase=stereo_backend.PHASE_COMPILING)
+        self.addCleanup(m2.close)
+        orig_hb = m2._heartbeat
+        ticks = [1.0]
+
+        def bump() -> float | None:
+            if m2._closed:
+                return None
+            ticks[0] += 1.0
+            return ticks[0]
+
+        m2._ctrl[stereo_backend.HEARTBEAT] = 1.0
+        with mock.patch.object(stereo_backend, "HANDSHAKE_STALL_S", 5.0), \
+                mock.patch.object(stereo_backend, "HANDSHAKE_HARD_TIMEOUT_S", 0.08), \
+                mock.patch.object(stereo_backend, "_read_heartbeat", side_effect=lambda _m: bump()):
+            t0 = time.monotonic()
+            with self.assertRaises(stereo_backend.StereoWorkerError):
+                stereo_backend._poll_prewarm(m2, 8, 12)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertTrue(m2._closed)
+        self.assertIsNotNone(orig_hb)
+
+        # 3) _closing 置位立即退出
+        m3 = _make_fake_adapter(phase=stereo_backend.PHASE_COMPILING)
+        self.addCleanup(m3.close)
+        timer = threading.Timer(0.03, stereo_backend._closing.set)
+        timer.start()
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(stereo_backend.StereoWorkerError):
+                stereo_backend._poll_prewarm(m3, 8, 12)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            timer.cancel()
+            stereo_backend._closing.clear()
+
+        # 4) 子进程死亡立即退出
+        m4 = _make_fake_adapter(phase=stereo_backend.PHASE_COMPILING, rc=9)
+        self.addCleanup(m4.close)
+        with self.assertRaises(stereo_backend.StereoWorkerError):
+            stereo_backend._poll_prewarm(m4, 8, 12)
+
+    def test_st2_inflight_guard_preserves_single_buffer(self) -> None:
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_READY, timeout_s=0.05)
+        self.addCleanup(m.close)
+        img1 = np.full((8, 12, 3), 17, np.uint8)
+        img2 = np.full((8, 12, 3), 240, np.uint8)
+        m._left[:] = img1
+        m._right[:] = img1
+        m._ctrl[stereo_backend.SEQ_REQ] = 1.0
+        m._ctrl[stereo_backend.SEQ_DONE] = 0.0
+        rel_before = m.sem_ready.releases
+        with self.assertRaises(stereo_backend.StereoBusy):
+            m.compute(img2, img2)
+        np.testing.assert_array_equal(m._left, img1)
+        np.testing.assert_array_equal(m._right, img1)
+        self.assertEqual(int(m._ctrl[stereo_backend.SEQ_REQ]), 1)
+        self.assertEqual(m.sem_ready.releases, rel_before)
+
+    def test_st2_consecutive_timeouts_close_worker_and_raise(self) -> None:
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_READY, timeout_s=0.03)
+        self.addCleanup(m.close)
+        m._registered = True
+        stereo_backend._sub = m
+        img = np.zeros((8, 12, 3), np.uint8)
+        with mock.patch.object(stereo_backend, "MAX_CONSEC_TIMEOUTS", 3):
+            for _ in range(2):
+                with self.assertRaises(stereo_backend.StereoBusy):
+                    m.compute(img, img)
+                self.assertFalse(m._closed)
+            with self.assertRaises(stereo_backend.StereoWorkerError):
+                m.compute(img, img)
+        self.assertTrue(m._closed)
+        self.assertIsNone(stereo_backend._sub)
+
+    def test_st2_compile_dwell_limit_closes_worker(self) -> None:
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_COMPILING, timeout_s=0.05)
+        self.addCleanup(m.close)
+        img = np.zeros((8, 12, 3), np.uint8)
+        with mock.patch.object(stereo_backend, "COMPILE_DWELL_TIMEOUT_S", 0.06), \
+                mock.patch.object(stereo_backend, "HANDSHAKE_STALL_S", 5.0):
+            with self.assertRaises(stereo_backend.StereoBusy):
+                m.compute(img, img)
+            time.sleep(0.08)
+            m._ctrl[stereo_backend.HEARTBEAT] += 1.0  # 心跳仍在推进，仍应因编译驻留超限关闭
+            with self.assertRaises(stereo_backend.StereoWorkerError):
+                m.compute(img, img)
+        self.assertTrue(m._closed)
+
+    def test_st2_main_thread_stall_detected_despite_heartbeat_thread(self) -> None:
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_READY, timeout_s=0.03, main_hb=2.0)
+        self.addCleanup(m.close)
+        img = np.zeros((8, 12, 3), np.uint8)
+        with mock.patch.object(stereo_backend, "MAIN_STALL_S", 0.06):
+            time.sleep(0.08)
+            m._ctrl[stereo_backend.HEARTBEAT] += 5.0  # 后台心跳线程仍在推进
+            with self.assertRaises(stereo_backend.StereoWorkerError):
+                m.compute(img, img)
+        self.assertTrue(m._closed)
+
+    def test_st2_inflight_seq_done_stall_when_main_hb_absent(self) -> None:
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_READY, timeout_s=0.03, main_hb=0.0)
+        self.addCleanup(m.close)
+        m._ctrl[stereo_backend.SEQ_REQ] = 1.0
+        m._ctrl[stereo_backend.SEQ_DONE] = 0.0
+        img = np.zeros((8, 12, 3), np.uint8)
+        with mock.patch.object(stereo_backend, "MAIN_STALL_S", 0.06), \
+                mock.patch.object(stereo_backend, "MAX_CONSEC_TIMEOUTS", 100):
+            with self.assertRaises(stereo_backend.StereoBusy):
+                m.compute(img, img)
+            time.sleep(0.08)
+            with self.assertRaises(stereo_backend.StereoWorkerError):
+                m.compute(img, img)
+        self.assertTrue(m._closed)
+
+    def test_st3_spawn_failure_calls_adapter_close_and_releases_resources(self) -> None:
+        created_shms: list[_FakeShm] = []
+        created_proc = _FakeProc(pid=0, rc=None)
+        closed_jobs: list[object] = []
+
+        def fake_create_shm(_name: str, size: int) -> _FakeShm:
+            s = _FakeShm(size)
+            created_shms.append(s)
+            return s
+
+        fake_k32 = mock.MagicMock()
+        fake_k32.CloseHandle.side_effect = closed_jobs.append
+        real_adapter_cls = stereo_backend._LAS2SubprocessAdapter
+        captured: list[stereo_backend._LAS2SubprocessAdapter] = []
+
+        def make_adapter(*a, **kw):
+            inst = real_adapter_cls(*a, **kw)
+            # 模拟协议版本不符导致握手失败（子进程仍存活）
+            inst._ctrl[stereo_backend.H_IX] = 8.0
+            inst._ctrl[stereo_backend.VERSION_IX] = 99.0
+            inst._ctrl[stereo_backend.PHASE] = stereo_backend.PHASE_READY
+            captured.append(inst)
+            return inst
+
+        with mock.patch.object(stereo_backend, "_create_shm", side_effect=fake_create_shm), \
+                mock.patch.object(stereo_backend.NamedSemaphore, "create", side_effect=lambda _n: _FakeSem()), \
+                mock.patch.object(stereo_backend, "_las2_env", return_value={}), \
+                mock.patch.object(stereo_backend._subprocess, "Popen", return_value=created_proc), \
+                mock.patch.object(stereo_backend, "_job_for_pid", return_value=0xBEEF), \
+                mock.patch.object(stereo_backend, "_kernel32", return_value=fake_k32), \
+                mock.patch.object(stereo_backend, "_LAS2SubprocessAdapter", side_effect=make_adapter):
+            with self.assertRaises(stereo_backend.StereoWorkerError):
+                stereo_backend._spawn_las2(
+                    shape_hw=(8, 12), fx=202.5, engine="echo", timeout_s=0.1, spec_extra=None)
+
+        self.assertEqual(len(captured), 1)
+        ad = captured[0]
+        self.assertTrue(ad._closed)
+        self.assertIsNone(ad._ctrl)
+        self.assertIsNone(ad._disp)
+        self.assertTrue(created_proc.stderr.closed)
+        self.assertTrue(created_proc.killed)
+        self.assertIn(0xBEEF, closed_jobs)
+        self.assertEqual(len(created_shms), 3)
+        for s in created_shms:
+            self.assertEqual(s.close_errors, 0, "numpy 视图必须在 shm.close() 之前释放")
+            self.assertTrue(s.closed and s.unlinked)
+
+    def test_st3_spawn_failure_before_adapter_still_closes_job_and_shms(self) -> None:
+        created_shms: list[_FakeShm] = []
+        created_proc = _FakeProc(pid=0, rc=None)
+        closed_jobs: list[object] = []
+        fake_k32 = mock.MagicMock()
+        fake_k32.CloseHandle.side_effect = closed_jobs.append
+
+        def fake_create_shm(_name: str, size: int) -> _FakeShm:
+            s = _FakeShm(size)
+            created_shms.append(s)
+            return s
+
+        with mock.patch.object(stereo_backend, "_create_shm", side_effect=fake_create_shm), \
+                mock.patch.object(stereo_backend.NamedSemaphore, "create", side_effect=lambda _n: _FakeSem()), \
+                mock.patch.object(stereo_backend, "_las2_env", return_value={}), \
+                mock.patch.object(stereo_backend._subprocess, "Popen", return_value=created_proc), \
+                mock.patch.object(stereo_backend, "_job_for_pid", return_value=0xCAFE), \
+                mock.patch.object(stereo_backend, "_kernel32", return_value=fake_k32), \
+                mock.patch.object(stereo_backend, "_LAS2SubprocessAdapter", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                stereo_backend._spawn_las2(
+                    shape_hw=(8, 12), fx=202.5, engine="echo", timeout_s=0.1, spec_extra=None)
+
+        self.assertIn(0xCAFE, closed_jobs)
+        self.assertTrue(created_proc.killed)
+        self.assertTrue(created_proc.stderr.closed)
+        self.assertTrue(all(s.closed and s.unlinked for s in created_shms))
+
+    def test_st4_closing_rechecked_inside_sub_lock(self) -> None:
+        errors: list[BaseException] = []
+        spawned = [0]
+
+        def worker() -> None:
+            try:
+                stereo_backend._las2_subprocess(
+                    (8, 12), fx=202.5, engine="echo", timeout_s=0.1, spec_extra=None)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with mock.patch.object(stereo_backend, "_spawn_las2", side_effect=lambda **kw: spawned.__setitem__(0, 1)):
+            stereo_backend._sub_lock.acquire()
+            try:
+                th = threading.Thread(target=worker)
+                th.start()
+                time.sleep(0.03)
+                stereo_backend._closing.set()
+            finally:
+                stereo_backend._sub_lock.release()
+            th.join(timeout=2.0)
+            stereo_backend._closing.clear()
+
+        self.assertFalse(th.is_alive())
+        self.assertEqual(spawned[0], 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], stereo_backend.StereoWorkerError)
+
+    def test_st4_close_wakes_inflight_compute_without_type_error(self) -> None:
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_READY, timeout_s=10.0)
+        img = np.zeros((8, 12, 3), np.uint8)
+        caught: list[BaseException] = []
+
+        def run_compute() -> None:
+            try:
+                m.compute(img, img)
+            except BaseException as exc:  # noqa: BLE001
+                caught.append(exc)
+
+        th = threading.Thread(target=run_compute)
+        th.start()
+        deadline = time.monotonic() + 2.0
+        while m.sem_ready.releases == 0 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertGreaterEqual(m.sem_ready.releases, 1)
+
+        t0 = time.monotonic()
+        m.close()
+        close_s = time.monotonic() - t0
+        th.join(timeout=2.0)
+        self.assertFalse(th.is_alive())
+        self.assertLess(close_s, 2.5)
+        self.assertEqual(len(caught), 1)
+        self.assertIsInstance(caught[0], stereo_backend.StereoWorkerError)
+        self.assertIsNone(m._ctrl)
+        self.assertIsNone(m._disp)
+
+    def test_st4_close_las2_aborts_spawning_handshake_and_closes_adapter(self) -> None:
+        entered = threading.Event()
+        created_proc = _FakeProc(pid=0, rc=None)
+        captured: list[stereo_backend._LAS2SubprocessAdapter] = []
+        real_adapter_cls = stereo_backend._LAS2SubprocessAdapter
+
+        def make_adapter(*a, **kw):
+            inst = real_adapter_cls(*a, **kw)
+            inst._ctrl[stereo_backend.PHASE] = stereo_backend.PHASE_LOADING
+            captured.append(inst)
+            entered.set()
+            return inst
+
+        spawn_err: list[BaseException] = []
+
+        def run_spawn() -> None:
+            try:
+                stereo_backend._las2_subprocess(
+                    (8, 12), fx=202.5, engine="echo", timeout_s=0.1, spec_extra=None)
+            except BaseException as exc:  # noqa: BLE001
+                spawn_err.append(exc)
+
+        with mock.patch.object(stereo_backend, "_create_shm", side_effect=lambda _n, sz: _FakeShm(sz)), \
+                mock.patch.object(stereo_backend.NamedSemaphore, "create", side_effect=lambda _n: _FakeSem()), \
+                mock.patch.object(stereo_backend, "_las2_env", return_value={}), \
+                mock.patch.object(stereo_backend._subprocess, "Popen", return_value=created_proc), \
+                mock.patch.object(stereo_backend, "_job_for_pid", return_value=None), \
+                mock.patch.object(stereo_backend, "_LAS2SubprocessAdapter", side_effect=make_adapter):
+            th = threading.Thread(target=run_spawn)
+            th.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            t0 = time.monotonic()
+            stereo_backend.close_las2()
+            spent = time.monotonic() - t0
+            th.join(timeout=2.0)
+
+        self.assertFalse(th.is_alive())
+        self.assertLess(spent, 2.0)
+        self.assertEqual(len(spawn_err), 1)
+        self.assertIsInstance(spawn_err[0], stereo_backend.StereoWorkerError)
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0]._closed)
+        self.assertIsNone(stereo_backend._sub)
+        self.assertFalse(stereo_backend._closing.is_set())
+
+
 if __name__ == "__main__":
     unittest.main()
 

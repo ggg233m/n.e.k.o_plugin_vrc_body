@@ -40,9 +40,10 @@ import numpy as np
 
 from .nav_mapping import disparity_range_px, make_sgbm, stereo_disparity
 from .stereo_worker import (
-    CTRL, CTRL_BYTES, H_IX, LAUNCH_MS, LAST_MS, PHASE, PHASE_COMPILING, PHASE_EAGER, PHASE_EXITED,
-    PHASE_FAILED, PHASE_LOADING, PHASE_READY, PROTOCOL_VERSION, SEQ_DONE, SEQ_REQ, SYNC_MS, FRAMES,
-    HEARTBEAT, UPLOAD_MS, VERSION_IX, W_IX, WORKER_PID, control, disparity, read_error,
+    CTRL, CTRL_BYTES, H_IX, LAUNCH_MS, LAST_MS, MAIN_HEARTBEAT, PHASE, PHASE_COMPILING, PHASE_EAGER,
+    PHASE_EXITED, PHASE_FAILED, PHASE_LOADING, PHASE_READY, PROTOCOL_VERSION, SEQ_DONE, SEQ_REQ,
+    SYNC_MS, FRAMES, HEARTBEAT, UPLOAD_MS, VERSION_IX, W_IX, WORKER_PID, control, disparity,
+    read_error,
 )
 
 __all__ = ("STEREO_BACKENDS", "NamedSemaphore", "StereoBusy", "StereoWorkerError", "close_las2",
@@ -58,6 +59,13 @@ DEFAULT_TIMEOUT_S = 0.5           # 单帧等子进程的上限；10 Hz 的预�
 # HARD = 绝对上限，防止某种情况下心跳还在动但永远进不了下一相位。
 HANDSHAKE_STALL_S = 60.0
 HANDSHAKE_HARD_TIMEOUT_S = 600.0
+# 编译相位（loading/compiling）驻留上限：冷编译 70–330 s，超此判定挂死并关闭 worker 降级 SGBM。
+COMPILE_DWELL_TIMEOUT_S = HANDSHAKE_HARD_TIMEOUT_S
+# READY/EAGER 态连续超时/在途阻塞上限：超此关闭 worker 并抛 StereoWorkerError 降级 SGBM。
+MAX_CONSEC_TIMEOUTS = 10
+# READY/EAGER 态主线程进度停滞上限（MAIN_HEARTBEAT / SEQ_DONE 均未推进）：防止后台心跳线程
+# 存活掩盖主线程在 XPU 推理中的死锁。
+MAIN_STALL_S = 10.0
 # 命名信号量 open 的重试上限：子进程创建后到父进程 open 之间的空窗（实测 < 1 s）。
 SPAWN_TIMEOUT_S = 60.0
 
@@ -137,25 +145,27 @@ class NamedSemaphore:
 
     # -- 用法 --
     def release(self, count: int = 1) -> bool:
-        if self._closed:
+        handle = self._handle
+        if self._closed or handle is None:
             return False
         if os.name != "nt":
             for _ in range(int(count)):
-                self._handle.release()
+                handle.release()
             return True
         import ctypes
-        return bool(_kernel32(ctypes).ReleaseSemaphore(self._handle, int(count), None))
+        return bool(_kernel32(ctypes).ReleaseSemaphore(handle, int(count), None))
 
     def acquire(self, timeout_s: float | None = None) -> bool:
         """等信号量。`timeout_s=None` = 无限等；超时返回 False（不抛）。"""
-        if self._closed:
+        handle = self._handle
+        if self._closed or handle is None:
             return False
         if os.name != "nt":
-            return bool(self._handle.acquire(timeout=timeout_s))
+            return bool(handle.acquire(timeout=timeout_s))
         import ctypes
         k32 = _kernel32(ctypes)
         ms = 0xFFFFFFFF if timeout_s is None else max(0, int(timeout_s * 1000))
-        rc = k32.WaitForSingleObject(self._handle, ms)
+        rc = k32.WaitForSingleObject(handle, ms)
         return rc in (0x0, 0x80)          # WAIT_OBJECT_0 / WAIT_ABANDONED
 
     def close(self) -> None:
@@ -190,6 +200,10 @@ def _kernel32(ctypes: Any) -> Any:
     k32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
     k32.CloseHandle.argtypes = (ctypes.c_void_p,)
     k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    k32.GetExitCodeProcess.restype = ctypes.c_int
+    k32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
     _K32 = k32
     return k32
 
@@ -208,6 +222,8 @@ _sub: "_LAS2SubprocessAdapter | None" = None
 # 看到 _sub 还是 None 就直接返回了，紧接着 prewarm 线程把 adapter 建完、塞进 _sub，
 # 于是这个刚起来的子进程再也没人关（实测后端退出后残留 2 个 worker 进程）。
 _closing = threading.Event()
+_closing_lock = threading.Lock()
+_closing_depth = 0
 
 # 启动预热（`las2_prewarm`）：热缓存下首帧仍要 ~80 s（AOT 反序列化 + 载 Triton 内核），新尺寸
 # 冷编译 ~5 min。挪到后端启动时的后台线程里做，会话首帧就不用等。每进程只成功一次。
@@ -412,6 +428,8 @@ def _prewarm_set(**kv: Any) -> None:
 def _prewarm_run(h: int, w: int, subprocess: bool, fx: float, engine: str | None,
                  spec_extra: dict[str, Any] | None) -> None:
     try:
+        if _closing.is_set():
+            raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
         m = make_stereo_backend("las2", fx=fx, subprocess=subprocess, shape=(h, w),
                                 engine=engine, spec_extra=spec_extra)
         _prewarm_set(state="compiling")
@@ -422,6 +440,8 @@ def _prewarm_run(h: int, w: int, subprocess: bool, fx: float, engine: str | None
             # 子进程还在自己预热（PHASE=loading/compiling）：轮询它，别当失败。
             _poll_prewarm(m, h, w)
         d = m.describe()
+        if d.get("alive") is False:
+            raise StereoWorkerError(d.get("compile_error") or "worker exited")
         _prewarm_set(state="ready" if d.get("compiled") else "eager", error=d.get("compile_error"),
                      pid=d.get("pid"))
     except Exception as exc:  # noqa: BLE001 - 缺 torch / XPU / 权重：如实报，会话照常退回 SGBM
@@ -430,18 +450,65 @@ def _prewarm_run(h: int, w: int, subprocess: bool, fx: float, engine: str | None
         _prewarm_set(done=time.perf_counter())
 
 
+def _read_heartbeat(m: Any) -> float | None:
+    fn = getattr(m, "_heartbeat", None)
+    if callable(fn):
+        return fn()
+    ctrl = getattr(m, "_ctrl", None)
+    if ctrl is None:
+        return None
+    try:
+        return float(ctrl[HEARTBEAT])
+    except Exception:  # noqa: BLE001 - 共享内存已关
+        return None
+
+
 def _poll_prewarm(m: Any, h: int, w: int) -> None:
-    """等子进程把 PHASE 走到终态；期间把 loading/compiling 同步进 `_warm` 给 status 看。"""
+    """等子进程把 PHASE 走到终态；期间把 loading/compiling 同步进 `_warm` 给 status 看。
+
+    受 `_closing` 闸门、子进程存活、`HEARTBEAT` 停跳与 `HANDSHAKE_HARD_TIMEOUT_S` 硬上限约束。
+    """
+    now = time.monotonic()
+    hard_deadline = now + HANDSHAKE_HARD_TIMEOUT_S
+    last_beat = _read_heartbeat(m)
+    last_beat_at = now
+    last_state: str | None = None
     while True:
+        if _closing.is_set():
+            raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
         st = m.prewarm_state()
         state = st.get("state")
         if state in ("ready", "eager"):
             return
         if state in ("failed", "exited"):
             raise StereoWorkerError(st.get("error") or f"worker {state}")
-        if state in ("loading", "compiling") and state != _warm.get("state"):
+        alive_fn = getattr(m, "alive", None)
+        if callable(alive_fn) and not alive_fn():
+            raise StereoWorkerError(st.get("error") or "worker exited")
+        now = time.monotonic()
+        beat = _read_heartbeat(m)
+        if beat is not None:
+            if last_beat is None or beat > last_beat:
+                last_beat, last_beat_at = beat, now
+            elif now - last_beat_at > HANDSHAKE_STALL_S:
+                close_fn = getattr(m, "close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn()
+                raise StereoWorkerError(
+                    f"LAS2 worker 预热期间心跳停了 {HANDSHAKE_STALL_S:.0f}s（判定卡死，state={state}）")
+        if now > hard_deadline:
+            close_fn = getattr(m, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+            raise StereoWorkerError(
+                f"LAS2 worker 预热超过硬上限 {HANDSHAKE_HARD_TIMEOUT_S:.0f}s 仍未完成（state={state}）")
+        if state in ("loading", "compiling") and state != last_state:
             _prewarm_set(state=state)
-        time.sleep(0.05)
+            last_state = state
+        if _closing.wait(0.05):
+            raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
 
 
 def wait_prewarm_thread(timeout_s: float = 10.0) -> bool:
@@ -484,14 +551,18 @@ def las2_worker_status() -> dict[str, Any] | None:
 def close_las2() -> None:
     """关 LAS2 子进程并释放共享内存/信号量。幂等；也注册在 atexit 上。
 
-    先竖闸门再抢 _sub_lock：抢锁意味着「如果有 spawn 正在跑，等它跑完」，
-    拿到锁时它建出来的 adapter 一定已经在 _sub 里，能一起关掉。
+    先竖闸门再抢 _sub_lock：若 `_spawn_las2` 正在跑，它会立刻看到 `_closing` 中止并
+    清理未注册的 adapter，随后这里拿到锁把已挂出的 `_sub` 取走并在锁外关闭。
     """
-    global _sub
-    _closing.set()
+    global _sub, _closing_depth
+    with _closing_lock:
+        _closing_depth += 1
+        _closing.set()
     try:
         with _sub_lock:
             sub, _sub = _sub, None
+            if sub is not None and hasattr(sub, "_registered"):
+                sub._registered = False
         if sub is not None:
             try:
                 sub.close()
@@ -499,8 +570,11 @@ def close_las2() -> None:
                 pass
     finally:
         # 闸门只挡「close 正在进行」这段时间，不永久关死：关闭完成后允许再起（测试用例之间、
-        # 以及运维手动重启都会用到）。真正禁止再起的是解释器退出，那时也没人再调了。
-        _closing.clear()
+        # 以及运维手动重启都会用到）。引用计数避免并发 close_las2() 提前清除闸门。
+        with _closing_lock:
+            _closing_depth -= 1
+            if _closing_depth == 0:
+                _closing.clear()
 
 
 atexit.register(close_las2)
@@ -642,8 +716,10 @@ class _LAS2SubprocessAdapter:
 
     __slots__ = ("shape_hw", "fx", "proc", "shm_left", "shm_right", "shm_disp", "sem_ready",
                  "sem_done", "timeout_s", "engine", "_ctrl", "_disp", "_left", "_right",
-                 "_err_thread", "_log", "_closed", "_lock", "timeouts", "frames", "last_timing",
-                 "job")
+                 "_err_thread", "_log", "_closed", "_released", "_registered", "_lock", "timeouts",
+                 "_consec_timeouts", "frames", "last_timing", "job", "_compile_since", "_last_hb",
+                 "_last_hb_at", "_last_main_hb", "_last_main_hb_at", "_last_seq_done",
+                 "_inflight_since")
 
     def __init__(self, shape_hw: tuple[int, int], fx: float, proc: Any, shm_left: Any,
                  shm_right: Any, shm_disp: Any, sem_ready: NamedSemaphore, sem_done: NamedSemaphore,
@@ -662,10 +738,22 @@ class _LAS2SubprocessAdapter:
         self._right = np.ndarray((h, w, 3), np.uint8, buffer=shm_right.buf)
         self._log: collections.deque[str] = collections.deque(maxlen=40)
         self._closed = False
+        self._released = False
+        self._registered = False
         self._lock = threading.Lock()
         self.timeouts = 0
+        self._consec_timeouts = 0
         self.frames = 0
         self.last_timing: dict[str, float] | None = None
+        now = time.monotonic()
+        init_phase = self._phase()
+        self._compile_since: float | None = now if init_phase in (PHASE_LOADING, PHASE_COMPILING) else None
+        self._last_hb: float | None = self._heartbeat()
+        self._last_hb_at: float = now
+        self._last_main_hb: float | None = self._main_heartbeat()
+        self._last_main_hb_at: float = now
+        self._last_seq_done: int = int(self._ctrl[SEQ_DONE])
+        self._inflight_since: float | None = None
         self._err_thread = threading.Thread(target=self._drain_stderr, name="las2-worker-stderr",
                                             daemon=True)
         self._err_thread.start()
@@ -702,24 +790,39 @@ class _LAS2SubprocessAdapter:
         return self.proc.poll() is None
 
     def _phase(self) -> float:
+        ctrl = self._ctrl
+        if ctrl is None:
+            return PHASE_FAILED
         try:
-            return float(self._ctrl[PHASE])
+            return float(ctrl[PHASE])
         except Exception:  # noqa: BLE001 - 共享内存已关
             return PHASE_FAILED
+
+    def _heartbeat(self) -> float | None:
+        ctrl = self._ctrl
+        if self._closed or ctrl is None:
+            return None
+        try:
+            return float(ctrl[HEARTBEAT])
+        except Exception:  # noqa: BLE001 - 共享内存已关
+            return None
+
+    def _main_heartbeat(self) -> float | None:
+        ctrl = self._ctrl
+        if self._closed or ctrl is None or len(ctrl) <= MAIN_HEARTBEAT:
+            return None
+        try:
+            return float(ctrl[MAIN_HEARTBEAT])
+        except Exception:  # noqa: BLE001 - 共享内存已关
+            return None
 
     def prewarm_state(self) -> dict[str, Any]:
         """`{"state", "error"}`，state 与 `las2_prewarm` 的状态机同名。"""
         if self._closed:
             return {"state": "exited", "error": "adapter closed"}
         phase = self._phase()
-        if phase == PHASE_READY:
-            return {"state": "ready", "error": None}
-        if phase == PHASE_EAGER:
-            try:
-                err = read_error(self.shm_disp.buf)
-            except (TypeError, ValueError):
-                err = ""
-            return {"state": "eager", "error": err or None}
+        if self._closed:
+            return {"state": "exited", "error": "adapter closed"}
         if phase == PHASE_FAILED:
             try:
                 err = read_error(self.shm_disp.buf)
@@ -728,12 +831,28 @@ class _LAS2SubprocessAdapter:
             return {"state": "failed", "error": err or "worker failed"}
         if phase == PHASE_EXITED:
             return {"state": "exited", "error": f"worker exited (rc={self.proc.poll()})"}
+        # 先验存活再报 ready/eager/compiling：原生崩溃/OOM/强杀时 ctrl[PHASE] 会停在旧值。
+        if not self.alive():
+            code = self.proc.poll()
+            tail = f": {self._log[-1]}" if self._log else ""
+            if phase == PHASE_COMPILING:
+                stage = "during compile"
+            elif phase in (PHASE_READY, PHASE_EAGER):
+                stage = "unexpectedly"
+            else:
+                stage = "during load"
+            return {"state": "failed", "error": f"worker exited {stage} (rc={code}){tail}"}
+        if phase == PHASE_READY:
+            return {"state": "ready", "error": None}
+        if phase == PHASE_EAGER:
+            try:
+                err = read_error(self.shm_disp.buf)
+            except (TypeError, ValueError):
+                err = ""
+            return {"state": "eager", "error": err or None}
         if phase == PHASE_COMPILING:
             return {"state": "compiling", "error": None}
         # loading（或子进程还没来得及写 PHASE）
-        if not self.alive():
-            code = self.proc.poll()
-            return {"state": "failed", "error": f"worker exited during load (rc={code})"}
         return {"state": "loading", "error": None}
 
     def worker_status(self) -> dict[str, Any]:
@@ -765,11 +884,26 @@ class _LAS2SubprocessAdapter:
 
     # -- 一帧 --
     def compute(self, left_rgb: np.ndarray, right_rgb: np.ndarray) -> np.ndarray:
-        with self._lock:
-            return self._compute(left_rgb, right_rgb)
+        try:
+            with self._lock:
+                return self._compute(left_rgb, right_rgb)
+        finally:
+            if self._closed:
+                self._detach_global()
+
+    def _fail_and_close(self, message: str) -> Any:
+        self._close_locked()
+        raise StereoWorkerError(message)
+
+    def _record_timeout(self, message: str) -> Any:
+        self._consec_timeouts += 1
+        if self._consec_timeouts >= MAX_CONSEC_TIMEOUTS:
+            self._fail_and_close(
+                f"{message}（连续超时/在途阻塞 {self._consec_timeouts}/{MAX_CONSEC_TIMEOUTS} 次，已关闭 worker）")
+        raise StereoBusy(message)
 
     def _compute(self, left_rgb: np.ndarray, right_rgb: np.ndarray) -> np.ndarray:
-        if self._closed:
+        if self._closed or self._ctrl is None:
             raise StereoWorkerError("LAS2 worker 已关闭")
         if not self.alive():
             raise StereoWorkerError(
@@ -777,8 +911,54 @@ class _LAS2SubprocessAdapter:
         st = self.prewarm_state()
         if st["state"] in ("failed", "exited"):
             raise StereoWorkerError(f"LAS2 worker {st['state']}：{st['error']}")
+        now = time.monotonic()
         if st["state"] in ("loading", "compiling"):
+            if self._compile_since is None:
+                self._compile_since = now
+            hb = self._heartbeat()
+            if hb is not None:
+                if self._last_hb is None or hb > self._last_hb:
+                    self._last_hb, self._last_hb_at = hb, now
+                elif now - self._last_hb_at > HANDSHAKE_STALL_S:
+                    self._fail_and_close(
+                        f"LAS2 worker {st['state']} 期间心跳停了 {HANDSHAKE_STALL_S:.0f}s")
+            if now - self._compile_since > COMPILE_DWELL_TIMEOUT_S:
+                self._fail_and_close(
+                    f"LAS2 worker 停留在 {st['state']} 超过 {COMPILE_DWELL_TIMEOUT_S:.0f}s")
             raise StereoBusy(f"LAS2 worker {st['state']}")
+
+        # 离开编译相位时重置主线程进度基准，避免把正常编译时长算成主线程停滞。
+        if self._compile_since is not None:
+            self._compile_since = None
+            self._last_main_hb = self._main_heartbeat()
+            self._last_main_hb_at = now
+        elif self._last_main_hb is None:
+            self._last_main_hb = self._main_heartbeat()
+            self._last_main_hb_at = now
+
+        # 追踪主线程进度（MAIN_HEARTBEAT 与 SEQ_DONE 推进时间戳），不单靠独立心跳线程。
+        seq_req = int(self._ctrl[SEQ_REQ])
+        seq_done = int(self._ctrl[SEQ_DONE])
+        stall_budget = max(MAIN_STALL_S, self.timeout_s)
+        if seq_done > self._last_seq_done:
+            self._last_seq_done = seq_done
+            self._last_main_hb_at = now
+        main_hb = self._main_heartbeat()
+        if main_hb is not None and main_hb > 0.0:
+            if self._last_main_hb is None or main_hb > self._last_main_hb:
+                self._last_main_hb, self._last_main_hb_at = main_hb, now
+            elif now - self._last_main_hb_at > stall_budget:
+                self._fail_and_close(f"LAS2 worker 主线程心跳停滞超过 {stall_budget:.1f}s")
+
+        # 单缓冲共享内存保护：上一帧仍在途时绝不覆写 shm_left/shm_right，也不重复 release。
+        if seq_done < seq_req:
+            if self._inflight_since is None:
+                self._inflight_since = now
+            elif now - self._inflight_since > stall_budget:
+                self._fail_and_close(
+                    f"LAS2 worker 在途帧（seq={seq_req}）超过 {stall_budget:.1f}s 未推进")
+            self._record_timeout(f"LAS2 subprocess busy（in-flight seq={seq_req}, done={seq_done}）")
+        self._inflight_since = None
 
         h, w = self.shape_hw
         if left_rgb.shape[:2] != (h, w):
@@ -786,24 +966,42 @@ class _LAS2SubprocessAdapter:
                                     "（shape 变了要 close 重建，见 make_stereo_backend）")
         self._left[:] = left_rgb
         self._right[:] = right_rgb
-        seq = int(self._ctrl[SEQ_REQ]) + 1
+        seq = seq_req + 1
         self._ctrl[SEQ_REQ] = float(seq)          # 先写序号再 release：子进程读到的一定是本帧
+        self._inflight_since = now
         self.sem_ready.release()
 
         deadline = time.monotonic() + self.timeout_s
         while True:
+            if self._closed or self._ctrl is None:
+                raise StereoWorkerError("LAS2 worker 已关闭")
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self.sem_done.acquire(remaining):
+                if self._closed or self._ctrl is None:
+                    raise StereoWorkerError("LAS2 worker 已关闭")
                 self.timeouts += 1
                 # 进程在等的时候死了：报「死了」，不是「慢」。
                 if not self.alive():
                     raise StereoWorkerError(
                         f"LAS2 subprocess exited with code {self.proc.poll()}"
                         f"（{self._log[-1] if self._log else '无输出'}）")
-                raise StereoBusy(f"LAS2 subprocess timeout（{self.timeout_s * 1e3:.0f} ms）")
+                self._record_timeout(f"LAS2 subprocess timeout（{self.timeout_s * 1e3:.0f} ms）")
+            if self._closed or self._ctrl is None:
+                raise StereoWorkerError("LAS2 worker 已关闭")
             # 迟到的 done（上一帧超时后才算完）：序号对不上，继续等本帧。
-            if int(self._ctrl[SEQ_DONE]) >= seq:
+            cur_done = int(self._ctrl[SEQ_DONE])
+            if cur_done >= seq:
                 break
+            if cur_done > self._last_seq_done:
+                self._last_seq_done = cur_done
+                self._last_main_hb_at = time.monotonic()
+        self._consec_timeouts = 0
+        self._inflight_since = None
+        self._last_seq_done = cur_done
+        mh = self._main_heartbeat()
+        if mh is not None and mh > 0.0:
+            self._last_main_hb = mh
+        self._last_main_hb_at = time.monotonic()
         self.frames += 1
         self.last_timing = {"upload": float(self._ctrl[UPLOAD_MS]), "launch": float(self._ctrl[LAUNCH_MS]),
                             "sync": float(self._ctrl[SYNC_MS])}
@@ -816,49 +1014,75 @@ class _LAS2SubprocessAdapter:
         return self._disp.copy()
 
     # -- 收尾 --
-    def close(self) -> None:
-        if self._closed:
+    def _detach_global(self) -> None:
+        if not self._registered:
             return
-        # ⚠️ 必须先取状态再置 _closed：prewarm_state() 见到 _closed 会立刻报 "exited"，
-        # 于是「编译中」的分支永远进不去，然后死等 5 s（2026-10-26 实测踩过）。
-        compiling = self.prewarm_state()["state"] in ("loading", "compiling")
-        self._closed = True
         global _sub
-        if _sub is self:
-            _sub = None
+        with _sub_lock:
+            if _sub is self:
+                _sub = None
+            self._registered = False
+
+    def _close_job(self) -> None:
+        job = self.job
+        if job is not None:
+            self.job = None
+            with contextlib.suppress(Exception):
+                import ctypes
+                _kernel32(ctypes).CloseHandle(job)
+
+    def close(self) -> None:
+        # 先置 _closed 并唤醒 sem_done，再拿 self._lock：在途 _compute() 立即醒来改抛
+        # StereoWorkerError 并释放锁，绝不会在 _ctrl/_disp 被置 None 后抛 TypeError。
+        self._closed = True
+        sem_done = getattr(self, "sem_done", None)
+        if sem_done is not None:
+            with contextlib.suppress(Exception):
+                sem_done.release()
+        with self._lock:
+            self._close_locked()
+        self._detach_global()
+
+    def _close_locked(self) -> None:
+        if self._released:
+            return
+        self._closed = True
+        self._released = True
+        # ⚠️ 直接读 _phase() 而非 prewarm_state()：后者见到 _closed 会立刻报 "exited"。
+        compiling = self._phase() in (PHASE_LOADING, PHASE_COMPILING)
+        real_pid = self.real_pid
         proc = self.proc
         try:
-            if proc.poll() is None:
+            if proc.poll() is None and not compiling and self._ctrl is not None:
                 # 先礼后兵：CTRL=1 + release ready，子进程在 ready 上醒来就自己退（能写 PHASE_EXITED）。
-                # ⚠️ 编译中不走这一套：那时子进程的主循环还没开始，CTRL 没人看。terminate() 会打断
-                # inductor 的编译，但半成品缓存是安全的（torch 按 key 校验），下次启动本来也要重预热。
-                if not compiling:
+                # ⚠️ 编译/载入中不走这一套：那时主循环还没开始，CTRL 没人看，跳过等待直接收进程树。
+                with contextlib.suppress(Exception):
+                    self._ctrl[CTRL] = 1.0
+                    self.sem_ready.release()
+                with contextlib.suppress(_subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.0)
+            # 先关 Job Object（KILL_ON_JOB_CLOSE）：内核毫秒级收掉整棵树（含 inductor 编译池）。
+            need_kill = proc.poll() is None or (
+                real_pid > 0 and real_pid != self.pid and _pid_alive(real_pid))
+            if need_kill:
+                had_job = self.job is not None
+                self._close_job()
+                if had_job and proc.poll() is None:
+                    with contextlib.suppress(_subprocess.TimeoutExpired):
+                        proc.wait(timeout=0.5)
+                if real_pid > 0 and (proc.poll() is None or (
+                        real_pid != self.pid and _pid_alive(real_pid))):
+                    _kill_tree(real_pid, wait_s=1.0)
+                if proc.poll() is None:
                     with contextlib.suppress(Exception):
-                        self._ctrl[CTRL] = 1.0
-                        self.sem_ready.release()
-                try:
-                    proc.wait(timeout=1.0 if compiling else 5.0)
-                except _subprocess.TimeoutExpired:
-                    pass
-            # ⚠️ 不管上面等没等到，都要按**真实** worker 的 pid 收整棵树：
-            #   ① .venv_las/Scripts/python.exe 是 venv 启动器包装层，terminate() 只杀它，
-            #      真正在算的解释器（WORKER_PID）会留下来继续占 XPU 并抢信号量；
-            #   ② 编译中时子进程不看 CTRL，上面那 1 s 必然等不到。
-            # taskkill /T 连包装层带真实解释器一起收，覆盖这两种情况。
-            _kill_tree(self.real_pid, wait_s=5.0)
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=3.0)
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=1.0)
         finally:
             if proc.stderr is not None:
                 with contextlib.suppress(Exception):
                     proc.stderr.close()
-            if self.job is not None:
-                # 关 job 句柄 = 内核杀光 job 内全部进程（KILL_ON_JOB_CLOSE）。
-                # 比 taskkill /T 更彻底：连 multiprocessing 起的孙进程一起收。
-                with contextlib.suppress(Exception):
-                    import ctypes
-                    ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(self.job)
-                self.job = None
+            self._close_job()
             for sem in (self.sem_ready, self.sem_done):
                 with contextlib.suppress(Exception):
                     sem.close()
@@ -876,6 +1100,30 @@ class _LAS2SubprocessAdapter:
             for shm in (self.shm_disp, self.shm_left, self.shm_right):
                 with contextlib.suppress(Exception):
                     shm.unlink()
+
+
+def _pid_alive(pid: int) -> bool:
+    """检查指定 pid 是否仍在运行（Windows 用 OpenProcess + STILL_ACTIVE）。"""
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except OSError:
+            return False
+    import ctypes
+    k32 = _kernel32(ctypes)
+    handle = k32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_uint32(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return int(code.value) == 259          # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
 
 
 def _kill_tree(pid: int, *, wait_s: float = 5.0) -> None:
@@ -971,22 +1219,35 @@ def _las2_subprocess(shape_hw: tuple[int, int], *, fx: float, engine: str | None
     global _sub
     h, w = int(shape_hw[0]), int(shape_hw[1])
     engine = (engine or os.environ.get("NEKO_LAS_ENGINE") or "las2").strip().lower()
-    if _closing.is_set():
-        # 后端正在退出：别再造新进程（造出来没人关，见 _closing 的注释）。
-        raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
-    with _sub_lock:
-        cur = _sub
-        if cur is not None and cur.shape_hw == (h, w) and cur.engine == engine and cur.alive():
-            cur.timeout_s = float(timeout_s)
-            return cur
-        if cur is not None:
-            with contextlib.suppress(Exception):
-                cur.close()
-            _sub = None
-        adapter = _spawn_las2(shape_hw=(h, w), fx=fx, engine=engine, timeout_s=timeout_s,
-                              spec_extra=spec_extra)
-        _sub = adapter
-        return adapter
+    while True:
+        stale: _LAS2SubprocessAdapter | None = None
+        with _sub_lock:
+            if _closing.is_set():
+                # 后端正在退出：别再造新进程（造出来没人关，见 _closing 的注释）。
+                raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
+            cur = _sub
+            if (cur is not None and not cur._closed and cur.shape_hw == (h, w)
+                    and cur.engine == engine and cur.alive()):
+                cur.timeout_s = float(timeout_s)
+                return cur
+            if cur is not None:
+                if hasattr(cur, "_registered"):
+                    cur._registered = False
+                stale, _sub = cur, None
+            else:
+                adapter = _spawn_las2(shape_hw=(h, w), fx=fx, engine=engine,
+                                      timeout_s=timeout_s, spec_extra=spec_extra)
+                if _closing.is_set():
+                    with contextlib.suppress(Exception):
+                        adapter.close()
+                    raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
+                if hasattr(adapter, "_registered"):
+                    adapter._registered = True
+                _sub = adapter
+                return adapter
+        # 在 _sub_lock 外关闭旧 adapter，避免 _sub_lock 与 adapter._lock 嵌套。
+        with contextlib.suppress(Exception):
+            stale.close()
 
 
 def _create_shm(name: str, size: int) -> Any:
@@ -1019,7 +1280,11 @@ def _spawn_las2(*, shape_hw: tuple[int, int], fx: float, engine: str, timeout_s:
     shm_left = shm_right = shm_disp = None
     sem_ready = sem_done = None
     proc = None
+    job = None
+    adapter: _LAS2SubprocessAdapter | None = None
     try:
+        if _closing.is_set():
+            raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
         from multiprocessing import shared_memory
         shm_left = _create_shm(names["left"], h * w * 3)
         shm_right = _create_shm(names["right"], h * w * 3)
@@ -1040,17 +1305,24 @@ def _spawn_las2(*, shape_hw: tuple[int, int], fx: float, engine: str, timeout_s:
         if spec_extra:
             spec.update({k: v for k, v in spec_extra.items() if k in spec or k != "shape_bytes"})
 
+        if _closing.is_set():
+            raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
         python = _las2_python()
+        env = _las2_env()
+        if _closing.is_set():
+            raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
         creationflags = getattr(_subprocess, "CREATE_NO_WINDOW", 0)
         proc = _subprocess.Popen(
             [python, "-m", "backend.stereo_worker", json.dumps(spec, ensure_ascii=False)],
-            cwd=PROJECT_DIR, env=_las2_env(), stdin=_subprocess.DEVNULL,
+            cwd=PROJECT_DIR, env=env, stdin=_subprocess.DEVNULL,
             stdout=_subprocess.DEVNULL, stderr=_subprocess.PIPE, creationflags=creationflags,
         )
+        job = _job_for_pid(int(proc.pid))
         adapter = _LAS2SubprocessAdapter(shape_hw=(h, w), fx=fx, proc=proc, shm_left=shm_left,
                                          shm_right=shm_right, shm_disp=shm_disp, sem_ready=sem_ready,
                                          sem_done=sem_done, timeout_s=timeout_s, engine=engine,
-                                         job=_job_for_pid(int(proc.pid)))
+                                         job=job)
+        job = None
         # 握手分两段，缺一不可：
         #   ① 等它把 H/协议版本写进控制块（= 共享内存连上了）；② 等它把引擎**载起来**
         #   （PHASE 到 COMPILING/EAGER/READY，或直接 FAILED/退出）。
@@ -1068,6 +1340,8 @@ def _spawn_las2(*, shape_hw: tuple[int, int], fx: float, engine: str, timeout_s:
         last_beat = float(adapter._ctrl[HEARTBEAT])
         last_beat_at = time.monotonic()
         while True:
+            if _closing.is_set():
+                raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
             if not adapter.alive():
                 raise StereoWorkerError(
                     f"LAS2 worker 起不来（{python}，rc={proc.returncode}）："
@@ -1089,7 +1363,10 @@ def _spawn_las2(*, shape_hw: tuple[int, int], fx: float, engine: str, timeout_s:
                 raise StereoWorkerError(
                     f"LAS2 worker {HANDSHAKE_HARD_TIMEOUT_S:.0f}s 仍未载入完成"
                     f"（{adapter.prewarm_state()}）")
-            time.sleep(0.05)
+            if _closing.wait(0.05):
+                raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
+        if _closing.is_set():
+            raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
         # 校验握手：子进程必须回报同一份尺寸与协议版本。
         if float(adapter._ctrl[H_IX]) == float(h) and int(adapter._ctrl[VERSION_IX]) != int(PROTOCOL_VERSION):
             raise StereoWorkerError(f"LAS2 worker 协议版本不符：{adapter._ctrl[VERSION_IX]}"
@@ -1099,18 +1376,31 @@ def _spawn_las2(*, shape_hw: tuple[int, int], fx: float, engine: str, timeout_s:
             raise StereoWorkerError(f"LAS2 worker 载入失败：{st['error']}")
         return adapter
     except BaseException:
-        # 起不来就把已经建的对象全部收掉，别留孤儿进程/命名对象。
-        if proc is not None and proc.poll() is None:
+        # 起不来就把已经建的对象全部收掉，别留孤儿进程/Job 句柄/命名对象。
+        if adapter is not None:
             with contextlib.suppress(Exception):
-                proc.kill()
-                proc.wait(timeout=2.0)
-        for sem in (sem_done, sem_ready):
-            with contextlib.suppress(Exception):
-                sem.close()
-        for shm in (shm_disp, shm_left, shm_right):
-            if shm is not None:
+                adapter.close()
+        else:
+            if job is not None:
                 with contextlib.suppress(Exception):
-                    shm.close()
-                with contextlib.suppress(Exception):
-                    shm.unlink()
+                    import ctypes
+                    _kernel32(ctypes).CloseHandle(job)
+            if proc is not None:
+                if proc.poll() is None:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                if proc.stderr is not None:
+                    with contextlib.suppress(Exception):
+                        proc.stderr.close()
+            for sem in (sem_done, sem_ready):
+                if sem is not None:
+                    with contextlib.suppress(Exception):
+                        sem.close()
+            for shm in (shm_disp, shm_left, shm_right):
+                if shm is not None:
+                    with contextlib.suppress(Exception):
+                        shm.close()
+                    with contextlib.suppress(Exception):
+                        shm.unlink()
         raise
