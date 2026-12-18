@@ -614,7 +614,10 @@ def main(argv: list[str] | None = None) -> int:
             cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
             blocked_s=args.blocked_s, auto_cancel=not args.keep_goal, expect_landmark=True,
         )
-        return _emit({**w, "landmark": res.get("landmark"), "goal_xy_m": res.get("goal_xy_m")})
+        out = {**w, "landmark": res.get("landmark"), "goal_xy_m": res.get("goal_xy_m")}
+        if res.get("goal_snapped_m") is not None:
+            out["goal_snapped_m"] = res.get("goal_snapped_m")
+        return _emit(out)
 
     if cmd == "goto":
         res = cli.post("/worldmodel/navmesh/goto", {"x": _clamp(args.x, -500.0, 500.0), "y": _clamp(args.y, -500.0, 500.0)})

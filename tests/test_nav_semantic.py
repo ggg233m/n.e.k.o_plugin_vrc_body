@@ -4138,3 +4138,153 @@ def test_fall_detection_respawn_relocalize_and_hazard_stamp(monkeypatch: pytest.
     nav._vert_vy, nav._vert_vy_at = 0.0, 31.5
     nav._update_fall_state(31.5, T_far)
     assert nav._fall_active is False and nav._respawn_count == 2
+
+
+def test_explore_reports_start_unknown_on_isolated_walked_unk_island() -> None:
+    """复现 s4：冷启动重复 (0, 0) walked 点在 UNK 盲区造出 1 格 center 孤岛时仍报 start_unknown 并记录 frontiers 耗时。"""
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession
+
+    m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    dup_walked = [np.zeros((6, 2), dtype=float)]
+    m.walked = lambda: dup_walked  # type: ignore[method-assign]
+
+    # 1) 空心 UNK 盲区 + 6 个重复 (0, 0) walked 点：snap_to_center 返回 1 格孤岛，但分量内无 FREE 格
+    g_donut = np.full((80, 80), UNK, dtype=np.uint8)
+    meta = GridMeta(resolution_m=0.1, origin_xy_m=(-4.0, -4.0), world_scale=1.0)
+    ng_probe = NavGrid(g_donut.copy(), meta)
+    for r in range(80):
+        for c in range(80):
+            wx, wy = ng_probe.to_world((r, c))
+            if 1.4 <= math.hypot(wx, wy) <= 2.8:
+                g_donut[r, c] = FREE
+    ng_probe = NavGrid(g_donut.copy(), meta)
+    ng_probe.build(radius_m=0.32, walked=dup_walked)
+    sn = ng_probe.snap_to_center((0.0, 0.0), 0.5)
+    assert sn is not None and ng_probe.grid[sn[0]] == UNK
+    assert int((ng_probe.labels == ng_probe.labels[sn[0]]).sum()) == 1
+
+    m.rasterize = lambda extra=None: NavGrid(g_donut.copy(), meta)  # type: ignore[method-assign]
+    sess = NavSession(m, radius_m=0.32)
+    sess.explore()
+    info = sess.on_map_update({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert sess.mode == "explore"
+    assert info["accepted"] is False and info["reason"] == "start_unknown"
+    assert "frontiers" in sess.last_timing and sess.last_timing["frontiers"] >= 0.0
+
+    # 2) 四周被 OCC 围死的已探完房间（即使也有重复 walked 点）：分量含 FREE -> 仍报 done / no_frontier
+    g_closed = np.full((40, 40), OCC, dtype=np.uint8)
+    meta2 = GridMeta(resolution_m=0.1, origin_xy_m=(-2.0, -2.0), world_scale=1.0)
+    g_closed[10:30, 10:30] = FREE
+    m.rasterize = lambda extra=None: NavGrid(g_closed.copy(), meta2)  # type: ignore[method-assign]
+    sess.explore()
+    info2 = sess.on_map_update({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert sess.mode == "done" and info2["reason"] == "no_frontier"
+    assert "frontiers" in sess.last_timing
+
+
+def test_geodesic_and_frontiers_fast_matches_heapq_and_edges() -> None:
+    """scipy 测地距离与 ROI 裁剪 frontiers 与纯 Python heapq 回退语义一致（含 mask[start]=False 与四边边界）。"""
+    import cv2
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from backend.nav_mapping import Frontier, _geodesic, _geodesic_heapq, frontiers
+
+    rng = np.random.default_rng(42)
+    mask = rng.random((35, 42)) > 0.28
+    mask[10:25, 20] = False
+    mask[17, 20] = True  # 单格窄门
+    for start, force_false in [((5, 5), False), ((5, 5), True), ((0, 0), False), ((34, 41), False)]:
+        m = mask.copy()
+        m[start] = not force_false
+        d_fast = _geodesic(m, start)
+        d_ref = _geodesic_heapq(m, start)
+        assert np.array_equal(np.isfinite(d_fast), np.isfinite(d_ref))
+        fin = np.isfinite(d_ref)
+        assert np.max(np.abs(d_fast[fin] - d_ref[fin])) == 0.0
+
+    # 单格/空掩码
+    empty = np.zeros((6, 6), dtype=bool)
+    assert np.array_equal(_geodesic(empty, (2, 3)), _geodesic_heapq(empty, (2, 3)))
+
+    # 贴近栅格四边的 frontier（验证紧致 ROI cv2.dilate 在图像边界与整图一致）
+    g = np.full((30, 32), FREE, dtype=np.uint8)
+    g[0, :12] = UNK
+    g[-1, 18:] = UNK
+    g[8:22, 0] = UNK
+    g[6:20, -1] = UNK
+    g[12:18, 14:16] = OCC
+    meta = GridMeta(resolution_m=0.1, origin_xy_m=(0.0, 0.0), world_scale=1.0)
+    ng = NavGrid(g, meta)
+    ng.build(radius_m=0.2)
+    start_xy = ng.to_world((15, 8))
+    fs_fast = frontiers(ng, start_xy, limit=50)
+    assert len(fs_fast) > 0
+
+    # 对照整图膨胀 + heapq
+    s, _ = ng.snap_to_center(start_xy, 0.5)
+    cw = ng.meta.cell_world_m
+    touch = cv2.dilate((g == UNK).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    n, lab = cv2.connectedComponents(((g == FREE) & touch).astype(np.uint8), connectivity=8)
+    geo = _geodesic_heapq(ng.center & (ng.labels == ng.labels[s]), s)
+    k = max(1, int(math.ceil(0.6 / cw)))
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+    sizes = np.bincount(lab.ravel(), minlength=n)
+    blk = max(1, int(round(1.5 / cw)))
+    rr_e, cc_e = np.nonzero(lab > 0)
+    keys = lab[rr_e, cc_e].astype(np.int64) * 1_000_000 + (rr_e // blk) * 1000 + (cc_e // blk)
+    best: dict[tuple[int, int], Frontier] = {}
+    for key in np.unique(keys):
+        comp = int(key // 1_000_000)
+        sel = keys == key
+        if sizes[comp] * cw < 0.5 or sel.sum() * cw < 0.5:
+            continue
+        mm = np.zeros(g.shape, np.uint8)
+        mm[rr_e[sel], cc_e[sel]] = 1
+        cand = (cv2.dilate(mm, ker) > 0) & np.isfinite(geo)
+        if not cand.any():
+            continue
+        rr, cc = np.nonzero(cand)
+        j = int(np.argmin(geo[rr, cc]))
+        rc = (int(rr[j]), int(cc[j]))
+        f = Frontier(ng.to_world(rc), float(geo[rc]) * cw, float(sel.sum()) * cw)
+        if rc not in best or f.size_m > best[rc].size_m:
+            best[rc] = f
+    fs_ref = sorted(best.values(), key=lambda f: f.path_dist_m)[:50]
+    assert fs_fast == fs_ref
+
+
+def test_dsh_nav_ctl_forwards_goal_snapped_m(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """dsh_nav_ctl goto-landmark --wait 应透出后端返回的 goal_snapped_m。"""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "dsh_nav_ctl_under_test", Path("research/tools/dsh_nav_ctl.py")
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class _FakeCli:
+        def __init__(self, resp: dict) -> None:
+            self._resp = resp
+
+        def post(self, path: str, body: dict) -> dict:
+            assert path == "/worldmodel/navmesh/goto_landmark"
+            return dict(self._resp)
+
+    monkeypatch.setattr(mod, "_resolve_endpoint", lambda *a, **kw: ("http://127.0.0.1:1", "tok"))
+    monkeypatch.setattr(mod, "_wait_loop", lambda *a, **kw: {"ok": True, "reason": "arrived"})
+    for resp, expected in [
+        ({"ok": True, "landmark": {"entity_id": "e1"}, "goal_xy_m": [1.0, 2.0], "goal_snapped_m": 0.301}, 0.301),
+        ({"ok": True, "landmark": {"entity_id": "e1"}, "goal_xy_m": [1.0, 2.0]}, None),
+    ]:
+        monkeypatch.setattr(mod, "NavClient", lambda *a, _r=resp, **kw: _FakeCli(_r))
+        rc = mod.main(["goto-landmark", "--id", "e1", "--wait"])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        if expected is None:
+            assert "goal_snapped_m" not in payload
+        else:
+            assert payload["goal_snapped_m"] == expected

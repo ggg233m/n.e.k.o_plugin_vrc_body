@@ -2118,8 +2118,8 @@ class Frontier:
                 "path_dist_m": round(self.path_dist_m, 2), "size_m": round(self.size_m, 2)}
 
 
-def _geodesic(mask: np.ndarray, start: tuple[int, int]) -> np.ndarray:
-    """中心区上的 8 邻域 Dijkstra（格为单位）；不可达为 inf。"""
+def _geodesic_heapq(mask: np.ndarray, start: tuple[int, int]) -> np.ndarray:
+    """纯 Python 8 邻域 Dijkstra 回退（缺少 scipy 时使用）。"""
     import heapq
 
     dist = np.full(mask.shape, np.inf, np.float32)
@@ -2140,6 +2140,57 @@ def _geodesic(mask: np.ndarray, start: tuple[int, int]) -> np.ndarray:
     return dist
 
 
+def _geodesic(mask: np.ndarray, start: tuple[int, int]) -> np.ndarray:
+    """中心区上的 8 邻域 Dijkstra（格为单位）；不可达为 inf。"""
+    H, W = mask.shape
+    sr, sc = start
+    if mask[sr, sc]:
+        m = mask
+    else:
+        # 与 heapq 回退语义一致：即使 mask[start] 为 False，仍从 start 向 8 邻域展开，
+        # 且 dist[start] == 0 为全局最小，回流经过 start 不会改变任何最短路。
+        m = mask.copy()
+        m[sr, sc] = True
+    rr, cc = np.nonzero(m)
+    n = int(rr.size)
+    if n <= 1:
+        dist = np.full((H, W), np.inf, np.float32)
+        dist[sr, sc] = 0.0
+        return dist
+    try:
+        from scipy.sparse import csr_matrix
+        from scipy.sparse.csgraph import dijkstra
+    except ImportError:
+        return _geodesic_heapq(mask, start)
+    idx = np.full((H, W), -1, np.int32)
+    idx[rr, cc] = np.arange(n, dtype=np.int32)
+    sid = int(idx[sr, sc])
+    s2 = math.sqrt(2.0)
+    rows: list[np.ndarray] = []
+    cols: list[np.ndarray] = []
+    vals: list[np.ndarray] = []
+    for dr, dc, w in ((0, 1, 1.0), (1, 0, 1.0), (1, 1, s2), (1, -1, s2)):
+        c0 = 0 if dc >= 0 else -dc
+        c1 = W if dc <= 0 else W - dc
+        a = idx[:H - dr, c0:c1]
+        b = idx[dr:, c0 + dc:c1 + dc]
+        ok = (a >= 0) & (b >= 0)
+        if ok.any():
+            u = a[ok]
+            rows.append(u)
+            cols.append(b[ok])
+            vals.append(np.full(u.size, w, np.float64))
+    if rows:
+        g = csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n))
+        d = dijkstra(g, directed=False, indices=sid, return_predecessors=False)
+    else:
+        d = np.full(n, np.inf, np.float64)
+        d[sid] = 0.0
+    dist = np.full((H, W), np.inf, np.float32)
+    dist[rr, cc] = d.astype(np.float32)
+    return dist
+
+
 def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float = 0.5,
               chunk_m: float = 1.5, reach_m: float = 0.6, start_snap_m: float = 0.5,
               limit: int = 8) -> list[Frontier]:
@@ -2154,34 +2205,51 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     s, _ = snapped
     cw = ng.meta.cell_world_m
     g = ng.grid
+    H, W = g.shape
     unk = (g == UNK).astype(np.uint8)
     touch = cv2.dilate(unk, np.ones((3, 3), np.uint8)) > 0
     edge = (g == FREE) & touch
     n, lab = cv2.connectedComponents(edge.astype(np.uint8), connectivity=8)
+    rr_e, cc_e = np.nonzero(lab > 0)
+    if rr_e.size == 0:
+        return []
     reach = ng.center & (ng.labels == ng.labels[s])
     geo = _geodesic(reach, s)
+    fin_geo = np.isfinite(geo)
     k = max(1, int(math.ceil(reach_m / cw)))
     ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
     sizes = np.bincount(lab.ravel(), minlength=n)
     # 段 = (分量, 方块)；太碎的段（方块切角剩下的几格）并不单独出目标。
     blk = max(1, int(round(chunk_m / cw)))
-    rr_e, cc_e = np.nonzero(lab > 0)
     keys = lab[rr_e, cc_e].astype(np.int64) * 1_000_000 + (rr_e // blk) * 1000 + (cc_e // blk)
+    order = np.argsort(keys, kind="mergesort")
+    keys_s = keys[order]
+    rr_s = rr_e[order]
+    cc_s = cc_e[order]
+    uniq, starts_i, counts = np.unique(keys_s, return_index=True, return_counts=True)
+    min_seg_m = min(min_size_m, chunk_m / 3)
     best: dict[tuple[int, int], Frontier] = {}
-    for key in np.unique(keys):
+    for key, st, cnt in zip(uniq, starts_i, counts):
         comp = int(key // 1_000_000)
-        sel = keys == key
-        if sizes[comp] * cw < min_size_m or sel.sum() * cw < min(min_size_m, chunk_m / 3):
+        if sizes[comp] * cw < min_size_m or cnt * cw < min_seg_m:
             continue
-        m = np.zeros(g.shape, np.uint8)
-        m[rr_e[sel], cc_e[sel]] = 1
-        cand = (cv2.dilate(m, ker) > 0) & np.isfinite(geo)
+        rs = rr_s[st:st + cnt]
+        cs = cc_s[st:st + cnt]
+        # 仅在当前分段外扩 k 格的紧致 ROI 上膨胀（与整图 uint8 膨胀逐位等价，避免大地图上 ~90 次整图复制）。
+        r_lo = max(0, int(rs.min()) - k)
+        r_hi = min(H, int(rs.max()) + k + 1)
+        c_lo = max(0, int(cs.min()) - k)
+        c_hi = min(W, int(cs.max()) + k + 1)
+        m = np.zeros((r_hi - r_lo, c_hi - c_lo), np.uint8)
+        m[rs - r_lo, cs - c_lo] = 1
+        cand = (cv2.dilate(m, ker) > 0) & fin_geo[r_lo:r_hi, c_lo:c_hi]
         if not cand.any():
             continue
         rr, cc = np.nonzero(cand)
-        j = int(np.argmin(geo[rr, cc]))
-        rc = (int(rr[j]), int(cc[j]))
-        f = Frontier(ng.to_world(rc), float(geo[rc]) * cw, float(sel.sum()) * cw)
+        sub_geo = geo[r_lo:r_hi, c_lo:c_hi]
+        j = int(np.argmin(sub_geo[rr, cc]))
+        rc = (int(rr[j]) + r_lo, int(cc[j]) + c_lo)
+        f = Frontier(ng.to_world(rc), float(geo[rc]) * cw, float(cnt) * cw)
         if rc not in best or f.size_m > best[rc].size_m:     # 两段落到同一个目标格只留一个
             best[rc] = f
     out = sorted(best.values(), key=lambda f: f.path_dist_m)
@@ -2470,18 +2538,34 @@ class NavSession:
             info["blocks_retracted"] = True
 
         if mode == "explore":
+            _t0 = time.perf_counter()
             fs = frontiers(ng, here, limit=20)
+            _t("frontiers", _t0)
             if not fs and saved:
+                _t0 = time.perf_counter()
                 _retract_blocks()
+                _t("build", _t0)
+                _t0 = time.perf_counter()
                 fs = frontiers(ng, here, limit=20)
+                _t("frontiers", _t0)
             info["frontiers"] = len(fs)
             if not fs:
-                if ng.snap_to_center(here, 0.5) is None:
+                sn = ng.snap_to_center(here, 0.5)
+                in_unk_island = False
+                if sn is not None:
+                    lbl = int(ng.labels[sn[0]])
+                    # 冷启动重复 (0, 0) walked 点会被 NavGrid.build 画成 1 格 center，
+                    # 但其整个连通分量内不含任何已观测 FREE 格（仍困在 UNK 盲区里）；
+                    # 不能把这种孤立 walked 岛误判为「全图已探完 no_frontier」。
+                    in_unk_island = lbl <= 0 or not bool(
+                        ((ng.labels == lbl) & (ng.grid == FREE)).any()
+                    )
+                if sn is None or in_unk_island:
                     # 起点不在已观测可走中心区（例如冷启动站在脚下 ~1.3 m 双目盲区里）：
                     # 保持 explore 模式并明确报 start_<kind>，不要误报为「已探完 no_frontier」。
                     res["anchor"] = None
                     info["accepted"] = False
-                    info["reason"] = f"start_{ng.classify(here)}"
+                    info["reason"] = "start_unknown" if in_unk_island else f"start_{ng.classify(here)}"
                     return res
                 res["mode"], res["anchor"] = "done", None
                 info["reason"] = "no_frontier"
@@ -2535,8 +2619,12 @@ class NavSession:
             "start_obstacle", "start_too_narrow", "start_unknown",
             "goal_obstacle", "goal_too_narrow",
         ):
+            _t0 = time.perf_counter()
             _retract_blocks()
+            _t("build", _t0)
+            _t0 = time.perf_counter()
             c = ng.plan(here, goal)
+            _t("plan", _t0)
         res["contract"] = c
         info.update(c.to_dict())
         if c.accepted:
