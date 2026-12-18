@@ -29,9 +29,11 @@
 from __future__ import annotations
 
 import base64
+import copy
 import ctypes
 import json
 import math
+import os
 import queue
 import sys
 import threading
@@ -918,6 +920,69 @@ def _steamvr_failed(exc: BaseException | None) -> str:
 _FT_STALE_S = 0.4
 _FT_MAX_ANGLE_DEG = 45.0
 
+# ST-4 / OR-9：停机预算（需严格小于 service.py 的 _STOP_NAVMESH_SHUTDOWN_BUDGET_S = 3.0）。
+_SHUTDOWN_BUDGET_S = 2.5
+_SHUTDOWN_PREWARM_MAX_S = 2.0
+
+# OR-9：按规范化 world_dir 串行化会话末跨会话对齐，避免连续 stop/start 并发竞争同一目录临时文件。
+_ALIGN_LOCKS_GUARD = threading.Lock()
+_ALIGN_WORLD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _align_world_lock(world_dir: Path | str) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(str(world_dir)))
+    with _ALIGN_LOCKS_GUARD:
+        lock = _ALIGN_WORLD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ALIGN_WORLD_LOCKS[key] = lock
+        return lock
+
+
+# ST-5：双目镜像失效检测与有界自愈阈值。
+_STEREO_NONE_REBUILD_THRESHOLD = 15
+_STEREO_MAX_REBUILDS = 5
+_STEREO_MAX_DEVICE_REBUILDS = 2
+
+
+class _FallbackD3D11DeviceRemovedError(RuntimeError):
+    """``openvr_mirror`` 未导出 ``D3D11DeviceRemovedError``（或测试桩缺失）时的占位异常。"""
+
+    def __init__(self, message: str = "D3D11 device removed", *, hr: int = 0, reason: int | None = None) -> None:
+        super().__init__(message)
+        self.hr = int(hr)
+        self.reason = None if reason is None else int(reason)
+
+
+class _FallbackMirrorDescChangedError(RuntimeError):
+    """``openvr_mirror`` 未导出 ``MirrorDescChangedError``（或测试桩缺失）时的占位异常。"""
+
+
+def _has_d3d_ptr(ptr: Any) -> bool:
+    """判断 D3D11 指针/句柄是否非空（拒绝 None / 0 / c_void_p(0)，保留测试用真值替身对象）。"""
+    if ptr is None:
+        return False
+    if isinstance(ptr, ctypes.c_void_p):
+        return bool(ptr.value)
+    if isinstance(ptr, int):
+        return ptr != 0
+    return bool(getattr(ptr, "value", ptr))
+
+
+def _mirror_error_types() -> tuple[type[BaseException], type[BaseException]]:
+    """惰性获取 ``openvr_mirror`` 的设备丢失与描述变化异常类（缺失时退回占位类）。"""
+    try:
+        from . import openvr_mirror as _om
+    except Exception:  # noqa: BLE001
+        return _FallbackD3D11DeviceRemovedError, _FallbackMirrorDescChangedError
+    dev_removed = getattr(_om, "D3D11DeviceRemovedError", None)
+    desc_changed = getattr(_om, "MirrorDescChangedError", None)
+    if not (isinstance(dev_removed, type) and issubclass(dev_removed, BaseException)):
+        dev_removed = _FallbackD3D11DeviceRemovedError
+    if not (isinstance(desc_changed, type) and issubclass(desc_changed, BaseException)):
+        desc_changed = _FallbackMirrorDescChangedError
+    return dev_removed, desc_changed
+
 
 class OpenVRSensors:
     """同一个 OpenVR Background 会话里取 HMD 姿态和镜像双目。
@@ -943,10 +1008,12 @@ class OpenVRSensors:
         self.fx = self.cx = self.cy = 0.0
         self.baseline_m = 0.0
         self.size = (0, 0)
+        self.rebuilds = 0
 
     def open(self) -> dict[str, Any]:
         self._ft_last_key = None
         self._ft_last_advance_at = None
+        self.rebuilds = 0
         import openvr
 
         from .openvr_mirror import MirrorEye, create_device, projection_intrinsics
@@ -1072,22 +1139,127 @@ class OpenVRSensors:
     def read_stereo_rgb(self) -> tuple[np.ndarray, np.ndarray] | None:
         """两眼同帧 RGB（记忆缩略图要彩色）；``read_stereo`` 是它的灰度版。"""
         self.last_stereo_rotation = None
+        if len(self._eyes) < 2:
+            return None
         left_eye, right_eye = self._eyes[0], self._eyes[1]
+        for idx, eye in enumerate((left_eye, right_eye)):
+            check = getattr(eye, "desc_changed", None)
+            if callable(check) and check():
+                _dev_removed_cls, desc_changed_cls = _mirror_error_types()
+                raise desc_changed_cls(f"mirror texture descriptor changed (eye={idx})")
         # 与 openvr_mirror.read_stereo 相同：两眼 CopyResource 连着入队、flush 冲刷后再统一 Map；
         # 在 right.copy() + flush 后立刻采样合成器最近一帧的 m_HmdPose（不把 Map 阻塞算进来），
         # 以匹配镜像纹理的实际渲染时刻（实测空闲滞后 ~18 ms、LAS2 负载 ~64 ms，
         # FrameTiming(0).m_HmdPose 与画面锁帧到 ~0.1–0.5°）。
-        left_eye.copy()
-        right_eye.copy()
-        flush = getattr(right_eye, "flush", None)
-        if callable(flush):
-            flush()
-        rot = self._capture_frame_timing_rotation()
-        left, right = left_eye.map_rgb(), right_eye.map_rgb()
+        try:
+            left_eye.copy()
+            right_eye.copy()
+            flush = getattr(right_eye, "flush", None)
+            if callable(flush):
+                flush()
+            rot = self._capture_frame_timing_rotation()
+            left, right = left_eye.map_rgb(), right_eye.map_rgb()
+        except Exception as exc:  # noqa: BLE001
+            dev_removed_cls, desc_changed_cls = _mirror_error_types()
+            if isinstance(exc, (dev_removed_cls, desc_changed_cls)):
+                self.last_stereo_rotation = None
+                raise
+            raise
         if left is None or right is None:
             return None
         self.last_stereo_rotation = rot
         return left, right
+
+    def _close_eyes(self) -> None:
+        for eye in self._eyes:
+            try:
+                eye.close()
+            except Exception:  # noqa: BLE001 - 关闭路径尽力而为
+                pass
+        self._eyes = []
+
+    def _release_device(self) -> None:
+        from .wgc_capture import _release
+
+        if self._context is not None:
+            _release(self._context)
+        if self._device is not None:
+            _release(self._device)
+        self._device = self._context = None
+
+    def rebuild_eyes(self, *, recreate_device: bool = False) -> bool:
+        """重建双目 ``MirrorEye``（可选重建 D3D11 设备/上下文），并重读内参与基线。
+
+        失败或新基线非有限 / ``<= 0`` 时关闭已建眼句柄并返回 ``False``，不覆写旧内参/基线。
+        """
+        vr = self._vr
+        system = self._system
+        if vr is None or system is None:
+            return False
+        self.last_stereo_rotation = None
+        self._ft_last_key = None
+        self._ft_last_advance_at = None
+        self._close_eyes()
+        try:
+            from . import openvr_mirror as _om
+            MirrorEye = _om.MirrorEye
+            projection_intrinsics = _om.projection_intrinsics
+        except Exception:  # noqa: BLE001
+            return False
+        if recreate_device:
+            self._release_device()
+            try:
+                self._device, self._context = _om.create_device()
+            except Exception:  # noqa: BLE001
+                self._device = self._context = None
+                return False
+        if not (_has_d3d_ptr(self._device) and _has_d3d_ptr(self._context)):
+            # 绝不把 NULL ID3D11Device*/ID3D11DeviceContext* 传入 OpenVR getMirrorTextureD3D11；
+            # 若 create_device 返回半空句柄，释放另一半避免泄漏。
+            if recreate_device:
+                self._release_device()
+            return False
+        try:
+            eye_x = [system.getEyeToHeadTransform(e)[0][3] for e in (vr.Eye_Left, vr.Eye_Right)]
+            baseline_m = float(eye_x[1] - eye_x[0])
+            if not math.isfinite(baseline_m) or baseline_m <= 0.0:
+                return False
+            get_comp = getattr(vr, "VRCompositor", None)
+            compositor = get_comp() if callable(get_comp) else self._compositor
+            if compositor is None:
+                return False
+            new_eyes: list[Any] = []
+            try:
+                for eye in (vr.Eye_Left, vr.Eye_Right):
+                    new_eyes.append(MirrorEye(compositor, self._device, self._context, eye,
+                                              gpu_downscale=(self.target_width, 1)))
+                src = (new_eyes[0].desc["Width"], new_eyes[0].desc["Height"])
+                size = new_eyes[0].gpu_size or src
+                fx, _fy, cx, cy = projection_intrinsics(system, vr.Eye_Left, size, src)
+            except Exception:  # noqa: BLE001
+                for e in new_eyes:
+                    try:
+                        e.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return False
+            if not (math.isfinite(fx) and fx > 0.0 and math.isfinite(cx) and math.isfinite(cy)):
+                for e in new_eyes:
+                    try:
+                        e.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return False
+            self._compositor = compositor
+            self._eyes = new_eyes
+            self.baseline_m = baseline_m
+            self.size = size
+            self.fx, self.cx, self.cy = float(fx), float(cx), float(cy)
+            self.rebuilds += 1
+            return True
+        except Exception:  # noqa: BLE001
+            self._close_eyes()
+            return False
 
     def read_stereo(self) -> tuple[np.ndarray, np.ndarray] | None:
         pair = self.read_stereo_rgb()
@@ -1131,23 +1303,12 @@ class OpenVRSensors:
         return out
 
     def close(self) -> None:
-        from .wgc_capture import _release
-
-        for eye in self._eyes:
-            try:
-                eye.close()
-            except Exception:  # noqa: BLE001 - 关闭路径尽力而为
-                pass
-        self._eyes = []
+        self._close_eyes()
         self._compositor = None
         self.last_stereo_rotation = None
         self._ft_last_key = None
         self._ft_last_advance_at = None
-        if self._context is not None:
-            _release(self._context)
-        if self._device is not None:
-            _release(self._device)
-        self._device = self._context = None
+        self._release_device()
         # 只有 init 成功过才 shutdown：失败路径上再调一次 VR_Shutdown，本身就是又一次
         # 读已失效上下文的机会（同一个 0x0 崩法）。
         if self._system is not None and self._inited and self._vr is not None:
@@ -1309,6 +1470,8 @@ class OnlineNavigator:
         # 旧双目线程编完那一帧时可能已经换了会话 ⇒ 它要据此丢掉结果，不能写进新会话的图。
         self._gen = 0
         self._threads: list[threading.Thread] = []
+        # OR-9：跨会话保留存活的后台采纳线程列表，不在 _reset() 清空，供 shutdown() 有界 join。
+        self._align_threads: list[threading.Thread] = []
         # stop() 因建图线程存活超时而跳过收尾时置 True；待旧线程退出后在下次 stop()/start() 补齐收尾，
         # 避免 NavMemoryStore._active 长期残留 session_already_active 或泄漏 SessionRecorder 写线程。
         self._finalize_pending = False
@@ -1338,6 +1501,8 @@ class OnlineNavigator:
         self._pose: np.ndarray | None = None
         self._pose_at: float | None = None
         self._stereo_at: float | None = None
+        self._stereo_none_streak = 0
+        self._stereo_rebuilds = 0
         # 最近几帧左目 RGB 与采集时刻（policy_frames=True 时由感知线程填）。
         # 保留 ~0.6 s：训练侧输入是「当前帧 + 0.2 s 前帧」（policy_histframe.HISTORY_FRAME_S），
         # 1 Hz 的 runner 自己采不到 0.2 s 的历史（相邻采样差 1 s），必须从这里取。
@@ -1448,8 +1613,9 @@ class OnlineNavigator:
         # 世界先验消费（P0.3b）：constraints 喂给 consumer，由它在线估 gauge 后注入。
         self._prior: PriorConsumer | None = None
         # 会话末自动采纳（P0.3b）：write_back 成功后后台线程跑 align_into_auto。
-        self._align_out: dict | None = None
-        self._align_thread: threading.Thread | None = None
+        with self._state_lock:
+            self._align_out: dict | None = None
+            self._align_thread: threading.Thread | None = None
         # 在线增量 3D 语义 OBB 建图（零 GPU 显存，异步云端 VLM）。
         self._semantic: IncrementalSemanticMap | None = None
         self._semantic_vlm: SemanticVlmWorker | None = None
@@ -1804,19 +1970,42 @@ class OnlineNavigator:
         return st
 
     def shutdown(self) -> None:
-        """后端收工：关掉 LAS2 子进程（可重复调）。``stop()`` 是**会话**停止，不碰它。
+        """后端收工：关掉 LAS2 子进程（可重复调）并有界等待后台线程。``stop()`` 是**会话**停止，不碰它。
 
         为什么分开：子进程里那份已编译的模型是这里最贵的资产（冷编译 ~5 min），会话重开
         （缩放变化、手动停再启）要直接复用它；只有进程真的要退出时才值得付一次重启代价。
-        幂等由 ``close_las2`` 保证，这里只管别把关闭失败抛给退出路径（没人接得住）。
+        ST-4：先调 ``close_las2()`` 竖闸门并关闭子进程，再有界等预热线程（否则 ``_poll_prewarm``
+        会等满超时）；整体与存活 ``_align_threads`` 共享 ``_SHUTDOWN_BUDGET_S``（< ``service.py`` 的 3.0 s）。
         """
+        deadline = time.monotonic() + _SHUTDOWN_BUDGET_S
         try:
-            # 顺序要紧：预热跑在后台线程里，它可能正卡在起子进程的中间。先等它收尾，
-            # 再竖闸门关 worker —— 反过来的话它会在闸门之后把新 worker 建出来，没人关。
-            wait_prewarm_thread(10.0)
             close_las2()
         except Exception as exc:  # noqa: BLE001 - 关闭失败只留痕，不能挡住退出
             self._fail("stereo_close", exc)
+        try:
+            prewarm_wait = min(_SHUTDOWN_PREWARM_MAX_S, max(0.0, deadline - time.monotonic()))
+            wait_prewarm_thread(prewarm_wait)
+        except Exception as exc:  # noqa: BLE001 - 关闭失败只留痕，不能挡住退出
+            self._fail("stereo_close", exc)
+        with self._state_lock:
+            live = [t for t in getattr(self, "_align_threads", ()) if t.is_alive()]
+            latest = getattr(self, "_align_thread", None)
+            if latest is not None and latest.is_alive() and latest not in live:
+                live.append(latest)
+            self._align_threads = list(live)
+        cur = threading.current_thread()
+        for t in live:
+            if t is cur or not t.is_alive():
+                continue
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            try:
+                t.join(timeout=rem)
+            except Exception:  # noqa: BLE001 - 关闭路径尽力而为
+                pass
+        with self._state_lock:
+            self._align_threads = [t for t in getattr(self, "_align_threads", ()) if t.is_alive()]
 
     # ---- 跨会话地点检索（P0）----
     def _begin_xsession(self) -> None:
@@ -2053,47 +2242,92 @@ class OnlineNavigator:
         # P0.3b：写回成功后后台自动采纳（对齐进历史世界系；对齐失败不拖垮 stop）。
         if not wb.get("written"):
             return
-        self._align_out = None
         if mem_sid is None:
-            self._align_out = {"ok": False, "reason": "memory_gone"}
+            with self._state_lock:
+                self._align_out = {"ok": False, "reason": "memory_gone"}
             return
         try:
-            # world_dir 也在此刻捕获：线程跑到一半用户重开一场时 _xs 会被换掉。
-            self._align_thread = threading.Thread(
-                target=self._align_xsession, args=(mem_sid, xs.world_dir),
-                name="navmesh-xsession-align", daemon=True)
-            self._align_thread.start()
+            # OR-9：在启动线程前按值捕获 world_dir、xsession 配置深拷贝、world_tree 开关与会话 gen，
+            # 避免线程运行期间新会话或 _rescale_restart 改写 self.cfg / self._gen 导致尺度错配或串写。
+            with self._state_lock:
+                gen = self._gen
+                cfg = self.cfg
+                self._align_out = None
+            xsession_cfg = copy.deepcopy(cfg.xsession)
+            world_tree = bool(cfg.xsession_world_tree)
+            th = threading.Thread(
+                target=self._align_xsession,
+                args=(mem_sid, xs.world_dir),
+                kwargs={"xsession_cfg": xsession_cfg, "world_tree": world_tree, "gen": gen},
+                name="navmesh-xsession-align",
+                daemon=True,
+            )
+            with self._state_lock:
+                self._align_threads = [t for t in getattr(self, "_align_threads", ()) if t.is_alive()]
+                self._align_threads.append(th)
+                self._align_thread = th
+            try:
+                th.start()
+            except Exception:
+                with self._state_lock:
+                    self._align_threads = [t for t in self._align_threads if t is not th and t.is_alive()]
+                    if self._align_thread is th:
+                        self._align_thread = None
+                raise
         except Exception as exc:                  # noqa: BLE001
             self._fail("xsession_align", exc)
 
-    def _align_xsession(self, mem_sid: str, world_dir: Path) -> None:
+    def _fail_align(self, where: str, exc: BaseException, gen: int | None) -> None:
+        if gen is None:
+            self._fail(where, exc)
+            return
+        with self._state_lock:
+            if getattr(self, "_gen", None) == gen:
+                self._fail_locked(where, exc)
+
+    def _align_xsession(
+        self,
+        mem_sid: str,
+        world_dir: Path,
+        xsession_cfg: XSessionConfig | None = None,
+        *,
+        world_tree: bool | None = None,
+        gen: int | None = None,
+    ) -> None:
         """后台采纳线程体：挑约束最多的旧会话对齐 → 再跑**世界树**收孤立会话。
 
         两步都要：``align_into_auto`` 只把**本场**挂到它看见最多的那个旧会话上；世界树才看得见
         "别的会话之间的桥"（实测漏过 `050848→035644` 那 18 条够格约束，原因就是 035644 自己
         从没被采纳过）。世界树失败不影响逐对采纳的结果，各自进 status。
         """
-        try:
-            out = align_into_auto(world_dir, mem_sid, self.cfg.xsession)
-        except Exception as exc:                  # noqa: BLE001 - 采纳只是锦上添花
-            self._fail("xsession_align", exc)
-            out = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:200]}
-        if self.cfg.xsession_world_tree:
-            tree = self._world_tree_pass(world_dir)
-            if isinstance(out, dict):
-                out = {**out, "world_tree": tree}
-        self._align_out = out
+        cfg_xs = copy.deepcopy(self.cfg.xsession) if xsession_cfg is None else xsession_cfg
+        run_tree = bool(self.cfg.xsession_world_tree) if world_tree is None else bool(world_tree)
+        with _align_world_lock(world_dir):
+            try:
+                out = align_into_auto(world_dir, mem_sid, cfg_xs)
+            except Exception as exc:                  # noqa: BLE001 - 采纳只是锦上添花
+                self._fail_align("xsession_align", exc, gen)
+                out = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:200]}
+            if run_tree:
+                tree = self._world_tree_pass(world_dir, cfg_xs, gen=gen)
+                if isinstance(out, dict):
+                    out = {**out, "world_tree": tree}
+        with self._state_lock:
+            if gen is None or getattr(self, "_gen", None) == gen:
+                self._align_out = out
 
-    def _world_tree_pass(self, world_dir: Path) -> dict[str, Any]:
+    def _world_tree_pass(self, world_dir: Path, xsession_cfg: XSessionConfig | None = None,
+                         *, gen: int | None = None) -> dict[str, Any]:
         """世界树 pass（**后台线程**跑，代价是逐桥一次弹性优化，与导航线程无关）。
 
         只在会话末跑：它要读整张约束图，且会写 ``merged_*.npz``（原子写）与 ``world_tree.json``。
         对自己的会话是否已采纳**不敏感** —— 它收的是"别的会话之间的桥"（正是逐对采纳漏掉的那批）。
         """
+        cfg_xs = copy.deepcopy(self.cfg.xsession) if xsession_cfg is None else xsession_cfg
         try:
-            out = align_world_tree(world_dir, self.cfg.xsession)
+            out = align_world_tree(world_dir, cfg_xs)
         except Exception as exc:                  # noqa: BLE001 - 并树失败不影响本场记录
-            self._fail("xsession_tree", exc)
+            self._fail_align("xsession_tree", exc, gen)
             return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:200]}
         comps = out.get("components") or []
         return {"ok": bool(out.get("ok")), "reason": out.get("reason"),
@@ -2376,6 +2610,114 @@ class OnlineNavigator:
         period = 1.0 / c.pose_hz
         prev_yaw: float | None = None
         prev_tick = -math.inf
+        none_streak = 0
+        rebuild_attempts = 0
+        dev_rebuild_attempts = 0
+        needs_device_recreate = False
+        reported_unavailable = False
+        reported_cap = {False: False, True: False}
+
+        def _sensors_has_null_device() -> bool:
+            if not (hasattr(sensors, "_device") and hasattr(sensors, "_context")):
+                return False
+            return not (_has_d3d_ptr(getattr(sensors, "_device", None))
+                        and _has_d3d_ptr(getattr(sensors, "_context", None)))
+
+        def _attempt_stereo_rebuild(*, recreate_device: bool, reason: str,
+                                    exc: BaseException | None = None) -> bool:
+            nonlocal none_streak, rebuild_attempts, dev_rebuild_attempts, needs_device_recreate
+            nonlocal reported_unavailable, matcher
+            if self._is_stale(gen, stop_ev):
+                return False
+            if not recreate_device and (needs_device_recreate or _sensors_has_null_device()):
+                recreate_device = True
+            if recreate_device:
+                needs_device_recreate = True
+            rebuild_fn = getattr(sensors, "rebuild_eyes", None)
+            if not callable(rebuild_fn):
+                if not reported_unavailable:
+                    reported_unavailable = True
+                    self._fail_if_current(
+                        "stereo_capture",
+                        exc if exc is not None else RuntimeError(f"{reason}; rebuild_eyes unavailable"),
+                        gen, stop_ev,
+                    )
+                return False
+            cap = _STEREO_MAX_DEVICE_REBUILDS if recreate_device else _STEREO_MAX_REBUILDS
+            used = dev_rebuild_attempts if recreate_device else rebuild_attempts
+            if used >= cap:
+                if not reported_cap[recreate_device]:
+                    reported_cap[recreate_device] = True
+                    self._fail_if_current(
+                        "stereo_rebuild",
+                        RuntimeError(
+                            f"{reason}; rebuild cap exhausted ({used}/{cap}, recreate_device={recreate_device})"
+                        ),
+                        gen, stop_ev,
+                    )
+                return False
+            if recreate_device:
+                dev_rebuild_attempts += 1
+            else:
+                rebuild_attempts += 1
+            try:
+                ok = bool(rebuild_fn(recreate_device=recreate_device))
+            except Exception as rb_exc:  # noqa: BLE001
+                if _sensors_has_null_device():
+                    needs_device_recreate = True
+                self._fail_if_current(
+                    "stereo_rebuild",
+                    RuntimeError(
+                        f"{reason}; rebuild_eyes(recreate_device={recreate_device}) raised: "
+                        f"{type(rb_exc).__name__}: {rb_exc}"
+                    ),
+                    gen, stop_ev,
+                )
+                return False
+            if self._is_stale(gen, stop_ev):
+                return False
+            if not ok:
+                if _sensors_has_null_device():
+                    needs_device_recreate = True
+                self._fail_if_current(
+                    "stereo_rebuild",
+                    RuntimeError(f"{reason}; rebuild_eyes(recreate_device={recreate_device}) failed"),
+                    gen, stop_ev,
+                )
+                return False
+            if recreate_device:
+                needs_device_recreate = _sensors_has_null_device()
+            elif _sensors_has_null_device():
+                needs_device_recreate = True
+            none_streak = 0
+            reported_unavailable = False
+            matcher = None
+            new_bl_raw = float(sensors.baseline_m)
+            new_bl_finite = round(new_bl_raw, 4) if math.isfinite(new_bl_raw) else None
+            new_bl = check_baseline(new_bl_raw, c)
+            fx_v = float(sensors.fx)
+            cx_v = float(sensors.cx)
+            cy_v = float(sensors.cy)
+            sz = getattr(sensors, "size", None)
+            with self._state_lock:
+                if self._is_stale(gen, stop_ev):
+                    return False
+                prev_sz = self._sensor_info.get("size") if isinstance(self._sensor_info, dict) else None
+                self._stereo_none_streak = 0
+                self._stereo_rebuilds += 1
+                self._sensor_info = {
+                    "size": list(sz) if sz is not None else prev_sz,
+                    "fx": round(fx_v, 2) if math.isfinite(fx_v) else None,
+                    "cx": round(cx_v, 2) if math.isfinite(cx_v) else None,
+                    "cy": round(cy_v, 2) if math.isfinite(cy_v) else None,
+                    "baseline_m": new_bl_finite,
+                }
+                self._baseline_check = new_bl
+            if new_bl["ok"] is False:
+                self._fail_if_current("baseline_mismatch", RuntimeError(
+                    f"measured {new_bl['measured_m']} m, expected {new_bl['expected_m']}±{new_bl['tol_m']} m "
+                    "(SteamVR 注册的 AnyaDance 驱动不是自编版？)"), gen, stop_ev)
+            return True
         try:
             for _tk in pacer.ticks():
                 if _tk.stopped or self._is_stale(gen, stop_ev):
@@ -2495,13 +2837,62 @@ class OnlineNavigator:
                         # 直接用就是 NameError，还被感知线程的兜底 except 吃掉，
                         # 表现成“关键帧一个都不落”。
                         rgb = None
-                        if read_rgb is not None:
-                            rgb = read_rgb()
-                            pair = None if rgb is None else (cv2.cvtColor(rgb[0], cv2.COLOR_RGB2GRAY),
-                                                             cv2.cvtColor(rgb[1], cv2.COLOR_RGB2GRAY))
-                            left_rgb = None if rgb is None else rgb[0]
-                        else:
-                            pair = sensors.read_stereo()
+                        try:
+                            if read_rgb is not None:
+                                rgb = read_rgb()
+                                pair = None if rgb is None else (cv2.cvtColor(rgb[0], cv2.COLOR_RGB2GRAY),
+                                                                 cv2.cvtColor(rgb[1], cv2.COLOR_RGB2GRAY))
+                                left_rgb = None if rgb is None else rgb[0]
+                            else:
+                                pair = sensors.read_stereo()
+                        except Exception as exc:  # noqa: BLE001
+                            dev_removed_cls, desc_changed_cls = _mirror_error_types()
+                            if isinstance(exc, dev_removed_cls):
+                                if self._is_stale(gen, stop_ev):
+                                    break
+                                hr = getattr(exc, "hr", None)
+                                reason_code = getattr(exc, "reason", None)
+                                hr_s = f"0x{int(hr) & 0xFFFFFFFF:08x}" if isinstance(hr, int) else repr(hr)
+                                rs_s = (f"0x{int(reason_code) & 0xFFFFFFFF:08x}"
+                                        if isinstance(reason_code, int) else repr(reason_code))
+                                _attempt_stereo_rebuild(
+                                    recreate_device=True,
+                                    reason=f"D3D11 device removed (hr={hr_s}, reason={rs_s}): {exc}",
+                                    exc=exc,
+                                )
+                                continue
+                            if isinstance(exc, desc_changed_cls):
+                                if self._is_stale(gen, stop_ev):
+                                    break
+                                _attempt_stereo_rebuild(
+                                    recreate_device=False,
+                                    reason=f"mirror descriptor changed: {exc}",
+                                    exc=exc,
+                                )
+                                continue
+                            raise
+                        if self._is_stale(gen, stop_ev):
+                            break
+                        if pair is None:
+                            none_streak += 1
+                            with self._state_lock:
+                                if self._is_stale(gen, stop_ev):
+                                    break
+                                self._stereo_none_streak = none_streak
+                            thresh = max(1, int(_STEREO_NONE_REBUILD_THRESHOLD))
+                            if none_streak >= thresh and none_streak % thresh == 0:
+                                _attempt_stereo_rebuild(
+                                    recreate_device=needs_device_recreate or _sensors_has_null_device(),
+                                    reason=f"stereo read returned None {none_streak} times consecutively",
+                                )
+                            continue
+                        if none_streak != 0 or reported_unavailable:
+                            none_streak = 0
+                            reported_unavailable = False
+                            with self._state_lock:
+                                if self._is_stale(gen, stop_ev):
+                                    break
+                                self._stereo_none_streak = 0
                         if left_rgb is not None:
                             with self._state_lock:
                                 if self._is_stale(gen, stop_ev):
@@ -2842,6 +3233,7 @@ class OnlineNavigator:
         c = self.cfg
         s = c.world_scale
         matcher = None
+        matcher_key: tuple[float | None, tuple[int, int]] | None = None
         orb = None
         while not self._is_stale(gen, stop_ev):
             try:
@@ -2858,11 +3250,14 @@ class OnlineNavigator:
             c0 = time.thread_time()
             kf_failed = False
             try:
-                if matcher is None:
+                fx_key = float(fx) if math.isfinite(float(fx)) else None
+                cur_key = (fx_key, (int(left.shape[0]), int(left.shape[1])))
+                if matcher is None or matcher_key != cur_key:
                     if self._is_stale(gen, stop_ev):
                         return
                     # shape 给子进程开共享内存用：采集尺寸（H, W）只有到帧这里才真的知道。
-                    matcher = self._make_matcher(fx, left.shape[:2], gen=gen, stop_ev=stop_ev)
+                    matcher = self._make_matcher(fx, cur_key[1], gen=gen, stop_ev=stop_ev)
+                    matcher_key = cur_key
                     if self._is_stale(gen, stop_ev):
                         return
                 # LAS2 喂 RGB（比 gray3 EPE 低 5.5–9.5%）；传感器没给 RGB 就退回灰度。SGBM 只吃灰度。
@@ -2944,6 +3339,7 @@ class OnlineNavigator:
                     self._fail_locked("stereo_worker", exc)
                     self._stereo_degraded = True
                 matcher = None
+                matcher_key = None
                 kf_failed = True
             except Exception as exc:  # noqa: BLE001 - 单帧失败不能带走整个线程
                 with self._state_lock:
@@ -3954,6 +4350,9 @@ class OnlineNavigator:
             baseline_check = self._baseline_check
             loop_status, last_loop = self._loop_status, self._last_loop
             yaw_jumps = list(self._yaw_jumps)
+            stereo_none_streak = self._stereo_none_streak
+            stereo_rebuilds = self._stereo_rebuilds
+            align_out, align_thread = self._align_out, self._align_thread
         with self._nav_lock:
             goal = self.session.goal_xy()
             last = dict(self.session.last)
@@ -4036,6 +4435,8 @@ class OnlineNavigator:
             "stereo_stages": self._stage_summary(),
             "stereo_backend": self.stereo_backend_status(),
             "stereo_age_s": None if stereo_at is None else round(now - stereo_at, 2),
+            "stereo_none_streak": int(stereo_none_streak),
+            "stereo_rebuilds": int(stereo_rebuilds),
             "ft_used": int(self._ft_used),
             "ft_fallback": int(self._ft_fallback),
             "rates": self._rate_summary(),
@@ -4065,9 +4466,9 @@ class OnlineNavigator:
                        "state": "no_xsession" if self._xs is None else "not_started"}),
             "semantic": self.semantic_status(),
             # P0.3b 会话末自动采纳：None=还没跑到，running=后台线程在算，其余为结果/跳过原因
-            "xsession_align": ({"state": "running"} if self._align_out is None and self._align_thread is not None
-                               and self._align_thread.is_alive() else
-                               (self._align_out if self._align_out is not None
+            "xsession_align": ({"state": "running"} if align_out is None and align_thread is not None
+                               and align_thread.is_alive() else
+                               (align_out if align_out is not None
                                 else {"state": "pending"})),
         }
 

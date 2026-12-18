@@ -1336,12 +1336,15 @@ class ThreadsTest(unittest.TestCase):
             world_dir=wd, write_back=lambda *a, **k: {"written": True},
             status=lambda: {"active": True, "reason": "ok"})
         with mock.patch.object(h.nav, "_align_xsession",
-                               side_effect=lambda sid, world_dir: seen.update(sid=sid, wd=world_dir)):
+                               side_effect=lambda sid, world_dir, *a, **kw: seen.update(
+                                   sid=sid, wd=world_dir, kw=kw)):
             h.nav.stop()
         if h.nav._align_thread is not None:
             h.nav._align_thread.join(timeout=5.0)
         self.assertEqual(seen.get("sid"), "SID_PROBE", f"线程体没拿到 sid（memory_gone 的根因）：{seen}")
         self.assertEqual(seen.get("wd"), wd)
+        self.assertEqual(seen["kw"].get("gen"), h.nav._gen)
+        self.assertIsNot(seen["kw"].get("xsession_cfg"), h.nav.cfg.xsession)
 
     def test_unknown_world_runs_without_memory(self) -> None:
         from neko_anyadance_body.backend.nav_memory import NavMemoryStore
@@ -3640,6 +3643,740 @@ class Batch2OnlineFixesTest(unittest.TestCase):
             ])
             nav_m._reset()
             self.assertEqual(nav_m.status()["kf_fast_turn"], 0)
+
+
+class Batch3OnlineFixesTest(unittest.TestCase):
+    """OR-9（align 线程并发与配置快照）、ST-4（shutdown 顺序与预算）、ST-5（双目镜像失效检测与自愈）。"""
+
+    def test_or9_align_captures_config_deepcopy_and_guards_gen(self) -> None:
+        from types import SimpleNamespace
+        from neko_anyadance_body.backend.nav_xsession import XSessionConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wdir = Path(tmp) / "wrld_or9"
+            h = Harness(armed=False)
+            h.nav.cfg = OnlineNavConfig(world_scale=0.82, xsession=XSessionConfig(align_min_constraints=11),
+                                        xsession_world_tree=True)
+            h.nav._xs = SimpleNamespace(
+                world_dir=wdir,
+                write_back=lambda *a, **k: {"written": True},
+                status=lambda: {"active": True, "reason": "ok"},
+            )
+            entered = threading.Event()
+            release = threading.Event()
+            seen_scales: list[float] = []
+            seen_tree_scales: list[float] = []
+
+            def _fake_align(wd, sid, cfg_xs):
+                seen_scales.append(cfg_xs.loop.world_scale)
+                entered.set()
+                release.wait(timeout=3.0)
+                return {"ok": True, "sid": sid, "scale": cfg_xs.loop.world_scale}
+
+            def _fake_tree(wd, cfg_xs):
+                seen_tree_scales.append(cfg_xs.loop.world_scale)
+                raise RuntimeError("stale tree error")
+
+            with mock.patch.object(nav_online, "align_into_auto", side_effect=_fake_align), \
+                 mock.patch.object(nav_online, "align_world_tree", side_effect=_fake_tree):
+                h.nav._end_xsession("S1")
+                self.assertTrue(entered.wait(timeout=3.0))
+                self.assertEqual(h.nav.status()["xsession_align"], {"state": "running"})
+                # 在线程运行期间原地篡改 cfg.xsession、替换 cfg、关闭 world_tree、递增 _gen。
+                h.nav.cfg.xsession.loop.world_scale = 9.99
+                h.nav.cfg = OnlineNavConfig(world_scale=2.5, xsession_world_tree=False)
+                sentinel = {"ok": True, "sid": "S2_NEWER"}
+                with h.nav._state_lock:
+                    h.nav._gen += 1
+                    h.nav._align_out = sentinel
+                th = h.nav._align_thread
+                release.set()
+                assert th is not None
+                th.join(timeout=3.0)
+
+            self.assertEqual(seen_scales, [0.82])
+            self.assertEqual(seen_tree_scales, [0.82], "世界树 pass 也必须沿用捕获时的开关与配置拷贝")
+            self.assertIs(h.nav._align_out, sentinel, "旧代 align 线程不得覆写新会话的 _align_out")
+            self.assertEqual(h.nav._errors, [], "旧代 align 线程错误不得污染新会话 _errors")
+
+            # 同代完成时正常写回 _align_out。
+            h.nav.cfg = OnlineNavConfig(world_scale=1.15, xsession_world_tree=False)
+            with mock.patch.object(nav_online, "align_into_auto",
+                                   side_effect=lambda wd, sid, c: {"ok": True, "sid": sid, "scale": c.loop.world_scale}):
+                h.nav._end_xsession("S3")
+                assert h.nav._align_thread is not None
+                h.nav._align_thread.join(timeout=3.0)
+            self.assertEqual(h.nav.status()["xsession_align"], {"ok": True, "sid": "S3", "scale": 1.15})
+
+    def test_or9_align_serializes_same_world_dir_and_allows_parallel_different(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            w_same_a = Path(tmp) / "World_Same"
+            w_same_b = Path(str(w_same_a).lower())
+            active = 0
+            max_active = 0
+            guard = threading.Lock()
+            both_started = threading.Event()
+            first_entered = threading.Event()
+            release_first = threading.Event()
+
+            def _fake_same(wd, sid, cfg_xs):
+                nonlocal active, max_active
+                with guard:
+                    active += 1
+                    max_active = max(max_active, active)
+                if sid == "A":
+                    first_entered.set()
+                    release_first.wait(timeout=3.0)
+                else:
+                    both_started.set()
+                with guard:
+                    active -= 1
+                return {"ok": True}
+
+            h = Harness(armed=False)
+            h.nav.cfg = OnlineNavConfig(xsession_world_tree=False)
+            with mock.patch.object(nav_online, "align_into_auto", side_effect=_fake_same):
+                t1 = threading.Thread(target=h.nav._align_xsession, args=("A", w_same_a))
+                t2 = threading.Thread(target=h.nav._align_xsession, args=("B", w_same_b))
+                t1.start()
+                self.assertTrue(first_entered.wait(timeout=3.0))
+                t2.start()
+                self.assertFalse(both_started.wait(timeout=0.15), "同 world_dir（含大小写变体）必须串行")
+                release_first.set()
+                t1.join(timeout=3.0)
+                t2.join(timeout=3.0)
+            self.assertEqual(max_active, 1)
+
+            # 不同 world_dir 可并发执行。
+            barrier = threading.Barrier(2, timeout=3.0)
+            w_diff_a = Path(tmp) / "World_1"
+            w_diff_b = Path(tmp) / "World_2"
+            with mock.patch.object(nav_online, "align_into_auto",
+                                   side_effect=lambda wd, sid, c: (barrier.wait(), {"ok": True})[1]):
+                t3 = threading.Thread(target=h.nav._align_xsession, args=("C", w_diff_a))
+                t4 = threading.Thread(target=h.nav._align_xsession, args=("D", w_diff_b))
+                t3.start()
+                t4.start()
+                t3.join(timeout=3.0)
+                t4.join(timeout=3.0)
+            self.assertFalse(t3.is_alive())
+            self.assertFalse(t4.is_alive())
+
+    def test_or9_align_threads_pruned_and_bounded_join_in_shutdown(self) -> None:
+        from types import SimpleNamespace
+
+        h = Harness(armed=False)
+        h.nav.cfg = OnlineNavConfig(xsession_world_tree=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            wdir = Path(tmp) / "wrld_join"
+            h.nav._xs = SimpleNamespace(
+                world_dir=wdir, write_back=lambda *a, **k: {"written": True},
+                status=lambda: {"active": True, "reason": "ok"},
+            )
+            with mock.patch.object(nav_online, "align_into_auto", return_value={"ok": True}):
+                h.nav._end_xsession("FAST")
+                fast_th = h.nav._align_thread
+                assert fast_th is not None
+                fast_th.join(timeout=3.0)
+
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _slow_align(wd, sid, cfg_xs):
+                entered.set()
+                release.wait(timeout=5.0)
+                return {"ok": True}
+
+            with mock.patch.object(nav_online, "align_into_auto", side_effect=_slow_align), \
+                 mock.patch.object(nav_online, "close_las2"), \
+                 mock.patch.object(nav_online, "wait_prewarm_thread", return_value=True), \
+                 mock.patch.object(nav_online, "_SHUTDOWN_BUDGET_S", 0.2), \
+                 mock.patch.object(nav_online, "_SHUTDOWN_PREWARM_MAX_S", 0.1):
+                h.nav._end_xsession("SLOW")
+                slow_th = h.nav._align_thread
+                assert slow_th is not None
+                self.assertTrue(entered.wait(timeout=3.0))
+                # 已结束的 fast_th 在新线程启动时被清理；_reset() 也不应丢弃仍在运行的 slow_th。
+                self.assertNotIn(fast_th, h.nav._align_threads)
+                self.assertIn(slow_th, h.nav._align_threads)
+                h.nav._reset()
+                self.assertIsNone(h.nav._align_thread)
+                self.assertIn(slow_th, h.nav._align_threads)
+
+                t0 = time.monotonic()
+                h.nav.shutdown()
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.0, f"shutdown 应受预算约束，实际耗时 {elapsed:.3f}s")
+                self.assertTrue(slow_th.is_alive())
+                self.assertIn(slow_th, h.nav._align_threads)
+
+                release.set()
+                slow_th.join(timeout=3.0)
+                h.nav.shutdown()
+                self.assertEqual(h.nav._align_threads, [])
+
+    def test_st4_shutdown_order_and_budget(self) -> None:
+        h = Harness(armed=False)
+        events: list[tuple[str, float | None]] = []
+
+        def _close():
+            events.append(("close_las2", None))
+            time.sleep(0.05)
+
+        def _wait(timeout_s: float):
+            events.append(("wait_prewarm", float(timeout_s)))
+            return True
+
+        with mock.patch.object(nav_online, "close_las2", side_effect=_close), \
+             mock.patch.object(nav_online, "wait_prewarm_thread", side_effect=_wait):
+            h.nav.shutdown()
+
+        self.assertEqual([e[0] for e in events], ["close_las2", "wait_prewarm"])
+        wt = events[1][1]
+        assert wt is not None
+        self.assertGreaterEqual(wt, 0.0)
+        self.assertLessEqual(wt, nav_online._SHUTDOWN_PREWARM_MAX_S)
+        self.assertLess(nav_online._SHUTDOWN_BUDGET_S, 3.0)
+
+        # close_las2 抛异常时仍继续 wait_prewarm_thread 并记录 stereo_close。
+        events.clear()
+        with mock.patch.object(nav_online, "close_las2", side_effect=RuntimeError("close boom")), \
+             mock.patch.object(nav_online, "wait_prewarm_thread", side_effect=_wait):
+            h.nav.shutdown()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], "wait_prewarm")
+        self.assertTrue(any("stereo_close" in e for e in h.nav._errors), h.nav._errors)
+
+        # close_las2 吃掉部分预算后，wait_prewarm_thread 只拿到剩余预算。
+        events.clear()
+        with mock.patch.object(nav_online, "_SHUTDOWN_BUDGET_S", 0.25), \
+             mock.patch.object(nav_online, "_SHUTDOWN_PREWARM_MAX_S", 2.0), \
+             mock.patch.object(nav_online, "close_las2", side_effect=lambda: time.sleep(0.1)), \
+             mock.patch.object(nav_online, "wait_prewarm_thread", side_effect=_wait):
+            h.nav.shutdown()
+        assert events[0][1] is not None
+        self.assertLessEqual(events[0][1], 0.2)
+
+    def test_st5_openvr_sensors_errors_and_rebuild_eyes(self) -> None:
+        from types import SimpleNamespace
+        from neko_anyadance_body.backend import openvr_mirror, wgc_capture
+
+        DevRemoved = openvr_mirror.D3D11DeviceRemovedError
+        DescChanged = openvr_mirror.MirrorDescChangedError
+        self.assertEqual(nav_online._mirror_error_types(), (DevRemoved, DescChanged))
+
+        events: list[str] = []
+
+        class _Eye:
+            def __init__(self, tag: str, *, changed: bool = False, copy_exc=None, map_exc=None) -> None:
+                self.tag = tag
+                self._changed = changed
+                self._copy_exc = copy_exc
+                self._map_exc = map_exc
+                self.closed = False
+
+            def desc_changed(self) -> bool:
+                return self._changed
+
+            def copy(self) -> None:
+                events.append(f"{self.tag}.copy")
+                if self._copy_exc is not None:
+                    raise self._copy_exc
+
+            def flush(self) -> None:
+                events.append(f"{self.tag}.flush")
+
+            def map_rgb(self) -> np.ndarray:
+                events.append(f"{self.tag}.map")
+                if self._map_exc is not None:
+                    raise self._map_exc
+                return np.zeros((4, 4, 3), dtype=np.uint8)
+
+            def close(self) -> None:
+                self.closed = True
+                events.append(f"{self.tag}.close")
+
+        sens = nav_online.OpenVRSensors(target_width=720)
+        # 空眼列表返回 None，不抛 IndexError。
+        self.assertIsNone(sens.read_stereo_rgb())
+
+        # 1) desc_changed() 为 False 时保持精确调用顺序。
+        sens._eyes = [_Eye("L"), _Eye("R")]
+        rot = np.eye(3)
+        with mock.patch.object(sens, "_capture_frame_timing_rotation",
+                               side_effect=lambda: (events.append("ft"), rot)[1]):
+            self.assertIsNotNone(sens.read_stereo_rgb())
+        self.assertEqual(events, ["L.copy", "R.copy", "R.flush", "ft", "L.map", "R.map"])
+        self.assertIs(sens.last_stereo_rotation, rot)
+
+        # 2) desc_changed() 为 True 时在 copy() 前抛真实 MirrorDescChangedError 并清空旋转。
+        events.clear()
+        sens._eyes = [_Eye("L"), _Eye("R", changed=True)]
+        with self.assertRaises(DescChanged):
+            sens.read_stereo_rgb()
+        self.assertEqual(events, [])
+        self.assertIsNone(sens.last_stereo_rotation)
+
+        # 3) copy()/map_rgb() 抛真实 D3D11DeviceRemovedError 原样透传并清空旋转。
+        sens.last_stereo_rotation = rot
+        sens._eyes = [_Eye("L", map_exc=DevRemoved("tdr", hr=-2005270523, reason=-2005270522)), _Eye("R")]
+        with self.assertRaises(DevRemoved) as ctx:
+            sens.read_stereo_rgb()
+        self.assertEqual(ctx.exception.hr, -2005270523)
+        self.assertEqual(ctx.exception.reason, -2005270522)
+        self.assertIsNone(sens.last_stereo_rotation)
+
+        # 4) rebuild_eyes: recreate_device=False 与 True，以及非法基线 / 构造异常防泄漏。
+        state = {"bl": 0.126, "w": 1280, "h": 720, "fx": 360.0, "fail_eye": None}
+        created_devs: list[tuple[object, object]] = []
+        created_eyes: list[object] = []
+
+        class _Sys:
+            def getEyeToHeadTransform(self, eye: int):
+                half = state["bl"] * 0.5
+                return [[1, 0, 0, -half if eye == 0 else half], [0, 1, 0, 0], [0, 0, 1, 0]]
+
+        class _NewEye:
+            def __init__(self, comp, dev, ctx, eye, gpu_downscale=None) -> None:
+                if state["fail_eye"] == eye:
+                    raise RuntimeError("eye init boom")
+                self.eye = eye
+                self.dev = dev
+                self.desc = {"Width": state["w"], "Height": state["h"]}
+                self.gpu_size = (state["w"] // 2, state["h"] // 2)
+                self.closed = False
+                created_eyes.append(self)
+
+            def close(self) -> None:
+                self.closed = True
+                events.append(f"new{self.eye}.close")
+
+        def _create_dev():
+            d, c = object(), object()
+            created_devs.append((d, c))
+            events.append("create_device")
+            return d, c
+
+        old_dev, old_ctx = object(), object()
+        sens._vr = SimpleNamespace(Eye_Left=0, Eye_Right=1, VRCompositor=lambda: object())
+        sens._system = _Sys()
+        sens._device, sens._context = old_dev, old_ctx
+        old_l, old_r = _Eye("OL"), _Eye("OR")
+        sens._eyes = [old_l, old_r]
+        events.clear()
+
+        with mock.patch.object(openvr_mirror, "MirrorEye", _NewEye), \
+             mock.patch.object(openvr_mirror, "create_device", side_effect=_create_dev), \
+             mock.patch.object(openvr_mirror, "projection_intrinsics",
+                               side_effect=lambda *a: (state["fx"], state["fx"], 10.0, 20.0)), \
+             mock.patch.object(wgc_capture, "_release", side_effect=lambda p: events.append("release")):
+            # recreate_device=False
+            self.assertTrue(sens.rebuild_eyes(recreate_device=False))
+            self.assertTrue(old_l.closed and old_r.closed)
+            self.assertIs(sens._device, old_dev)
+            self.assertEqual(len(created_devs), 0)
+            self.assertEqual(sens.size, (640, 360))
+            self.assertEqual(sens.fx, 360.0)
+            self.assertAlmostEqual(sens.baseline_m, 0.126)
+            self.assertEqual(sens.rebuilds, 1)
+
+            # recreate_device=True：先关眼，再 release context/device，再 create_device。
+            events.clear()
+            state.update(bl=0.14, w=1600, h=900, fx=420.0)
+            self.assertTrue(sens.rebuild_eyes(recreate_device=True))
+            self.assertEqual(events[:5], ["new0.close", "new1.close", "release", "release", "create_device"])
+            self.assertIsNot(sens._device, old_dev)
+            self.assertEqual(sens.size, (800, 450))
+            self.assertEqual(sens.fx, 420.0)
+            self.assertAlmostEqual(sens.baseline_m, 0.14)
+            self.assertEqual(sens.rebuilds, 2)
+
+            # 非法基线返回 False，不覆写旧基线/rebuilds。
+            for bad_bl in (0.0, -0.05, float("nan"), float("inf")):
+                state["bl"] = bad_bl
+                self.assertFalse(sens.rebuild_eyes(recreate_device=False))
+                self.assertAlmostEqual(sens.baseline_m, 0.14)
+                self.assertEqual(sens.rebuilds, 2)
+                self.assertEqual(sens._eyes, [])
+
+            # 右眼构造失败时关闭已创建的左眼，不泄漏。
+            state.update(bl=0.126, fail_eye=1)
+            created_eyes.clear()
+            self.assertFalse(sens.rebuild_eyes(recreate_device=False))
+            self.assertEqual(len(created_eyes), 1)
+            self.assertTrue(created_eyes[0].closed)
+            self.assertEqual(sens._eyes, [])
+
+    def test_st5_perception_loop_none_streak_and_rebuild_recovery(self) -> None:
+        z = np.zeros((4, 4), dtype=np.uint8)
+        plan: list[object] = [None, None, (z, z), None, None, None, (z, z)]
+        rebuilds: list[bool] = []
+        observed: list[tuple[int, int, float | None]] = []
+
+        class _SeqSensors(FakeSensors):
+            size = (32, 24)
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.i = 0
+
+            def read_stereo(self):
+                if self.i > 0:
+                    st = nav.status()
+                    observed.append((st["stereo_none_streak"], st["stereo_rebuilds"], nav._stereo_at))
+                item = plan[self.i]
+                self.i += 1
+                return item
+
+            def rebuild_eyes(self, *, recreate_device: bool = False) -> bool:
+                rebuilds.append(recreate_device)
+                self.size = (64, 48)
+                self.fx = 250.0
+                return True
+
+        nav = Batch0OnlineFixesTest._make_nav(
+            sensors_factory=_SeqSensors,
+            cfg=OnlineNavConfig(decoupled=False, loop_closure=False, stereo_backend="sgbm", stereo_period_s=0.05),
+            clock=lambda: 0.9,
+        )
+        ticks = [1.0 + 0.06 * k for k in range(len(plan))]
+        with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer(ticks)), \
+             mock.patch.object(nav_online, "_STEREO_NONE_REBUILD_THRESHOLD", 3), \
+             mock.patch.object(nav_online, "_STEREO_MAX_REBUILDS", 2), \
+             mock.patch.object(nav_online, "make_stereo_backend", return_value=_FakeMatcher()), \
+             mock.patch.object(nav_online, "stereo_points", return_value=np.zeros((1, 3), np.float32)):
+            nav._perception_loop()
+
+        # 第 1、2 次 None：streak=1,2 且 _stereo_at 未刷新。
+        self.assertEqual(observed[0], (1, 0, None))
+        self.assertEqual(observed[1], (2, 0, None))
+        # 第 3 次有效帧：streak 归零，_stereo_at 刷新为 ticks[2]。
+        self.assertEqual(observed[2][0], 0)
+        self.assertAlmostEqual(observed[2][2], ticks[2])
+        # 第 4、5 次 None：streak=1,2 且 _stereo_at 保持 ticks[2] 不刷新。
+        self.assertEqual(observed[3][0], 1)
+        self.assertAlmostEqual(observed[3][2], ticks[2])
+        self.assertEqual(observed[4][0], 2)
+        self.assertAlmostEqual(observed[4][2], ticks[2])
+        # 第 6 次 None（第 3 连续）：触发 rebuild_eyes(False)，成功后 streak 归零、rebuilds=1。
+        self.assertEqual(observed[5][0], 0)
+        self.assertEqual(observed[5][1], 1)
+        self.assertAlmostEqual(observed[5][2], ticks[2])
+        self.assertEqual(rebuilds, [False])
+        st = nav.status()
+        self.assertEqual(st["stereo_none_streak"], 0)
+        self.assertEqual(st["stereo_rebuilds"], 1)
+        self.assertEqual(st["sensors"]["size"], [64, 48])
+        self.assertEqual(st["sensors"]["fx"], 250.0)
+        self.assertEqual(st["errors"], [])
+
+        nav._reset()
+        self.assertEqual(nav.status()["stereo_none_streak"], 0)
+        self.assertEqual(nav.status()["stereo_rebuilds"], 0)
+
+        # 无 rebuild_eyes 且连续 None 达阈值：记录一次 stereo_capture 错误，不刷爆。
+        class _NoneOnlySensors(FakeSensors):
+            def read_stereo(self):
+                return None
+
+        nav2 = Batch0OnlineFixesTest._make_nav(
+            sensors_factory=_NoneOnlySensors,
+            cfg=OnlineNavConfig(decoupled=False, loop_closure=False, stereo_backend="sgbm", stereo_period_s=0.05),
+            clock=lambda: 0.9,
+        )
+        with mock.patch.object(nav_online, "Pacer",
+                               Batch0OnlineFixesTest._fake_pacer([1.0 + 0.06 * k for k in range(6)])), \
+             mock.patch.object(nav_online, "_STEREO_NONE_REBUILD_THRESHOLD", 3):
+            nav2._perception_loop()
+        st2 = nav2.status()
+        self.assertEqual(st2["stereo_none_streak"], 6)
+        self.assertEqual(st2["stereo_rebuilds"], 0)
+        self.assertIsNone(nav2._stereo_at)
+        self.assertEqual(len([e for e in st2["errors"] if "stereo_capture" in e]), 1)
+
+    def test_st5_perception_loop_mirror_error_caps_and_stop_guard(self) -> None:
+        from neko_anyadance_body.backend import openvr_mirror
+
+        DevRemoved = openvr_mirror.D3D11DeviceRemovedError
+        DescChanged = openvr_mirror.MirrorDescChangedError
+
+        calls: list[bool] = []
+        seq: list[object] = [
+            DescChanged("d1"),
+            DescChanged("d2"),
+            DescChanged("d3"),   # 超出 cap=2 -> 记错误，不再调用 rebuild_eyes
+            DevRemoved("g1", hr=0x887A0005, reason=0x887A0006),    # rebuild 返回 False -> 记错误
+            DevRemoved("g2", hr=0x887A0005, reason=0x887A0006),    # 超出 cap=1 -> 记错误，不再调用 rebuild_eyes
+        ]
+
+        class _ErrSensors(FakeSensors):
+            size = (32, 24)
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.i = 0
+
+            def read_stereo(self):
+                item = seq[self.i]
+                self.i += 1
+                raise item
+
+            def rebuild_eyes(self, *, recreate_device: bool = False) -> bool:
+                calls.append(recreate_device)
+                return not recreate_device
+
+        nav = Batch0OnlineFixesTest._make_nav(
+            sensors_factory=_ErrSensors,
+            cfg=OnlineNavConfig(decoupled=False, loop_closure=False, stereo_backend="sgbm", stereo_period_s=0.05),
+            clock=lambda: 0.9,
+        )
+        nav._stereo_at = 0.5
+        ticks = [1.0 + 0.06 * k for k in range(len(seq))]
+        with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer(ticks)), \
+             mock.patch.object(nav_online, "_STEREO_MAX_REBUILDS", 2), \
+             mock.patch.object(nav_online, "_STEREO_MAX_DEVICE_REBUILDS", 1):
+            nav._perception_loop()
+
+        self.assertEqual(calls, [False, False, True])
+        self.assertEqual(nav.status()["stereo_rebuilds"], 2)
+        self.assertAlmostEqual(nav._stereo_at, 0.5, msg="采集异常不得刷新 _stereo_at")
+        errs = nav.status()["errors"]
+        self.assertEqual(len([e for e in errs if "stereo_rebuild" in e]), 3, errs)
+
+        # read_stereo 内触发 stop_ev 后返回 None：不得递增 streak 或报错。
+        class _StopOnReadSensors(FakeSensors):
+            def read_stereo(self):
+                nav_s._stop.set()
+                return None
+
+        nav_s = Batch0OnlineFixesTest._make_nav(
+            sensors_factory=_StopOnReadSensors,
+            cfg=OnlineNavConfig(decoupled=False, loop_closure=False, stereo_backend="sgbm", stereo_period_s=0.05),
+            clock=lambda: 0.9,
+        )
+        with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([1.0, 1.1])), \
+             mock.patch.object(nav_online, "_STEREO_NONE_REBUILD_THRESHOLD", 1):
+            nav_s._perception_loop()
+        self.assertEqual(nav_s.status()["stereo_none_streak"], 0)
+        self.assertEqual(nav_s.status()["errors"], [])
+
+    def test_st5_stereo_worker_recreates_matcher_on_shape_or_fx_change(self) -> None:
+        import queue
+
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(decoupled=True, loop_closure=False, stereo_backend="sgbm", stereo_min_period_s=0.0),
+        )
+        q: queue.Queue = queue.Queue()
+        z1 = np.zeros((4, 4), dtype=np.uint8)
+        z2 = np.zeros((8, 8), dtype=np.uint8)
+        q.put((1, 1.0, z1, z1, None, None, np.eye(3), 200.0, 2.0, 2.0, 0.126, None, np.eye(4), 0.0, 0.0, "hmd"))
+        q.put((2, 1.1, z1, z1, None, None, np.eye(3), 200.0, 2.0, 2.0, 0.126, None, np.eye(4), 0.0, 0.0, "hmd"))
+        q.put((3, 1.2, z2, z2, None, None, np.eye(3), 300.0, 4.0, 4.0, 0.126, None, np.eye(4), 0.0, 0.0, "hmd"))
+        nav._stereo_q = q
+        seen: list[tuple[float, tuple[int, int] | None]] = []
+
+        def _mk(fx, shape=None, **kw):
+            seen.append((float(fx), shape))
+            return _FakeMatcher()
+
+        count = 0
+
+        def _sp(*a, **kw):
+            nonlocal count
+            count += 1
+            if count >= 3:
+                nav._stop.set()
+            return np.zeros((1, 3), dtype=np.float32)
+
+        with mock.patch.object(nav, "_make_matcher", side_effect=_mk), \
+             mock.patch.object(nav_online, "stereo_points", side_effect=_sp):
+            nav._stereo_worker_loop()
+        self.assertEqual(seen, [(200.0, (4, 4)), (300.0, (8, 8))])
+
+    def test_st5_null_device_guard_and_device_recreate_retry(self) -> None:
+        import ctypes
+        from types import SimpleNamespace
+        from neko_anyadance_body.backend import openvr_mirror, wgc_capture
+
+        DevRemoved = openvr_mirror.D3D11DeviceRemovedError
+        DescChanged = openvr_mirror.MirrorDescChangedError
+
+        class _Sys:
+            def getEyeToHeadTransform(self, eye: int):
+                return [[1, 0, 0, -0.063 if eye == 0 else 0.063], [0, 1, 0, 0], [0, 0, 1, 0]]
+
+        # (a) create_device 失败或任一句柄为空指针（None / 0 / c_void_p(0)）时，
+        # rebuild_eyes(recreate_device=False) 必须直接返回 False 且绝不调用 MirrorEye。
+        sens = nav_online.OpenVRSensors(target_width=720)
+        sens._vr = SimpleNamespace(Eye_Left=0, Eye_Right=1, VRCompositor=lambda: object())
+        sens._system = _Sys()
+        sens._device, sens._context = ctypes.c_void_p(0x100), ctypes.c_void_p(0x200)
+        mirror_calls = 0
+
+        def _forbid_mirror(*a, **kw):
+            nonlocal mirror_calls
+            mirror_calls += 1
+            raise AssertionError("MirrorEye must not be called with a NULL device/context")
+
+        released: list[object] = []
+        with mock.patch.object(openvr_mirror, "MirrorEye", side_effect=_forbid_mirror), \
+             mock.patch.object(openvr_mirror, "create_device", side_effect=RuntimeError("tdr busy")), \
+             mock.patch.object(wgc_capture, "_release", side_effect=lambda p: released.append(p)):
+            self.assertFalse(sens.rebuild_eyes(recreate_device=True))
+            self.assertIsNone(sens._device)
+            self.assertIsNone(sens._context)
+            self.assertEqual(sens._eyes, [])
+            self.assertFalse(sens.rebuild_eyes(recreate_device=False))
+
+        for bad_dev, bad_ctx in (
+            (None, ctypes.c_void_p(0x2)),
+            (ctypes.c_void_p(0x1), None),
+            (0, 1),
+            (1, 0),
+            (ctypes.c_void_p(0), ctypes.c_void_p(0x2)),
+            (ctypes.c_void_p(0x1), ctypes.c_void_p(0)),
+        ):
+            sens._device, sens._context = bad_dev, bad_ctx
+            with mock.patch.object(openvr_mirror, "MirrorEye", side_effect=_forbid_mirror):
+                self.assertFalse(sens.rebuild_eyes(recreate_device=False))
+
+        # create_device 返回半空句柄时，释放非空那一半并双双清 None，不调 MirrorEye。
+        released.clear()
+        half_dev = ctypes.c_void_p(0x300)
+        with mock.patch.object(openvr_mirror, "MirrorEye", side_effect=_forbid_mirror), \
+             mock.patch.object(openvr_mirror, "create_device", return_value=(half_dev, ctypes.c_void_p(0))), \
+             mock.patch.object(wgc_capture, "_release", side_effect=lambda p: released.append(p)):
+            self.assertFalse(sens.rebuild_eyes(recreate_device=True))
+        self.assertIn(half_dev, released)
+        self.assertIsNone(sens._device)
+        self.assertIsNone(sens._context)
+        self.assertEqual(mirror_calls, 0)
+
+        # (b) 真实 OpenVRSensors + 真实 D3D11DeviceRemovedError / MirrorDescChangedError：
+        # 第 1 次 create_device 失败后，后续连续 None 达到阈值走第 2 次 recreate_device=True 并恢复；
+        # 恢复后再遇 MirrorDescChangedError 走 recreate_device=False（needs_device_recreate 已清除）。
+        def _run_end_to_end(succeed_on_second: bool) -> tuple[nav_online.OnlineNavigator, list[bool], int, list[float]]:
+            rebuild_flags: list[bool] = []
+            mirror_dev_ptrs: list[int] = []
+            create_attempt = 0
+            trigger_desc_change = False
+
+            class _FakeEye:
+                def __init__(self, comp, dev, ctx, eye, gpu_downscale=None, *, initial: bool = False) -> None:
+                    self.eye = eye
+                    self.initial = initial
+                    self.desc = {"Width": 8, "Height": 8}
+                    self.gpu_size = (4, 4)
+                    self.map_count = 0
+                    if not initial:
+                        self.dev_val = int(dev.value)
+                        mirror_dev_ptrs.append(self.dev_val)
+
+                def desc_changed(self) -> bool:
+                    return (not self.initial) and trigger_desc_change and self.eye == 0 and self.map_count == 1
+
+                def copy(self) -> None:
+                    pass
+
+                def flush(self) -> None:
+                    pass
+
+                def map_rgb(self) -> np.ndarray:
+                    if self.initial and self.eye == 0:
+                        raise DevRemoved("gpu tdr", hr=0x887A0005, reason=0x887A0006)
+                    self.map_count += 1
+                    return np.zeros((4, 4, 3), dtype=np.uint8)
+
+                def close(self) -> None:
+                    pass
+
+            class _RealLikeSensors(nav_online.OpenVRSensors):
+                def open(self) -> dict[str, object]:
+                    self._vr = SimpleNamespace(Eye_Left=0, Eye_Right=1, VRCompositor=lambda: object())
+                    self._system = _Sys()
+                    self._compositor = object()
+                    self._device = ctypes.c_void_p(0x11)
+                    self._context = ctypes.c_void_p(0x22)
+                    self._eyes = [
+                        _FakeEye(self._compositor, self._device, self._context, 0, initial=True),
+                        _FakeEye(self._compositor, self._device, self._context, 1, initial=True),
+                    ]
+                    self.fx, self.cx, self.cy = 200.0, 2.0, 2.0
+                    self.baseline_m = 0.126
+                    self.size = (4, 4)
+                    self.rebuilds = 0
+                    return {"size": [4, 4], "fx": 200.0, "cx": 2.0, "cy": 2.0, "baseline_m": 0.126}
+
+                def hmd_rotation(self) -> np.ndarray:
+                    return np.eye(3)
+
+                def rebuild_eyes(self, *, recreate_device: bool = False) -> bool:
+                    nonlocal trigger_desc_change
+                    rebuild_flags.append(bool(recreate_device))
+                    ok = super().rebuild_eyes(recreate_device=recreate_device)
+                    if ok and recreate_device:
+                        trigger_desc_change = True
+                    return ok
+
+                def close(self) -> None:
+                    self._eyes = []
+                    self._device = self._context = None
+                    self._system = None
+
+            def _create_device():
+                nonlocal create_attempt
+                create_attempt += 1
+                if succeed_on_second and create_attempt >= 2:
+                    return ctypes.c_void_p(0x33), ctypes.c_void_p(0x44)
+                raise RuntimeError(f"create_device failed #{create_attempt}")
+
+            n_ticks = 6 if succeed_on_second else 12
+            ticks = [1.0 + 0.06 * k for k in range(n_ticks)]
+            nav_i = Batch0OnlineFixesTest._make_nav(
+                sensors_factory=_RealLikeSensors,
+                cfg=OnlineNavConfig(decoupled=False, loop_closure=False, stereo_backend="sgbm", stereo_period_s=0.05),
+                clock=lambda: 0.9,
+            )
+            with mock.patch.object(openvr_mirror, "MirrorEye", _FakeEye), \
+                 mock.patch.object(openvr_mirror, "create_device", side_effect=_create_device), \
+                 mock.patch.object(openvr_mirror, "projection_intrinsics",
+                                   return_value=(210.0, 210.0, 2.0, 2.0)), \
+                 mock.patch.object(wgc_capture, "_release"), \
+                 mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer(ticks)), \
+                 mock.patch.object(nav_online, "_STEREO_NONE_REBUILD_THRESHOLD", 2), \
+                 mock.patch.object(nav_online, "_STEREO_MAX_DEVICE_REBUILDS", 2), \
+                 mock.patch.object(nav_online, "_STEREO_MAX_REBUILDS", 5), \
+                 mock.patch.object(nav_online, "make_stereo_backend", return_value=_FakeMatcher()), \
+                 mock.patch.object(nav_online, "stereo_points", return_value=np.zeros((1, 3), np.float32)):
+                nav_i._perception_loop()
+            return nav_i, rebuild_flags, len(mirror_dev_ptrs), ticks
+
+        # 第 2 次 create_device 成功：
+        # tick 0: DevRemoved -> rebuild(True) 失败 (dev=None, eyes=[])
+        # tick 1, 2: None -> streak=2 -> rebuild(True) 成功 (dev=0x33)
+        # tick 3: 有效帧 -> _stereo_at = ticks[3], streak=0
+        # tick 4: DescChanged -> rebuild(False) 成功
+        # tick 5: 有效帧 -> _stereo_at = ticks[5]
+        nav_ok, flags_ok, n_mirrors_ok, ticks_ok = _run_end_to_end(succeed_on_second=True)
+        self.assertEqual(flags_ok, [True, True, False])
+        self.assertEqual(n_mirrors_ok, 4)
+        st_ok = nav_ok.status()
+        self.assertEqual(st_ok["stereo_rebuilds"], 2)
+        self.assertEqual(st_ok["stereo_none_streak"], 0)
+        self.assertAlmostEqual(nav_ok._stereo_at, ticks_ok[5])
+
+        # (c) 两次 create_device 均失败：止步于 _STEREO_MAX_DEVICE_REBUILDS=2，
+        # 不发起任何 recreate_device=False 调用，不构造任何 MirrorEye，不刷新 _stereo_at。
+        nav_fail, flags_fail, n_mirrors_fail, _ = _run_end_to_end(succeed_on_second=False)
+        self.assertEqual(flags_fail, [True, True])
+        self.assertEqual(n_mirrors_fail, 0)
+        self.assertIsNone(nav_fail._stereo_at)
+        st_fail = nav_fail.status()
+        self.assertEqual(st_fail["stereo_rebuilds"], 0)
+        self.assertGreaterEqual(st_fail["stereo_none_streak"], 10)
+        self.assertTrue(any("cap exhausted" in e and "recreate_device=True" in e for e in st_fail["errors"]),
+                        st_fail["errors"])
+        self.assertEqual(len([e for e in st_fail["errors"] if "stereo_rebuild" in e]), 3, st_fail["errors"])
 
 
 if __name__ == "__main__":
