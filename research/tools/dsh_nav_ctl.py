@@ -137,6 +137,9 @@ def _compact_status(st: dict[str, Any]) -> dict[str, Any]:
         "dist_m": st.get("odometry_distance_m"),
         "goal_xy_m": st.get("goal_xy_m"),
         "drive_block": st.get("drive_block"),
+        "falling": st.get("falling"),
+        "respawn_count": st.get("respawn_count"),
+        "respawn": st.get("respawn"),
         "near_obstacle": st.get("near_obstacle"),
         "last_step": st.get("last_step"),
         "last_plan": st.get("last_plan"),
@@ -323,8 +326,10 @@ def _wait_loop(
         act_lm = (st.get("semantic") or {}).get("active_landmark")
         act_state = str((act_lm or {}).get("state") or "").lower() if isinstance(act_lm, dict) else ""
 
-        still_aligning = (act_state not in ("arrived", "arrived_view", "aborted")) and (
-            (step_state == "align_landmark") or (expect_landmark and act_state == "approaching")
+        still_aligning = (step_state == "relocalizing") or (
+            (act_state not in ("arrived", "arrived_view", "aborted")) and (
+                (step_state == "align_landmark") or (expect_landmark and act_state == "approaching")
+            )
         )
         is_terminal_mode = mode in ("idle", "done")
 
