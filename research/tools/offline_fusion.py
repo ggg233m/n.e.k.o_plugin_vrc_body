@@ -49,7 +49,8 @@ from backend.nav_grid import FREE, OCC                                # noqa: E4
 from backend.nav_mapping import (MapperConfig, _ground_correction, _ground_model,  # noqa: E402
                                  _ray_voxels, assemble_labels, label_cells, majority3)
 from backend.nav_prior import write_prior                          # noqa: E402
-from backend.nav_xsession import session_pose_table                # noqa: E402
+from backend.nav_xsession import (SCALE_REL_TOL, _merged_table_path,  # noqa: E402
+                                  session_pose_table)
 
 C = MapperConfig()
 RES = C.res_m
@@ -64,6 +65,41 @@ RAY_ZBITS = 6
 def load_events(rec: Path) -> list[dict]:
     return [json.loads(l) for l in
             (rec / "events.jsonl").read_text(encoding="utf-8").strip().splitlines() if l.strip()]
+
+
+def _invert_pose4(T) -> np.ndarray | None:
+    """安全求 4×4 位姿矩阵的逆；缺失、非有限或奇异返回 ``None``。"""
+    try:
+        a = np.asarray(T, np.float64)
+    except (TypeError, ValueError):
+        return None
+    if a.shape != (4, 4) or not np.all(np.isfinite(a)):
+        return None
+    try:
+        if abs(float(np.linalg.det(a))) < 1e-12:
+            return None
+        inv = np.linalg.inv(a)
+    except np.linalg.LinAlgError:
+        return None
+    return inv if np.all(np.isfinite(inv)) else None
+
+
+def _compose_trail_pose(T_kf: np.ndarray, kf_dr_inv: np.ndarray | None,
+                        raw_T_dr) -> np.ndarray | None:
+    """将 trail 的**绝对** DR 位姿换算到关键帧 ``k`` 的地图系：``pose(k) @ inv(kf_T_dr) @ T_dr``。"""
+    if kf_dr_inv is None or raw_T_dr is None:
+        return None
+    try:
+        tk = np.asarray(T_kf, np.float64)
+        td = np.asarray(raw_T_dr, np.float64)
+    except (TypeError, ValueError):
+        return None
+    if tk.shape != (4, 4) or td.shape != (4, 4):
+        return None
+    if not (np.all(np.isfinite(tk)) and np.all(np.isfinite(td))):
+        return None
+    out = tk @ kf_dr_inv @ td
+    return out if np.all(np.isfinite(out)) else None
 
 
 def find_world(sid: str) -> Path | None:
@@ -85,7 +121,8 @@ def table_poses(world_dir: Path, sid: str) -> tuple[dict[int, np.ndarray], list[
         return None
     ids = [int(k) for k in tab["ids"]]
     pose_of = {int(k): np.asarray(T, np.float64) for k, T in zip(ids, tab["T_map"])}
-    base = str(tab["base_sid"]) if tab.get("base_sid") else None
+    raw_base = tab.get("base_sid")
+    base = str(raw_base) if raw_base else (str(sid) if tab.get("source") == "raw" else None)
     return pose_of, sorted(pose_of), f"{tab['source']}(base={(base or '-')[-6:]})", base
 
 
@@ -311,23 +348,42 @@ def aggregate(rec: Path, mode: str, world_dir: Path | None, sid: str, *,
     rows_all = []
     rays: list[tuple[np.ndarray, np.ndarray]] = []
     traj = []
+    kf_dr_inv: dict[int, np.ndarray | None] = {}
     for k in alive:
         z = kf_npz(k)
         T = pose(k)
+        kf_dr_inv[k] = _invert_pose4(z["T_dr"]) if "T_dr" in z else None
         r = kf_rows(k, z["pts"], T, cam_h, ray_clear=rc)
         if r is not None:
             rows_all.append(r[:2])
             if rc:
                 rays.append(r[2])
         traj.append(T[:2, 3])
+    n_trail_skipped = 0
     for e in events:
-        if e.get("kind") == "trail":
-            k = int(e["k"])
+        if e.get("kind") != "trail":
+            continue
+        k = int(e["k"])
+        if k not in kf_dr_inv:
             try:
-                T = pose(k) @ np.asarray(e["T_dr"], np.float64)
-            except (FileNotFoundError, KeyError):
-                continue
-            traj.append(T[:2, 3])
+                z = kf_npz(k)
+                kf_dr_inv[k] = _invert_pose4(z["T_dr"]) if "T_dr" in z else None
+            except (FileNotFoundError, KeyError, OSError, ValueError):
+                kf_dr_inv[k] = None
+        inv_dr = kf_dr_inv[k]
+        if inv_dr is None:
+            n_trail_skipped += 1
+            continue
+        try:
+            T_kf = pose(k)
+        except (FileNotFoundError, KeyError, OSError, ValueError):
+            n_trail_skipped += 1
+            continue
+        T_frame = _compose_trail_pose(T_kf, inv_dr, e.get("T_dr"))
+        if T_frame is None:
+            n_trail_skipped += 1
+            continue
+        traj.append(T_frame[:2, 3])
     dt = time.perf_counter() - t0
 
     keys = np.concatenate([r[0] for r in rows_all])
@@ -346,7 +402,8 @@ def aggregate(rec: Path, mode: str, world_dir: Path | None, sid: str, *,
     else:
         hk = hn = mk = mn = None
     return dict(cam_h=cam_h, cam_h_est_s=round(n_est, 1), fusion_s=round(dt, 1),
-                n_kf=len(alive), n_refresh=n_refresh, pose_src=src, pose_fallback=n_fb,
+                n_kf=len(alive), n_refresh=n_refresh, trail_skipped=n_trail_skipped,
+                pose_src=src, pose_fallback=n_fb,
                 base=base, rec=rec.name, sid=sid, ray_clear=rc,
                 ix=ix, iy=iy, G=G, S=S, traj=np.asarray(traj),
                 ray_hit_key=hk, ray_hit_n=hn, ray_mis_key=mk, ray_mis_n=mn)
@@ -665,32 +722,50 @@ MIN_HOLDOUT_N = 4        # 留出样本数下限（少于此，中位不可信�
 
 def session_align_quality(world_dir: Path, sid: str,
                           base_sid: str) -> tuple[str, float, int]:
-    """查 sid 的跨会话对齐质量。返回 ``(状态, 留出中位 m, 留出样本数)``。
+    """查 sid 当前生效 ``merged`` 对应的跨会话对齐质量。返回 ``(状态, 留出中位 m, 留出样本数)``。
 
     状态：``root``=坐标系根（就是基准，无需对齐）／``ok``／``unverified``=没留出样本／
-    ``missing``=找不到对齐记录。后两者都不可信，写先验必须拦。
+    ``missing``=找不到与当前生效 ``merged`` 匹配且 ``base_sid`` 一致的对齐记录。
+    后两者都不可信，写先验必须拦。
     """
     if sid == base_sid:
         return "root", float("nan"), 0
-    xs = Path(world_dir) / "xsession"
-    if not xs.is_dir():
+    if not base_sid:
         return "missing", float("nan"), 0
-    best: tuple[float, int] | None = None
-    for p in xs.glob(f"align_{sid}_into_*.json"):
-        try:
-            j = json.loads(p.read_text(encoding="utf-8"))
-            ho = j.get("holdout") or {}
-            n = int(ho.get("n") or 0)
-            med = ho.get("med_m")
-            med = float(med) if med is not None else float("nan")
-        except (OSError, ValueError, TypeError):
-            continue
-        # 同一 sid 被对齐过多次时取留出样本最多的那份（最有统计力）
-        if best is None or n > best[1]:
-            best = (med, n)
-    if best is None:
+    mp = _merged_table_path(world_dir, sid)
+    if mp is None or not mp.is_file():
         return "missing", float("nan"), 0
-    med, n = best
+    prefix = f"merged_{sid}_into_"
+    if not mp.name.startswith(prefix):
+        return "missing", float("nan"), 0
+    target = mp.stem[len(prefix):]
+    try:
+        with np.load(mp) as z:
+            m_base = str(z["base_sid"]) if "base_sid" in z.files else None
+    except (OSError, ValueError, KeyError):
+        return "missing", float("nan"), 0
+    if m_base != str(base_sid):
+        return "missing", float("nan"), 0
+    # 仅读取与当前生效 merged 同名的 align_*.json（与 nav_xsession._verify_existing_align 同口径）
+    jp = mp.with_name(f"align_{mp.stem[len('merged_'):]}.json")
+    if not jp.is_file():
+        return "missing", float("nan"), 0
+    try:
+        j = json.loads(jp.read_text(encoding="utf-8"))
+        if not isinstance(j, dict):
+            return "missing", float("nan"), 0
+        if j.get("new_sid") not in (None, sid) or j.get("old_sid") not in (None, target):
+            return "missing", float("nan"), 0
+        if str(j.get("base_sid") or "") != str(base_sid):
+            return "missing", float("nan"), 0
+        ho = j.get("holdout") or {}
+        if not isinstance(ho, dict):
+            return "missing", float("nan"), 0
+        n = int(ho.get("n") or 0)
+        med = ho.get("med_m")
+        med = float(med) if med is not None else float("nan")
+    except (OSError, ValueError, TypeError):
+        return "missing", float("nan"), 0
     if n < 1 or not np.isfinite(med):
         return "unverified", med, n
     return "ok", med, n
@@ -701,7 +776,8 @@ def gate_align_quality(world_dir: Path, sids, base_sid: str,
                        min_n: int = MIN_HOLDOUT_N) -> list[str]:
     """返回**问题列表**；空列表＝全部合格。调用方决定是拦截还是仅告警。
 
-    纯函数，只依赖 ``<world>/xsession/align_<sid>_into_*.json`` ⇒ 可直接喂假目录单测。
+    纯函数，只依赖 ``<world>/xsession/`` 下当前生效 ``merged_<sid>_into_*.npz``
+    及其同名 ``align_<sid>_into_*.json`` ⇒ 可直接喂假目录单测。
     """
     problems: list[str] = []
     for sid in sids:
@@ -722,25 +798,36 @@ def gate_align_quality(world_dir: Path, sids, base_sid: str,
 def check_world_scale(scales: dict[str, float | None]) -> tuple[str | None, float, str | None]:
     """world_scale 检查。返回 ``(致命错误 or None, 基准 ws, 警告 or None)``。
 
-    2026-10-16：**不一致不再拒绝**，降级为警告。依据（实证，``.tmp/ws_grid_invariance.py``）：
-    同一场录制只改 world_scale（0.755 ↔ 0.840），``aggregate → dense → classify`` 全链
-    产出的三态栅格**逐格完全一致**（形状 361×406、障碍格 7933、原点 (-169,-319) 全同）。
-    离线建图全程在**追踪米**空间，world_scale 只在"追踪米 ↔ 世界米"的**对外换算**里用，
-    **不进栅格**（``_ray_voxels`` 只取 ``res_m`` / ``ground_tol_m`` / ``ray_z_m``）。
-    ⇒ 换 avatar 的会话，栅格仍落在同一追踪米空间 ⇒ 可以直接融合。
-    位姿尺度到底对不对，由**对齐残差闸**（``gate_align_quality``）把关——那才是直接判据；
-    world_scale 一致与否只是个**错代理指标**。
+    复用 ``backend.nav_xsession.SCALE_REL_TOL``（1% 相对容差）：先校验所有值为有限正数，
+    再以 ``(max - min) / max`` 与 ``SCALE_REL_TOL`` 比较（与 ``nav_xsession._same_scale`` 同口径）。
+    浮点尾巴（如 0.755 vs 0.75500692，相对差 0.0009%）放行；跨 avatar 换缩放会改变
+    ``B_world`` 并让同物理房间的追踪米深度差 ``1/ScaleFactor``（见 ``Docs/FACTS.md``），
+    超过容差时返回致命错误拒绝混融（``--write-prior`` 以非零码退出，不再仅告警并取 ``min``）。
     """
     if not scales or any(v is None for v in scales.values()):
         return (f"会话 session.json 缺 world_scale（{scales}）：不能固化先验（尺度不明）",
                 float("nan"), None)
-    vals = [float(v) for v in scales.values()]
-    ws = float(min(vals))
-    if max(vals) - min(vals) > 1e-6:
-        return None, ws, (f"会话 world_scale 不一致（{scales}）：换过 avatar。"
-                          "离线建图与 world_scale 无关（实证见 .tmp/ws_grid_invariance.py）"
-                          "⇒ 继续融合；尺度是否正确交给对齐残差闸判断。")
-    return None, ws, None
+    vals: list[float] = []
+    for v in scales.values():
+        if isinstance(v, bool):
+            return (f"会话 world_scale 非法（需为有限正数，{scales}）：不能固化先验",
+                    float("nan"), None)
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return (f"会话 world_scale 非法（需为有限正数，{scales}）：不能固化先验",
+                    float("nan"), None)
+        if not math.isfinite(fv) or fv <= 0.0:
+            return (f"会话 world_scale 非法（需为有限正数，{scales}）：不能固化先验",
+                    float("nan"), None)
+        vals.append(fv)
+    lo, hi = min(vals), max(vals)
+    rel_diff = (hi - lo) / hi
+    if rel_diff > SCALE_REL_TOL:
+        return (f"会话 world_scale 相对差异 {rel_diff * 100:.2f}% > {SCALE_REL_TOL * 100:.2f}%"
+                f"（{scales}）：跨 avatar 追踪米尺度不一致，拒绝混融写入先验",
+                float("nan"), None)
+    return None, float(lo), None
 
 
 def veto_grid(agg: dict, x0: int, y0: int, shape: tuple[int, int],

@@ -49,6 +49,43 @@ def instrument(m: KeyframeGridMapper, acc: dict[str, list[float]]) -> KeyframeGr
     return m
 
 
+def _event_dist_m(e: dict):
+    return e.get("dist_m") if "dist_m" in e else e.get("osc")
+
+
+def _invert_pose4(T) -> np.ndarray | None:
+    try:
+        a = np.asarray(T, np.float64)
+    except (TypeError, ValueError):
+        return None
+    if a.shape != (4, 4) or not np.all(np.isfinite(a)):
+        return None
+    try:
+        if abs(float(np.linalg.det(a))) < 1e-12:
+            return None
+        inv = np.linalg.inv(a)
+    except np.linalg.LinAlgError:
+        return None
+    return inv if np.all(np.isfinite(inv)) else None
+
+
+def _compose_trail_pose(T_kf: np.ndarray, kf_dr_inv: np.ndarray | None,
+                        raw_T_dr) -> np.ndarray | None:
+    if kf_dr_inv is None or raw_T_dr is None:
+        return None
+    try:
+        tk = np.asarray(T_kf, np.float64)
+        td = np.asarray(raw_T_dr, np.float64)
+    except (TypeError, ValueError):
+        return None
+    if tk.shape != (4, 4) or td.shape != (4, 4):
+        return None
+    if not (np.all(np.isfinite(tk)) and np.all(np.isfinite(td))):
+        return None
+    out = tk @ kf_dr_inv @ td
+    return out if np.all(np.isfinite(out)) else None
+
+
 def run(rec: Path, cfg: MapperConfig, rebuild_every_kf: int = 1) -> dict:
     events = [json.loads(x) for x in
               (rec / "events.jsonl").read_text(encoding="utf-8").strip().splitlines() if x.strip()]
@@ -58,6 +95,7 @@ def run(rec: Path, cfg: MapperConfig, rebuild_every_kf: int = 1) -> dict:
         z = np.load(fp)
         pose_of = {int(i): np.asarray(T, np.float64) for i, T in zip(z["ids"], z["T"])}
     cache: dict[int, np.ndarray] = {}
+    kf_dr_inv: dict[int, np.ndarray | None] = {}
 
     def kf(k: int):
         if k not in cache:
@@ -65,30 +103,56 @@ def run(rec: Path, cfg: MapperConfig, rebuild_every_kf: int = 1) -> dict:
             cache[k] = np.load(rec / "kf" / f"{k:06d}.npz")
         return cache[k]
 
+    def pose(k: int) -> np.ndarray | None:
+        if k in pose_of:
+            return pose_of[k]
+        try:
+            return np.asarray(kf(k)["T_map"], np.float64)
+        except (FileNotFoundError, KeyError, OSError):
+            return None
+
+    def inv_dr(k: int) -> np.ndarray | None:
+        if k in kf_dr_inv:
+            return kf_dr_inv[k]
+        try:
+            with np.load(rec / "kf" / f"{k:06d}.npz") as z:
+                inv = _invert_pose4(z["T_dr"]) if "T_dr" in z else None
+        except (FileNotFoundError, KeyError, OSError, ValueError):
+            inv = None
+        kf_dr_inv[k] = inv
+        return inv
+
     acc: dict[str, list[float]] = defaultdict(list)
     m = instrument(KeyframeGridMapper(cfg), acc)
     per_call: list[float] = []
     cells: list[int] = []
     t0 = time.perf_counter()
     n_built = 0
+    n_trail_skipped = 0
     for e in events:
         if e.get("kind") == "kf":
             k = int(e["k"])
-            T = pose_of.get(k)
+            T = pose(k)
             if T is None:
-                try:
-                    T = np.asarray(kf(k)["T_map"], np.float64)
-                except (FileNotFoundError, KeyError, OSError):
-                    continue
+                continue
+            z = kf(k)
+            kf_dr_inv[k] = _invert_pose4(z["T_dr"]) if "T_dr" in z else None
             if e.get("refresh"):
                 m.drop_points(k - 1)
             if k in m._pts:
                 m.drop_points(k)
-            m.add_keyframe(k, kf(k)["pts"].astype(np.float32), T, e.get("osc"))
+            m.add_keyframe(k, z["pts"].astype(np.float32), T, _event_dist_m(e))
         elif e.get("kind") == "trail":
             k = int(e["k"])
-            if k in pose_of and e.get("T_dr") is not None:
-                m.add_trail(k, pose_of[k] @ np.asarray(e["T_dr"], np.float64), e.get("osc"))
+            T = pose(k)
+            if T is None:
+                n_trail_skipped += 1
+                continue
+            T_frame = _compose_trail_pose(T, inv_dr(k), e.get("T_dr"))
+            if T_frame is None:
+                n_trail_skipped += 1
+                continue
+            m.add_trail(k, T_frame, _event_dist_m(e))
         if m._dirty and n_built % rebuild_every_kf == 0:
             t1 = time.perf_counter()
             ng = m.rasterize()
@@ -97,7 +161,8 @@ def run(rec: Path, cfg: MapperConfig, rebuild_every_kf: int = 1) -> dict:
             n_built += 1
     total = (time.perf_counter() - t0) * 1e3
     return {"per_call": per_call, "stages": acc, "total_ms": total, "n_build": n_built,
-            "n_kf": len(m), "last_cells": cells[-1] if cells else 0}
+            "n_kf": len(m), "trail_skipped": n_trail_skipped,
+            "last_cells": cells[-1] if cells else 0}
 
 
 def pct(a: list[float], q: float) -> float:

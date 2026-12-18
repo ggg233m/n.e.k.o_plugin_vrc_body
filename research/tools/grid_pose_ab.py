@@ -47,8 +47,22 @@ def poses_for(rec: Path, src: str) -> dict[int, np.ndarray]:
 def replay(rec: Path, cfg, pose_of: dict[int, np.ndarray]):
     """mapping_gate.replay 的逐行拷贝，只把位姿源换成 pose_of（没有的帧跳过）。"""
     events = G.load_events(rec)
+    kf_dr_inv: dict[int, np.ndarray | None] = {}
+
+    def inv_dr(k: int) -> np.ndarray | None:
+        if k in kf_dr_inv:
+            return kf_dr_inv[k]
+        try:
+            with np.load(rec / "kf" / f"{k:06d}.npz") as z:
+                inv = G._invert_pose4(z["T_dr"]) if "T_dr" in z else None
+        except (FileNotFoundError, KeyError, OSError, ValueError):
+            inv = None
+        kf_dr_inv[k] = inv
+        return inv
+
     m = KeyframeGridMapper(cfg)
     trail = []
+    n_trail_skipped = 0
     for e in events:
         kind = e.get("kind")
         if kind not in ("kf", "trail"):
@@ -56,17 +70,28 @@ def replay(rec: Path, cfg, pose_of: dict[int, np.ndarray]):
         k = int(e["k"])
         T = pose_of.get(k)
         if T is None:
+            if kind == "trail":
+                n_trail_skipped += 1
             continue
         if kind == "kf":
-            pts = np.load(rec / "kf" / f"{k:06d}.npz")["pts"].astype(np.float32)
+            with np.load(rec / "kf" / f"{k:06d}.npz") as z:
+                pts = z["pts"].astype(np.float32)
+                kf_dr_inv[k] = G._invert_pose4(z["T_dr"]) if "T_dr" in z else None
             if e.get("refresh"):
                 m.drop_points(k - 1)
             if k in m._pts:
                 m.drop_points(k)
-            m.add_keyframe(k, pts, T, e.get("osc"), t_s=e.get("t"))
+            m.add_keyframe(k, pts, T, G._event_dist_m(e), t_s=e.get("t"))
             trail.append(T[:2, 3])
         else:
-            m.add_trail(k, T @ np.asarray(e["T_dr"], np.float64), e.get("osc"))
+            T_frame = G._compose_trail_pose(T, inv_dr(k), e.get("T_dr"))
+            if T_frame is None:
+                n_trail_skipped += 1
+                continue
+            m.add_trail(k, T_frame, G._event_dist_m(e))
+    if n_trail_skipped:
+        print(f"[warn] {rec.name}: skipped {n_trail_skipped} trail event(s) (missing/invalid T_dr)",
+              file=sys.stderr)
     return m.rasterize(), trail, m
 
 

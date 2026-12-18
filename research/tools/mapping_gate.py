@@ -67,7 +67,8 @@ BASELINE = Path(__file__).parent / "mapping_gate_baseline.json"
 RECS = ("20260929_045615", "20261001_044120", "20261001_044153")
 RINGS = (1.5, 2.5, 3.0)
 
-# A* 探针的取点下标。写死是为了可复现；**改了这两个数基线必然失效**，
+# A* 探针数量与终点偏移：``astar_probes`` 按 ``len(PROBE_STARTS)`` 在 ``[0, last]`` 上
+# 均匀取点（保留原元组以兼容外部引用）。写死是为了可复现；**改了这两个数基线必然失效**，
 # 那是故意的——改它们等于换了一道题，必须重跑基线而不是绕过门。
 PROBE_STARTS = (0, 40, 80, 120)
 PROBE_GOAL_OFFSET = 60
@@ -82,6 +83,46 @@ def _sha(a: np.ndarray) -> str:
 def load_events(rec: Path) -> list[dict]:
     lines = (rec / "events.jsonl").read_text(encoding="utf-8").strip().splitlines()
     return [json.loads(x) for x in lines if x.strip()]
+
+
+def _event_dist_m(e: dict):
+    """事件累计里程（世界米）：现行录制键为 ``dist_m``，兼容可能存在的旧键 ``osc``。"""
+    return e.get("dist_m") if "dist_m" in e else e.get("osc")
+
+
+def _invert_pose4(T) -> np.ndarray | None:
+    """安全求 4×4 位姿矩阵的逆；缺失、非有限或奇异返回 ``None``。"""
+    try:
+        a = np.asarray(T, np.float64)
+    except (TypeError, ValueError):
+        return None
+    if a.shape != (4, 4) or not np.all(np.isfinite(a)):
+        return None
+    try:
+        if abs(float(np.linalg.det(a))) < 1e-12:
+            return None
+        inv = np.linalg.inv(a)
+    except np.linalg.LinAlgError:
+        return None
+    return inv if np.all(np.isfinite(inv)) else None
+
+
+def _compose_trail_pose(T_kf: np.ndarray, kf_dr_inv: np.ndarray | None,
+                        raw_T_dr) -> np.ndarray | None:
+    """将 trail 的**绝对** DR 位姿换算到关键帧 ``k`` 的地图系：``pose(k) @ inv(kf_T_dr) @ T_dr``。"""
+    if kf_dr_inv is None or raw_T_dr is None:
+        return None
+    try:
+        tk = np.asarray(T_kf, np.float64)
+        td = np.asarray(raw_T_dr, np.float64)
+    except (TypeError, ValueError):
+        return None
+    if tk.shape != (4, 4) or td.shape != (4, 4):
+        return None
+    if not (np.all(np.isfinite(tk)) and np.all(np.isfinite(td))):
+        return None
+    out = tk @ kf_dr_inv @ td
+    return out if np.all(np.isfinite(out)) else None
 
 
 def replay(rec: Path, cfg: MapperConfig):
@@ -114,9 +155,23 @@ def replay(rec: Path, cfg: MapperConfig):
         except (FileNotFoundError, KeyError, OSError):
             return None
 
+    kf_dr_inv: dict[int, np.ndarray | None] = {}
+
+    def inv_dr(k: int) -> np.ndarray | None:
+        if k in kf_dr_inv:
+            return kf_dr_inv[k]
+        try:
+            with np.load(rec / "kf" / f"{k:06d}.npz") as z:
+                inv = _invert_pose4(z["T_dr"]) if "T_dr" in z else None
+        except (FileNotFoundError, KeyError, OSError, ValueError):
+            inv = None
+        kf_dr_inv[k] = inv
+        return inv
+
     m = KeyframeGridMapper(cfg)
     trail: list[np.ndarray] = []
     n_refresh = 0
+    n_trail_skipped = 0
     for e in events:
         kind = e.get("kind")
         if kind == "kf":
@@ -124,22 +179,30 @@ def replay(rec: Path, cfg: MapperConfig):
             T = pose(k)
             if T is None:
                 continue
-            pts = kf(k)["pts"].astype(np.float32)
+            z = kf(k)
+            pts = z["pts"].astype(np.float32)
+            kf_dr_inv[k] = _invert_pose4(z["T_dr"]) if "T_dr" in z else None
             if e.get("refresh"):
                 m.drop_points(k - 1)
                 n_refresh += 1
             if k in m._pts:
                 m.drop_points(k)
-            m.add_keyframe(k, pts, T, e.get("osc"), t_s=e.get("t"))
+            m.add_keyframe(k, pts, T, _event_dist_m(e), t_s=e.get("t"))
             trail.append(T[:2, 3])
         elif kind == "trail":
             k = int(e["k"])
             T = pose(k)
             if T is None:
+                n_trail_skipped += 1
                 continue
-            m.add_trail(k, T @ np.asarray(e["T_dr"], np.float64), e.get("osc"))
+            T_frame = _compose_trail_pose(T, inv_dr(k), e.get("T_dr"))
+            if T_frame is None:
+                n_trail_skipped += 1
+                continue
+            m.add_trail(k, T_frame, _event_dist_m(e))
     ng = m.rasterize()
-    return ng, trail, {"n_kf": len(m), "n_refresh": n_refresh}, m
+    return ng, trail, {"n_kf": len(m), "n_refresh": n_refresh,
+                       "trail_skipped": n_trail_skipped}, m
 
 
 def _trail_mask(ng: NavGrid, trail: list[np.ndarray], radius_m: float) -> np.ndarray:
@@ -171,11 +234,17 @@ def astar_probes(ng: NavGrid, trail: list[np.ndarray]) -> list[dict]:
     last = n - off - 1
     if last < 0:
         return out                      # 轨迹太短，连一个探针都摆不下
-    stride = max(1, last // max(1, len(PROBE_STARTS)))
-    for si in PROBE_STARTS:
-        # 夹到 last 而不是 n-1：夹到 n-1 会让 gi=si+off 越界，
-        # 探针被 continue 掉，于是长录制反而只剩 1 个探针（实测 397 点→1 个）。
-        si = min(si * stride, last)
+    n_probes = len(PROBE_STARTS)
+    if n_probes <= 0:
+        return out
+    seen: set[int] = set()
+    for i in range(n_probes):
+        # 均匀覆盖 [0, last]（首、1/3、2/3、尾），i=0 恒为 0、末位恒落在 last，
+        # 避免 gi=si+off 越界；短录制 last < n_probes - 1 时去重以免重复探针。
+        si = 0 if n_probes == 1 else (i * last) // (n_probes - 1)
+        if si in seen:
+            continue
+        seen.add(si)
         gi = si + off
         if gi >= n:
             continue

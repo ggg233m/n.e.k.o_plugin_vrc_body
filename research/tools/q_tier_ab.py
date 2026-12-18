@@ -47,6 +47,43 @@ def load_events(rec: Path) -> list[dict]:
     return [json.loads(x) for x in lines if x.strip()]
 
 
+def _event_dist_m(e: dict):
+    return e.get("dist_m") if "dist_m" in e else e.get("osc")
+
+
+def _invert_pose4(T) -> np.ndarray | None:
+    try:
+        a = np.asarray(T, np.float64)
+    except (TypeError, ValueError):
+        return None
+    if a.shape != (4, 4) or not np.all(np.isfinite(a)):
+        return None
+    try:
+        if abs(float(np.linalg.det(a))) < 1e-12:
+            return None
+        inv = np.linalg.inv(a)
+    except np.linalg.LinAlgError:
+        return None
+    return inv if np.all(np.isfinite(inv)) else None
+
+
+def _compose_trail_pose(T_kf: np.ndarray, kf_dr_inv: np.ndarray | None,
+                        raw_T_dr) -> np.ndarray | None:
+    if kf_dr_inv is None or raw_T_dr is None:
+        return None
+    try:
+        tk = np.asarray(T_kf, np.float64)
+        td = np.asarray(raw_T_dr, np.float64)
+    except (TypeError, ValueError):
+        return None
+    if tk.shape != (4, 4) or td.shape != (4, 4):
+        return None
+    if not (np.all(np.isfinite(tk)) and np.all(np.isfinite(td))):
+        return None
+    out = tk @ kf_dr_inv @ td
+    return out if np.all(np.isfinite(out)) else None
+
+
 def replay(rec: Path, cfg: MapperConfig):
     """按录制事件顺序把关键帧喂进 mapper，末尾做一次最终栅格化。
 
@@ -75,9 +112,23 @@ def replay(rec: Path, cfg: MapperConfig):
         except (FileNotFoundError, KeyError, OSError):
             return None
 
+    kf_dr_inv: dict[int, np.ndarray | None] = {}
+
+    def inv_dr(k: int) -> np.ndarray | None:
+        if k in kf_dr_inv:
+            return kf_dr_inv[k]
+        try:
+            with np.load(rec / "kf" / f"{k:06d}.npz") as z:
+                inv = _invert_pose4(z["T_dr"]) if "T_dr" in z else None
+        except (FileNotFoundError, KeyError, OSError, ValueError):
+            inv = None
+        kf_dr_inv[k] = inv
+        return inv
+
     m = KeyframeGridMapper(cfg)
     trail: list[np.ndarray] = []
     n_refresh = 0
+    n_trail_skipped = 0
     t0 = time.perf_counter()
     for e in events:
         kind = e.get("kind")
@@ -86,23 +137,31 @@ def replay(rec: Path, cfg: MapperConfig):
             T = pose(k)
             if T is None:
                 continue
-            pts = kf(k)["pts"].astype(np.float32)
+            z = kf(k)
+            pts = z["pts"].astype(np.float32)
+            kf_dr_inv[k] = _invert_pose4(z["T_dr"]) if "T_dr" in z else None
             if e.get("refresh"):
                 m.drop_points(k - 1)      # 原地不动补帧：上一帧让出（与在线同口径）
                 n_refresh += 1
             if k in m._pts:
                 m.drop_points(k)
-            m.add_keyframe(k, pts, T, e.get("osc"))
+            m.add_keyframe(k, pts, T, _event_dist_m(e))
             trail.append(T[:2, 3])
         elif kind == "trail":
             k = int(e["k"])
             T = pose(k)
             if T is None:
+                n_trail_skipped += 1
                 continue
-            m.add_trail(k, T @ np.asarray(e["T_dr"], np.float64), e.get("osc"))
+            T_frame = _compose_trail_pose(T, inv_dr(k), e.get("T_dr"))
+            if T_frame is None:
+                n_trail_skipped += 1
+                continue
+            m.add_trail(k, T_frame, _event_dist_m(e))
     build_s = time.perf_counter() - t0
     ng = m.rasterize()
-    return ng, trail, {"n_kf": len(m), "n_refresh": n_refresh, "replay_s": round(build_s, 1)}, m
+    return ng, trail, {"n_kf": len(m), "n_refresh": n_refresh,
+                       "trail_skipped": n_trail_skipped, "replay_s": round(build_s, 1)}, m
 
 
 def measure(ng, trail: list[np.ndarray], base: np.ndarray | None,
