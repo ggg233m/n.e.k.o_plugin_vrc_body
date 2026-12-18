@@ -8,7 +8,11 @@
 * 高度相对**观测它的那个关键帧**：h = z_map − z_node + cam_h，头部俯仰、轨迹 z
   漂移都不进入判定（RTAB-Map 自带栅格在 base 系判高，run6 上 3 m 处障碍 39%）；
 * 三态：free = 有地面点且非障碍；obstacle = 障碍点 ≥ min_pts 且 3×3 邻居支撑；其余 unknown。
-  **不做自由空间射线追踪**（free 只来自看见的地面）；unknown 永不当 free。``ray_clear`` 看穿否决只压 OCC→UNK。
+  **不做自由空间射线追踪**（free 只来自看见的地面）；unknown 永不当 free。``ray_clear`` 看穿否决
+  在 ``label_cells`` 之前把 ``n_o`` 置 0（不改 ``n_g``），并非「只压 OCC→UNK」：若该格已有
+  ``n_g > 0.5``（哪怕只有单个远带地面点），``assemble_labels`` 会将其标为 ``FREE`` 而非留在 ``UNK``。
+  是否改行为留待 ``ray_exempt_conn.py`` + ``nav_audit`` 审计并与 ``offline_fusion.py`` 同步后再定
+  （GM-7 暂缓）；**切勿**直接将原始 ``veto`` 并入 ``rejected``（会压掉纯 ``FREE`` 格）。
 * **障碍判定按观测距离分层**（``q_tiers``，2026-10-05）：视差深度误差 δz = z²/(fx·b)·δd
   随距离平方增长，fx 202.5 / 基线 0.126 下 3 m 是 0.35 m、5 m 是 0.98 m。⚠️ **但判障碍用的是
   离地高 h，不是深度** —— 要再乘 ``cam_h/r``：``Δh = cam_h·r·δd/(f·b)``，1 px 在 3 m 是
@@ -1296,6 +1300,11 @@ class KeyframeGridMapper:
                                     (self._acc_g, self._acc_o, self._acc_on, self._acc_om,
                                      self._acc_gn, self._acc_omk)):
                     dst[dv] = src[sv]
+                # ray_clear 在 base_occ / label_cells（_by_quality）之前将 n_o 置 0，不改 n_g 且不写入
+                # rejected：因此若该格已有 n_g > 0.5（含单个远带地面点），assemble_labels 会将其标为
+                # FREE 而非留在 UNK。计划的行为审计（ray_exempt_conn.py + nav_audit + offline_fusion.py
+                # 同步）当前暂缓（GM-7）；切勿直接把原始 veto 并入 rejected（_ray_veto 未经 occ_ground_ratio
+                # 与 majority3 过滤，会误压纯 FREE 格）。
                 if veto is not None:
                     v = veto[oy0 - y0:oy1 - y0, ox0 - x0:ox1 - x0]
                     view = n_o[oy0 - ly:oy1 - ly, ox0 - lx:ox1 - lx]
