@@ -1856,6 +1856,7 @@ class OnlineNavigator:
             self._semantic_reproj_thread: threading.Thread | None = None
         self._semantic_dark_skipped = 0
         self._active_landmark: dict[str, Any] | None = None
+        self._landmark_fallback_tried = False
         self._last_yaw_rate_dps = 0.0
         self._semantic_loop_at = -math.inf
         self._semantic_carve_seq = 0
@@ -1970,7 +1971,32 @@ class OnlineNavigator:
         """会话开头定一次 world_scale。中途缩放改不了已建的图 ⇒ ``_watch_avatar_scale`` 重开会话。"""
         user = self._cfg_user if self.cfg is self._cfg_eff else self.cfg
         factor, source = avatar_scale_factor(avatar, user.avatar_ref_eye_height_m)
-        eff = user if factor == 1.0 else replace(user, world_scale=user.world_scale * factor)
+        mp = user.mapper
+        # 仅在在线获取到真实眼高（非 ScaleFactor / none）且用户未显式覆写 cam_h 参数时生效：
+        # 1) 以 ref_eye_m / base_world_scale 锚定 cam_h_default（与追踪米对齐，~1.666 m）；
+        # 2) 收紧 cam_h_band 上界至 ref_track + 0.15 m（保留下蹲低值，防止下沉水池/坑洼把 cam_h 拉到 2.0+ m
+        #    导致平地触发 near_obstacle / avoid_slow）；
+        # 3) 在线 cam_h_freeze_n 压至 32（MapperConfig 默认 120 不动，确保离线 mapping_gate 零漂移），
+        #    避免 100+ 帧时触发 7–9 s 全量重投尖峰。
+        if (source in ("EyeHeightAsMeters", "/avatar/eyeheight")
+                and user.avatar_ref_eye_height_m > 0.0 and user.world_scale > 0.0):
+            ref_track = float(user.avatar_ref_eye_height_m) / float(user.world_scale)
+            def_mp = MapperConfig()
+            mp_upd: dict[str, Any] = {}
+            band_lo, band_hi = float(mp.cam_h_band[0]), float(mp.cam_h_band[1])
+            if mp.cam_h_band == def_mp.cam_h_band:
+                band_hi = max(band_lo + 0.10, min(band_hi, round(ref_track + 0.15, 4)))
+                mp_upd["cam_h_band"] = (band_lo, band_hi)
+            if mp.cam_h_default == def_mp.cam_h_default:
+                mp_upd["cam_h_default"] = round(min(band_hi, max(band_lo, ref_track)), 4)
+            if mp.cam_h_freeze_n == def_mp.cam_h_freeze_n:
+                mp_upd["cam_h_freeze_n"] = 32
+            if mp_upd:
+                mp = replace(mp, **mp_upd)
+        if factor == 1.0 and mp is user.mapper:
+            eff = user
+        else:
+            eff = replace(user, world_scale=user.world_scale * factor, mapper=mp)
         self._cfg_user, self._cfg_eff, self.cfg = user, eff, eff
         self._scale_view = self._scale_pending = None
         self._avatar_scale = {"factor": round(factor, 4), "source": source,
@@ -2668,22 +2694,151 @@ class OnlineNavigator:
                     self._semantic_reproj_thread = None
             self._fail("semantic_loop", exc)
 
-    def _refresh_landmark_goal(self, *, sm: Any = None, gen: int | None = None) -> None:
-        """回环或语义合并后刷新当前 ``goto_landmark`` 的观赏站位点（仅当位移 > 0.15 m 时重发）。"""
-        with self._state_lock:
-            if gen is not None and self._gen != gen:
-                return
-            target = self._semantic if sm is None else (sm if self._semantic is sm else None)
+    @staticmethod
+    def _snap_landmark_view(
+        ng: Any,
+        xy: tuple[float, float],
+        *,
+        start_lbl: int | None = None,
+        max_m: float = 0.85,
+    ) -> tuple[tuple[float, float], float] | None:
+        """将地标观赏站位吸附到 ``max_m`` 内最近的可达 ``free_center``（不跨 ``OCC`` 墙）。"""
+        if ng is None or float(getattr(ng, "radius_m", 0.0) or 0.0) <= 0.0:
+            return None
+        center = getattr(ng, "center", None)
+        labels = getattr(ng, "labels", None)
+        grid = getattr(ng, "grid", None)
+        if center is None or grid is None or (start_lbl is not None and labels is None):
+            return None
+        rc0 = ng.to_cell(xy)
+        cw = float(ng.meta.cell_world_m)
+        h, w = grid.shape
+        if ng.inside(rc0) and bool(center[rc0]) and (start_lbl is None or int(labels[rc0]) == start_lbl):
+            return (float(xy[0]), float(xy[1])), 0.0
+        k = max(1, int(math.ceil(float(max_m) / max(cw, 1e-6))))
+        r0, c0 = max(0, rc0[0] - k), max(0, rc0[1] - k)
+        r1, c1 = min(h, rc0[0] + k + 1), min(w, rc0[1] + k + 1)
+        if r0 >= r1 or c0 >= c1:
+            return None
+        win = center[r0:r1, c0:c1]
+        if start_lbl is not None:
+            win = win & (labels[r0:r1, c0:c1] == start_lbl)
+        cand = np.argwhere(win)
+        if not len(cand):
+            return None
+        rr = cand[:, 0] + r0
+        cc = cand[:, 1] + c0
+        ds = np.hypot(rr - rc0[0], cc - rc0[1]) * cw
+        order = np.argsort(ds, kind="stable")
+        src_is_occ = bool(ng.inside(rc0) and grid[rc0] == OCC)
+        for idx in order:
+            d_i = float(ds[idx])
+            if d_i > float(max_m):
+                break
+            tr, tc = int(rr[idx]), int(cc[idx])
+            steps = int(abs(tr - rc0[0]) + abs(tc - rc0[1])) + 1
+            lr = np.floor(np.linspace(rc0[0], tr, steps) + 1e-9).astype(int)
+            lc = np.floor(np.linspace(rc0[1], tc, steps) + 1e-9).astype(int)
+            inb = (lr >= 0) & (lr < h) & (lc >= 0) & (lc < w)
+            if inb.any():
+                vals = grid[lr[inb], lc[inb]]
+                if src_is_occ and ng.inside(rc0) and len(vals) > 1:
+                    # 起点本身压在薄墙上时只检查离开起点后的线段，避免直接跨墙仍可走同一连通分量。
+                    if bool((vals[1:] == OCC).any()):
+                        continue
+                elif bool((vals == OCC).any()):
+                    continue
+            wx, wy = ng.to_world((tr, tc))
+            return (float(wx), float(wy)), d_i
+        return None
+
+    def _pick_landmark_goal(
+        self,
+        sm: Any,
+        vp: dict[str, Any],
+        ng: Any,
+        here: tuple[float, float] | None,
+    ) -> tuple[dict[str, Any], tuple[float, float], float]:
+        """在当前栅格上为地标挑出可达观赏站位：主视点 → 其他观测 ``kf_id`` → 最近不跨墙 ``free_center`` 吸附。"""
+        vx, vy = float(vp["view_xy_world"][0]), float(vp["view_xy_world"][1])
+        if ng is None or float(getattr(ng, "radius_m", 0.0) or 0.0) <= 0.0:
+            return vp, (vx, vy), 0.0
+        start_lbl: int | None = None
+        if here is not None:
+            sn = ng.snap_to_center(here, 0.5)
+            if sn is not None and getattr(ng, "labels", None) is not None:
+                start_lbl = int(ng.labels[sn[0]])
+        cands: list[dict[str, Any]] = [vp]
+        fn_all = getattr(sm, "viewing_poses_world", None)
+        if callable(fn_all):
+            try:
+                seen_kf = {vp.get("best_kf_id")}
+                for alt in fn_all(str(vp["entity_id"])):
+                    if isinstance(alt, dict) and alt.get("best_kf_id") not in seen_kf:
+                        seen_kf.add(alt.get("best_kf_id"))
+                        cands.append(alt)
+            except Exception:  # noqa: BLE001 - 备选视点查询异常时退回主视点
+                pass
+        # Pass 1：主视点直接可达且连通，零改动返回
+        if self._snap_landmark_view(ng, (vx, vy), start_lbl=start_lbl, max_m=0.0) is not None:
+            return vp, (vx, vy), 0.0
+        # Pass 2：优先选主视点近距吸附（<= 0.6 m）与其他观测站位中吸附距离最短者
+        best_choice: tuple[float, dict[str, Any], tuple[float, float], float] | None = None
+        for i, cand_vp in enumerate(cands):
+            cxy = cand_vp.get("view_xy_world")
+            if not (isinstance(cxy, (list, tuple)) and len(cxy) >= 2):
+                continue
+            pt = (float(cxy[0]), float(cxy[1]))
+            max_m = 0.85 if i == 0 else 0.65
+            snapped = self._snap_landmark_view(ng, pt, start_lbl=start_lbl, max_m=max_m)
+            if snapped is None:
+                continue
+            gpt, sd = snapped
+            # 主视点仅需极小吸附（<= 0.5 m）时直接优先保留主视角
+            if i == 0 and sd <= 0.5:
+                return cand_vp, (round(gpt[0], 3), round(gpt[1], 3)), sd
+            score = sd + (0.0 if i == 0 else 0.05)
+            if best_choice is None or score < best_choice[0]:
+                best_choice = (score, cand_vp, (round(gpt[0], 3), round(gpt[1], 3)), sd)
+        if best_choice is not None:
+            return best_choice[1], best_choice[2], best_choice[3]
+        return vp, (vx, vy), 0.0
+
+    def _refresh_landmark_goal(
+        self,
+        *,
+        sm: Any = None,
+        gen: int | None = None,
+        force: bool = False,
+    ) -> None:
+        """回环、语义合并或规划 ``goal_too_narrow`` 后刷新当前 ``goto_landmark`` 的观赏站位点。"""
         with self._nav_lock:
+            with self._state_lock:
+                if gen is not None and self._gen != gen:
+                    return
+                target = self._semantic if sm is None else (sm if self._semantic is sm else None)
             act = dict(self._active_landmark) if self._active_landmark is not None else None
             mode = self.session.mode
+            ng = self.session.ng
+            cur_goal = self.session.goal_xy()
         if target is None or act is None or act.get("state") != "approaching" or mode != "goto":
             return
         vp = target.viewing_pose_world(str(act["entity_id"]))
         if vp is None:
+            if force:
+                with self._nav_lock:
+                    self._landmark_fallback_tried = True
             return
-        ox, oy = float(act["view_xy_world"][0]), float(act["view_xy_world"][1])
-        nx, ny = float(vp["view_xy_world"][0]), float(vp["view_xy_world"][1])
+        est = self._est()
+        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
+        chosen_vp, (gx, gy), snap_d = self._pick_landmark_goal(target, vp, ng, here)
+        ox, oy = (float(cur_goal[0]), float(cur_goal[1])) if cur_goal is not None else (
+            float(act["view_xy_world"][0]), float(act["view_xy_world"][1]),
+        )
+        old_vp_xy = (float(act["view_xy_world"][0]), float(act["view_xy_world"][1]))
+        new_vp_xy = (float(vp["view_xy_world"][0]), float(vp["view_xy_world"][1]))
+        shift_vp = math.hypot(new_vp_xy[0] - old_vp_xy[0], new_vp_xy[1] - old_vp_xy[1])
+        shift_goal = math.hypot(gx - ox, gy - oy)
         moved_goal = False
         with self._nav_lock:
             with self._state_lock:
@@ -2691,9 +2846,16 @@ class OnlineNavigator:
                     return
             if self._active_landmark is None or self._active_landmark.get("state") != "approaching":
                 return
-            self._active_landmark.update(vp)
-            if math.hypot(nx - ox, ny - oy) > 0.15:
-                self.session.goto((nx, ny))
+            self._active_landmark.update(chosen_vp)
+            if force:
+                self._landmark_fallback_tried = True
+                if shift_goal > 0.05:
+                    self.session.goto((gx, gy))
+                    moved_goal = True
+            elif shift_goal > 0.15 or (snap_d > 0.0 and shift_vp > 0.15 and shift_goal > 0.05):
+                if shift_vp > 0.15:
+                    self._landmark_fallback_tried = False
+                self.session.goto((gx, gy))
                 moved_goal = True
         if moved_goal:
             self._request_map_update()
@@ -4292,6 +4454,7 @@ class OnlineNavigator:
                             band_snap, layer_snap = None, None
                         if self._is_stale(gen, stop_ev):
                             return
+                        lm_need_fallback = False
                         with self._nav_lock:
                             if self._is_stale(gen, stop_ev):
                                 return
@@ -4304,7 +4467,18 @@ class OnlineNavigator:
                                     if self._is_stale(gen, stop_ev):
                                         return
                                     self._offset = pending_offset
+                            res_info = res.get("info") if isinstance(res, dict) else None
+                            res_reason = str(res_info.get("reason") or "") if isinstance(res_info, dict) else ""
+                            lm_need_fallback = (
+                                self.session.mode == "goto"
+                                and res_reason in ("goal_too_narrow", "goal_obstacle", "goal_disconnected")
+                                and self._active_landmark is not None
+                                and self._active_landmark.get("state") == "approaching"
+                                and not self._landmark_fallback_tried
+                            )
                         pending_offset = None
+                        if lm_need_fallback and not self._is_stale(gen, stop_ev):
+                            self._refresh_landmark_goal(gen=gen, force=True)
                         was_loop_updated = bool(loop_updated)
                         loop_updated = False
                         t_apply = time.perf_counter()
@@ -4660,6 +4834,7 @@ class OnlineNavigator:
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
             self._active_landmark = None
+            self._landmark_fallback_tried = False
             self._avoid_reset_gen += 1
             self.session.goto((float(x), float(y)))
         self._request_map_update()
@@ -4670,6 +4845,7 @@ class OnlineNavigator:
             return {"ok": False, "reason": "navmesh_not_running"}
         with self._nav_lock:
             self._active_landmark = None
+            self._landmark_fallback_tried = False
             self._avoid_reset_gen += 1
             self.session.explore()
         self._request_map_update()
@@ -4678,6 +4854,7 @@ class OnlineNavigator:
     def cancel(self) -> dict[str, Any]:
         with self._nav_lock:
             self._active_landmark = None
+            self._landmark_fallback_tried = False
             self._avoid_reset_gen += 1
             self.session.cancel()
         self._halt()
@@ -4812,16 +4989,24 @@ class OnlineNavigator:
         vp = sm.viewing_pose_world(target_eid)
         if vp is None:
             return {"ok": False, "reason": "landmark_not_found", "entity_id": target_eid}
-        vx, vy = float(vp["view_xy_world"][0]), float(vp["view_xy_world"][1])
+        est = self._est()
+        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
+        with self._nav_lock:
+            ng_snap = self.session.ng
+        chosen_vp, (gx, gy), snap_d = self._pick_landmark_goal(sm, vp, ng_snap, here)
         with self._nav_lock:
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
-            self._active_landmark = {**vp, "state": "approaching"}
+            self._active_landmark = {**chosen_vp, "state": "approaching"}
+            self._landmark_fallback_tried = False
             self._last_step = {}
             self._avoid_reset_gen += 1
-            self.session.goto((vx, vy))
+            self.session.goto((gx, gy))
         self._request_map_update()
-        return {"ok": True, "mode": "goto_landmark", "landmark": dict(vp), "goal_xy_m": [vx, vy]}
+        resp: dict[str, Any] = {"ok": True, "mode": "goto_landmark", "landmark": dict(chosen_vp), "goal_xy_m": [gx, gy]}
+        if snap_d > 0.0:
+            resp["goal_snapped_m"] = round(snap_d, 3)
+        return resp
 
     # ---- 外部控制头（VLA 头 A）的输入口 ----
     def policy_frame(self) -> tuple[np.ndarray, float] | None:

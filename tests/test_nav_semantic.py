@@ -3673,3 +3673,199 @@ def test_corner_local_obstacle_turn_and_no_stall_scan_pingpong() -> None:
     )
     detour = sess2.step({"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(120.0), "sigma_m": 0.1}, local_stop=False)
     assert detour["state"] == "following" and detour["forward"] > 0.0
+
+
+def test_landmark_viewpoint_fallback_snap_and_alt_kf_without_crossing_wall() -> None:
+    """goto_landmark 主视点落入贴墙/邻 UNK 的 too_narrow 时自动吸附或切换备选观测站位，且绝不跨 OCC 墙。"""
+    from unittest import mock
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from backend.nav_semantic import IncrementalSemanticMap, LocalObservation, SemanticConfig, SemanticEntity
+
+    # 1) 构造 60x60 栅格（res=0.1 m，范围 [0, 6]x[0, 6]）：
+    #    - 房间左侧 x in [0.5, 3.0], y in [0.5, 5.5] 为 FREE，外围为 UNK
+    #    - 竖墙 x=3.2 处 2 格宽 OCC，右侧 x in [3.5, 5.5] 为独立 FREE 房间
+    g = np.full((60, 60), UNK, dtype=np.uint8)
+    meta = GridMeta(resolution_m=0.1, origin_xy_m=(0.0, 0.0), world_scale=1.0)
+    ng = NavGrid(g, meta)
+    for r in range(60):
+        for c in range(60):
+            wx, wy = ng.to_world((r, c))
+            if 0.5 <= wx <= 3.0 and 0.5 <= wy <= 5.5:
+                g[r, c] = FREE
+            elif 3.15 <= wx <= 3.35 and 0.5 <= wy <= 5.5:
+                g[r, c] = OCC
+            elif 3.5 <= wx <= 5.5 and 0.5 <= wy <= 5.5:
+                g[r, c] = FREE
+    ng.build(radius_m=0.32)
+
+    here = (1.5, 3.0)
+    # 主视点在左房靠上/靠右边缘 (2.92, 3.0)：FREE 但离 UNK/OCC < 0.32 m，属于 too_narrow 且 _unknown_near=True
+    edge_pt = (2.92, 3.0)
+    assert ng.classify(edge_pt) == "too_narrow"
+    assert ng.plan(here, edge_pt).reason == "goal_too_narrow"
+
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda *a: None, send_turn=lambda *a: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False, radius_m=0.32),
+    )
+    nav._est = lambda: {"state": "localized", "xy": here, "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav.session.ng = ng
+
+    class _StubSm:
+        def __init__(self, primary, alts=()):
+            self.primary = primary
+            self.alts = list(alts)
+        def viewing_pose_world(self, eid):
+            return dict(self.primary)
+        def viewing_poses_world(self, eid, *, limit=8):
+            return [dict(self.primary), *[dict(a) for a in self.alts]][:limit]
+
+    vp_edge = {"entity_id": "e1", "label": "gift", "best_kf_id": 10,
+               "view_xy_world": list(edge_pt), "view_yaw_deg": 0.0, "entity_xy_world": [3.1, 3.0]}
+    nav._semantic = _StubSm(vp_edge)  # type: ignore[assignment]
+    with mock.patch.object(OnlineNavigator, "running", new_callable=mock.PropertyMock, return_value=True), \
+         mock.patch.object(type(nav.mapper), "__len__", return_value=1):
+        res = nav.goto_landmark(entity_id="e1")
+    assert res["ok"] is True and res.get("goal_snapped_m", 0.0) > 0.0
+    gx, gy = res["goal_xy_m"]
+    assert gx < 3.0 and ng.plan(here, (gx, gy)).accepted is True
+    assert "_fallback_tried" not in (nav._active_landmark or {})
+
+    # 2) 主视点在右房（隔 OCC 墙不可达），备选 kf 在左房 -> 必须切到备选 kf，不得跨墙
+    vp_wall = {"entity_id": "e2", "label": "bench", "best_kf_id": 20,
+               "view_xy_world": [3.55, 3.0], "view_yaw_deg": 180.0, "entity_xy_world": [3.3, 3.0]}
+    vp_alt = {"entity_id": "e2", "label": "bench", "best_kf_id": 21,
+              "view_xy_world": [2.2, 3.0], "view_yaw_deg": 0.0, "entity_xy_world": [3.3, 3.0]}
+    nav._semantic = _StubSm(vp_wall, [vp_alt])  # type: ignore[assignment]
+    with mock.patch.object(OnlineNavigator, "running", new_callable=mock.PropertyMock, return_value=True), \
+         mock.patch.object(type(nav.mapper), "__len__", return_value=1):
+        res2 = nav.goto_landmark(entity_id="e2")
+    assert res2["ok"] is True and res2["goal_xy_m"] == [2.2, 3.0]
+    assert res2["landmark"]["best_kf_id"] == 21
+
+    # 2b) 即使无 start_lbl（start_unknown），_snap_landmark_view 也绝不跨 OCC 墙把右房贴墙点吸附到左房
+    g2 = np.full((60, 60), UNK, dtype=np.uint8)
+    ng2 = NavGrid(g2, meta)
+    for r in range(60):
+        for c in range(60):
+            wx, wy = ng2.to_world((r, c))
+            if 0.5 <= wx <= 3.0 and 0.5 <= wy <= 5.5:
+                g2[r, c] = FREE
+            elif 3.15 <= wx <= 3.35 and 0.5 <= wy <= 5.5:
+                g2[r, c] = OCC
+            elif 3.45 <= wx <= 3.55 and 2.8 <= wy <= 3.2:
+                g2[r, c] = FREE
+    ng2.build(radius_m=0.32)
+    assert OnlineNavigator._snap_landmark_view(ng2, (3.50, 3.0), start_lbl=None, max_m=1.0) is None
+
+    # 3) _refresh_landmark_goal(force=True) 最多重发一次且置位 _landmark_fallback_tried
+    nav._semantic = _StubSm(vp_edge)  # type: ignore[assignment]
+    nav.session.mode = "goto"
+    nav.session.goto(edge_pt)
+    nav._active_landmark = {**vp_edge, "state": "approaching"}
+    nav._landmark_fallback_tried = False
+    nav._refresh_landmark_goal(force=True)
+    assert nav._landmark_fallback_tried is True
+    assert nav.session.goal_xy() is not None and nav.session.goal_xy()[0] < 2.8
+
+    # 4) IncrementalSemanticMap.viewing_poses_world 按 best_obs_id 优先、其余 quality_score 降序且按 kf_id 去重
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+    for kid, x in ((1, 1.0), (2, 2.0), (3, 3.0)):
+        T = np.eye(4); T[0, 3] = x
+        sm._poses[kid] = T
+    def _obs(oid, kid, q):
+        return LocalObservation(
+            obs_id=oid, kf_id=kid, frame_yaw_deg=10.0 * kid, pitch_up_deg=0.0, floor_z=0.0,
+            label="chair", canonical_family="chair", category="furniture", fit_mode="solid_obb",
+            hazard_level="none", blocks_nav=True, coverage=0.8, quality_score=q,
+            clipped=False, cam_dist_m=2.0, created_t=0.0,
+            local_corners_lvl_world=[[0, 0], [1, 0], [1, 1], [0, 1]],
+            local_size_lwh=[1.0, 1.0, 1.0], local_pts_lvl_world=[], local_z_lvl_range=[0.0, 1.0],
+        )
+    sm._observations["o1"] = _obs("o1", 1, 0.5)
+    sm._observations["o2"] = _obs("o2", 2, 0.9)
+    sm._observations["o2_dup"] = _obs("o2_dup", 2, 0.2)
+    sm._observations["o3"] = _obs("o3", 3, 0.7)
+    sm._entities["ent_1"] = SemanticEntity(
+        entity_id="ent_1", label="chair", canonical_family="chair", category="furniture",
+        hazard_level="none", blocks_nav=True, navigable=True, fit_mode="solid_obb",
+        best_kf_id=1, best_obs_id="o1", obs_ids=["o1", "o3", "o2_dup", "o2"], kf_ids=[1, 2, 3],
+        center_map_world=[0.0, 0.0, 0.5], size_lwh=[1.0, 1.0, 1.0],
+        footprint_map_world=[[0.0, 0.0]] * 4, corners_8_map_world=[[0.0, 0.0, 0.0]] * 8,
+        confidence=0.9, last_seen_t=0.0,
+    )
+    vps = sm.viewing_poses_world("ent_1")
+    assert [v["best_kf_id"] for v in vps] == [1, 2, 3]
+
+
+def test_explore_reports_start_unknown_instead_of_no_frontier() -> None:
+    """冷启动站在脚下盲区空心 UNK 圆内时，explore 报 start_unknown 并保持 explore 模式；真无前沿才报 done/no_frontier。"""
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession
+
+    m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    # 1) 空心圆环：原点附近 r < 1.3 m 全 UNK，外圈 1.4..2.8 m 为 FREE
+    g_donut = np.full((80, 80), UNK, dtype=np.uint8)
+    meta = GridMeta(resolution_m=0.1, origin_xy_m=(-4.0, -4.0), world_scale=1.0)
+    ng_donut = NavGrid(g_donut, meta)
+    for r in range(80):
+        for c in range(80):
+            wx, wy = ng_donut.to_world((r, c))
+            if 1.4 <= math.hypot(wx, wy) <= 2.8:
+                g_donut[r, c] = FREE
+    m.rasterize = lambda extra=None: NavGrid(g_donut.copy(), meta)  # type: ignore[method-assign]
+    sess = NavSession(m, radius_m=0.32)
+    sess.explore()
+    info = sess.on_map_update({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert sess.mode == "explore"
+    assert info["accepted"] is False and info["reason"] == "start_unknown"
+
+    # 2) 四周被 OCC 围死的已探完小房间：站在 free_center 且无 UNK 邻接 -> done / no_frontier
+    g_closed = np.full((40, 40), OCC, dtype=np.uint8)
+    meta2 = GridMeta(resolution_m=0.1, origin_xy_m=(-2.0, -2.0), world_scale=1.0)
+    g_closed[10:30, 10:30] = FREE
+    m.rasterize = lambda extra=None: NavGrid(g_closed.copy(), meta2)  # type: ignore[method-assign]
+    sess.explore()
+    info2 = sess.on_map_update({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert sess.mode == "done" and info2["reason"] == "no_frontier"
+
+
+def test_online_avatar_scale_anchors_cam_h_without_mutating_mapper_defaults() -> None:
+    """在线获取真实眼高时锚定 cam_h_default、收紧上界并压低 freeze_n=32，且不改 MapperConfig 默认值。"""
+    from backend.nav_mapping import MapperConfig
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    def_mp = MapperConfig()
+    assert def_mp.cam_h_default == 1.73
+    assert def_mp.cam_h_band == (1.2, 2.6)
+    assert def_mp.cam_h_freeze_n == 120
+
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda *a: None, send_turn=lambda *a: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False),
+    )
+    ref_track = 1.2577 / 0.755
+    nav._apply_avatar_scale({"/avatar/eyeheight": 1.0785})
+    assert nav.cfg.mapper.cam_h_default == pytest.approx(round(ref_track, 4))
+    assert nav.cfg.mapper.cam_h_band == (1.2, pytest.approx(round(ref_track + 0.15, 4)))
+    assert nav.cfg.mapper.cam_h_freeze_n == 32
+    # 即使 factor==1.0（眼高恰好等于参考眼高）也应锚定
+    nav._apply_avatar_scale({"/avatar/eyeheight": 1.2577})
+    assert nav.cfg.mapper.cam_h_freeze_n == 32
+    # 无眼高或仅 ScaleFactor 时回退原值
+    nav._apply_avatar_scale({})
+    assert nav.cfg.mapper.cam_h_default == 1.73 and nav.cfg.mapper.cam_h_freeze_n == 120
+    nav._apply_avatar_scale({"ScaleFactor": 1.5})
+    assert nav.cfg.mapper.cam_h_default == 1.73 and nav.cfg.mapper.cam_h_freeze_n == 120
+
+    # 用户显式覆写不得被覆盖
+    nav2 = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda *a: None, send_turn=lambda *a: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False, mapper=MapperConfig(cam_h_default=1.5, cam_h_freeze_n=60)),
+    )
+    nav2._apply_avatar_scale({"/avatar/eyeheight": 1.0785})
+    assert nav2.cfg.mapper.cam_h_default == 1.5 and nav2.cfg.mapper.cam_h_freeze_n == 60

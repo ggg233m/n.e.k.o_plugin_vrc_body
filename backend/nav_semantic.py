@@ -1387,6 +1387,69 @@ class IncrementalSemanticMap:
                 "blocks_nav": bool(ent.blocks_nav),
             }
 
+    def viewing_poses_world(self, entity_id: str, *, limit: int = 8) -> list[dict[str, Any]]:
+        """返回实体的候选观赏站位列表（按主观测 ``best_obs_id`` 优先、其余观测按 ``quality_score`` 降序，按 ``kf_id`` 去重）。
+
+        供 ``goto_landmark`` 在主视点因回环漂移落入贴墙膨胀圈（``goal_too_narrow``）时回退到同一实体的其他观测站位。
+        """
+        cap = max(1, int(limit))
+        with self._lock:
+            eid = self.resolve_entity_id(entity_id)
+            if eid is None:
+                return []
+            ent = self._entities.get(eid)
+            if ent is None:
+                return []
+            ordered_obs: list[str] = []
+            if ent.best_obs_id:
+                ordered_obs.append(ent.best_obs_id)
+            rest = [oid for oid in ent.obs_ids if oid != ent.best_obs_id and oid in self._observations]
+            rest.sort(key=lambda oid: float(self._observations[oid].quality_score), reverse=True)
+            ordered_obs.extend(rest)
+
+            seen_kf: set[int] = set()
+            cands: list[tuple[int, float | None]] = []
+            for oid in ordered_obs:
+                obs = self._observations.get(oid)
+                if obs is None or obs.kf_id in seen_kf:
+                    continue
+                seen_kf.add(obs.kf_id)
+                cands.append((int(obs.kf_id), float(obs.frame_yaw_deg)))
+            if ent.best_kf_id not in seen_kf:
+                seen_kf.add(int(ent.best_kf_id))
+                cands.insert(0, (int(ent.best_kf_id), None))
+            for kid in ent.kf_ids:
+                ik = int(kid)
+                if ik not in seen_kf:
+                    seen_kf.add(ik)
+                    cands.append((ik, None))
+
+            ws = self.cfg.world_scale
+            ex = round(float(ent.center_map_world[0]), 3)
+            ey = round(float(ent.center_map_world[1]), 3)
+            out: list[dict[str, Any]] = []
+            for kid, obs_yaw in cands:
+                T = self._poses.get(kid)
+                if T is None:
+                    continue
+                vx = float(T[0, 3]) * ws
+                vy = float(T[1, 3]) * ws
+                vyaw = obs_yaw if obs_yaw is not None else _pose_yaw_pitch_deg(T)[0]
+                out.append({
+                    "entity_id": ent.entity_id,
+                    "label": ent.label,
+                    "category": ent.category,
+                    "best_kf_id": kid,
+                    "view_xy_world": [round(vx, 3), round(vy, 3)],
+                    "view_yaw_deg": round(float(vyaw), 1),
+                    "entity_xy_world": [ex, ey],
+                    "navigable": bool(ent.navigable),
+                    "blocks_nav": bool(ent.blocks_nav),
+                })
+                if len(out) >= cap:
+                    break
+            return out
+
     def list_landmarks(
         self,
         *,

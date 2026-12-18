@@ -334,57 +334,98 @@ def _ray_voxels(rxy: np.ndarray, h: np.ndarray, t: np.ndarray, cam_h: float, cfg
         out[:, 2] = np.floor((hh - tol) / zb)
         return out
 
-    def unique_rows(v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """按 (x, y, z) 去重，返回 (每个唯一键的代表行, **全部**输入行的打包键)。
+    def _pack(ix: np.ndarray, iy: np.ndarray, iz: np.ndarray) -> tuple[int, int, int, int, int, int, np.ndarray]:
+        lx, hx = int(ix.min()), int(ix.max())
+        ly, hy = int(iy.min()), int(iy.max())
+        lz, hz = int(iz.min()), int(iz.max())
+        sy, sz = hy - ly + 1, hz - lz + 1
+        key = ((ix - lx) * sy + (iy - ly)) * sz + (iz - lz)
+        return lx, ly, lz, (hx - lx + 1) * sy * sz, sy, sz, key
 
-        用稠密标记数组代替 ``np.unique`` 的排序：射线体素全在关键帧 ``range_m`` 半径内，
-        打包键的跨度约 100×100×17，一个几 MB 的 int32 标记数组就装得下，而排序要动
-        每关键帧 7 万多个 int64。这是 ``_sync_ray`` 的主要开销（18.6 ms/关键帧里绝大部分）。
-        倒序赋值 ⇒ 重复键留下**最小**下标，与 ``np.unique(return_index=True)`` 的
-        "first occurrence" 语义一致（``RayClearTests`` 依赖这个确定性）。
+    def _decode(flat: np.ndarray, lx: int, ly: int, lz: int, sy: int, sz: int) -> np.ndarray:
+        out = np.empty((len(flat), 3), np.int64)
+        q_xy, rz = np.divmod(flat, sz)
+        qx, ry = np.divmod(q_xy, sy)
+        out[:, 0] = qx + lx
+        out[:, 1] = ry + ly
+        out[:, 2] = rz + lz
+        return out
+
+    def unique_rows(v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """按 (x, y, z) 升序打包键去重，返回 (唯一行, 首次出现下标)。
+
+        用稠密 bool/int32 标记数组代替 ``np.unique`` 排序，与 ``np.unique(return_index=True)``
+        结果逐位一致（``RayClearTests`` 依赖该确定性）。
         """
-        lo = v.min(axis=0)
-        span = v.max(axis=0) - lo + 1
-        key = ((v[:, 0] - lo[0]) * span[1] + (v[:, 1] - lo[1])) * span[2] + (v[:, 2] - lo[2])
-        size = int(span[0]) * int(span[1]) * int(span[2])
-        if size <= (1 << 22):                       # 4M 格（16 MB int32）以内走稠密标记
-            # 存下标+1：下标 0 与"这一格没被写过"在 0 初始化数组里长得一模一样，
-            # 不加哨兵的话每个结果集都会漏掉第 0 行（300 组随机输入里 300 组不一致，
-            # 当场抓住的，不是想出来的）。
+        lx, ly, lz, size, sy, sz, key = _pack(v[:, 0], v[:, 1], v[:, 2])
+        if size <= (1 << 22):
             pos = np.zeros(size, np.int32)
             pos[key[::-1]] = np.arange(len(key), 0, -1, dtype=np.int32)
-            return v[pos[np.flatnonzero(pos)] - 1], key
+            first = pos[np.flatnonzero(pos)] - 1
+            return v[first], first
         _u, first = np.unique(key, return_index=True)
-        return v[first], key
+        return v[first], first
+
+    def unique_voxels(v: np.ndarray) -> np.ndarray:
+        lx, ly, lz, size, sy, sz, key = _pack(v[:, 0], v[:, 1], v[:, 2])
+        if size <= (1 << 22):
+            seen = np.zeros(size, bool)
+            seen[key] = True
+            return _decode(np.flatnonzero(seen), lx, ly, lz, sy, sz)
+        _u, first = np.unique(key, return_index=True)
+        return v[first]
 
     o = (h > tol) & (h < top)
-    hits = unique_rows(cells(rxy[o].astype(np.float64), h[o].astype(np.float64)))[0] if o.any() else empty
+    hits = unique_voxels(cells(rxy[o].astype(np.float64), h[o].astype(np.float64))) if o.any() else empty
     sel = (h >= -tol) & (h < top)
     if not sel.any():
         return hits, empty
     exy, eh = rxy[sel].astype(np.float64), h[sel].astype(np.float64)
-    q = np.column_stack([np.floor(exy / 0.1), np.floor(eh / 0.1)]).astype(np.int64)
-    first = np.unique(unique_rows(q)[1], return_index=True)[1]
+    q = np.empty((len(exy), 3), np.int64)
+    q[:, 0] = np.floor(exy[:, 0] / 0.1)
+    q[:, 1] = np.floor(exy[:, 1] / 0.1)
+    q[:, 2] = np.floor(eh / 0.1)
+    _, first = unique_rows(q)
     exy, eh = exy[first], eh[first]
     r = np.hypot(exy[:, 0], exy[:, 1])
     n = np.maximum(0, np.floor((r - cfg.ray_stop_m) / cfg.ray_step_m).astype(np.int64))
-    if not n.sum():
+    total_n = int(n.sum())
+    if not total_n:
         return hits, empty
-    idx = np.repeat(np.arange(len(r)), n)
-    j = np.arange(int(n.sum())) - np.repeat(np.cumsum(n) - n, n) + 1
+    idx = np.repeat(np.arange(len(r), dtype=np.int32), n)
+    j = np.arange(total_n, dtype=np.int64) - np.repeat(np.cumsum(n) - n, n) + 1
     f = j * cfg.ray_step_m / r[idx]
     sh = cam_h + f * (eh[idx] - cam_h)
     ok = (sh > tol) & (sh < top)
     if not ok.any():
         return hits, empty
-    # exy[idx[ok]] 先取一次再乘 f：写成 cells(exy[idx[ok]] * f[ok, None], ...) 时
-    # 两列各自 gather 一遍同样的 6 万个下标，实测这一行就占 10.2 ms（_ray_voxels 的 77%）。
-    xy = exy[idx[ok]] * f[ok, None]
-    miss = unique_rows(cells(xy, sh[ok]))[0]
+    idx_ok = idx[ok]
+    f_ok = f[ok]
+    sh_ok = sh[ok]
+    mix = np.floor((exy[idx_ok, 0] * f_ok + float(t[0])) / res).astype(np.int64)
+    miy = np.floor((exy[idx_ok, 1] * f_ok + float(t[1])) / res).astype(np.int64)
+    miz = np.floor((sh_ok - tol) / zb).astype(np.int64)
+    # 合并 miss 去重与扣掉 hits：单次 bool 稠密掩码，免去重复 unique_rows(both) 与 np.isin 排序。
+    lx, ly, lz, size, sy, sz, mkey = _pack(mix, miy, miz)
+    if size <= (1 << 22):
+        seen = np.zeros(size, bool)
+        seen[mkey] = True
+        if len(hits):
+            hx = hits[:, 0] - lx
+            hy = hits[:, 1] - ly
+            hz = hits[:, 2] - lz
+            sx = size // (sy * sz)
+            inb = (hx >= 0) & (hx < sx) & (hy >= 0) & (hy < sy) & (hz >= 0) & (hz < sz)
+            if inb.any():
+                seen[(hx[inb] * sy + hy[inb]) * sz + hz[inb]] = False
+        miss = _decode(np.flatnonzero(seen), lx, ly, lz, sy, sz)
+        return hits, miss
+    _u, mfirst = np.unique(mkey, return_index=True)
+    miss = np.column_stack([mix[mfirst], miy[mfirst], miz[mfirst]])
     if len(hits):
         both = np.vstack([hits, miss])
-        key = unique_rows(both)[1]
-        miss = miss[~np.isin(key[len(hits):], key[:len(hits)])]
+        _, _, _, _, _, _, bkey = _pack(both[:, 0], both[:, 1], both[:, 2])
+        miss = miss[~np.isin(bkey[len(hits):], bkey[:len(hits)])]
     return hits, miss
 
 
@@ -2387,6 +2428,13 @@ class NavSession:
                 fs = frontiers(ng, here, limit=12)
             info["frontiers"] = len(fs)
             if not fs:
+                if ng.snap_to_center(here, 0.5) is None:
+                    # 起点不在已观测可走中心区（例如冷启动站在脚下 ~1.3 m 双目盲区里）：
+                    # 保持 explore 模式并明确报 start_<kind>，不要误报为「已探完 no_frontier」。
+                    res["anchor"] = None
+                    info["accepted"] = False
+                    info["reason"] = f"start_{ng.classify(here)}"
+                    return res
                 res["mode"], res["anchor"] = "done", None
                 info["reason"] = "no_frontier"
                 return res
