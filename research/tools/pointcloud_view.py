@@ -486,14 +486,9 @@ def load_session(world_dir: Path, rec: str, sid: str, vox: float, cam_h: float,
             by = np.floor(Y / _BS).astype(np.int64) + 2000
             bz = np.floor(Z / _BS).astype(np.int64) + 2000
             key = bx * 4096 * 4096 + by * 4096 + bz
-            u, inv = np.unique(key, return_inverse=True)
-            # 统计每桶的不同帧数
-            for i in range(len(u)):
-                m = inv == i
-                if int(m.sum()) > 0:
-                    _sup_frames.setdefault(int(u[i]), set()).add(k)
-        # 转「不同帧数」
-        _sup_frames = {kk: len(v) for kk, v in _sup_frames.items()}
+            # np.unique 已去重且本循环每个 k 唯一，直接计数即可（避免 O(U*N) 全量扫描 inv==i）
+            for bk in np.unique(key).tolist():
+                _sup_frames[bk] = _sup_frames.get(bk, 0) + 1
         n_cons_cells = len(_sup_frames)
         n_multi = sum(1 for v in _sup_frames.values() if v >= 2)
         print(f"[cons3d] 3D 桶 {n_cons_cells:,}  其中 >=2 帧支持 {n_multi:,}（{100*n_multi/max(n_cons_cells,1):.0f}%）"
@@ -567,8 +562,10 @@ def load_session(world_dir: Path, rec: str, sid: str, vox: float, cam_h: float,
             by = np.floor(Y_ / 0.15).astype(np.int64) + 2000
             bz = np.floor(Z_ / 0.15).astype(np.int64) + 2000
             key = bx * 4096 * 4096 + by * 4096 + bz
-            sup = np.fromiter((_sup_frames.get(int(kc), 0) for kc in key),
-                              dtype=np.int64, count=len(key))
+            uk, inv = np.unique(key, return_inverse=True)
+            sup_u = np.fromiter((_sup_frames.get(bk, 0) for bk in uk.tolist()),
+                                dtype=np.int64, count=len(uk))
+            sup = sup_u[inv]
             bad = sup < min_frame_support
             n_cons_drop += int(bad.sum())
             sel &= ~bad
