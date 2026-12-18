@@ -37,9 +37,14 @@
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 __all__ = ["BowVocabulary", "BowIndex", "bits"]
+
+# query_words 分块打分的单块元素上限（512 KB float32），避免物化完整 (n, V) 临时矩阵。
+_QUERY_CHUNK_ELEMS = 131_072
 
 
 def bits(des: np.ndarray) -> np.ndarray:
@@ -211,27 +216,41 @@ class BowIndex:
         **只该在查询/文档词数分布不一致的索引上用 l1**（跨会话：REF 侧 des3d 分布与
         查询侧不同）；会话内回环两侧同分布，保持 "min" 不动（参数停调 binding）。
         """
-        if self._n == 0:
+        if self._n == 0 or top_n <= 0:
             return []
         n = self._n
         q = np.bincount(np.asarray(words, np.int64), minlength=self.V).astype(np.float32)
         nz = np.nonzero(q)[0]
         if not len(nz):
             return []
-        idf_all = np.log((n + 1.0) / (self._df.astype(np.float32) + 1.0)) + 1.0
-        C = self._C[:n]
-        D = C * idf_all                                   # (n, V)
-        qv = (q * idf_all)[nz]
-        qs = float(qv.sum())
-        if qs <= 0:
+        idf_all = (np.log((n + 1.0) / (self._df.astype(np.float32) + 1.0)) + 1.0).astype(
+            np.float32, copy=False
+        )
+        q_nz = q[nz]
+        idf_nz = idf_all[nz]
+        qs = float(np.dot(q_nz, idf_nz))
+        if not (math.isfinite(qs) and qs > 0.0):
             return []
-        num = np.minimum(D[:, nz], qv[None, :]).sum(1)
-        if norm == "l1":
-            dn = D.sum(1)
-            s = 0.5 + num / np.maximum(dn + qs, 1e-9)
-        else:
-            dn = D.sum(1)
-            s = num / np.minimum(dn, qs)
+        C = self._C[:n]
+        # 文档 L1 范数直接走矩阵-向量乘（仅分配 (n,)），不物化完整 (n, V) 临时矩阵；
+        # 因 idf_all >= 1.0 > 0，min(C*idf, q*idf) == min(C, q) * idf，按行分块仅切 nz 列。
+        dn = C @ idf_all
+        num = np.empty(n, dtype=np.float32)
+        step = max(1, min(n, _QUERY_CHUNK_ELEMS // len(nz)))
+        for i in range(0, n, step):
+            sub = C[i:i + step, nz]
+            np.minimum(sub, q_nz, out=sub)
+            num[i:i + step] = sub @ idf_nz
+        qs_f = np.float32(qs)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if norm == "l1":
+                denom = dn + qs_f
+                raw = np.float32(0.5) + num / np.maximum(denom, np.float32(1e-9))
+                valid = np.isfinite(dn) & np.isfinite(num) & (dn >= 0.0) & np.isfinite(raw)
+            else:
+                denom = np.minimum(dn, qs_f)
+                raw = num / np.maximum(denom, np.float32(1e-12))
+                valid = np.isfinite(dn) & np.isfinite(num) & (denom > 0.0) & np.isfinite(raw)
+        s = np.where(valid, raw, np.float32(0.0))
         order = np.argsort(-s)
-        out = [(self._ids[int(j)], float(s[j])) for j in order[:max(top_n, 0)] if s[j] >= min_score]
-        return out[:top_n]
+        return [(self._ids[int(j)], float(s[j])) for j in order[:top_n] if s[j] >= min_score]

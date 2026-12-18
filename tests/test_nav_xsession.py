@@ -1408,5 +1408,109 @@ class TestLX9AndLX10PersistenceAndLineage(XSessionTestBase):
             self.assertEqual(plan["parent"]["C"], ("B", 99))
 
 
+class TestLx13ShortMapKfBudget(XSessionTestBase):
+    """LX-13：short_map_kf 必须在消耗 verify_max 预算之前跳过，且保留拒绝计数与有界循环。"""
+
+    def test_short_map_kf_skipped_via_indptr_before_consuming_verify_max(self) -> None:
+        # 写入一个含 2 帧短特征（des3d=20 < min_inliers=50）的会话 S
+        s0 = view_of(self.W1[:20], self.des1[:20], np.zeros(3))
+        s1 = view_of(self.W1[:20], self.des1[:20], np.array([0.05, 0.0, 0.0]))
+        write_session(self.wdir, "S", [(0, *s0), (1, *s1)], eye(2), [0.0, 1.0])
+        cfg = XSessionConfig(
+            vocab=str(self.vpath), query_top=6, verify_max=2, min_session_kf=2,
+            reconfirm_path_m=1.5,
+            loop=LoopConfig(min_inliers=50, max_offset_m=6.0, yaw_tol_deg=6.0, min_coverage=0.12),
+        )
+        tr = self.tr = XSessionTracker(cfg, self.wdir, "Q")
+        self.assertTrue(tr.wait_ready(30.0) and tr.ready)
+        assert tr._index is not None
+        idx = tr._index
+        doc_s0 = idx.index_of("S", 0)
+        doc_s1 = idx.index_of("S", 1)
+        doc_a0 = idx.index_of("A", 0)
+        doc_b0 = idx.index_of("B", 0)
+        assert None not in (doc_s0, doc_s1, doc_a0, doc_b0)
+        loaded: list[int] = []
+        orig_load = idx.load_kf
+
+        def spy_load(i: int):
+            loaded.append(int(i))
+            return orig_load(i)
+
+        ranked = [(doc_s0, 0.99), (doc_s1, 0.98), (doc_a0, 0.90), (doc_b0, 0.85)]
+        q_feat = feat_from(*view_of(self.W1, self.des1, np.array([0.1, 0.0, 0.0])))
+        with mock.patch.object(idx, "query", return_value=ranked), \
+                mock.patch.object(idx, "load_kf", side_effect=spy_load):
+            confirmed = tr.on_keyframe(0, q_feat, 0.0, np.eye(3), False)
+        st = tr.status()
+        # 两个短帧经 indptr 直接跳过（未读盘），不消耗 verify_max=2；A/0 与 B/0 均被验证并确认
+        self.assertEqual(loaded, [doc_a0, doc_b0])
+        self.assertEqual(st["rejects"].get("short_map_kf"), 2)
+        self.assertEqual(st["verified"], 2)
+        self.assertEqual({(r["old_sid"], r["old_kf"]) for r in confirmed}, {("A", 0), ("B", 0)})
+
+    def test_short_map_kf_skipped_via_load_kf_and_bounded_when_all_short(self) -> None:
+        cfg = XSessionConfig(
+            enabled=False, query_top=6, verify_max=2, min_session_kf=2,
+            loop=LoopConfig(min_inliers=50, max_offset_m=6.0, yaw_tol_deg=6.0, min_coverage=0.12),
+        )
+        tr = XSessionTracker(cfg, self.wdir, "Q")
+        tr._vocab = SimpleNamespace(transform=lambda des: np.zeros(len(des), dtype=np.int16))
+        tr._ready.set()
+
+        short_kf = (np.zeros((10, 3), np.float32), np.zeros((10, 32), np.uint8))
+        valid_kf = (self.a0[0].copy(), self.a0[2].copy())
+        loaded: list[int] = []
+        rel_calls: list[int] = []
+
+        def fake_load(i: int):
+            loaded.append(int(i))
+            return short_kf if i in (0, 1, 2) else valid_kf
+
+        def fake_rel(_mkf, _q, _c):
+            rel_calls.append(len(rel_calls))
+            return {"R_ab": np.eye(3), "t_ab": np.zeros(3),
+                    "inliers": 80, "coverage": 0.4, "reproj_px": 0.5}, "ok"
+
+        # 无 indptr 的 stub：前 3 个短帧经 load_kf 跳过，随后仅验证 3/4，5 因 verify_max=2 截断
+        tr._index = SimpleNamespace(
+            query=lambda _w, top_n: [(0, 0.99), (1, 0.98), (2, 0.97), (3, 0.95), (4, 0.94), (5, 0.93)],
+            doc=lambda i: ("A", int(i), np.zeros(2, np.float32), np.eye(3, dtype=np.float32)),
+            load_kf=fake_load,
+        )
+        q_feat = feat_from(*self.a0)
+        with mock.patch.object(XS, "relative_pose", side_effect=fake_rel):
+            rec = tr.on_keyframe(0, q_feat, 0.0, np.eye(3), False)
+        self.assertEqual(loaded, [0, 1, 2, 3, 4])          # 有效帧不重复读盘，5 未触发
+        self.assertEqual(len(rel_calls), 2)
+        self.assertEqual(len(rec), 2)
+        self.assertEqual([r["old_kf"] for r in rec], [3, 4])
+        st = tr.status()
+        self.assertEqual(st["rejects"].get("short_map_kf"), 3)
+        self.assertEqual(st["verified"], 2)
+
+        # 全部候选皆为短帧：扫描完有限 ranked 即退出，不死循环、verified 不增
+        loaded.clear()
+        tr._index.query = lambda _w, top_n: [(0, 0.9), (1, 0.8), (2, 0.7)]
+        with mock.patch.object(XS, "relative_pose", side_effect=fake_rel):
+            rec_empty = tr.on_keyframe(1, q_feat, 5.0, np.eye(3), False)
+        self.assertEqual(rec_empty, [])
+        self.assertEqual(loaded, [0, 1, 2])
+        self.assertEqual(len(rel_calls), 2)
+        self.assertEqual(tr.status()["verified"], 2)
+        self.assertEqual(tr.status()["rejects"].get("short_map_kf"), 6)
+
+        # 直接调用 _verify_one 对短帧仍返回 None 并计 short_map_kf
+        self.assertIsNone(tr._verify_one(0, 0.9, q_feat, np.eye(3), 5.0, 2))
+        self.assertEqual(tr.status()["rejects"].get("short_map_kf"), 7)
+
+        # verify_max=0：不验证、不跳过任何候选
+        loaded.clear()
+        tr.cfg.verify_max = 0
+        self.assertEqual(tr.on_keyframe(3, q_feat, 10.0, np.eye(3), False), [])
+        self.assertEqual(loaded, [])
+        self.assertEqual(tr.status()["verified"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

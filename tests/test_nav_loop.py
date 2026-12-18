@@ -314,8 +314,8 @@ class BowCandidateTest(unittest.TestCase):
             cand = lc._bow_candidates(8, lc._nodes[8])
             self.assertIn(0, cand)
             self.assertNotIn(8, cand)                      # 永不自荐
-            # ② 索引是 query 之后才收当前帧的 ⇒ 关键帧数 == 索引文档数，且无自回环
-            self.assertEqual(lc.status()["bow_docs"], 9)
+            # ② 索引是 query 之后才收当前帧的，且跳过 des3d < min_inliers 的 7 帧填充 ⇒ 仅 0/8 入库，且无自回环
+            self.assertEqual(lc.status()["bow_docs"], 2)
             self.assertEqual([(L.a, L.b) for L in lc.loops if L.a == L.b], [])
             # ③ 每条收下的回环都满足 min_path_m —— `_verify` 不查这个门，全靠候选分支自己过
             for L in lc.loops:
@@ -377,18 +377,18 @@ class BowCandidateTest(unittest.TestCase):
             for i in range(1, 31):
                 lc.add_keyframe(i, pose(float(i) * 0.1, 0.0), float(i) * 0.33,
                                 self._filler(200 + i))
-            for i in range(31, 61):                       # 停 30 帧 > 短名单里给它留的位置
+            for i in range(31, 63):                       # 停 32 帧（有效帧）+ 自身 1 帧 > 短名单 32
                 lc.add_keyframe(i, pose(3.0, 0.0), 10.0, fb)
-            lc.add_keyframe(61, pose(0.25, 0.10, 5.0), 10.0, fb)
+            lc.add_keyframe(63, pose(0.25, 0.10, 5.0), 10.0, fb)
 
-            raw = lc._bow.query(lc._nodes[61].feat.des, top_n=64)
+            raw = lc._bow.query(lc._nodes[63].feat.des, top_n=64)
             rank0 = [r for r, (a, _s) in enumerate(raw) if a == 0]
             self.assertTrue(rank0)
             self.assertGreaterEqual(rank0[0], cfg.bow_shortlist)   # 已在短名单外
-            self.assertEqual(lc._bow_candidates(61, lc._nodes[61]), [])
+            self.assertEqual(lc._bow_candidates(63, lc._nodes[63]), [])
             # 把短名单抬到能覆盖它 ⇒ 立刻找得回来（证明瓶颈确实是深度，不是门）
             cfg.bow_shortlist = 64
-            self.assertIn(0, lc._bow_candidates(61, lc._nodes[61]))
+            self.assertIn(0, lc._bow_candidates(63, lc._nodes[63]))
 
 
 class SearchRadiusTest(unittest.TestCase):
@@ -871,6 +871,65 @@ class Lx4LoopHardeningTest(unittest.TestCase):
         cv_none = lc_none.coverage()
         self.assertEqual(cv_none["uncovered_since_kf"], 0)
         self.assertAlmostEqual(cv_none["uncovered_frac"], 1.0, places=6)
+
+
+class Lx13BowShortFrameTest(unittest.TestCase):
+    """LX-13：des3d < min_inliers 的短帧不得入 BoW，且不影响查询与 has_features 不变量。"""
+
+    @staticmethod
+    def _make_feat(n_des: int, n_des3d: int, seed: int) -> KeyframeFeatures:
+        rng = np.random.default_rng(seed)
+        uv = rng.uniform(0, 700, (n_des, 2)).astype(np.float32)
+        des = rng.integers(0, 256, (n_des, 32), dtype=np.uint8)
+        xyz = np.column_stack([rng.uniform(2.0, 5.0, n_des3d), rng.uniform(-2.0, 2.0, n_des3d),
+                               rng.uniform(-1.0, 0.5, n_des3d)]).astype(np.float32)
+        des3d = des[:n_des3d].copy() if n_des3d <= n_des else rng.integers(0, 256, (n_des3d, 32), dtype=np.uint8)
+        return KeyframeFeatures(uv, des, xyz, des3d, K, (720, 405), HALF_B)
+
+    def test_short_des3d_boundary_and_has_features_invariant(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vpath = BowCandidateTest._vocab(td)
+            cfg = LoopConfig(bow_candidates=4, bow_shortlist=32, bow_vocab=vpath, min_inliers=50)
+            lc = LoopCloser(cfg)
+            self.assertTrue(lc.status()["bow_ready"])
+            # 0: des 很长(400)但 des3d=49 == min_inliers-1 -> 不入 BoW，但 has_features 仍为 True（OR-15/FD-3）
+            lc.add_keyframe(0, pose(0.0, 0.0), 0.0, self._make_feat(400, 49, seed=10))
+            self.assertEqual(lc.status()["bow_docs"], 0)
+            self.assertTrue(lc.has_features(0))
+            # 1: des=0 但 des3d=60 -> 无 2D 描述子，不入 BoW
+            lc.add_keyframe(1, pose(0.5, 0.0), 1.0, self._make_feat(0, 60, seed=11))
+            self.assertEqual(lc.status()["bow_docs"], 0)
+            self.assertFalse(lc.has_features(1))
+            # 2: des=200, des3d=50 == min_inliers -> 达标入 BoW
+            lc.add_keyframe(2, pose(1.0, 0.0), 2.0, self._make_feat(200, 50, seed=12))
+            self.assertEqual(lc.status()["bow_docs"], 1)
+            self.assertTrue(lc.has_features(2))
+            # 3: des=4, des3d=2 -> OR-15 边界：has_features 为 True，但不入 BoW
+            lc.add_keyframe(3, pose(1.5, 0.0), 3.0, self._make_feat(4, 2, seed=13))
+            self.assertEqual(lc.status()["bow_docs"], 1)
+            self.assertTrue(lc.has_features(3))
+
+    def test_short_frames_do_not_evict_shortlist_and_can_still_query(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vpath = BowCandidateTest._vocab(td)
+            fa, fb = scene_pair(yaw_R(3.0), np.array([0.2, 0.0, 0.0]), n=600, seed=21)
+            cfg = LoopConfig(bow_candidates=4, bow_shortlist=32, bow_vocab=vpath, min_inliers=50)
+            lc = LoopCloser(cfg)
+            lc.add_keyframe(0, pose(0.0, 0.0), 0.0, fa)
+            # 插入 40 帧短帧（> shortlist=32），且描述子取自 fb（norm="min" 下若入库会满分霸榜）
+            short_des = fb.des[:10].copy()
+            short_uv = fb.uv[:10].copy()
+            short_xyz = fb.xyz[:10].copy()
+            for i in range(1, 41):
+                sf = KeyframeFeatures(short_uv, short_des, short_xyz, short_des, K, (720, 405), HALF_B)
+                lc.add_keyframe(i, pose(float(i) * 0.2, 0.0), float(i) * 0.5, sf)
+            self.assertEqual(lc.status()["bow_docs"], 1)
+            # 查询帧 41：无 3D 点（des3d=0）但有全量 des，仍能通过 BoW 检索到 0 号且自身不入 BoW
+            q_only = KeyframeFeatures(fb.uv, fb.des, np.zeros((0, 3), np.float32),
+                                      np.zeros((0, 32), np.uint8), K, (720, 405), HALF_B)
+            lc.add_keyframe(41, pose(0.2, 0.0, 3.0), 25.0, q_only)
+            self.assertEqual(lc.status()["bow_docs"], 1)
+            self.assertIn(0, lc._bow_candidates(41, lc._nodes[41]))
 
 
 if __name__ == "__main__":

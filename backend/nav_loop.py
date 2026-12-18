@@ -507,7 +507,10 @@ class LoopCloser:
             accepted.append({"a": a, "b": k, **loop.info})
         # 索引**必须在 query 之后**才收当前帧：先 add 再 query 会检索到自己，
         # 产生 a==b 的自回环（z≈0、内点≈1000，所有门都过），实测回环数 623→949、覆盖帧 19→36 全是假的。
-        if self._bow_ready and node.feat is not None and len(node.feat.des):
+        # des3d < min_inliers 的短帧永远过不了 relative_pose 地图侧验证门，不入 BoW，
+        # 避免挤占 shortlist/cap_docs 与 norm="min" 短文档偏置（本帧仍保留特征并可作查询帧）。
+        if (self._bow_ready and node.feat is not None
+                and len(node.feat.des) and len(node.feat.des3d) >= self.cfg.min_inliers):
             try:
                 self._bow.add(k, node.feat.des)
                 self._bow_docs = len(self._bow)

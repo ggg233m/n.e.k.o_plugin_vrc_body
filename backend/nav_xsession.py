@@ -1686,21 +1686,42 @@ class XSessionTracker:
         t0 = time.perf_counter()
         confirmed: list[dict[str, Any]] = []
         try:
+            verify_max = max(0, int(self.cfg.verify_max))
             ranked = self._index.query(self._words[int(k)], top_n=int(self.cfg.query_top))
+            min_inliers = int(self.cfg.loop.min_inliers)
+            raw_indptr = getattr(self._index, "indptr", None)
+            indptr = raw_indptr if isinstance(raw_indptr, (np.ndarray, list, tuple)) else None
             tries = 0
             for doc_i, score in ranked:
-                if tries >= int(self.cfg.verify_max):
+                if tries >= verify_max:
                     break
-                last = self._last_confirm_dist.get(doc_i)
+                doc_idx = int(doc_i)
+                last = self._last_confirm_dist.get(doc_idx)
                 if last is not None and dist_m - last < self.cfg.reconfirm_path_m:
                     continue                            # 原地重复确认不花验证预算
+                if indptr is not None and 0 <= doc_idx and doc_idx + 1 < len(indptr):
+                    if int(indptr[doc_idx + 1] - indptr[doc_idx]) < min_inliers:
+                        self._reject("short_map_kf")
+                        continue                        # 不可验证短帧先跳过，不消耗 verify_max 预算（免读盘）
+                try:
+                    xyz, des3d = self._index.load_kf(doc_idx)
+                except _NPZ_LOAD_ERRORS:
+                    tries += 1
+                    with self._lock:
+                        self._n_verified += 1
+                    self._reject("kf_unreadable")
+                    continue
+                if len(des3d) < min_inliers:
+                    self._reject("short_map_kf")
+                    continue                            # 不可验证短帧先跳过，不消耗 verify_max 预算
                 tries += 1
                 with self._lock:
                     self._n_verified += 1
-                rec = self._verify_one(int(doc_i), float(score), feat, R_map, float(dist_m), int(k))
+                rec = self._verify_one(doc_idx, float(score), feat, R_map, float(dist_m), int(k),
+                                       _kf=(xyz, des3d))
                 if rec is not None:
                     confirmed.append(rec)
-                    self._last_confirm_dist[doc_i] = dist_m
+                    self._last_confirm_dist[doc_idx] = dist_m
         except Exception as exc:                      # 瞬时 IO/检索错不禁用，计数留痕
             with self._lock:
                 self._n_errors += 1
@@ -1715,14 +1736,18 @@ class XSessionTracker:
             self._rejects[why] = self._rejects.get(why, 0) + 1
 
     def _verify_one(self, doc_i: int, score: float, feat: Any, R_map: np.ndarray,
-                    dist_m: float, k: int) -> dict[str, Any] | None:
+                    dist_m: float, k: int, *,
+                    _kf: tuple[np.ndarray, np.ndarray] | None = None) -> dict[str, Any] | None:
         cfg = self.cfg.loop
         sid, old_k, _xy_old, R_old = self._index.doc(doc_i)
-        try:
-            xyz, des3d = self._index.load_kf(doc_i)
-        except _NPZ_LOAD_ERRORS:
-            self._reject("kf_unreadable")
-            return None
+        if _kf is None:
+            try:
+                xyz, des3d = self._index.load_kf(doc_i)
+            except _NPZ_LOAD_ERRORS:
+                self._reject("kf_unreadable")
+                return None
+        else:
+            xyz, des3d = _kf
         if len(des3d) < cfg.min_inliers:
             self._reject("short_map_kf")
             return None
