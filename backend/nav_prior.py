@@ -101,6 +101,10 @@ class PriorConfig:
     tile_neighbor_m: float = 12.0
     tile_min_constraints: int = 6     # 片内（含邻域）约束数下限，不够 ⇒ 该片不注入
     tile_min_inlier: int = 4          # 片内 IRLS 内点下限
+    # 片内 IRLS 内点占比下限（防单片 4/100 噪声或 6/12 对称双峰簇被 strict_tol=True 锁定半数）。
+    # 全局 min_inlier_frac=0.2 是为整场形变保留并配有 min_core_span_frac；分片不做跨度闸，
+    # 因此单片要求严格多数（0.6 > 0.5）以拒绝 50/50 互矛盾双簇。
+    tile_min_inlier_frac: float = 0.6
     tile_split_min: int = 8           # 片内约束 ≥ 这个数才补做前后半交叉验证
 
     # ---- free 注入开关（2026-10-06 新增）----
@@ -297,6 +301,14 @@ class PriorOverlay:
         return st
 
 
+def _so2(R: np.ndarray) -> np.ndarray:
+    """从 2×2 或 3×3 旋转矩阵提取严格 SO(2) 水平旋转（避免直接切片 R[:2,:2] 引入 pitch/roll 压缩/剪切）。"""
+    M = np.asarray(R, np.float64)
+    yaw = math.atan2(float(M[1, 0]), float(M[0, 0]))
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s], [s, c]], np.float64)
+
+
 def project_prior(prior: PriorMap, R2: np.ndarray, t2: np.ndarray,
                   *, stat: dict[str, Any] | None = None) -> PriorOverlay:
     """世界系先验 → 会话帧视图。``R2/t2``：xy 面 gauge，``p_world = R2 @ p_sess + t2``。
@@ -313,7 +325,7 @@ def project_prior(prior: PriorMap, R2: np.ndarray, t2: np.ndarray,
     x = prior.origin_xy[0] + (cols + 0.5) * prior.res_m
     y = prior.origin_xy[1] + (rows + 0.5) * prior.res_m
     P = np.column_stack([x, y])
-    r2 = np.asarray(R2, np.float64).reshape(2, 2)
+    r2 = _so2(R2)
     t = np.asarray(t2, np.float64).reshape(2)
     sess = (P - t) @ r2
     x0 = prior.origin_xy[0] + float(cols.min()) * prior.res_m
@@ -327,54 +339,66 @@ def project_prior(prior: PriorMap, R2: np.ndarray, t2: np.ndarray,
 
 
 def project_prior_tiles(prior: PriorMap, tiles: dict[tuple[int, int], dict[str, Any]],
-                        assign_R2: np.ndarray, assign_t2: np.ndarray,
                         *, tile_size_m: float,
                         stat: dict[str, Any] | None = None) -> PriorOverlay:
-    """**分片**投影：每片先验格用**它自己那一片**的 gauge（全局闸拒了之后的降级档）。
+    """**分片**投影：每片用**自己**的 gauge 投影先验，并只接受落回该片内的格（全局闸拒了之后的降级档）。
 
-    * ``tiles``：``{(i, j): {"R2": (2,2), "t2": (2,)}}``，i/j 是会话帧 ``tile_size_m`` 网格下标；
-    * ``assign_R2/t2``：**归属判定**用的变换（取全局 gauge）——只用来决定"这一格归哪一片"，
-      分片是米级尺度，归属判定对 gauge 的亚米级误差不敏感；真正画图用该片自己的 gauge；
-    * 没落在任何过闸片里的格**直接丢掉**（保持 unknown），绝不拿别的片的 gauge 顶替。
+    * ``tiles``：``{(i, j): {"R2": (2,2)|(3,3), "t2": (2,)}}``，i/j 是会话帧 ``tile_size_m`` 网格下标；
+    * 不再依赖已被拒的全局 gauge 做粗归属：每片按自身严格 SO(2) gauge 投影，只保留落入
+      ``[ti*size, (ti+1)*size) × [tj*size, (tj+1)*size)`` 的非 ``L_UNK`` 格；
+    * ``corners`` 严格按实际采纳（``used``）的投影格计算，不按整张先验无谓扩边。
 
     返回的是**一份** ``PriorOverlay``（各片投影完再拼）⇒ ``apply_into`` / 图层 / 测试全不用改。
     """
     lab = prior.labels
     nz = np.argwhere(lab != L_UNK)
-    if not len(nz) or not tiles:
+    size = float(tile_size_m)
+    if not len(nz) or not tiles or not (math.isfinite(size) and size > 0.0):
         empty = np.zeros((0, 2), np.float64)
         return PriorOverlay(labels=np.zeros(0, np.uint8), xy_session=empty,
                             corners=empty, stat=dict(stat or {}))
     rows, cols = nz[:, 0], nz[:, 1]
     P = np.column_stack([prior.origin_xy[0] + (cols + 0.5) * prior.res_m,
                          prior.origin_xy[1] + (rows + 0.5) * prior.res_m])
-    aR = np.asarray(assign_R2, np.float64).reshape(2, 2)
-    at = np.asarray(assign_t2, np.float64).reshape(2)
-    sess_assign = (P - at) @ aR                            # 粗投影：只用于决定归属哪一片
-    size = float(tile_size_m)
-    ij = np.floor(sess_assign / size).astype(np.int64) if size > 0 else np.zeros_like(
-        sess_assign, dtype=np.int64)
-    sess = np.empty_like(P)
-    used = np.zeros(len(P), bool)
-    for (ti, tj), tg in tiles.items():
-        m = (ij[:, 0] == int(ti)) & (ij[:, 1] == int(tj))
-        if not m.any():
+    src_labels = lab[rows, cols].astype(np.uint8)
+    sess_parts: list[np.ndarray] = []
+    lab_parts: list[np.ndarray] = []
+    for (ti, tj), tg in sorted(tiles.items()):
+        r2 = _so2(tg["R2"])
+        t2 = np.asarray(tg["t2"], np.float64).reshape(2)
+        if not (np.isfinite(r2).all() and np.isfinite(t2).all()):
             continue
-        sess[m] = (P[m] - np.asarray(tg["t2"], np.float64).reshape(2)) @ np.asarray(
-            tg["R2"], np.float64).reshape(2, 2)
-        used[m] = True
-    if not used.any():
+        x_lo, y_lo = int(ti) * size, int(tj) * size
+        x_hi, y_hi = x_lo + size, y_lo + size
+        # 将当前片四角用该片正变换映回世界系做 AABB 预筛（SO(2) 下为严格超集，避免对超大先验全量投影）。
+        tbox = np.array([[x_lo, y_lo], [x_hi, y_lo], [x_hi, y_hi], [x_lo, y_hi]], np.float64)
+        wbox = tbox @ r2.T + t2
+        pad = 1e-9
+        cand = ((P[:, 0] >= wbox[:, 0].min() - pad) & (P[:, 0] <= wbox[:, 0].max() + pad)
+                & (P[:, 1] >= wbox[:, 1].min() - pad) & (P[:, 1] <= wbox[:, 1].max() + pad))
+        if not cand.any():
+            continue
+        idx = np.flatnonzero(cand)
+        loc = (P[idx] - t2) @ r2
+        inside = ((loc[:, 0] >= x_lo) & (loc[:, 0] < x_hi)
+                  & (loc[:, 1] >= y_lo) & (loc[:, 1] < y_hi))
+        if not inside.any():
+            continue
+        sess_parts.append(loc[inside])
+        lab_parts.append(src_labels[idx[inside]])
+    if not sess_parts:
         empty = np.zeros((0, 2), np.float64)
         return PriorOverlay(labels=np.zeros(0, np.uint8), xy_session=empty,
                             corners=empty, stat=dict(stat or {}))
-    x0 = prior.origin_xy[0] + float(cols.min()) * prior.res_m
-    x1 = prior.origin_xy[0] + (float(cols.max()) + 1.0) * prior.res_m
-    y0 = prior.origin_xy[1] + float(rows.min()) * prior.res_m
-    y1 = prior.origin_xy[1] + (float(rows.max()) + 1.0) * prior.res_m
-    box = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float64)
-    keep = np.flatnonzero(used)
-    return PriorOverlay(labels=lab[rows, cols].astype(np.uint8)[keep], xy_session=sess[keep],
-                        corners=(box - at) @ aR, stat=dict(stat or {}))
+    sess = np.concatenate(sess_parts, axis=0)
+    labels = np.concatenate(lab_parts, axis=0)
+    half = 0.5 * float(prior.res_m)
+    x0 = float(sess[:, 0].min()) - half
+    x1 = float(sess[:, 0].max()) + half
+    y0 = float(sess[:, 1].min()) - half
+    y1 = float(sess[:, 1].max()) + half
+    corners = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float64)
+    return PriorOverlay(labels=labels, xy_session=sess, corners=corners, stat=dict(stat or {}))
 
 
 class PriorConsumer:
@@ -468,9 +492,7 @@ class PriorConsumer:
         # 池里有约束、但没一条与先验同根 ⇒ 坐标系对不上：如实报，不做任何估算（绝不混 gauge）。
         mismatch = self._table_base is not None and bool(self._cons) and not cons
         aligned = self._aligned(cons)
-        # TODO(LX-8, Batch 3): 暂传 strict_tol=False 以保留 pos_med > pos_tol_m 的粗全局解
-        # （供 _gate 报 gauge_pos_residual 与 _tiles_fallback 做粗归属）；待 project_prior_tiles 脱离全局 g 后移除。
-        g = None if mismatch else self._estimate(aligned, strict_tol=False)
+        g = None if mismatch else self._estimate(aligned)
         self._gauge = g
         self._split = None
         core = self._set_core(aligned, g)
@@ -482,15 +504,16 @@ class PriorConsumer:
             if not reason:
                 reason = split_reason
         self._overlay = None
+        self._tiles = {}
         if reason:
             # 降级档：全局一个刚体对不上整张图时，改问"哪几片对得上"（见 _tiles_fallback）。
-            # ⚠️ 坐标系不同根（mismatch）时不许走这条路 —— 那是"混 gauge"，不是"局部不准"。
-            if not mismatch and self._tiles_fallback(prior, aligned, g):
+            # ⚠️ 坐标系不同根（mismatch）或约束总数未达全局下限（gauge_too_few）时不许走这条路：
+            # 前者是"混 gauge"，后者会用少量片内约束（如 6–7 条）绕过全局门与交叉验证。
+            if not mismatch and reason != "gauge_too_few" and self._tiles_fallback(prior, aligned, g):
                 return
             self._publish(reason, g, prior)
             return
-        self._tiles = {}
-        r2 = np.asarray(g["R_G"], np.float64)[:2, :2]
+        r2 = _so2(g["R_G"])
         t2 = np.asarray(g["t_G"], np.float64)[:2]
         stat = {"base_sid": prior.base_sid, "built_wall": prior.meta.get("built_wall"),
                 "path": str(prior.path), "cells_free": int((prior.labels == L_FREE).sum()),
@@ -499,16 +522,17 @@ class PriorConsumer:
         self._publish("ok", g, prior)
 
     def _tiles_fallback(self, prior: PriorMap, aligned: list[dict[str, Any]],
-                        g: dict[str, Any]) -> bool:
+                        g: dict[str, Any] | None) -> bool:
         """全局闸拒了 ⇒ 改问"哪几片能对上"。过闸的那几片才注入，其余保持 unknown。
 
         返回 True = 已按分片注入（调用方直接 return）。**一格都过不了闸就返回 False**，
         交给调用方按原样报全局的拒绝原因 —— 分片是降级档，不是"总能画点什么"的借口。
+        分片投影完全使用各片自身 gauge，因此即使全局 ``g is None``（``gauge_degenerate``）也可兜底。
         """
         self._tiles = {}
-        if not self.cfg.tiles_enabled or g is None:
+        if not self.cfg.tiles_enabled:
             return False
-        if len(aligned) < int(self.cfg.tile_min_constraints):
+        if len(aligned) < max(int(self.cfg.min_constraints), int(self.cfg.tile_min_constraints)):
             return False
         xy = self._new_xy(aligned)
         if xy is None or len(xy) != len(aligned):
@@ -518,14 +542,12 @@ class PriorConsumer:
                        "ok": len(tiles), "rejects": why}
         if not tiles:
             return False
-        r2 = np.asarray(g["R_G"], np.float64)[:2, :2]
-        t2 = np.asarray(g["t_G"], np.float64)[:2]
         stat = {"base_sid": prior.base_sid, "built_wall": prior.meta.get("built_wall"),
                 "path": str(prior.path), "cells_free": int((prior.labels == L_FREE).sum()),
                 "cells_occ": int((prior.labels == L_OCC).sum()),
                 "tiles": dict(self._tiles)}
         self._overlay = self._maybe_strip_free(
-            project_prior_tiles(prior, tiles, r2, t2,
+            project_prior_tiles(prior, tiles,
                                 tile_size_m=float(self.cfg.tile_size_m), stat=stat))
         self._publish("ok_tiles", g, prior)
         return True
@@ -572,7 +594,7 @@ class PriorConsumer:
             out.append(c)
         return out
 
-    def _estimate(self, cons: list[dict[str, Any]], *, strict_tol: bool = True) -> dict[str, Any] | None:
+    def _estimate(self, cons: list[dict[str, Any]]) -> dict[str, Any] | None:
         """约束池 + 当前位姿 → gauge（``estimate_gauge``，口径与会话末采纳一致）。
 
         ``cons`` 必须是 ``_aligned`` 过的那份（每条都能查到两侧位姿）。
@@ -596,8 +618,7 @@ class PriorConsumer:
         if len(p_new) < 3:
             return None
         return estimate_gauge(np.array(R_old), np.array(p_old), np.array(R_ab), np.array(t_ab),
-                              np.array(R_new), np.array(p_new), np.array(w),
-                              strict_tol=strict_tol)
+                              np.array(R_new), np.array(p_new), np.array(w))
 
     def _set_core(self, aligned: list[dict[str, Any]], g: dict[str, Any] | None) -> list[dict[str, Any]]:
         """把这次估计的**内点核心**（= 真正参与 gauge 的那批约束）记下来给闸门/status 用。"""
@@ -673,8 +694,8 @@ class PriorConsumer:
         xy = self._new_xy(core)
         if xy is None or len(xy) < 3:
             return None, "gauge_unstable"
-        pa = xy @ np.asarray(ga["R_G"], np.float64)[:2, :2].T + np.asarray(ga["t_G"], np.float64)[:2]
-        pb = xy @ np.asarray(gb["R_G"], np.float64)[:2, :2].T + np.asarray(gb["t_G"], np.float64)[:2]
+        pa = xy @ _so2(ga["R_G"]).T + np.asarray(ga["t_G"], np.float64)[:2]
+        pb = xy @ _so2(gb["R_G"]).T + np.asarray(gb["t_G"], np.float64)[:2]
         split_m = float(np.median(np.linalg.norm(pa - pb, axis=1)))
         split_yaw = self._yaw_deg(ga) - self._yaw_deg(gb)
         split_yaw = abs((split_yaw + 180.0) % 360.0 - 180.0)
@@ -691,7 +712,7 @@ class PriorConsumer:
         ``tile_neighbor_m`` 内的约束（半径 > 片边长 ⇒ 相邻片的约束集高度重叠 ⇒ 片间 gauge
         连续，不会在片界上把地图撕开）。
 
-        片级闸只留"这一片撑不撑得起一个刚体"的三条（内点数 / 位置残差 / 旋转残差），
+        片级闸检查内点数 / 内点占比（``tile_min_inlier_frac``）/ 位置残差 / 旋转残差，
         **不做核心跨度**（局部本来就是局部）；约束够多时补做前后半交叉验证
         （会话帧随时间长转那种病在片内一样能被抓到）。
         """
@@ -710,14 +731,15 @@ class PriorConsumer:
             if len(sub) < int(c.tile_min_constraints):
                 why["few"] = why.get("few", 0) + 1
                 continue
-            # TODO(LX-8, Batch 3): 暂传 strict_tol=False 以保留 pos_residual 门与旧分片行为
-            # （_tile_gauges 尚缺 min_inlier_frac，strict_tol=True 在对称簇上会锁半数点）；待 LX-8 一并拆除。
-            g = self._estimate(sub, strict_tol=False)
+            g = self._estimate(sub)
             if g is None:
                 why["degenerate"] = why.get("degenerate", 0) + 1
                 continue
             if g["n_inlier"] < int(c.tile_min_inlier):
                 why["few_inliers"] = why.get("few_inliers", 0) + 1
+                continue
+            if g["n_inlier"] < float(c.tile_min_inlier_frac) * max(len(sub), 1):
+                why["inlier_frac"] = why.get("inlier_frac", 0) + 1
                 continue
             if g["pos_med"] > float(c.max_pos_med_m):
                 why["pos_residual"] = why.get("pos_residual", 0) + 1
@@ -731,7 +753,7 @@ class PriorConsumer:
                 if sreason:
                     why["unstable"] = why.get("unstable", 0) + 1
                     continue
-            out[key] = {"R2": np.asarray(g["R_G"], np.float64)[:2, :2],
+            out[key] = {"R2": _so2(g["R_G"]),
                         "t2": np.asarray(g["t_G"], np.float64)[:2]}
         return out, why
 

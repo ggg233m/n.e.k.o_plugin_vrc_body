@@ -5,15 +5,18 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
 from neko_anyadance_body.backend.nav_mapping import KeyframeGridMapper, NavSession
+from neko_anyadance_body.backend import nav_prior
 from neko_anyadance_body.backend.nav_prior import (L_FREE, L_OCC, L_UNK, PriorConfig,
                                                    PriorConsumer, PriorMap, load_prior,
-                                                   prior_dir, prior_meta, project_prior, write_prior)
+                                                   prior_dir, prior_meta, project_prior,
+                                                   project_prior_tiles, write_prior)
 
 
 def yaw(deg: float) -> np.ndarray:
@@ -354,11 +357,45 @@ class TestPriorConsumer(unittest.TestCase):
 
     def test_pos_residual_gate(self) -> None:
         self.write_sample()
-        recs, pn, po = synth(12, noise=2.0)     # ±2 m 交替散点：IRLS 剔不完，内点残差 1.6 > 0.5
-        c = self.consumer(pn, po)
+        # strict_tol=True 下 estimate_gauge 的 pos_tol_m=0.5 严格收紧：
+        # ±0.25 m（<=0.5）全部保留为内点，pos_med=0.25 > max_pos_med_m=0.1 ⇒ 诚实触发 gauge_pos_residual。
+        recs, pn, po = synth(12, noise=0.25)
+        c = PriorConsumer(
+            PriorConfig(max_pos_med_m=0.1), self.wdir, world_scale=0.755,
+            pose_of=lambda k: pn.get(int(k)),
+            pose_of_old=lambda sid, kf: po.get((str(sid), int(kf))),
+            table_base=lambda _sid: "ROOT")
         c.add_constraints(recs)
         self.assertIsNone(c.overlay())
-        self.assertEqual(c.status()["state"], "gauge_pos_residual")
+        st = c.status()
+        self.assertEqual(st["state"], "gauge_pos_residual")
+        self.assertEqual(st["tiles"]["ok"], 0)
+        self.assertGreaterEqual(st["tiles"]["rejects"].get("pos_residual", 0), 1)
+
+    def test_symmetric_bimodal_cluster_rejected_by_inlier_frac(self) -> None:
+        """6/12 对称 ±2 m 双簇在 strict_tol=True 下锁定 6/12（pos_med=0, frac=0.5），
+        须由 min_inlier_frac / tile_min_inlier_frac=0.6 诚实拒掉，而非放宽 estimate_gauge 容差。"""
+        self.write_sample()
+        recs, pn, po = synth(12, noise=2.0)
+        c_def = self.consumer(pn, po)
+        # 默认 tile_min_inlier_frac=0.6：分片直接拒掉 6/12（0.5 < 0.6）
+        xy = c_def._new_xy(recs)
+        assert xy is not None
+        tiles, why = c_def._tile_gauges(recs, xy)
+        self.assertEqual(tiles, {})
+        self.assertGreaterEqual(why.get("inlier_frac", 0), 1)
+        # 全局 min_inlier_frac=0.6 时整条链拒绝（全局 gauge_inlier_frac，分片同样报 inlier_frac）
+        c_strict = PriorConsumer(
+            PriorConfig(min_inlier_frac=0.6), self.wdir, world_scale=0.755,
+            pose_of=lambda k: pn.get(int(k)),
+            pose_of_old=lambda sid, kf: po.get((str(sid), int(kf))),
+            table_base=lambda _sid: "ROOT")
+        c_strict.add_constraints(recs)
+        self.assertIsNone(c_strict.overlay())
+        st = c_strict.status()
+        self.assertEqual(st["state"], "gauge_inlier_frac")
+        self.assertEqual(st["tiles"]["ok"], 0)
+        self.assertGreaterEqual(st["tiles"]["rejects"].get("inlier_frac", 0), 1)
 
     def test_time_drifting_frame_is_refused(self) -> None:
         """**live 那个 bug 的回归**：会话帧随时间在转时，前后半各估的 gauge 对不上 ⇒ 不许注入。
@@ -505,10 +542,14 @@ T_B = T_TRUE + np.array([1.5, 0.0])
 
 
 def two_clusters(n: int = 8, n_b: int | None = None, noise: float = 0.0):
-    """两片各自自洽、彼此不一致的约束集（模拟会话帧的局部形变）。"""
+    """两片各自自洽、彼此不一致的约束集（模拟会话帧的局部形变，附顺序 new_dist_m）。"""
     nb = n if n_b is None else n_b
     ra, pna, poa = synth(n, center=CLUSTER_A, t_true=T_TRUE, k0=0, noise=noise)
     rb, pnb, pob = synth(nb, center=CLUSTER_B, t_true=T_B, k0=n, noise=noise)
+    for i, rec in enumerate(ra):
+        rec["new_dist_m"] = float(i)
+    for i, rec in enumerate(rb):
+        rec["new_dist_m"] = float(n + i)
     return ra + rb, {**pna, **pnb}, {**poa, **pob}
 
 
@@ -586,7 +627,8 @@ class TestPriorTiles(unittest.TestCase):
         c = self.consumer(pn, po, cfg=PriorConfig(tiles_enabled=False))
         c.add_constraints(recs)
         self.assertIsNone(c.overlay())
-        self.assertEqual(c.status()["state"], "gauge_pos_residual")
+        # strict_tol=True 锁定单片 8/16，跨度 7/15=0.467 < 0.5 ⇒ 全局诚实报 gauge_core_local
+        self.assertEqual(c.status()["state"], "gauge_core_local")
         self.assertEqual(c.status()["tiles"], {})
 
     def test_every_tile_failing_reports_the_global_reason(self) -> None:
@@ -597,9 +639,158 @@ class TestPriorTiles(unittest.TestCase):
         c.add_constraints(recs)
         self.assertIsNone(c.overlay())
         st = c.status()
-        self.assertEqual(st["state"], "gauge_pos_residual")
+        # strict_tol=True 下全局退化（gauge_degenerate），单片 ±2 m 4/8 对称簇被 tile_min_inlier_frac=0.6
+        # （或 degenerate）全部拒掉，且最终对外仍报告全局原因 gauge_degenerate。
+        self.assertEqual(st["state"], "gauge_degenerate")
         self.assertEqual(st["tiles"]["ok"], 0)
-        self.assertGreaterEqual(st["tiles"]["rejects"].get("pos_residual", 0), 1)
+        self.assertGreaterEqual(st["tiles"]["n"], 2)
+        rej = st["tiles"]["rejects"]
+        self.assertTrue(set(rej).issubset({"inlier_frac", "degenerate"}), rej)
+        self.assertEqual(sum(rej.values()), st["tiles"]["n"])
+        self.assertGreaterEqual(rej.get("inlier_frac", 0), 1)
+
+    def test_gauge_too_few_never_falls_back_to_tiles(self) -> None:
+        """LX-8：6–7 条约束（< min_constraints=8）不得绕过全局门进入 _tiles_fallback。"""
+        self.write_sample()
+        for n in (6, 7):
+            recs, pn, po = synth(n, center=CLUSTER_A, t_true=T_TRUE)
+            c = self.consumer(pn, po)
+            c.add_constraints(recs)
+            self.assertIsNone(c.overlay(), f"n={n} 不得通过分片绕过全局门")
+            st = c.status()
+            self.assertEqual(st["state"], "gauge_too_few")
+            self.assertEqual(st["tiles"], {})
+
+    def test_tiles_rescue_when_global_gauge_is_degenerate(self) -> None:
+        """LX-8：三簇互不一致导致全局 strict_tol=True 返回 None 时，分片仍可用自身 gauge 兜底。"""
+        self.write_sample()
+        r1, p1, o1 = synth(6, center=CLUSTER_A, t_true=T_TRUE, k0=0, seed=1)
+        r2, p2, o2 = synth(6, center=CLUSTER_B, t_true=T_TRUE + np.array([2.0, 0.0]), k0=10, seed=2)
+        r3, p3, o3 = synth(6, center=(-20.0, 12.0), t_true=T_TRUE + np.array([0.0, 2.5]), k0=20, seed=3)
+        c = self.consumer({**p1, **p2, **p3}, {**o1, **o2, **o3}, cfg=PriorConfig(inject_free=True))
+        c.add_constraints(r1 + r2 + r3)
+        ovl = c.overlay()
+        self.assertIsNotNone(ovl)
+        st = c.status()
+        self.assertEqual(st["state"], "ok_tiles")
+        self.assertIsNone(st["gauge"])
+        self.assertGreaterEqual(st["tiles"]["ok"], 1)
+        assert ovl is not None
+        self.assertTrue(np.allclose(ovl.xy_session, np.array(
+            [[-2.45, -0.25], [-2.35, -0.25], [-2.45, -0.15], [-2.35, -0.15]]), atol=1e-6))
+
+    def test_tile_inlier_frac_rejects_sparse_core_in_noisy_pool(self) -> None:
+        """LX-8：单片 4/100 噪声池虽满足 tile_min_inlier=4，须被 tile_min_inlier_frac=0.6 拒掉。"""
+        self.write_sample()
+        recs, pn, po = synth(100, center=CLUSTER_A, t_true=T_TRUE)
+        c = self.consumer(pn, po)
+        xy = c._new_xy(recs)
+        assert xy is not None
+        fake_g = {
+            "R_G": np.eye(3), "t_G": np.array([T_TRUE[0], T_TRUE[1], 0.0]),
+            "n": 100, "n_inlier": 4, "pos_med": 0.01, "rot_med": 0.1,
+            "inlier": np.array([i < 4 for i in range(100)], bool),
+        }
+        with mock.patch.object(c, "_estimate", return_value=fake_g):
+            tiles, why = c._tile_gauges(recs, xy)
+        self.assertEqual(tiles, {})
+        self.assertGreaterEqual(why.get("inlier_frac", 0), 1)
+
+    def test_estimate_gauge_always_uses_default_strict_tol(self) -> None:
+        """LX-8：已拆除两处 strict_tol=False 临时桥接，全局与分片均不再传 strict_tol=False。"""
+        self.write_sample()
+        orig = nav_prior.estimate_gauge
+        calls: list[dict] = []
+
+        def spy(*args, **kwargs):
+            calls.append(dict(kwargs))
+            return orig(*args, **kwargs)
+
+        with mock.patch.object(nav_prior, "estimate_gauge", side_effect=spy):
+            recs, pn, po = two_clusters()
+            c = self.consumer(pn, po)
+            c.add_constraints(recs)
+            c.overlay()
+            self.assertEqual(c.status()["state"], "ok_tiles")
+            recs2, pn2, po2 = synth(12)
+            c2 = self.consumer(pn2, po2)
+            c2.add_constraints(recs2)
+            c2.overlay()
+            self.assertEqual(c2.status()["state"], "ok")
+        self.assertTrue(calls)
+        for kw in calls:
+            self.assertTrue(kw.get("strict_tol", True), f"不应再传 strict_tol=False：{kw}")
+
+    def test_so2_and_tiled_projection_bounds_and_corners(self) -> None:
+        """LX-8：严格 SO(2) 消除 pitch/roll 缩放；分片按自身 gauge 投影过滤半开区间；corners 仅包 used 格。"""
+        # 1) 非正交倾斜矩阵 Rz(40°) @ Ry(30°) @ Rx(15°)：投影应与纯 Rz(40°) 严格一致
+        def ry(deg: float) -> np.ndarray:
+            a = math.radians(deg)
+            return np.array([[math.cos(a), 0.0, math.sin(a)], [0.0, 1.0, 0.0], [-math.sin(a), 0.0, math.cos(a)]])
+
+        def rx(deg: float) -> np.ndarray:
+            a = math.radians(deg)
+            return np.array([[1.0, 0.0, 0.0], [0.0, math.cos(a), -math.sin(a)], [0.0, math.sin(a), math.cos(a)]])
+
+        r_pure = yaw(40.0)
+        r_tilt = r_pure @ ry(30.0) @ rx(15.0)
+        self.assertLess(np.linalg.norm(r_tilt[:2, 0]), 0.9)  # 确认原始 [:2,:2] 确有缩放
+        prior = sample_prior()
+        t2 = np.array([1.2, -0.5])
+        ovl_pure = project_prior(prior, r_pure[:2, :2], t2)
+        ovl_tilt = project_prior(prior, r_tilt[:2, :2], t2)
+        np.testing.assert_allclose(ovl_tilt.xy_session, ovl_pure.xy_session, atol=1e-12)
+
+        # _cross_check 同样使用严格 SO(2)：仅 pitch 不同的两半估计 split_m 应为 0
+        recs, pn, po = synth(8)
+        c = self.consumer(pn, po)
+        ga = {"R_G": r_pure, "t_G": np.array([1.2, -0.5, 0.0])}
+        gb = {"R_G": r_tilt, "t_G": np.array([1.2, -0.5, 0.0])}
+        with mock.patch.object(c, "_estimate", side_effect=[ga, gb]):
+            st_split, why = c._cross_check(recs)
+        self.assertEqual(why, "")
+        assert st_split is not None
+        self.assertEqual(st_split["split_m"], 0.0)
+
+        # 2) project_prior_tiles：半开区间 [0, 8)×[0, 8) + 远离的未使用格不得撑大 corners + 旋转预筛无漏格
+        lab = np.zeros((600, 600), np.uint8)
+        res = 0.1
+        # origin=(0, 0)：格心 = (col+0.5, row+0.5)*0.1
+        lab[10, 10] = L_OCC    # (1.05, 1.05) -> 在 tile (0,0) 内
+        lab[0, 0] = L_OCC      # (0.05, 0.05) -> 在 tile (0,0) 内
+        lab[10, 80] = L_OCC    # (8.05, 1.05) -> 落在 tile (1,0)，不得进入 tile (0,0)
+        lab[550, 550] = L_OCC  # (55.05, 55.05) -> 远处未验证片，不得撑大 corners
+        big_prior = PriorMap(labels=lab, origin_xy=np.array([0.0, 0.0]), res_m=res,
+                             world_scale=1.0, base_sid="ROOT", meta={}, path=Path("mem://p"))
+        ovl_t = project_prior_tiles(
+            big_prior, {(0, 0): {"R2": r_tilt, "t2": np.array([0.0, 0.0])}}, tile_size_m=8.0)
+        self.assertTrue(len(ovl_t.xy_session) >= 1)
+        self.assertTrue(np.all((ovl_t.xy_session[:, 0] >= 0.0) & (ovl_t.xy_session[:, 0] < 8.0)))
+        self.assertTrue(np.all((ovl_t.xy_session[:, 1] >= 0.0) & (ovl_t.xy_session[:, 1] < 8.0)))
+
+        # 纯平移验证精确半开边界（x == 8.0 被拒，x == 0.0 被收）与紧凑 corners
+        ovl_id = project_prior_tiles(
+            big_prior, {(0, 0): {"R2": np.eye(2), "t2": np.array([0.05, 0.05])}}, tile_size_m=8.0)
+        # (0.05, 0.05)-(0.05,0.05)=(0,0) 收入；(1.05,1.05)->(1.0,1.0) 收入；(8.05,1.05)->(8.0,1.0) 拒收
+        self.assertEqual(len(ovl_id.xy_session), 2)
+        np.testing.assert_allclose(ovl_id.xy_session, [[0.0, 0.0], [1.0, 1.0]], atol=1e-12)
+        np.testing.assert_allclose(
+            ovl_id.corners, [[-0.05, -0.05], [1.05, -0.05], [1.05, 1.05], [-0.05, 1.05]], atol=1e-12)
+
+        # 3) 45° 旋转 + 平移下验证世界系 AABB 预筛与全量暴力投影逐格一致（四角不漏格）
+        r45 = yaw(45.0)[:2, :2]
+        t_rot = np.array([5.0, -3.0])
+        lab_rot = np.zeros((200, 200), np.uint8)
+        rng = np.random.default_rng(7)
+        lab_rot[rng.integers(0, 200, 500), rng.integers(0, 200, 500)] = L_OCC
+        rot_prior = PriorMap(labels=lab_rot, origin_xy=np.array([-5.0, -5.0]), res_m=0.1,
+                             world_scale=1.0, base_sid="ROOT", meta={}, path=Path("mem://r"))
+        ovl_rot = project_prior_tiles(rot_prior, {(0, 0): {"R2": r45, "t2": t_rot}}, tile_size_m=8.0)
+        nz = np.argwhere(lab_rot != L_UNK)
+        P_all = np.column_stack([-5.0 + (nz[:, 1] + 0.5) * 0.1, -5.0 + (nz[:, 0] + 0.5) * 0.1])
+        brute = (P_all - t_rot) @ r45
+        keep_b = (brute[:, 0] >= 0.0) & (brute[:, 0] < 8.0) & (brute[:, 1] >= 0.0) & (brute[:, 1] < 8.0)
+        np.testing.assert_allclose(ovl_rot.xy_session, brute[keep_b], atol=1e-12)
 
     def test_tile_with_too_few_constraints_is_skipped(self) -> None:
         """约束不够的片自己不注入（rejects.few），不影响别的片。

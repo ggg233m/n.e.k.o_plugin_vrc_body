@@ -233,9 +233,30 @@ def relative_pose(map_kf: KeyframeFeatures, query: KeyframeFeatures, cfg: LoopCo
         return None, "pnp_nonfinite"
     return {"R_ab": R_ab, "t_ab": t_ab, "inliers": int(len(idx_ok)), "coverage": round(coverage, 3),
             "reproj_px": round(err, 2)}, "ok"
+def _component_anchors(n: int, I: np.ndarray, J: np.ndarray, W: np.ndarray) -> np.ndarray:
+    """返回每个正权连通分量中下标最小的节点（升序），用于锚定断段后的多分量拉普拉斯。"""
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u, v, w in zip(I.tolist(), J.tolist(), W.tolist()):
+        if w > 0.0:
+            ru, rv = _find(u), _find(v)
+            if ru != rv:
+                if ru < rv:
+                    parent[rv] = ru
+                else:
+                    parent[ru] = rv
+    return np.array([i for i in range(n) if parent[i] == i], dtype=int)
+
+
 def _solve_laplacian(n: int, I: np.ndarray, J: np.ndarray, Z: np.ndarray, W: np.ndarray,
-                     x0: np.ndarray) -> np.ndarray:
-    """min Σ w‖x_j − x_i − z‖²，x_0 = x0 固定 → n×D。边 (I, J, Z, W) 已向量化。
+                     x0: np.ndarray, anchors: np.ndarray | None = None) -> np.ndarray:
+    """min Σ w‖x_j − x_i − z‖²，默认固定 x_0 = x0（或固定 ``anchors`` 各节点）→ n×D。边 (I, J, Z, W) 已向量化。
 
     ``D`` 由 ``Z`` 的列数与 ``x0`` 的长度决定（2=只解 xy，3=解 xyz）。
     法方程是**加权图拉普拉斯**，与维数无关 —— 所以从 2 改到 3 只改这一处循环，
@@ -254,11 +275,19 @@ def _solve_laplacian(n: int, I: np.ndarray, J: np.ndarray, Z: np.ndarray, W: np.
     rows = np.concatenate([I, J, I, J])
     cols = np.concatenate([I, J, J, I])
     vals = np.concatenate([W, W, -W, -W])
-    keep = rows != 0                      # 首节点那一行换成 x_0 = x0
-    rows = np.append(rows[keep], 0)
-    cols = np.append(cols[keep], 0)
-    vals = np.append(vals[keep], 1.0)
-    g[0] = x0
+    if anchors is None:
+        anchor_idx = np.array([0], dtype=int)
+        anchor_val = np.asarray(x0, dtype=float).reshape(1, D)
+    else:
+        anchor_idx = np.asarray(anchors, dtype=int).ravel()
+        anchor_val = np.asarray(x0, dtype=float).reshape(len(anchor_idx), D)
+    anchor_mask = np.zeros(n, dtype=bool)
+    anchor_mask[anchor_idx] = True
+    keep = ~anchor_mask[rows]             # 锚点行换成 x_a = x0_a，避免多分量拉普拉斯奇异
+    rows = np.concatenate([rows[keep], anchor_idx])
+    cols = np.concatenate([cols[keep], anchor_idx])
+    vals = np.concatenate([vals[keep], np.ones(len(anchor_idx), dtype=float)])
+    g[anchor_idx] = anchor_val
     try:
         from scipy.sparse import csc_matrix
         from scipy.sparse.linalg import splu
@@ -312,6 +341,10 @@ class LoopCloser:
         self._x: dict[int, np.ndarray] = {}
         self.loops: list[_Loop] = []
         self.rejects: dict[str, int] = {}
+        # 段断裂标记：break_segment() 之后加入的下一个关键帧不与上一帧建里程计边，
+        # 避免传送/重生或 HMD yaw_jump 把两段轨迹用 σ≈0.06 m 强粘在一起。
+        self._break_next = False
+        self._segment_starts: set[int] = set()
         # 回环健康度：距上次**接受**回环过去了多少关键帧 / 多少 OSC 路程。
         # 「尾部长期 0 回环」此前没有任何外显，只能事后翻录制才发现（见
         # Docs/archive/停顿后地图错位-根因诊断（2026-10-01）.md §七.3），这里让它自己报警。
@@ -428,6 +461,14 @@ class LoopCloser:
         return T
 
     # ---- 建图 ----
+    def break_segment(self) -> None:
+        """断开当前关键帧与下一个加入关键帧之间的里程计边（供传送/重生/yaw_jump 调用）。
+
+        对空图调用为空操作；在下一关键帧加入前重复调用幂等。
+        """
+        if self._order:
+            self._break_next = True
+
     def _drift_radius(self, path_m: float) -> float:
         c = self.cfg
         return min(c.search_max_m, c.search_base_m + c.search_frac * path_m)
@@ -441,10 +482,13 @@ class LoopCloser:
         T_dr = np.asarray(T_dr, float)
         node = _Node(T_dr[:3, :3].copy(), T_dr[:2, 3].copy(), float(dist_m), feat,
                      dr_z=float(T_dr[2, 3]) if self.cfg.enable_z else 0.0)
-        if self._order:
+        if self._order and not self._break_next:
             p = self._order[-1]
             self._x[k] = self._extend(self._x[p] + self._delta(node, self._nodes[p]))
         else:
+            if self._order and self._break_next:
+                self._segment_starts.add(k)
+            self._break_next = False
             self._x[k] = self._extend(node.dr_xy.copy())
         self._nodes[k] = node
         self._order.append(k)
@@ -472,6 +516,7 @@ class LoopCloser:
                 self._bow_reason = "add_error"
         if accepted:
             x_prev = {kid: v.copy() for kid, v in self._x.items()}
+            w_prev = [L.weight for L in self.loops[:n_loops_prev]]
             last_kf_prev = self._last_loop_kf
             last_idx_prev = self._last_loop_idx
             last_dist_prev = self._last_loop_dist_m
@@ -481,6 +526,8 @@ class LoopCloser:
             if self.optimize() is False:
                 self._x = x_prev
                 del self.loops[n_loops_prev:]
+                for L, w in zip(self.loops, w_prev):
+                    L.weight = w
                 self._loop_anchored = anchored_prev
                 self._last_loop_kf = last_kf_prev
                 self._last_loop_idx = last_idx_prev
@@ -625,6 +672,8 @@ class LoopCloser:
         idx = {k: i for i, k in enumerate(self._order)}
         edges: list[tuple[int, int, np.ndarray, float]] = []
         for p, k in zip(self._order, self._order[1:]):
+            if k in self._segment_starts:
+                continue
             path = max(0.0, self._nodes[k].dist_m - self._nodes[p].dist_m)
             sig = (c.odo_sigma0_m + c.odo_sigma_frac * path) / s
             if not (math.isfinite(sig) and sig > 0.0):
@@ -642,7 +691,9 @@ class LoopCloser:
         lz = np.array([np.asarray(L.z, float).ravel()[:D].tolist() for L in self.loops],
                       float).reshape(-1, D)
         lsig = np.array([L.sigma for L in self.loops], float)
-        lw = np.array([L.weight for L in self.loops], float)
+        # 每轮 optimize() 从 lw=1.0 冷启动，避免沿用历史 L.weight 带来的 1-vs-1 顺序滞回；
+        # 求解成功后再把收敛权重写回 L.weight 供诊断/status 查看（失败时原 L.weight 保持不变）。
+        lw = np.ones(len(self.loops), float)
         if self.loops and (not np.isfinite(lsig).all() or np.any(lsig <= 0.0)):
             return False
         for _ in range(max(1, iterations)):
@@ -652,8 +703,19 @@ class LoopCloser:
             W = np.concatenate([ow, np.maximum(lw, 1e-6) / (lsig * lsig)])
             if not (np.isfinite(Z).all() and np.isfinite(W).all() and np.isfinite(x0).all()):
                 return False
+            anchors = (None if (not self._segment_starts and bool(np.all(ow > 0.0)))
+                       else _component_anchors(n, I, J, W))
             try:
-                x = np.asarray(_solve_laplacian(n, I, J, Z, W, x0), dtype=float)
+                if anchors is None or (len(anchors) == 1 and anchors[0] == 0):
+                    x = np.asarray(_solve_laplacian(n, I, J, Z, W, x0), dtype=float)
+                else:
+                    x_anc = np.array(
+                        [self._extend(self._nodes[self._order[int(a)]].dr_xy) for a in anchors],
+                        dtype=float,
+                    )
+                    if not np.isfinite(x_anc).all():
+                        return False
+                    x = np.asarray(_solve_laplacian(n, I, J, Z, W, x_anc, anchors=anchors), dtype=float)
             except (np.linalg.LinAlgError, ValueError, RuntimeError):
                 return False
             if x.shape != (n, D) or not np.isfinite(x).all():
@@ -702,16 +764,43 @@ class LoopCloser:
             return {"anchored_kf": 0, "anchored_frac": None,
                     "uncovered_m": None, "uncovered_frac": None,
                     "uncovered_since_kf": None}
-        anchored = self._loop_anchored & set(order)
-        total_m = max(0.0, self._nodes[order[-1]].dist_m - self._nodes[order[0]].dist_m)
-        # 尾部无回环：从最后一个被锚定的关键帧量到末尾。一个都没锚定时 = 全片。
-        if anchored:
-            last = max(order.index(k) for k in anchored)   # 取**最后出现**的锚定帧
-            tail_k = order[last]
-            tail_m = max(0.0, self._nodes[order[-1]].dist_m - self._nodes[tail_k].dist_m)
+        pos = {k: i for i, k in enumerate(order)}
+        anchored = [k for k in self._loop_anchored if k in pos]
+        if self._segment_starts:
+            cum = [0.0] * len(order)
+            seg_start = 0
+            for i in range(1, len(order)):
+                k = order[i]
+                if k in self._segment_starts:
+                    cum[i] = cum[i - 1]
+                    seg_start = i
+                else:
+                    step = self._nodes[k].dist_m - self._nodes[order[i - 1]].dist_m
+                    cum[i] = cum[i - 1] + (step if math.isfinite(step) and step > 0.0 else 0.0)
+            total_m = cum[-1]
+            if anchored:
+                last = max(pos[k] for k in anchored)
+                if last < seg_start:
+                    tail_k = order[seg_start]
+                    tail_m = total_m - cum[seg_start]
+                else:
+                    tail_k = order[last]
+                    tail_m = total_m - cum[last]
+            else:
+                tail_k = order[0]
+                tail_m = total_m
         else:
-            tail_k = order[0]
-            tail_m = total_m
+            raw_total = self._nodes[order[-1]].dist_m - self._nodes[order[0]].dist_m
+            total_m = raw_total if math.isfinite(raw_total) and raw_total > 0.0 else 0.0
+            # 尾部无回环：从最后一个被锚定的关键帧量到末尾。一个都没锚定时 = 全片。
+            if anchored:
+                last = max(pos[k] for k in anchored)   # 取**最后出现**的锚定帧
+                tail_k = order[last]
+                raw_tail = self._nodes[order[-1]].dist_m - self._nodes[tail_k].dist_m
+                tail_m = raw_tail if math.isfinite(raw_tail) and raw_tail > 0.0 else 0.0
+            else:
+                tail_k = order[0]
+                tail_m = total_m
         return {
             "anchored_kf": int(len(anchored)),
             "anchored_frac": round(len(anchored) / len(order), 4),
@@ -732,6 +821,7 @@ class LoopCloser:
             kf_since = len(self._order) - 1 - self._last_loop_idx
             path_since = self._nodes[self._order[-1]].dist_m - (self._last_loop_dist_m or 0.0)
         return {"keyframes": len(self._order), "loops": len(self.loops),
+                "segments": (len(self._segment_starts & set(self._order)) + 1) if self._order else 0,
                 "last_loop_keyframe": self._last_loop_kf,
                 "kf_since_last_loop": kf_since,
                 "path_since_last_loop_m": round(path_since, 1),

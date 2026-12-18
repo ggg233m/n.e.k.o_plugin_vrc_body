@@ -693,5 +693,185 @@ class Lx3GuardTest(unittest.TestCase):
         self.assertEqual(len(lc.loops), 1)
 
 
+class Lx4LoopHardeningTest(unittest.TestCase):
+    """LX-4：Cauchy IRLS 权重冷启动去滞回、失败保留原权重，以及 break_segment() 断段与多分量求解。"""
+
+    def test_optimize_resets_cauchy_weights_no_hysteresis(self) -> None:
+        from neko_anyadance_body.backend.nav_loop import _Loop
+
+        def build(order: tuple[int, ...], init_weights: tuple[float, ...]) -> LoopCloser:
+            lc = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+            # 10 步向 +x 走（总 5 m），两条互相矛盾的 (0, 10) 回环边
+            for k in range(11):
+                lc.add_keyframe(k, pose(k * 0.5, 0.0), k * 0.5 * S, None)
+            cand = [
+                _Loop(0, 10, np.array([5.0, 0.0]), 0.10, {"inliers": 80}, weight=1.0),
+                _Loop(0, 10, np.array([5.0, 3.0]), 0.10, {"inliers": 80}, weight=1.0),
+                _Loop(0, 10, np.array([5.0, 0.0]), 0.10, {"inliers": 80}, weight=1.0),
+            ]
+            lc.loops = [_Loop(cand[i].a, cand[i].b, cand[i].z.copy(), cand[i].sigma,
+                              dict(cand[i].info), weight=w)
+                        for i, w in zip(order, init_weights)]
+            return lc
+
+        # 即使第一条真回环带着陈旧极小权重 1e-6，optimize() 也必须从 lw=1.0 重算并恢复权重
+        lc_stale = build((0, 1, 2), (1e-6, 1.0, 1.0))
+        lc_fresh = build((0, 1, 2), (1.0, 1.0, 1.0))
+        lc_perm = build((1, 0, 2), (1.0, 1e-6, 0.01))
+        d_stale = lc_stale.optimize()
+        d_fresh = lc_fresh.optimize()
+        lc_perm.optimize()
+        self.assertIsNot(d_stale, False)
+        self.assertIsNot(d_fresh, False)
+        for k in range(11):
+            np.testing.assert_allclose(lc_stale._x[k], lc_fresh._x[k], atol=1e-10)
+            np.testing.assert_allclose(lc_perm._x[k], lc_fresh._x[k], atol=1e-10)
+        # 两条一致边权重恢复为 >0.5，矛盾边被显著降权且写回 L.weight 供诊断
+        self.assertGreater(lc_stale.loops[0].weight, 0.8)
+        self.assertLess(lc_stale.loops[1].weight, 0.2)
+        self.assertGreater(lc_stale.loops[2].weight, 0.8)
+        self.assertAlmostEqual(lc_stale.loops[0].weight, lc_fresh.loops[0].weight, places=10)
+        self.assertAlmostEqual(lc_stale.loops[1].weight, lc_fresh.loops[1].weight, places=10)
+        self.assertAlmostEqual(lc_perm.loops[0].weight, lc_fresh.loops[1].weight, places=10)
+        self.assertEqual(lc_stale.status()["loops_downweighted"], 1)
+
+    def test_optimize_failure_preserves_existing_loop_weights(self) -> None:
+        from neko_anyadance_body.backend.nav_loop import _Loop
+
+        lc = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        for k in range(4):
+            lc.add_keyframe(k, pose(float(k), 0.0), float(k) * S, None)
+        lc.loops.append(_Loop(0, 3, np.array([3.0, 0.0]), 0.1, {"inliers": 60}, weight=0.42))
+        x_snap = {k: v.copy() for k, v in lc._x.items()}
+
+        for patch_kw in ({"side_effect": RuntimeError("Factor is exactly singular")},
+                         {"return_value": np.full((4, 2), np.nan)},
+                         {"return_value": np.full((4, 2), np.inf)}):
+            with mock.patch.object(nav_loop, "_solve_laplacian", **patch_kw):
+                self.assertIs(lc.optimize(), False)
+            self.assertEqual(lc.loops[0].weight, 0.42)
+            for k, v in x_snap.items():
+                np.testing.assert_array_equal(lc._x[k], v)
+
+        # add_keyframe() 失败回滚时也保留原有回环的 L.weight
+        f0 = feat()
+        f4 = feat()
+        lc._nodes[0].feat = f0
+        lc._nodes[3].dist_m = 5.0
+        with (mock.patch.object(nav_loop, "relative_pose",
+                                return_value=({"R_ab": np.eye(3), "t_ab": np.array([3.0, 0.0, 0.0]),
+                                               **OK_REL}, "ok")),
+              mock.patch.object(nav_loop, "_solve_laplacian", return_value=np.full((5, 2), np.nan))):
+            acc = lc.add_keyframe(4, pose(3.0, 0.0), 6.0, f4)
+        self.assertEqual(acc, [])
+        self.assertEqual(len(lc.loops), 1)
+        self.assertEqual(lc.loops[0].weight, 0.42)
+
+    def test_break_segment_disconnects_odometry_and_anchors_components(self) -> None:
+        from neko_anyadance_body.backend.nav_loop import _Loop, _solve_laplacian
+
+        lc = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        self.assertEqual(lc.status()["segments"], 0)
+        lc.break_segment()  # 空图空操作
+        lc.add_keyframe(0, pose(0.0, 0.0), 0.0, None)
+        lc.add_keyframe(1, pose(1.0, 0.0), 1.0 * S, None)
+        # 模拟段 0 已有平移修正，下一段起点不应继承段 0 偏移
+        lc._x[1] = np.array([1.5, -0.5])
+        lc.break_segment()
+        lc.break_segment()  # 重复调用幂等
+        with self.assertRaises(ValueError):
+            lc.add_keyframe(1, pose(2.0, 0.0), 2.0 * S, None)  # 非递增 id 不得消耗断段标记
+        lc.add_keyframe(2, pose(100.0, 50.0), 2.0 * S, None)
+        lc.add_keyframe(3, pose(101.0, 50.0), 3.0 * S, None)
+        self.assertEqual(lc.status()["segments"], 2)
+        np.testing.assert_allclose(lc._x[2], [100.0, 50.0], atol=1e-12)
+        np.testing.assert_allclose(lc._x[3], [101.0, 50.0], atol=1e-12)
+
+        # 多分量独立求解：不奇异、无 NaN、两段各自保持锚定，不互相拉扯
+        res = lc.optimize()
+        self.assertIsNot(res, False)
+        np.testing.assert_allclose(lc._x[0], [0.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(lc._x[1], [1.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(lc._x[2], [100.0, 50.0], atol=1e-12)
+        np.testing.assert_allclose(lc._x[3], [101.0, 50.0], atol=1e-12)
+
+        # 段 1 内部回环只拉段 1，不动段 0
+        lc.loops.append(_Loop(2, 3, np.array([1.0, 0.5]), 0.05, {"inliers": 80}))
+        self.assertIsNot(lc.optimize(), False)
+        np.testing.assert_allclose(lc._x[0], [0.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(lc._x[1], [1.0, 0.0], atol=1e-12)
+        self.assertGreater(lc._x[3][1], 50.2)
+
+        # 跨段回环 (0, 2) 连通两段后：仅锚定 0，段 1 刚性吸到段 0，段 0 零张力
+        lc.loops = [_Loop(0, 2, np.array([2.0, -1.0]), 0.05, {"inliers": 80})]
+        self.assertIsNot(lc.optimize(), False)
+        np.testing.assert_allclose(lc._x[0], [0.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(lc._x[1], [1.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(lc._x[2], [2.0, -1.0], atol=1e-9)
+        np.testing.assert_allclose(lc._x[3], [3.0, -1.0], atol=1e-9)
+
+        # 全部孤立节点（0 条里程边、0 条回环边）也不奇异
+        lc_iso = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        lc_iso.add_keyframe(0, pose(0.0, 0.0), 0.0, None)
+        lc_iso.break_segment()
+        lc_iso.add_keyframe(1, pose(5.0, -2.0), 0.0, None)
+        lc_iso.break_segment()
+        lc_iso.add_keyframe(2, pose(-3.0, 4.0), 0.0, None)
+        self.assertEqual(lc_iso.status()["segments"], 3)
+        self.assertEqual(lc_iso.optimize(), 0.0)
+        np.testing.assert_allclose(lc_iso._x[2], [-3.0, 4.0], atol=1e-12)
+
+        # 直接校验 _solve_laplacian 多锚点接口
+        x_dir = _solve_laplacian(
+            3, np.array([], int), np.array([], int), np.zeros((0, 2)), np.array([], float),
+            np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]), anchors=np.array([0, 1, 2]),
+        )
+        np.testing.assert_allclose(x_dir, [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], atol=1e-12)
+
+    def test_coverage_with_disconnected_segments(self) -> None:
+        # 连续递增 dist_m：段 0 锚定在 1，断段后段 1 未锚定，不计入跨段跳变距离 (12-10)
+        lc = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        lc.add_keyframe(0, pose(0.0, 0.0), 0.0, None)
+        lc.add_keyframe(1, pose(1.0, 0.0), 10.0, None)
+        lc._loop_anchored.update({0, 1})
+        lc.break_segment()
+        lc.add_keyframe(2, pose(50.0, 0.0), 12.0, None)
+        lc.add_keyframe(3, pose(51.0, 0.0), 15.0, None)
+        cv = lc.coverage()
+        self.assertEqual(cv["uncovered_since_kf"], 2)
+        self.assertEqual(cv["uncovered_m"], round(3.0 * S, 1))
+        self.assertAlmostEqual(cv["uncovered_frac"], 3.0 / 13.0, places=4)
+
+        # 断段后 dist_m 归零也不得把 uncovered_m 误钳为 0
+        lc_rst = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        lc_rst.add_keyframe(0, pose(0.0, 0.0), 0.0, None)
+        lc_rst.add_keyframe(1, pose(1.0, 0.0), 10.0, None)
+        lc_rst._loop_anchored.update({0, 1})
+        lc_rst.break_segment()
+        lc_rst.add_keyframe(2, pose(0.0, 0.0), 0.0, None)
+        lc_rst.add_keyframe(3, pose(1.0, 0.0), 5.0, None)
+        cv_rst = lc_rst.coverage()
+        self.assertEqual(cv_rst["uncovered_since_kf"], 2)
+        self.assertEqual(cv_rst["uncovered_m"], round(5.0 * S, 1))
+        self.assertAlmostEqual(cv_rst["uncovered_frac"], 5.0 / 15.0, places=4)
+
+        # 段 1 末帧被锚定后 uncovered_m 归零
+        lc_rst._loop_anchored.add(3)
+        cv_anc = lc_rst.coverage()
+        self.assertEqual(cv_anc["uncovered_since_kf"], 3)
+        self.assertEqual(cv_anc["uncovered_m"], 0.0)
+
+        # 两段全无回环：uncovered_frac == 1.0
+        lc_none = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        lc_none.add_keyframe(0, pose(0.0, 0.0), 0.0, None)
+        lc_none.add_keyframe(1, pose(1.0, 0.0), 10.0, None)
+        lc_none.break_segment()
+        lc_none.add_keyframe(2, pose(0.0, 0.0), 0.0, None)
+        lc_none.add_keyframe(3, pose(1.0, 0.0), 5.0, None)
+        cv_none = lc_none.coverage()
+        self.assertEqual(cv_none["uncovered_since_kf"], 0)
+        self.assertAlmostEqual(cv_none["uncovered_frac"], 1.0, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()
