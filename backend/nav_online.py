@@ -31,6 +31,7 @@ from __future__ import annotations
 import base64
 import copy
 import ctypes
+import inspect
 import json
 import math
 import os
@@ -1617,22 +1618,24 @@ class OnlineNavigator:
             self._align_out: dict | None = None
             self._align_thread: threading.Thread | None = None
         # 在线增量 3D 语义 OBB 建图（零 GPU 显存，异步云端 VLM）。
-        self._semantic: IncrementalSemanticMap | None = None
-        self._semantic_vlm: SemanticVlmWorker | None = None
-        self._semantic_reason = "not_started"
-        self._semantic_saved_at = -math.inf
-        self._semantic_saved_rev = -1
-        self._semantic_save_path_str: str | None = None
-        self._semantic_last_hazards = 0
+        with self._state_lock:
+            self._semantic: IncrementalSemanticMap | None = None
+            self._semantic_vlm: SemanticVlmWorker | None = None
+            self._semantic_reason = "not_started"
+            self._semantic_saved_at = -math.inf
+            self._semantic_saved_rev = -1
+            self._semantic_save_path_str: str | None = None
+            self._semantic_last_hazards: tuple[Any, ...] | None = None
+            self._semantic_last_status: dict[str, Any] | None = None
+            self._semantic_reproj_busy = False
+            self._semantic_reproj_thread: threading.Thread | None = None
         self._semantic_dark_skipped = 0
         self._active_landmark: dict[str, Any] | None = None
         self._last_yaw_rate_dps = 0.0
         self._semantic_loop_at = -math.inf
         self._semantic_carve_seq = 0
-        self._semantic_reproj_busy = False
         self._semantic_pose_dirty = False
         self._semantic_moved_accum_m = 0.0
-        self._semantic_reproj_thread: threading.Thread | None = None
 
     # ---- 生命周期 ----
     @property
@@ -2048,26 +2051,168 @@ class OnlineNavigator:
             return Path(self.recorder.dir) / "semantic_obbs.json"
         return None
 
+    @staticmethod
+    def _semantic_hazard_fingerprint(sm: Any) -> tuple[Any, ...]:
+        """读取硬危险几何指纹；测试 stub 缺少 ``hazard_fingerprint`` 时退化为 ``hard_hazards`` 计数。"""
+        fp_fn = getattr(sm, "hazard_fingerprint", None)
+        if callable(fp_fn):
+            fp = fp_fn()
+            return fp if isinstance(fp, tuple) else tuple(fp)
+        st_fn = getattr(sm, "status", None)
+        if callable(st_fn):
+            st = st_fn()
+            if isinstance(st, dict):
+                cnt = int(st.get("hard_hazards") or 0)
+                return () if cnt <= 0 else (("hard_hazards_count", cnt),)
+        return ()
+
+    @staticmethod
+    def _submit_semantic_vlm(
+        worker: Any,
+        ticket: Any,
+        rgb: np.ndarray,
+        pts: np.ndarray,
+        intr: PinholeIntrinsics,
+        sm: Any,
+        *,
+        on_committed: Callable[[dict[str, Any]], None],
+        should_abort: Callable[[], bool],
+    ) -> bool:
+        submit_fn = worker.submit
+        kwargs: dict[str, Any] = {"on_committed": on_committed}
+        try:
+            params = inspect.signature(submit_fn).parameters
+            if "should_abort" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["should_abort"] = should_abort
+        except (TypeError, ValueError):
+            pass
+        return bool(submit_fn(ticket, rgb, pts, intr, sm, **kwargs))
+
+    def _is_semantic_current(
+        self,
+        sm: Any,
+        *,
+        gen: int | None = None,
+        sid: str | None = None,
+        stop_ev: threading.Event | None = None,
+    ) -> bool:
+        if sm is None:
+            return False
+        with self._state_lock:
+            if self._semantic is not sm:
+                return False
+            if gen is not None and self._gen != gen:
+                return False
+            if stop_ev is not None and stop_ev.is_set():
+                return False
+        # 在 _state_lock 外读取 _session_id（不获取 sm._lock，避免跨模块锁序反转）。
+        cur_sid = getattr(sm, "_session_id", None)
+        if cur_sid is None:
+            cur_sid = getattr(sm, "session_id", None)
+        if cur_sid is not None:
+            cur_s = str(cur_sid)
+            if cur_s.endswith("__closed"):
+                return False
+            if sid is not None and cur_s != str(sid):
+                return False
+        return True
+
+    def _sync_semantic_hazards(
+        self,
+        sm: Any,
+        *,
+        force_if_any: bool = False,
+        prev_fp: tuple[Any, ...] | None = None,
+        init_is_change: bool = True,
+        gen: int | None = None,
+        sid: str | None = None,
+        stop_ev: threading.Event | None = None,
+    ) -> bool:
+        """同步硬危险几何指纹快照；仅当指纹变化（或重投影后仍存在硬危险）时请求重建地图。"""
+        if not self._is_semantic_current(sm, gen=gen, sid=sid, stop_ev=stop_ev):
+            return False
+        fp = self._semantic_hazard_fingerprint(sm)
+        has_hazards = bool(fp)
+        with self._state_lock:
+            if self._semantic is not sm:
+                return False
+            if gen is not None and self._gen != gen:
+                return False
+            if stop_ev is not None and stop_ev.is_set():
+                return False
+            prev = self._semantic_last_hazards
+            self._semantic_last_hazards = fp
+            if prev is None:
+                changed = has_hazards if init_is_change else False
+            else:
+                changed = (fp != prev)
+            if prev_fp is not None and fp != prev_fp:
+                changed = True
+        if changed or (force_if_any and has_hazards):
+            self._request_map_update()
+            return True
+        return False
+
+    def _disable_semantic_if_current(self, gen: int, stop_ev: threading.Event, reason: str) -> None:
+        with self._state_lock:
+            if self._is_stale(gen, stop_ev):
+                return
+            sm, worker = self._semantic, self._semantic_vlm
+            if sm is None and worker is None:
+                return
+            self._semantic = None
+            self._semantic_vlm = None
+            self._semantic_reason = reason
+            self._semantic_last_hazards = None
+            self._semantic_last_status = None
+        if worker is not None:
+            try:
+                worker.shutdown(wait=False)
+            except Exception as exc:  # noqa: BLE001
+                self._fail_if_current("semantic_stop", exc, gen, stop_ev)
+        if sm is not None:
+            try:
+                sm.close_session()
+            except Exception as exc:  # noqa: BLE001
+                self._fail_if_current("semantic_close", exc, gen, stop_ev)
+        with self._state_lock:
+            clear_stamper = (not self._is_stale(gen, stop_ev)) and self._semantic is None
+        if clear_stamper:
+            self.session.hazard_stamper = None
+
     def _begin_semantic(self, override: bool | None = None) -> None:
-        self._semantic = None
-        self._semantic_reproj_busy = False
-        self._semantic_vlm = None
-        self._semantic_save_path_str = None
+        with self._state_lock:
+            gen = self._gen
+            self._semantic = None
+            self._semantic_reproj_busy = False
+            self._semantic_vlm = None
+            self._semantic_save_path_str = None
+            self._semantic_saved_rev = -1
+            self._semantic_last_hazards = None
+            self._semantic_last_status = None
         self._semantic_dark_skipped = 0
         self._active_landmark = None
         self._semantic_loop_at = -math.inf
         self._semantic_carve_seq = 0
         self._semantic_pose_dirty = False
         self._semantic_moved_accum_m = 0.0
-        self._semantic_last_hazards = 0
         scfg = self.cfg.semantic
         enabled = scfg.enabled if override is None else bool(override)
         if not enabled:
-            self._semantic_reason = "disabled"
+            with self._state_lock:
+                self._semantic_reason = "disabled"
+            return
+        fac = self._sensors_factory
+        if isinstance(fac, type) and not callable(getattr(fac, "read_stereo_rgb", None)):
+            with self._state_lock:
+                self._semantic_reason = "no_rgb_source"
             return
         base_url, api_key, model, effort = resolve_vlm_config()
         if self._semantic_vlm_fn is None and (not base_url or not api_key):
-            self._semantic_reason = "missing_vlm_api_key"
+            with self._state_lock:
+                self._semantic_reason = "missing_vlm_api_key"
             return
         try:
             eye_m = float(self.cfg.avatar_ref_eye_height_m or scfg.default_eye_height_m)
@@ -2076,7 +2221,7 @@ class OnlineNavigator:
             ttl = None if (scfg.revisit_ttl_s is None or scfg.revisit_ttl_s <= 0.0) else float(scfg.revisit_ttl_s)
             eff_scfg = replace(scfg, enabled=True, world_scale=self.cfg.world_scale,
                                default_eye_height_m=max(0.4, eye_m), revisit_ttl_s=ttl)
-            sid = f"g{self._gen}_{self._mem.session_id}" if self._mem is not None else f"g{self._gen}"
+            sid = f"g{gen}_{self._mem.session_id}" if self._mem is not None else f"g{gen}"
             sm = IncrementalSemanticMap(eff_scfg, session_id=sid)
             worker = SemanticVlmWorker(
                 base_url=base_url,
@@ -2090,82 +2235,162 @@ class OnlineNavigator:
                 timeout_s=eff_scfg.vlm_timeout_s,
                 vlm_fn=self._semantic_vlm_fn,
             )
-            self._semantic = sm
-            self._semantic_vlm = worker
-            self._semantic_reason = ""
-            self._semantic_saved_at = self._clock()
-            self._semantic_saved_rev = sm.revision
+            init_rev = int(sm.revision)
+            now = self._clock()
+            with self._state_lock:
+                self._semantic = sm
+                self._semantic_vlm = worker
+                self._semantic_reason = ""
+                self._semantic_saved_at = now
+                self._semantic_saved_rev = init_rev
+                self._semantic_last_hazards = None
+                self._semantic_last_status = None
             if eff_scfg.stamp_hazards:
+                sm_sid = getattr(sm, "_session_id", None)
+
                 def _stamp_haz(ng: Any) -> int:
+                    if not self._is_semantic_current(sm, gen=gen, sid=sm_sid):
+                        return 0
+                    fp_before = self._semantic_hazard_fingerprint(sm)
                     w_list = list(self.mapper.walked())
                     cur = self.session._last_xy
                     if cur is not None:
                         w_list.append(np.asarray([cur, cur], dtype=np.float64))
-                    return sm.stamp_hard_hazards(ng, walked=w_list,
-                                                 walked_half_m=max(0.20, float(self.cfg.radius_m)))
+                    stamped = sm.stamp_hard_hazards(ng, walked=w_list,
+                                                    walked_half_m=max(0.20, float(self.cfg.radius_m)))
+                    self._sync_semantic_hazards(
+                        sm, prev_fp=fp_before, init_is_change=False, gen=gen, sid=sm_sid,
+                    )
+                    return stamped
                 self.session.hazard_stamper = _stamp_haz
         except Exception as exc:  # noqa: BLE001 - 语义建图坏了导航照常
-            self._semantic = None
-            self._semantic_vlm = None
-            self._semantic_reason = f"init_error:{type(exc).__name__}"
+            with self._state_lock:
+                self._semantic = None
+                self._semantic_vlm = None
+                self._semantic_reason = f"init_error:{type(exc).__name__}"
+                self._semantic_last_hazards = None
+                self._semantic_last_status = None
             self._fail("semantic", exc)
 
-    def _on_semantic_committed(self, res: dict[str, Any]) -> None:
-        sm = self._semantic
-        if sm is None:
+    def _on_semantic_committed(
+        self,
+        res: dict[str, Any],
+        *,
+        sm: IncrementalSemanticMap | None = None,
+        gen: int | None = None,
+        sid: str | None = None,
+        stop_ev: threading.Event | None = None,
+    ) -> None:
+        if not isinstance(res, dict) or res.get("accepted") is False:
+            return
+        with self._state_lock:
+            target = self._semantic if sm is None else sm
+        if not self._is_semantic_current(target, gen=gen, sid=sid, stop_ev=stop_ev):
             return
         if int(res.get("added") or 0) > 0:
-            self._refresh_landmark_goal()
-            st = sm.status()
-            haz = int(st.get("hard_hazards") or 0)
-            if haz != self._semantic_last_hazards:
-                self._semantic_last_hazards = haz
-                self._request_map_update()
+            self._refresh_landmark_goal(sm=target, gen=gen)
+        self._sync_semantic_hazards(target, force_if_any=False, gen=gen, sid=sid, stop_ev=stop_ev)
 
-    def _save_semantic(self, *, force: bool = False) -> None:
-        sm = self._semantic
-        if sm is None or not sm.cfg.auto_save:
+    def _save_semantic(self, *, sm: IncrementalSemanticMap | None = None, force: bool = False) -> None:
+        with self._state_lock:
+            target = self._semantic if sm is None else sm
+            last_rev = self._semantic_saved_rev
+        if target is None or not target.cfg.auto_save:
             return
-        if not force and sm.revision == self._semantic_saved_rev:
+        if not force and int(getattr(target, "revision", 0)) <= last_rev:
             return
         path = self._semantic_target_path()
         if path is None:
             return
         try:
-            sm.save(path)
-            self._semantic_saved_at = self._clock()
-            self._semantic_saved_rev = sm.revision
-            self._semantic_save_path_str = str(path)
+            saved_rev_raw = target.save(path)
+            saved_rev = int(getattr(target, "revision", 0)) if saved_rev_raw is None else int(saved_rev_raw)
+            now = self._clock()
+            with self._state_lock:
+                # 仅在仍属同一语义对象（或显式保存且尚未被新会话替换）时回写，并用 max 防止并发 save 回退 revision。
+                if self._semantic is target or (sm is not None and self._semantic is None):
+                    self._semantic_saved_at = max(self._semantic_saved_at, now)
+                    if saved_rev > self._semantic_saved_rev:
+                        self._semantic_saved_rev = saved_rev
+                    self._semantic_save_path_str = str(path)
         except Exception as exc:  # noqa: BLE001
             self._fail("semantic_save", exc)
 
     def _end_semantic(self) -> None:
-        sm = self._semantic
-        worker = self._semantic_vlm
+        with self._state_lock:
+            sm = self._semantic
+            worker = self._semantic_vlm
+            reproj_th = self._semantic_reproj_thread
+            self._semantic_reproj_thread = None
         if worker is not None:
             try:
                 worker.shutdown(wait=False)
             except Exception as exc:  # noqa: BLE001
                 self._fail("semantic_stop", exc)
-        reproj_th = self._semantic_reproj_thread
+            with self._state_lock:
+                if self._semantic_vlm is worker:
+                    self._semantic_vlm = None
+        if sm is not None:
+            # 先关闭会话阻止后续迟到 commit_vlm_result 混入，再 join 重投影并落盘（close_session 保留实体）。
+            try:
+                sm.close_session()
+            except Exception as exc:  # noqa: BLE001
+                self._fail("semantic_close", exc)
         if reproj_th is not None and reproj_th.is_alive() and reproj_th is not threading.current_thread():
             reproj_th.join(timeout=2.0)
-        self._semantic_reproj_thread = None
+        cleared_cur = sm is None
         if sm is not None:
             if self.loops is not None:
                 try:
                     sm.update_poses(self.loops.poses())
                 except Exception as exc:  # noqa: BLE001
                     self._fail("semantic_final_poses", exc)
-            self._save_semantic(force=True)
-            sm.close_session()
-        self.session.hazard_stamper = None
-        self._active_landmark = None
-        self._semantic_last_hazards = 0
+            self._save_semantic(sm=sm, force=True)
+            snap_st: dict[str, Any] | None = None
+            st_fn = getattr(sm, "status", None)
+            if callable(st_fn):
+                try:
+                    raw_st = st_fn()
+                    if isinstance(raw_st, dict):
+                        snap_st = dict(raw_st)
+                except Exception:  # noqa: BLE001
+                    snap_st = None
+            vlm_st: dict[str, Any] | None = None
+            if worker is not None and callable(getattr(worker, "status", None)):
+                try:
+                    raw_vlm = worker.status()
+                    if isinstance(raw_vlm, dict):
+                        vlm_st = raw_vlm
+                except Exception:  # noqa: BLE001
+                    vlm_st = None
+            with self._state_lock:
+                if self._semantic is sm:
+                    if snap_st is not None:
+                        snap_st["enabled"] = True
+                        snap_st["active"] = False
+                        snap_st["reason"] = "stopped"
+                        snap_st["dark_skipped"] = int(self._semantic_dark_skipped)
+                        snap_st["saved_path"] = self._semantic_save_path_str
+                        snap_st["vlm"] = vlm_st
+                        snap_st["active_landmark"] = None
+                        self._semantic_last_status = snap_st
+                    self._semantic = None
+                    self._semantic_reason = "stopped"
+                    self._semantic_last_hazards = None
+                    cleared_cur = True
+        else:
+            with self._state_lock:
+                self._semantic_last_hazards = None
+        if cleared_cur:
+            self.session.hazard_stamper = None
+            with self._nav_lock:
+                self._active_landmark = None
 
     def _schedule_semantic_pose_update(self, moved_world_m: float = 0.0) -> None:
         """回环累计发生明显位移（>=0.12 m）时在后台线程合并异步重投影语义地图，不阻塞建图/A* 线程。"""
-        sm = self._semantic
+        with self._state_lock:
+            sm = self._semantic
+            gen = self._gen
         if sm is None or self.loops is None:
             return
         if math.isfinite(moved_world_m) and moved_world_m > 0.0:
@@ -2182,48 +2407,64 @@ class OnlineNavigator:
         self._semantic_moved_accum_m = 0.0
         self._semantic_reproj_busy = True
         self._semantic_loop_at = now
+        sid = getattr(sm, "_session_id", None)
 
         def _run() -> None:
             try:
-                if self._semantic is sm:
-                    sm.update_poses(poses_copy)
-                    self._refresh_landmark_goal()
+                if self._is_semantic_current(sm, gen=gen, sid=sid):
+                    upd = sm.update_poses(poses_copy)
+                    if self._is_semantic_current(sm, gen=gen, sid=sid):
+                        self._refresh_landmark_goal(sm=sm, gen=gen)
+                        if isinstance(upd, dict) and upd.get("rebuilt"):
+                            self._sync_semantic_hazards(sm, force_if_any=True, gen=gen, sid=sid)
             except Exception as exc:  # noqa: BLE001
                 self._fail("semantic_loop", exc)
             finally:
-                if self._semantic is sm:
-                    self._semantic_reproj_busy = False
+                with self._state_lock:
+                    if self._semantic is sm:
+                        self._semantic_reproj_busy = False
 
         th = threading.Thread(target=_run, name="navmesh-sem-reproj", daemon=True)
-        self._semantic_reproj_thread = th
+        with self._state_lock:
+            self._semantic_reproj_thread = th
         try:
             th.start()
         except Exception as exc:  # noqa: BLE001
-            if self._semantic is sm:
-                self._semantic_reproj_busy = False
-                self._semantic_reproj_thread = None
+            with self._state_lock:
+                if self._semantic is sm:
+                    self._semantic_reproj_busy = False
+                    self._semantic_reproj_thread = None
             self._fail("semantic_loop", exc)
 
-    def _refresh_landmark_goal(self) -> None:
+    def _refresh_landmark_goal(self, *, sm: Any = None, gen: int | None = None) -> None:
         """回环或语义合并后刷新当前 ``goto_landmark`` 的观赏站位点（仅当位移 > 0.15 m 时重发）。"""
-        sm = self._semantic
+        with self._state_lock:
+            if gen is not None and self._gen != gen:
+                return
+            target = self._semantic if sm is None else (sm if self._semantic is sm else None)
         with self._nav_lock:
             act = dict(self._active_landmark) if self._active_landmark is not None else None
             mode = self.session.mode
-        if sm is None or act is None or act.get("state") != "approaching" or mode != "goto":
+        if target is None or act is None or act.get("state") != "approaching" or mode != "goto":
             return
-        vp = sm.viewing_pose_world(str(act["entity_id"]))
+        vp = target.viewing_pose_world(str(act["entity_id"]))
         if vp is None:
             return
         ox, oy = float(act["view_xy_world"][0]), float(act["view_xy_world"][1])
         nx, ny = float(vp["view_xy_world"][0]), float(vp["view_xy_world"][1])
+        moved_goal = False
         with self._nav_lock:
+            with self._state_lock:
+                if self._semantic is not target or (gen is not None and self._gen != gen):
+                    return
             if self._active_landmark is None or self._active_landmark.get("state") != "approaching":
                 return
             self._active_landmark.update(vp)
             if math.hypot(nx - ox, ny - oy) > 0.15:
                 self.session.goto((nx, ny))
-                self._request_map_update()
+                moved_goal = True
+        if moved_goal:
+            self._request_map_update()
 
     def _end_xsession(self, mem_sid: str | None = None) -> None:
         """会话末把本会话并入世界索引。在 ``_end_memory`` 之后调用（特征已落盘、线程已 join）。
@@ -2566,10 +2807,16 @@ class OnlineNavigator:
         # LAS2 后端（RGB 比 gray3 精度高 5.5–9.5% EPE）。
         # `read_stereo_rgb` 与 `read_stereo` 是**同一次采集**（只差一次 cvtColor），成本差可忽略。
         # 曾经这里只看 mem，于是“没有世界记忆”的会话录下的原图**永远只有灰度**，下游无法上色。
+        raw_read_rgb = getattr(sensors, "read_stereo_rgb", None)
+        has_rgb = callable(raw_read_rgb)
+        if not has_rgb:
+            self._disable_semantic_if_current(gen, stop_ev, "no_rgb_source")
+        with self._state_lock:
+            sem_active = self._semantic is not None
         need_rgb = (mem is not None or (self.recorder is not None and self.recorder.images)
                     or c.stereo_backend == "las2" or self.policy_frames
-                    or self._semantic is not None)
-        read_rgb = getattr(sensors, "read_stereo_rgb", None) if need_rgb else None
+                    or sem_active)
+        read_rgb = raw_read_rgb if (need_rgb and has_rgb) else None
         if bl["ok"] is False:
             self._fail_if_current("baseline_mismatch", RuntimeError(
                 f"measured {bl['measured_m']} m, expected {bl['expected_m']}±{bl['tol_m']} m "
@@ -3528,31 +3775,72 @@ class OnlineNavigator:
                                 self._prior.note_map_moved()
                             if self._semantic is not None:
                                 self._schedule_semantic_pose_update(moved * c.world_scale)
-                        if self._semantic is not None:
+                        with self._state_lock:
+                            sm = self._semantic if not self._is_stale(gen, stop_ev) else None
+                        if sm is not None:
                             try:
-                                sm = self._semantic
                                 T_sem = T if self.loops is None else self.loops.pose(k)
                                 if sem_payload is not None and not refresh:
                                     s_rgb, s_intr, s_yr = sem_payload
                                     fx_s, cx_s, cy_s, w_s, h_s = s_intr
                                     intr_obj = PinholeIntrinsics(w_s, h_s, fx_s, fx_s, cx_s, cy_s)
-                                    if is_dark_frame(s_rgb, min_mean_luma=sm.cfg.min_luma):
+                                    dark = bool(is_dark_frame(s_rgb, min_mean_luma=sm.cfg.min_luma))
+                                    if dark:
                                         self._semantic_dark_skipped += 1
                                     else:
                                         tk = sm.try_reserve_keyframe(
                                             k, pts, T_sem, refresh=False, yaw_rate_dps=s_yr,
                                         )
-                                        if tk is not None and self._semantic_vlm is not None:
-                                            if not self._semantic_vlm.submit(
-                                                tk, s_rgb, pts.copy(), intr_obj, sm,
-                                                on_committed=self._on_semantic_committed,
-                                            ):
+                                        if tk is not None:
+                                            with self._state_lock:
+                                                live_worker = (
+                                                    self._semantic_vlm
+                                                    if (self._semantic is sm and not self._is_stale(gen, stop_ev))
+                                                    else None
+                                                )
+                                            if live_worker is not None:
+                                                sid = getattr(sm, "_session_id", None)
+
+                                                def _should_abort(
+                                                    _sm: Any = sm,
+                                                    _gen: int = gen,
+                                                    _stop: threading.Event = stop_ev,
+                                                    _sid: Any = sid,
+                                                ) -> bool:
+                                                    return not self._is_semantic_current(
+                                                        _sm, gen=_gen, sid=_sid, stop_ev=_stop,
+                                                    )
+
+                                                def _on_done(
+                                                    res: dict[str, Any],
+                                                    _sm: Any = sm,
+                                                    _gen: int = gen,
+                                                    _stop: threading.Event = stop_ev,
+                                                    _sid: Any = sid,
+                                                ) -> None:
+                                                    self._on_semantic_committed(
+                                                        res, sm=_sm, gen=_gen, sid=_sid, stop_ev=_stop,
+                                                    )
+
+                                                if not self._submit_semantic_vlm(
+                                                    live_worker, tk, s_rgb, pts.copy(), intr_obj, sm,
+                                                    on_committed=_on_done, should_abort=_should_abort,
+                                                ):
+                                                    sm.release_ticket(tk)
+                                            else:
                                                 sm.release_ticket(tk)
                                     self._semantic_carve_seq += 1
                                     if sm.cfg.enable_carve and not fast_turn and (self._semantic_carve_seq % 4 == 0) and sm.status()["observations"] > 0:
-                                        sm.carve_free_space(k, pts[::4] if len(pts) > 8000 else pts, T_sem, intr_obj)
+                                        sm.carve_free_space(
+                                            k, pts, T_sem, intr_obj,
+                                            fast_turn=bool(fast_turn), is_dark=dark,
+                                        )
                                 else:
-                                    sm.update_poses({k: T_sem})
+                                    upd = sm.update_poses({k: T_sem})
+                                    if isinstance(upd, dict) and upd.get("rebuilt"):
+                                        self._sync_semantic_hazards(
+                                            sm, force_if_any=True, gen=gen, stop_ev=stop_ev,
+                                        )
                             except Exception as exc:  # noqa: BLE001 - 语义入帧失败不拖垮建图
                                 self._fail_if_current("semantic_kf", exc, gen, stop_ev)
                         if self.loops is not None:
@@ -3593,10 +3881,13 @@ class OnlineNavigator:
                     rec.flush()
                 if self._is_stale(gen, stop_ev):
                     return
-                if self._semantic is not None and self._semantic_pose_dirty:
+                with self._state_lock:
+                    sm_tick = self._semantic
+                    last_saved_at = self._semantic_saved_at
+                if sm_tick is not None and self._semantic_pose_dirty:
                     self._schedule_semantic_pose_update(0.0)
-                if (self._semantic is not None and self._semantic.cfg.auto_save
-                        and self._clock() - self._semantic_saved_at >= self._semantic.cfg.save_interval_s):
+                if (sm_tick is not None and sm_tick.cfg.auto_save
+                        and self._clock() - last_saved_at >= sm_tick.cfg.save_interval_s):
                     self._save_semantic()
                 if self._is_stale(gen, stop_ev):
                     return
@@ -4014,23 +4305,30 @@ class OnlineNavigator:
 
     # ---- 语义地标对外 API（供高层 LLM 与 /navmesh UI）----
     def semantic_status(self) -> dict[str, Any]:
-        sm = self._semantic
-        worker = self._semantic_vlm
+        with self._state_lock:
+            sm = self._semantic
+            worker = self._semantic_vlm
+            reason = self._semantic_reason
+            last_status = self._semantic_last_status
+            saved_path = self._semantic_save_path_str
         if sm is None:
+            if last_status is not None:
+                return dict(last_status)
             return {
                 "enabled": bool(self.cfg.semantic.enabled),
                 "active": False,
-                "reason": self._semantic_reason,
+                "reason": reason,
                 "revision": 0,
                 "entities": 0,
                 "active_landmark": None,
+                "saved_path": saved_path,
             }
         st = sm.status()
         st["enabled"] = True
         st["active"] = bool(self.running and not str(sm.session_id).endswith("__closed"))
-        st["reason"] = "" if st["active"] else "stopped"
+        st["reason"] = "" if st["active"] else (reason or "stopped")
         st["dark_skipped"] = int(self._semantic_dark_skipped)
-        st["saved_path"] = self._semantic_save_path_str
+        st["saved_path"] = saved_path
         st["vlm"] = worker.status() if worker is not None else None
         with self._nav_lock:
             st["active_landmark"] = dict(self._active_landmark) if self._active_landmark is not None else None

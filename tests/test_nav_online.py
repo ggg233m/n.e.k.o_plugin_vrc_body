@@ -4379,5 +4379,490 @@ class Batch3OnlineFixesTest(unittest.TestCase):
         self.assertEqual(len([e for e in st_fail["errors"] if "stereo_rebuild" in e]), 3, st_fail["errors"])
 
 
+class Batch4SemanticOnlineTests(unittest.TestCase):
+    """Batch 4：SM-9 carve 透传、SM-10 指纹/重投影刷图、3 处语义落盘/回调/停机竞态与缺 read_stereo_rgb。"""
+
+    @staticmethod
+    def _make_rec(nav: OnlineNavigator):
+        class _Rec:
+            images = False
+            img_max_w = 0
+
+            def keyframe(self, *a, **kw):
+                pass
+
+            def line(self, *a, **kw):
+                pass
+
+            def flush(self):
+                nav._stop.set()
+
+        return _Rec()
+
+    def test_sm9_carve_passes_raw_pts_and_fast_turn_is_dark(self) -> None:
+        from types import SimpleNamespace
+
+        for is_dark in (False, True):
+            nav = Batch0OnlineFixesTest._make_nav(
+                cfg=OnlineNavConfig(kf_defer_dps=45.0, loop_closure=False, map_min_interval_s=10.0),
+            )
+            calls: list[tuple[int, dict]] = []
+            reserved: list[int] = []
+
+            class _Sm:
+                cfg = SimpleNamespace(enable_carve=True, min_luma=12.0, auto_save=False)
+
+                def try_reserve_keyframe(self, k, *a, **kw):
+                    reserved.append(k)
+                    return None
+
+                def status(self):
+                    return {"observations": 2}
+
+                def carve_free_space(self, kf_id, pts, T_map, intr, **kw):
+                    calls.append((len(pts), dict(kw)))
+                    return 0
+
+                def update_poses(self, *a, **kw):
+                    return {"rebuilt": False}
+
+            nav._semantic = _Sm()  # type: ignore[assignment]
+            nav._semantic_carve_seq = 3
+            nav.recorder = self._make_rec(nav)  # type: ignore[assignment]
+            pts = np.zeros((12000, 3), np.float32)
+            rgb = np.full((8, 8, 3), 0 if is_dark else 140, np.uint8)
+            g = np.full((8, 8), 0 if is_dark else 140, np.uint8)
+            with mock.patch.object(nav.mapper, "add_keyframe"), \
+                 mock.patch.object(nav_online, "is_dark_frame", return_value=is_dark):
+                nav._commit_keyframe(
+                    0, pts, np.eye(4), None, 1.0, "new", None, rgb, (rgb, rgb), (g, g),
+                    intr=(100.0, 4.0, 4.0, 8, 8), yaw_rate_dps=5.0,
+                )
+                nav._mapping_loop()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], 12000)
+            self.assertEqual(calls[0][1], {"fast_turn": False, "is_dark": is_dark})
+            self.assertEqual(reserved, [] if is_dark else [0])
+            self.assertEqual(nav._semantic_dark_skipped, 1 if is_dark else 0)
+
+    def test_sm10_fingerprint_geometry_stamp_clear_and_rebuilt_triggers(self) -> None:
+        from types import SimpleNamespace
+
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(loop_closure=False, map_min_interval_s=10.0),
+            semantic_vlm_fn=lambda *a, **kw: ("", [], {}),
+        )
+        self.assertIsNone(nav._semantic_last_hazards)
+
+        fp_box: list[tuple] = [("e1", (1.0, 2.0))]
+        clear_on_stamp = [False]
+
+        class _FpSm:
+            revision = 0
+            cfg = SimpleNamespace(enable_carve=False, min_luma=0.0, auto_save=False)
+
+            def __init__(self, *a, **kw) -> None:
+                self._session_id = "g1"
+                self.rebuilt_next = False
+
+            def hazard_fingerprint(self) -> tuple:
+                return tuple(fp_box)
+
+            def stamp_hard_hazards(self, ng, **kw) -> int:
+                if clear_on_stamp[0]:
+                    fp_box.clear()
+                    return 0
+                return len(fp_box)
+
+            def update_poses(self, poses):
+                return {"rebuilt": self.rebuilt_next}
+
+            def close_session(self) -> None:
+                self._session_id = f"{self._session_id}__closed"
+
+        with mock.patch.object(nav_online, "resolve_vlm_config", return_value=("", "", "", "")), \
+             mock.patch.object(nav_online, "IncrementalSemanticMap", _FpSm), \
+             mock.patch.object(nav_online, "SemanticVlmWorker", lambda *a, **kw: SimpleNamespace(shutdown=lambda **k: None)):
+            nav._begin_semantic(override=True)
+        sm = nav._semantic
+        self.assertIsNone(nav._semantic_last_hazards)
+
+        with mock.patch.object(nav, "_request_map_update") as req:
+            # 1) 首次发现硬危险 -> 更新指纹并刷图；同指纹重复提交 -> 不刷图。
+            nav._on_semantic_committed({"accepted": True, "added": 1})
+            self.assertEqual(req.call_count, 1)
+            self.assertEqual(nav._semantic_last_hazards, (("e1", (1.0, 2.0)),))
+            nav._on_semantic_committed({"accepted": True, "added": 1})
+            self.assertEqual(req.call_count, 1)
+
+            # 2) 硬危险数量仍为 1 但几何坐标变化 -> 必须刷图。
+            fp_box[:] = [("e1", (1.4, 2.1))]
+            nav._on_semantic_committed({"accepted": True, "added": 1})
+            self.assertEqual(req.call_count, 2)
+            self.assertEqual(nav._semantic_last_hazards, (("e1", (1.4, 2.1)),))
+
+            # 3) _stamp_haz 未清除时 -> 不刷图；walked_mask 否决清除后 -> 更新为 () 并刷图一次。
+            nav.session.hazard_stamper(object())
+            self.assertEqual(req.call_count, 2)
+            clear_on_stamp[0] = True
+            nav.session.hazard_stamper(object())
+            self.assertEqual(nav._semantic_last_hazards, ())
+            self.assertEqual(req.call_count, 3)
+            nav.session.hazard_stamper(object())
+            self.assertEqual(req.call_count, 3)
+
+            # 4) 后台重投影线程 update_poses 返回 rebuilt=False 或 rebuilt=True 无危险 -> 不刷图；
+            #    rebuilt=True 且存在硬危险（即使指纹数值相同）-> 刷图。
+            now = [100.0]
+            nav._clock = lambda: now[0]
+            nav.loops = SimpleNamespace(poses=lambda: {0: np.eye(4)})  # type: ignore[assignment]
+            sm.rebuilt_next = True
+            nav._schedule_semantic_pose_update(0.20)
+            nav._semantic_reproj_thread.join(timeout=2.0)
+            self.assertEqual(req.call_count, 3)
+
+            fp_box[:] = [("e2", (3.0, 0.0))]
+            nav._on_semantic_committed({"accepted": True, "added": 1})
+            self.assertEqual(req.call_count, 4)
+            now[0] += 3.0
+            sm.rebuilt_next = False
+            nav._schedule_semantic_pose_update(0.20)
+            nav._semantic_reproj_thread.join(timeout=2.0)
+            self.assertEqual(req.call_count, 4)
+            now[0] += 3.0
+            sm.rebuilt_next = True
+            nav._schedule_semantic_pose_update(0.20)
+            nav._semantic_reproj_thread.join(timeout=2.0)
+            self.assertEqual(req.call_count, 5)
+
+            # 5) _mapping_loop 内 update_poses（无 sem_payload）rebuilt=True 且有硬危险 -> 刷图。
+            nav.loops = None
+            nav.recorder = self._make_rec(nav)  # type: ignore[assignment]
+            g = np.zeros((4, 4), np.uint8)
+            with mock.patch.object(nav.mapper, "add_keyframe"):
+                nav._commit_keyframe(1, np.zeros((1, 3), np.float32), np.eye(4), None, 2.0, "new",
+                                     None, None, None, (g, g), intr=(100.0, 2.0, 2.0, 4, 4), yaw_rate_dps=0.0)
+                nav._mapping_loop()
+            self.assertEqual(req.call_count, 6)
+
+        nav._end_semantic()
+        self.assertIsNone(nav._semantic_last_hazards)
+
+    def test_sm10_fingerprint_fallback_without_method(self) -> None:
+        nav = Batch0OnlineFixesTest._make_nav()
+        haz = [0]
+
+        class _LegacySm:
+            def status(self):
+                return {"hard_hazards": haz[0]}
+
+        nav._semantic = _LegacySm()  # type: ignore[assignment]
+        with mock.patch.object(nav, "_request_map_update") as req:
+            nav._on_semantic_committed({"accepted": True, "added": 1})
+            self.assertEqual(req.call_count, 0)
+            self.assertEqual(nav._semantic_last_hazards, ())
+            haz[0] = 2
+            nav._on_semantic_committed({"accepted": True, "added": 1})
+            self.assertEqual(req.call_count, 1)
+            self.assertEqual(nav._semantic_last_hazards, (("hard_hazards_count", 2),))
+
+    def test_save_semantic_uses_returned_rev_and_never_regresses(self) -> None:
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            nav = Batch0OnlineFixesTest._make_nav(clock=lambda: 10.0)
+            nav.recorder = SimpleNamespace(dir=td, status=lambda: {})  # type: ignore[assignment]
+            saved_calls: list[int] = []
+            enter_slow = threading.Event()
+            release_slow = threading.Event()
+
+            class _RevSm:
+                cfg = SimpleNamespace(auto_save=True)
+
+                def __init__(self) -> None:
+                    self.revision = 5
+                    self.mode = "bump"
+
+                def save(self, path) -> int | None:
+                    snap = self.revision
+                    saved_calls.append(snap)
+                    if self.mode == "bump":
+                        # 落盘期间并发提交推进 revision；返回值仍是快照 5。
+                        self.revision = 8
+                        return 5
+                    if self.mode == "slow":
+                        enter_slow.set()
+                        release_slow.wait(timeout=2.0)
+                        return 5
+                    if self.mode == "legacy":
+                        return None
+                    return snap
+
+            sm = _RevSm()
+            nav._semantic = sm  # type: ignore[assignment]
+            nav._save_semantic()
+            self.assertEqual(nav._semantic_saved_rev, 5)
+            # 后续 revision=8 > 5 会继续落盘，不会漏存。
+            sm.mode = "normal"
+            nav._save_semantic()
+            self.assertEqual(nav._semantic_saved_rev, 8)
+            self.assertEqual(saved_calls, [5, 8])
+
+            # 并发乱序完成：旧快照 5 晚于新快照 9 返回，不得回退 _semantic_saved_rev。
+            nav._semantic_saved_rev = -1
+            sm.revision = 5
+            sm.mode = "slow"
+            t1 = threading.Thread(target=lambda: nav._save_semantic(force=True))
+            t1.start()
+            self.assertTrue(enter_slow.wait(timeout=2.0))
+            sm.revision = 9
+            sm.mode = "normal"
+            nav._save_semantic(force=True)
+            self.assertEqual(nav._semantic_saved_rev, 9)
+            release_slow.set()
+            t1.join(timeout=2.0)
+            self.assertEqual(nav._semantic_saved_rev, 9)
+
+            # 旧 stub 返回 None 时回退到 sm.revision；返回 0 不被当作 falsy。
+            nav._semantic_saved_rev = -1
+            sm.revision = 0
+            sm.mode = "normal"
+            nav._save_semantic(force=True)
+            self.assertEqual(nav._semantic_saved_rev, 0)
+            sm.revision = 4
+            sm.mode = "legacy"
+            nav._save_semantic(force=True)
+            self.assertEqual(nav._semantic_saved_rev, 4)
+
+    def test_end_semantic_closes_before_saving_and_clears_ref(self) -> None:
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            nav = Batch0OnlineFixesTest._make_nav()
+            nav.recorder = SimpleNamespace(dir=td, status=lambda: {})  # type: ignore[assignment]
+            nav.loops = SimpleNamespace(poses=lambda: {0: np.eye(4)})  # type: ignore[assignment]
+            events: list[str] = []
+
+            class _OrderWorker:
+                def shutdown(self, wait=False):
+                    events.append(f"shutdown:{wait}")
+
+                def status(self):
+                    return {"calls_ok": 1}
+
+            class _OrderSm:
+                cfg = SimpleNamespace(auto_save=True)
+                revision = 3
+
+                def __init__(self) -> None:
+                    self.closed = False
+                    self._session_id = "g1"
+
+                def close_session(self) -> None:
+                    self.closed = True
+                    self._session_id = "g1__closed"
+                    events.append("close_session")
+
+                def update_poses(self, poses):
+                    events.append(f"update_poses:closed={self.closed}")
+                    return {"rebuilt": False}
+
+                def save(self, path) -> int:
+                    events.append(f"save:closed={self.closed}")
+                    return 3
+
+                def status(self) -> dict:
+                    return {"entities": 2, "revision": 3, "session_id": self._session_id}
+
+            sm = _OrderSm()
+            nav._semantic = sm  # type: ignore[assignment]
+            nav._semantic_vlm = _OrderWorker()  # type: ignore[assignment]
+            nav._semantic_last_hazards = (("e1",),)
+            nav.session.hazard_stamper = lambda ng: 0
+            nav._end_semantic()
+
+            self.assertEqual(events, ["shutdown:False", "close_session", "update_poses:closed=True", "save:closed=True"])
+            self.assertIsNone(nav._semantic)
+            self.assertIsNone(nav._semantic_vlm)
+            self.assertIsNone(nav._semantic_last_hazards)
+            self.assertIsNone(nav.session.hazard_stamper)
+            st = nav.status()["semantic"]
+            self.assertFalse(st["active"])
+            self.assertEqual(st["reason"], "stopped")
+            self.assertEqual(st["entities"], 2)
+            self.assertEqual(Path(st["saved_path"]).name, "semantic_obbs.json")
+
+            # _begin_semantic(False) 清理上次停机快照，不泄漏到下一会话。
+            nav._begin_semantic(override=False)
+            st2 = nav.status()["semantic"]
+            self.assertEqual(st2["entities"], 0)
+            self.assertEqual(st2["reason"], "disabled")
+
+    def test_stale_vlm_callback_and_should_abort_ignored(self) -> None:
+        from types import SimpleNamespace
+
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(loop_closure=False, map_min_interval_s=10.0),
+        )
+        submitted: list[dict] = []
+
+        class _SpyWorker:
+            def submit(self, tk, rgb, pts, intr, sm, *, on_committed=None, should_abort=None):
+                submitted.append({"on_committed": on_committed, "should_abort": should_abort})
+                return True
+
+        class _Sm:
+            cfg = SimpleNamespace(enable_carve=False, min_luma=0.0, auto_save=False)
+
+            def __init__(self, sid: str) -> None:
+                self._session_id = sid
+                self.fp = (("e1", (1.0, 0.0)),)
+
+            def try_reserve_keyframe(self, k, *a, **kw):
+                return SimpleNamespace(kf_id=k, session_id=self._session_id)
+
+            def release_ticket(self, tk) -> None:
+                pass
+
+            def hazard_fingerprint(self):
+                return self.fp
+
+            def viewing_pose_world(self, eid):
+                raise AssertionError("stale callback must not query viewing_pose_world")
+
+        sm1 = _Sm("g0")
+        nav._semantic = sm1  # type: ignore[assignment]
+        nav._semantic_vlm = _SpyWorker()  # type: ignore[assignment]
+        nav._active_landmark = {"entity_id": "e1", "state": "approaching", "view_xy_world": [0.0, 0.0]}
+        nav.session.mode = "goto"
+        nav.recorder = self._make_rec(nav)  # type: ignore[assignment]
+        stop_ev = threading.Event()
+        map_ev = nav._map_event
+        rgb = np.full((8, 8, 3), 120, np.uint8)
+        g = np.full((8, 8), 120, np.uint8)
+        with mock.patch.object(nav.mapper, "add_keyframe"), \
+             mock.patch.object(nav_online, "is_dark_frame", return_value=False):
+            nav._commit_keyframe(0, np.zeros((1, 3), np.float32), np.eye(4), None, 1.0, "new",
+                                 None, rgb, (rgb, rgb), (g, g), intr=(100.0, 4.0, 4.0, 8, 8), yaw_rate_dps=0.0)
+            nav.recorder.flush = stop_ev.set  # type: ignore[method-assign]
+            nav._mapping_loop(gen=0, stop_ev=stop_ev, map_ev=map_ev)
+
+        self.assertEqual(len(submitted), 1)
+        cb = submitted[0]["on_committed"]
+        abort = submitted[0]["should_abort"]
+        self.assertIsNotNone(abort)
+        self.assertTrue(abort())  # stop_ev 已置位
+        stop_ev.clear()
+        self.assertFalse(abort())
+
+        with mock.patch.object(nav, "_request_map_update") as req:
+            # 1) self._semantic 换成新对象 -> 忽略。
+            sm2 = _Sm("g1")
+            nav._semantic = sm2  # type: ignore[assignment]
+            self.assertTrue(abort())
+            cb({"accepted": True, "added": 1})
+            self.assertIsNone(nav._semantic_last_hazards)
+            self.assertEqual(req.call_count, 0)
+
+            # 2) gen 变更 -> 忽略。
+            nav._semantic = sm1  # type: ignore[assignment]
+            nav._gen = 1
+            self.assertTrue(abort())
+            cb({"accepted": True, "added": 1})
+            self.assertEqual(req.call_count, 0)
+
+            # 3) _session_id 关闭 -> 忽略。
+            nav._gen = 0
+            sm1._session_id = "g0__closed"
+            self.assertTrue(abort())
+            cb({"accepted": True, "added": 1})
+            self.assertEqual(req.call_count, 0)
+
+            # 4) 仅 stop_ev 置位 -> 忽略。
+            sm1._session_id = "g0"
+            stop_ev.set()
+            self.assertTrue(abort())
+            cb({"accepted": True, "added": 1})
+            self.assertEqual(req.call_count, 0)
+
+        # 旧 worker.submit 不接收 should_abort 时仍可正常提交。
+        legacy_called = []
+
+        class _LegacyWorker:
+            def submit(self, tk, rgb, pts, intr, sm, *, on_committed=None):
+                legacy_called.append(on_committed)
+                return True
+
+        ok = nav._submit_semantic_vlm(
+            _LegacyWorker(), object(), rgb, np.zeros((1, 3), np.float32),
+            nav_online.PinholeIntrinsics(8, 8, 100.0, 100.0, 4.0, 4.0), sm1,
+            on_committed=lambda r: None, should_abort=lambda: False,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(legacy_called), 1)
+
+    def test_missing_read_stereo_rgb_marks_semantic_inactive(self) -> None:
+        # 1) 传类且类上无 read_stereo_rgb：_begin_semantic 直接拒绝，不构造 VLM worker。
+        nav_cls = Batch0OnlineFixesTest._make_nav(
+            sensors_factory=FakeSensors,
+            semantic_vlm_fn=lambda *a, **kw: ("", [], {}),
+        )
+        with mock.patch.object(nav_online, "SemanticVlmWorker") as w_cls:
+            nav_cls._begin_semantic(override=True)
+        w_cls.assert_not_called()
+        st_cls = nav_cls.status()["semantic"]
+        self.assertFalse(st_cls["active"])
+        self.assertEqual(st_cls["reason"], "no_rgb_source")
+        self.assertIsNone(nav_cls._semantic)
+        self.assertIsNone(nav_cls._semantic_vlm)
+
+        # 2) 传 lambda 返回无 read_stereo_rgb 的实例（含非 callable 属性）：_perception_loop 立即停用并关闭 worker/sm。
+        for add_none_attr in (False, True):
+            sens = FakeSensors()
+            if add_none_attr:
+                sens.read_stereo_rgb = None  # type: ignore[attr-defined]
+            nav_inst = Batch0OnlineFixesTest._make_nav(
+                sensors_factory=lambda s=sens: s,
+                semantic_vlm_fn=lambda *a, **kw: ("", [], {}),
+            )
+            shutdown_calls: list[bool] = []
+            closed_sm: list[bool] = []
+
+            class _StubSm:
+                revision = 0
+                _session_id = "g0"
+
+                def __init__(self, *a, **kw) -> None:
+                    pass
+
+                def close_session(self) -> None:
+                    closed_sm.append(True)
+                    self._session_id = "g0__closed"
+
+            class _StubWorker:
+                def __init__(self, *a, **kw) -> None:
+                    pass
+
+                def shutdown(self, wait=False) -> None:
+                    shutdown_calls.append(bool(wait))
+
+            with mock.patch.object(nav_online, "IncrementalSemanticMap", _StubSm), \
+                 mock.patch.object(nav_online, "SemanticVlmWorker", _StubWorker):
+                nav_inst._begin_semantic(override=True)
+            self.assertIsNotNone(nav_inst._semantic)
+            nav_inst._stop = threading.Event()
+            stop_ev = nav_inst._stop
+
+            with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([])):
+                nav_inst._perception_loop(gen=0, stop_ev=stop_ev, stereo_q=nav_inst._stereo_q, map_ev=nav_inst._map_event)
+            st_inst = nav_inst.status()["semantic"]
+            self.assertFalse(st_inst["active"])
+            self.assertEqual(st_inst["reason"], "no_rgb_source")
+            self.assertIsNone(nav_inst._semantic)
+            self.assertIsNone(nav_inst._semantic_vlm)
+            self.assertEqual(shutdown_calls, [False])
+            self.assertEqual(closed_sm, [True])
+
+
 if __name__ == "__main__":
     unittest.main()
