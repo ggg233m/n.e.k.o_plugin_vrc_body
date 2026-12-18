@@ -11,7 +11,7 @@ import numpy as np
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend import nav_loop
 from neko_anyadance_body.backend.nav_loop import (M_OPT, KeyframeFeatures, LoopCloser, LoopConfig,
-                                                  relative_pose)
+                                                  extract_features, relative_pose)
 
 S = 0.755
 K = np.array([[202.5, 0.0, 360.0], [0.0, 202.5, 202.5], [0.0, 0.0, 1.0]])
@@ -492,6 +492,205 @@ class LoopGraphTopologyTest(unittest.TestCase):
         self.assertEqual(int(keep.sum()), 4)
         self.assertTrue(keep[4], "离开后回到同一位置不算重复")
         self.assertTrue(keep[5], "每次离开都算一个新位置")
+
+
+class Lx3GuardTest(unittest.TestCase):
+    """LX-3：深度/内参过滤、relative_pose 门控、_verify NaN 防护与 optimize 失败回滚。"""
+
+    def test_extract_features_filters_nonfinite_and_depth_bounds(self) -> None:
+        from types import SimpleNamespace
+
+        pts = [(10.0 + 10.0 * i, 10.0) for i in range(7)]
+        kps = [SimpleNamespace(pt=p) for p in pts]
+        des = np.arange(7, dtype=np.uint8)[:, None] * np.ones((1, 32), dtype=np.uint8)
+        orb = SimpleNamespace(detectAndCompute=lambda _img, _mask: (kps, des))
+        img = np.zeros((32, 128), dtype=np.uint8)
+        disp = np.zeros((32, 128), dtype=np.float32)
+        vals = [np.inf, -np.inf, np.nan, 1.0, 1e9, 1.2, 10.0]
+        for (u, v), val in zip(pts, vals):
+            disp[int(v), int(u)] = val
+        kf = extract_features(img, disp, fx=200.0, cx=64.0, cy=16.0, baseline_m=0.1, orb=orb,
+                              max_depth_m=8.0, min_depth_m=0.05)
+        self.assertEqual(len(kf.uv), 7)
+        self.assertEqual(kf.xyz.shape, (1, 3))
+        self.assertEqual(kf.des3d.shape, (1, 32))
+        self.assertTrue(np.isfinite(kf.xyz).all())
+        self.assertEqual(int(kf.des3d[0, 0]), 6)
+        self.assertAlmostEqual(float(kf.xyz[0, 0]), 2.0, places=5)
+
+        kf_strict = extract_features(img, disp, fx=200.0, cx=64.0, cy=16.0, baseline_m=0.1, orb=orb,
+                                     max_depth_m=8.0, min_depth_m=2.5)
+        self.assertEqual(kf_strict.xyz.shape, (0, 3))
+        self.assertEqual(kf_strict.des3d.shape, (0, 32))
+
+    def test_extract_features_rejects_invalid_intrinsics(self) -> None:
+        from types import SimpleNamespace
+
+        orb = SimpleNamespace(detectAndCompute=lambda _img, _mask: ([], None))
+        img = np.zeros((16, 16), dtype=np.uint8)
+        disp = np.zeros((16, 16), dtype=np.float32)
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                extract_features(img, disp, fx=bad, cx=8.0, cy=8.0, baseline_m=0.1, orb=orb)
+            with self.assertRaises(ValueError):
+                extract_features(img, disp, fx=200.0, cx=8.0, cy=8.0, baseline_m=bad, orb=orb)
+
+    def test_relative_pose_rejects_high_reproj_cv2_error_and_nonfinite(self) -> None:
+        import cv2
+
+        a, b = scene_pair(yaw_R(10.0), np.array([0.4, -0.2, 0.0]))
+        cfg = LoopConfig(reproj_px=3.0)
+        with mock.patch.object(cv2, "solvePnPRefineLM", side_effect=cv2.error("refine fail")):
+            self.assertEqual(relative_pose(a, b, cfg), (None, "pnp_error"))
+
+        orig_lm = cv2.solvePnPRefineLM
+
+        def shifted_lm(obj, img, K_mat, dist, rvec, tvec):
+            rv, tv = orig_lm(obj, img, K_mat, dist, rvec, tvec)
+            return rv, tv + np.array([[0.5], [0.0], [0.0]])
+
+        with mock.patch.object(cv2, "solvePnPRefineLM", side_effect=shifted_lm):
+            self.assertEqual(relative_pose(a, b, cfg), (None, "high_reproj"))
+
+        with mock.patch.object(cv2, "solvePnPRefineLM",
+                               return_value=(np.zeros((3, 1)), np.array([[np.nan], [0.0], [0.0]]))):
+            self.assertEqual(relative_pose(a, b, cfg), (None, "pnp_nonfinite"))
+
+        with mock.patch.object(cv2, "solvePnPRefineLM",
+                               return_value=(np.array([[np.inf], [0.0], [0.0]]), np.zeros((3, 1)))):
+            self.assertEqual(relative_pose(a, b, cfg), (None, "pnp_nonfinite"))
+
+        b_nan_eye = KeyframeFeatures(b.uv, b.des, b.xyz, b.des3d, b.K, b.size, float("nan"))
+        self.assertEqual(relative_pose(a, b_nan_eye, cfg), (None, "pnp_nonfinite"))
+
+    def test_relative_pose_nan_and_zero_depth_inliers(self) -> None:
+        import warnings
+        import cv2
+
+        a, b = scene_pair(np.eye(3), np.zeros(3), n=600, seed=3)
+        R_id = M_OPT.T.copy()
+        rvec_id, _ = cv2.Rodrigues(R_id)
+        tvec_id = (-R_id @ np.array([0.0, HALF_B, 0.0])).reshape(3, 1)
+
+        def run_case(n_total: int, n_zero: int, n_nan: int, min_inliers: int):
+            xyz = a.xyz[:n_total].copy()
+            uv = b.uv[:n_total].copy()
+            des = a.des[:n_total].copy()
+            # 光学 z = M_OPT[:, 2] · (P - e) = P[0]；设为 0 令 cam[:, 2] == 0.0
+            for i in range(n_zero):
+                xyz[i, 0] = 0.0
+            for i in range(n_zero, n_zero + n_nan):
+                xyz[i] = np.nan
+            ka = KeyframeFeatures(uv, des, xyz, des, K, (720, 405), HALF_B)
+            kb = KeyframeFeatures(uv, des, xyz, des, K, (720, 405), HALF_B)
+            pairs = np.column_stack([np.arange(n_total), np.arange(n_total)])
+            inl = np.arange(n_total, dtype=np.int32).reshape(-1, 1)
+            with (mock.patch.object(nav_loop, "_match_mutual", return_value=pairs),
+                  mock.patch.object(cv2, "solvePnPRansac", return_value=(True, rvec_id, tvec_id, inl)),
+                  mock.patch.object(cv2, "solvePnPRefineLM", return_value=(rvec_id, tvec_id)),
+                  warnings.catch_warnings(record=True) as caught):
+                warnings.simplefilter("always", RuntimeWarning)
+                res = relative_pose(ka, kb, LoopConfig(min_inliers=min_inliers))
+            return res, caught
+
+        # 2/100 坏点（<=10% 且 98 >= 50）：仅在 ~bad_z 上算误差，不除零、不污染 reproj_px
+        (rel, why), caught = run_case(100, 1, 1, 50)
+        self.assertEqual(why, "ok")
+        assert rel is not None
+        self.assertEqual(rel["inliers"], 98)
+        self.assertTrue(math.isfinite(rel["reproj_px"]))
+        self.assertEqual([w for w in caught if "divide by zero" in str(w.message)], [])
+
+        # 12/100 坏点（>10%）：拒绝
+        self.assertEqual(run_case(100, 6, 6, 50)[0], (None, "behind_camera"))
+
+        # 1/50 坏点（<=10% 但有效点 49 < min_inliers=50）：拒绝
+        self.assertEqual(run_case(50, 1, 0, 50)[0], (None, "behind_camera"))
+
+    def test_verify_rejects_nan_metrics(self) -> None:
+        lc = LoopCloser(LoopConfig(bow_candidates=0))
+        lc.add_keyframe(0, pose(0.0, 0.0), 0.0, feat())
+        lc.add_keyframe(1, pose(0.0, 0.0), 5.0, feat())
+        r_offdiag = np.eye(3)
+        r_offdiag[0, 1] = np.nan
+        for R_bad in (np.full((3, 3), np.nan), r_offdiag):
+            with mock.patch.object(nav_loop, "relative_pose",
+                                   return_value=({"R_ab": R_bad, "t_ab": np.zeros(3), **OK_REL}, "ok")):
+                self.assertEqual(lc._verify(0, 1), (None, "rotation_mismatch"))
+        self.assertEqual(len(lc.yaw_checks), 0)
+        for t_bad in (np.array([np.nan, 0.0, 0.0]), np.array([0.0, 0.0, np.nan])):
+            with mock.patch.object(nav_loop, "relative_pose",
+                                   return_value=({"R_ab": np.eye(3), "t_ab": t_bad, **OK_REL}, "ok")):
+                self.assertEqual(lc._verify(0, 1), (None, "too_far"))
+        lc._x[1] = np.array([np.nan, 0.0])
+        with mock.patch.object(nav_loop, "relative_pose",
+                               return_value=({"R_ab": np.eye(3), "t_ab": np.zeros(3), **OK_REL}, "ok")):
+            self.assertEqual(lc._verify(0, 1), (None, "outside_drift_radius"))
+
+    def test_optimize_failure_preserves_x_and_add_keyframe_rolls_back(self) -> None:
+        pts = square_loop()
+        last = len(pts) - 1
+        lc = LoopCloser(LoopConfig(bow_candidates=0))
+        found = walk(lc, pts, 0.05,
+                     lambda a, b: ({"R_ab": np.eye(3), "t_ab": np.zeros(3), **OK_REL}, "ok")
+                     if (a, b) == (0, last) else (None, "few_matches"))
+        self.assertEqual(len(found), 1)
+        x_snap = {k: v.copy() for k, v in lc._x.items()}
+        w_snap = [L.weight for L in lc.loops]
+
+        # optimize() 直接遇到求解异常或非有限解：返回 False 且不污染 _x 与回环权重
+        for bad in (np.linalg.LinAlgError("singular"), ValueError("bad"), RuntimeError("Factor is exactly singular")):
+            with mock.patch.object(nav_loop, "_solve_laplacian", side_effect=bad):
+                self.assertIs(lc.optimize(), False)
+            for k, v in x_snap.items():
+                np.testing.assert_array_equal(lc._x[k], v)
+            self.assertEqual([L.weight for L in lc.loops], w_snap)
+        for bad_val in (np.nan, np.inf):
+            with mock.patch.object(nav_loop, "_solve_laplacian",
+                                   return_value=np.full((len(lc), 2), bad_val)):
+                self.assertIs(lc.optimize(), False)
+            for k, v in x_snap.items():
+                np.testing.assert_array_equal(lc._x[k], v)
+
+        # add_keyframe() 遇到 optimize 失败：保留新节点与里程链，完整回滚回环与状态
+        prev_dist = lc._last_loop_dist_m
+        prev_dr = lc._nodes[last].dr_xy.copy()
+        next_dr = prev_dr + np.array([0.05, 0.02])
+        expected_next_x = x_snap[last] + np.array([0.05, 0.02])
+        f_first = lc._nodes[0].feat
+        f_next = feat()
+
+        def rel_next(map_kf, query, _cfg):
+            if map_kf is f_first and query is f_next:
+                return {"R_ab": np.eye(3), "t_ab": np.zeros(3), **OK_REL}, "ok"
+            return None, "few_matches"
+
+        with (mock.patch.object(nav_loop, "relative_pose", side_effect=rel_next),
+              mock.patch.object(nav_loop, "_solve_laplacian",
+                                side_effect=RuntimeError("Factor is exactly singular"))):
+            acc = lc.add_keyframe(last + 1, pose(*next_dr), float(prev_dist) + 0.05, f_next)
+        self.assertEqual(acc, [])
+        self.assertIn(last + 1, lc)
+        self.assertEqual(lc._order[-1], last + 1)
+        np.testing.assert_allclose(lc._x[last + 1], expected_next_x, atol=1e-12)
+        for k, v in x_snap.items():
+            np.testing.assert_array_equal(lc._x[k], v)
+        self.assertEqual(len(lc.loops), 1)
+        self.assertEqual(lc._loop_anchored, {0, last})
+        self.assertEqual(lc._last_loop_kf, last)
+        self.assertEqual(lc._last_loop_idx, last)
+        self.assertEqual(lc._last_loop_dist_m, prev_dist)
+        self.assertGreaterEqual(lc.rejects.get("optimize_failed", 0), 1)
+
+    def test_add_keyframe_accepts_zero_drift_loop_returning_zero_float(self) -> None:
+        pts = square_loop()
+        last = len(pts) - 1
+        lc = LoopCloser(LoopConfig(bow_candidates=0))
+        found = walk(lc, pts, 0.0,
+                     lambda a, b: ({"R_ab": np.eye(3), "t_ab": np.zeros(3), **OK_REL}, "ok")
+                     if (a, b) == (0, last) else (None, "few_matches"))
+        self.assertEqual([(f["a"], f["b"]) for f in found], [(0, last)])
+        self.assertEqual(len(lc.loops), 1)
 
 
 if __name__ == "__main__":

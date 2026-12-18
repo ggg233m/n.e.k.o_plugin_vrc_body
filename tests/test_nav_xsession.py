@@ -1048,5 +1048,53 @@ class SameScaleTests(unittest.TestCase):
         self.assertTrue(_same_scale({"world_scale": 0.755}, 0.755), "完全相同仍该放行")
 
 
+class TestVerifyOneNanGuard(unittest.TestCase):
+    """LX-3：``_verify_one`` 必须拦截 NaN/Inf 角度与距离，不得静默穿透。"""
+
+    def _tracker(self, tmp: str, **kw: Any) -> XSessionTracker:
+        cfg = XSessionConfig(enabled=False, loop=LoopConfig(min_inliers=4), **kw)
+        tr = XSessionTracker(cfg, Path(tmp), "NEW")
+        tr._index = SimpleNamespace(
+            doc=lambda _i: ("OLD", 0, np.zeros(2), np.eye(3)),
+            load_kf=lambda _i: (np.zeros((10, 3), np.float32), np.zeros((10, 32), np.uint8)),
+        )
+        return tr
+
+    def test_verify_one_rejects_nonfinite_angle_and_distance(self) -> None:
+        feat = feat_from(np.zeros((10, 3), np.float32), np.zeros((10, 2), np.float32),
+                         np.zeros((10, 32), np.uint8))
+        base = {"inliers": 10, "coverage": 0.5, "reproj_px": 0.5}
+        r_offdiag_nan = np.eye(3)
+        r_offdiag_nan[0, 1] = np.nan
+        with tempfile.TemporaryDirectory() as tmp:
+            tr = self._tracker(tmp, yaw_consensus=False)
+            rot_cases = [np.full((3, 3), np.nan), r_offdiag_nan]
+            for i, R_bad in enumerate(rot_cases, 1):
+                with mock.patch.object(XS, "relative_pose",
+                                       return_value=({**base, "R_ab": R_bad, "t_ab": np.zeros(3)}, "ok")):
+                    self.assertIsNone(tr._verify_one(0, 0.9, feat, np.eye(3), 1.0, i))
+                self.assertEqual(tr.status()["rejects"].get("rotation_mismatch"), i)
+            dist_cases = [
+                np.array([np.nan, 0.0, 0.0]),
+                np.array([0.0, 0.0, np.nan]),
+                np.array([np.inf, 0.0, 0.0]),
+            ]
+            for i, t_bad in enumerate(dist_cases, 1):
+                with mock.patch.object(XS, "relative_pose",
+                                       return_value=({**base, "R_ab": np.eye(3), "t_ab": t_bad}, "ok")):
+                    self.assertIsNone(tr._verify_one(0, 0.9, feat, np.eye(3), 1.0, 10 + i))
+                self.assertEqual(tr.status()["rejects"].get("too_far"), i)
+            self.assertEqual(tr.status()["confirmed"], 0)
+            self.assertFalse((Path(tmp) / "xsession" / "constraints.jsonl").exists())
+
+            # 共识池中位数为 NaN 时，abs(signed - theta) 为 NaN，也必须拒绝而非穿透。
+            tr_c = self._tracker(tmp, yaw_consensus=True, yaw_consensus_min=2)
+            tr_c._yaw_pool[("NEW", "OLD")] = XS.deque([0.0, float("nan")], maxlen=256)
+            with mock.patch.object(XS, "relative_pose",
+                                   return_value=({**base, "R_ab": np.eye(3), "t_ab": np.zeros(3)}, "ok")):
+                self.assertIsNone(tr_c._verify_one(0, 0.9, feat, np.eye(3), 1.0, 20))
+            self.assertEqual(tr_c.status()["rejects"].get("rotation_mismatch"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

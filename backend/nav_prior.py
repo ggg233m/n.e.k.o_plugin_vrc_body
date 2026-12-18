@@ -40,7 +40,7 @@ from typing import Any, Callable, Iterable
 import numpy as np
 
 from .nav_grid import FREE, OCC, UNK, NavGrid
-from .nav_xsession import estimate_gauge
+from .nav_xsession import _same_scale, estimate_gauge
 
 __all__ = ["PriorConfig", "PriorMap", "PriorOverlay", "PriorConsumer",
            "write_prior", "load_prior", "prior_meta", "project_prior", "PRIOR_DIR"]
@@ -447,8 +447,12 @@ class PriorConsumer:
         if self._prior is None and not self._prior_tried:
             self._prior_tried = True
             p, why = load_prior(self.world_dir)
-            if p is not None and abs(p.world_scale - self.world_scale) > 1e-6:
-                # 换过 avatar / 身高 ⇒ 世界米尺度变了，会话帧与先验不同尺度，拒绝消费。
+            if p is not None and (
+                p.world_scale is None or self.world_scale is None
+                or not _same_scale({"world_scale": p.world_scale}, self.world_scale)
+            ):
+                # 换过 avatar / 身高 ⇒ 世界米尺度变了，会话帧与先验不同尺度，拒绝消费
+                # （复用 nav_xsession._same_scale / SCALE_REL_TOL = 1% 相对容差，并拒绝非有限/非正值）。
                 p, why = None, "world_scale_mismatch"
             self._prior, self._prior_reason = p, (why or "")
         prior = self._prior

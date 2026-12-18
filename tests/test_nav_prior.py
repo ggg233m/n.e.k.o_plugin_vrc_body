@@ -296,6 +296,33 @@ class TestPriorConsumer(unittest.TestCase):
         self.assertIsNone(c.overlay())
         self.assertEqual(c.status()["state"], "world_scale_mismatch")
 
+    def test_world_scale_float_tail_within_rel_tol_accepted(self) -> None:
+        recs, pn, po = synth(12)
+        for ws_prior, ws_live in ((0.755, 0.75500692), (0.75500692, 0.755)):
+            with self.subTest(ws_prior=ws_prior, ws_live=ws_live):
+                self.write_sample(world_scale=ws_prior)
+                c = self.consumer(pn, po, world_scale=ws_live)
+                c.add_constraints(recs)
+                self.assertIsNotNone(c.overlay())
+                self.assertEqual(c.status()["state"], "ok")
+
+    def test_world_scale_over_rel_tol_and_invalid_rejected(self) -> None:
+        recs, pn, po = synth(12)
+        self.write_sample(world_scale=0.755)
+        for ws_live in (0.85, 0.0, -0.755, float("nan"), float("inf")):
+            with self.subTest(ws_prior=0.755, ws_live=ws_live):
+                c = self.consumer(pn, po, world_scale=ws_live)
+                c.add_constraints(recs)
+                self.assertIsNone(c.overlay())
+                self.assertEqual(c.status()["state"], "world_scale_mismatch")
+        self.write_sample(world_scale=float("inf"))
+        for ws_live in (0.755, float("inf")):
+            with self.subTest(ws_prior=float("inf"), ws_live=ws_live):
+                c = self.consumer(pn, po, world_scale=ws_live)
+                c.add_constraints(recs)
+                self.assertIsNone(c.overlay())
+                self.assertEqual(c.status()["state"], "world_scale_mismatch")
+
     def test_too_few_constraints(self) -> None:
         self.write_sample()
         recs, pn, po = synth(5)

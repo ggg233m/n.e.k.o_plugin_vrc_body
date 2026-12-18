@@ -1641,16 +1641,16 @@ class XSessionTracker:
             if len(pool) >= int(self.cfg.yaw_consensus_min):
                 theta = float(np.median(np.fromiter(pool, float)))
             pool.append(signed)                       # 先收样：被拒的样本同样进池（中位数靠池收敛）
-        if yaw_err > float(self.cfg.yaw_cap_deg):
+        if not (np.isfinite(R_err).all() and math.isfinite(yaw_err) and yaw_err <= float(self.cfg.yaw_cap_deg)):
             self._reject("rotation_mismatch")         # 硬顶：重置/坏会话（如 025013）照拦
             return None
-        over = (yaw_err > cfg.yaw_tol_deg) if theta is None else (abs(signed - theta) > cfg.yaw_tol_deg)
-        if over:
+        yaw_diff = yaw_err if theta is None else abs(signed - theta)
+        if not (math.isfinite(yaw_diff) and yaw_diff <= cfg.yaw_tol_deg):
             self._reject("rotation_mismatch")
             return None
         t_ab = rel["t_ab"]
         off = float(np.hypot(*t_ab[:2]))
-        if off > cfg.max_offset_m:
+        if not (np.isfinite(t_ab).all() and math.isfinite(off) and off <= cfg.max_offset_m):
             self._reject("too_far")
             return None
         rec = {"wall": round(time.time(), 3), "new_sid": self.sid, "new_kf": k,

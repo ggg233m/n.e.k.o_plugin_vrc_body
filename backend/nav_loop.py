@@ -135,25 +135,32 @@ class KeyframeFeatures:
 
 
 def extract_features(left_gray: np.ndarray, disp: np.ndarray, *, fx: float, cx: float, cy: float,
-                     baseline_m: float, orb: Any, max_depth_m: float = 8.0) -> KeyframeFeatures:
+                     baseline_m: float, orb: Any, max_depth_m: float = 8.0,
+                     min_depth_m: float = 0.05) -> KeyframeFeatures:
     """左目 ORB + 同一张视差图给深度。点换到**头部** base 系：左眼在头中心左侧半个基线。"""
+    fx_f, baseline_f = float(fx), float(baseline_m)
+    if not (math.isfinite(fx_f) and fx_f > 0.0):
+        raise ValueError(f"fx 必须为有限正数，收到 {fx!r}")
+    if not (math.isfinite(baseline_f) and baseline_f > 0.0):
+        raise ValueError(f"baseline_m 必须为有限正数，收到 {baseline_m!r}")
     h, w = left_gray.shape[:2]
-    K = np.array([[fx, 0.0, cx], [0.0, fx, cy], [0.0, 0.0, 1.0]])
+    K = np.array([[fx_f, 0.0, cx], [0.0, fx_f, cy], [0.0, 0.0, 1.0]])
     kps, des = orb.detectAndCompute(left_gray, None)
     if des is None or not kps:
         z2, z3 = np.zeros((0, 2), np.float32), np.zeros((0, 3), np.float32)
         zd = np.zeros((0, 32), np.uint8)
-        return KeyframeFeatures(z2, zd, z3, zd, K, (w, h), baseline_m / 2.0)
+        return KeyframeFeatures(z2, zd, z3, zd, K, (w, h), baseline_f / 2.0)
     uv = np.array([k.pt for k in kps], np.float32)
     ui = np.clip(np.rint(uv[:, 0]).astype(int), 0, w - 1)
     vi = np.clip(np.rint(uv[:, 1]).astype(int), 0, h - 1)
-    d = disp[vi, ui]
-    ok = d > 1.0
-    z = np.where(ok, fx * baseline_m / np.maximum(d, 1e-6), np.inf)
-    ok &= z <= max_depth_m
-    X = np.column_stack([(uv[ok, 0] - cx) * z[ok] / fx, (uv[ok, 1] - cy) * z[ok] / fx, z[ok]])
-    P = X @ M_OPT.T + np.array([0.0, baseline_m / 2.0, 0.0])
-    return KeyframeFeatures(uv, des, P.astype(np.float32), des[ok], K, (w, h), baseline_m / 2.0)
+    d = np.asarray(disp[vi, ui], dtype=np.float64)
+    ok = np.isfinite(d) & (d > 1.0)
+    z = np.full(d.shape, np.inf, dtype=np.float64)
+    z[ok] = (fx_f * baseline_f) / d[ok]
+    ok &= np.isfinite(z) & (z > min_depth_m) & (z <= max_depth_m)
+    X = np.column_stack([(uv[ok, 0] - cx) * z[ok] / fx_f, (uv[ok, 1] - cy) * z[ok] / fx_f, z[ok]])
+    P = X @ M_OPT.T + np.array([0.0, baseline_f / 2.0, 0.0])
+    return KeyframeFeatures(uv, des, P.astype(np.float32), des[ok], K, (w, h), baseline_f / 2.0)
 
 
 def _match_mutual(query: np.ndarray, train: np.ndarray, ratio: float) -> np.ndarray:
@@ -185,19 +192,36 @@ def relative_pose(map_kf: KeyframeFeatures, query: KeyframeFeatures, cfg: LoopCo
     if not ok or inl is None or len(inl) < cfg.min_inliers:
         return None, "few_inliers"
     idx = inl.ravel()
-    rvec, tvec = cv2.solvePnPRefineLM(obj[idx].reshape(-1, 1, 3), img[idx].reshape(-1, 1, 2),
-                                      query.K, None, rvec, tvec)
-    R, _ = cv2.Rodrigues(rvec)
+    try:
+        rvec, tvec = cv2.solvePnPRefineLM(obj[idx].reshape(-1, 1, 3), img[idx].reshape(-1, 1, 2),
+                                          query.K, None, rvec, tvec)
+    except cv2.error:
+        return None, "pnp_error"
+    if rvec is None or tvec is None or not (np.isfinite(rvec).all() and np.isfinite(tvec).all()):
+        return None, "pnp_nonfinite"
+    try:
+        R, _ = cv2.Rodrigues(rvec)
+    except cv2.error:
+        return None, "pnp_error"
     t = tvec.reshape(3)
+    if not (np.isfinite(R).all() and np.isfinite(t).all()):
+        return None, "pnp_nonfinite"
     cam = obj[idx] @ R.T + t
-    if (cam[:, 2] <= 0.05).mean() > 0.1:
+    bad_z = (~np.isfinite(cam[:, 2])) | (cam[:, 2] <= 0.05)
+    good = ~bad_z
+    if bad_z.mean() > 0.1 or int(good.sum()) < max(4, int(cfg.min_inliers)):
         return None, "behind_camera"
-    uvw = cam @ query.K.T
-    err = float(np.median(np.linalg.norm(uvw[:, :2] / uvw[:, 2:3] - img[idx], axis=1)))
+    idx_ok = idx[good]
+    uvw = cam[good] @ query.K.T
+    if not np.all(np.isfinite(uvw[:, 2])) or np.any(uvw[:, 2] <= 0.05):
+        return None, "behind_camera"
+    err = float(np.median(np.linalg.norm(uvw[:, :2] / uvw[:, 2:3] - img[idx_ok], axis=1)))
+    if not (math.isfinite(err) and err <= cfg.reproj_px):
+        return None, "high_reproj"
     w, h = query.size
-    cells = {(int(u / w * 6), int(v / h * 4)) for u, v in img[idx]}
+    cells = {(int(u / w * 6), int(v / h * 4)) for u, v in img[idx_ok]}
     coverage = len(cells) / 24.0
-    if coverage < cfg.min_coverage:
+    if not (math.isfinite(coverage) and coverage >= cfg.min_coverage):
         return None, "low_coverage"
     # 地图点 P 在 a 的头部 base 系；PnP：X = R·P + t 是 b 的左眼光学系；b 头部 = M·X + e。
     e = np.array([0.0, query.eye_y, 0.0])
@@ -205,7 +229,9 @@ def relative_pose(map_kf: KeyframeFeatures, query: KeyframeFeatures, cfg: LoopCo
     t_ba = M_OPT @ t + e
     R_ab = R_ba.T
     t_ab = -R_ab @ t_ba
-    return {"R_ab": R_ab, "t_ab": t_ab, "inliers": int(len(idx)), "coverage": round(coverage, 3),
+    if not (np.isfinite(R_ab).all() and np.isfinite(t_ab).all()):
+        return None, "pnp_nonfinite"
+    return {"R_ab": R_ab, "t_ab": t_ab, "inliers": int(len(idx_ok)), "coverage": round(coverage, 3),
             "reproj_px": round(err, 2)}, "ok"
 def _solve_laplacian(n: int, I: np.ndarray, J: np.ndarray, Z: np.ndarray, W: np.ndarray,
                      x0: np.ndarray) -> np.ndarray:
@@ -422,6 +448,8 @@ class LoopCloser:
             self._x[k] = self._extend(node.dr_xy.copy())
         self._nodes[k] = node
         self._order.append(k)
+        n_loops_prev = len(self.loops)
+        anchored_prev = self._loop_anchored.copy()
         accepted = []
         for a in self._candidates(k):
             loop, why = self._verify(a, k)
@@ -443,10 +471,22 @@ class LoopCloser:
                 self._bow_ready = False
                 self._bow_reason = "add_error"
         if accepted:
+            x_prev = {kid: v.copy() for kid, v in self._x.items()}
+            last_kf_prev = self._last_loop_kf
+            last_idx_prev = self._last_loop_idx
+            last_dist_prev = self._last_loop_dist_m
             self._last_loop_kf = k
             self._last_loop_idx = len(self._order) - 1     # 本帧已在上面 append，索引即末位
             self._last_loop_dist_m = node.dist_m
-            self.optimize()
+            if self.optimize() is False:
+                self._x = x_prev
+                del self.loops[n_loops_prev:]
+                self._loop_anchored = anchored_prev
+                self._last_loop_kf = last_kf_prev
+                self._last_loop_idx = last_idx_prev
+                self._last_loop_dist_m = last_dist_prev
+                self.rejects["optimize_failed"] = self.rejects.get("optimize_failed", 0) + len(accepted)
+                return []
         return accepted
 
     def _extend(self, v: np.ndarray) -> np.ndarray:
@@ -540,12 +580,15 @@ class LoopCloser:
         # HMD 朝向不漂：PnP 的相对转角必须与它一致，这是最强的外点过滤。
         R_err = (na.R @ rel["R_ab"]).T @ nb.R
         yaw_err = rotation_angle_deg(R_err)
-        signed = round(math.degrees(math.atan2(R_err[1, 0], R_err[0, 0])), 1)
-        if yaw_err > c.yaw_tol_deg:
-            self.yaw_checks.append((b, a, signed, False))
+        signed_deg = math.degrees(math.atan2(R_err[1, 0], R_err[0, 0]))
+        signed = round(signed_deg, 1) if math.isfinite(signed_deg) else float("nan")
+        if not (np.isfinite(R_err).all() and math.isfinite(yaw_err) and yaw_err <= c.yaw_tol_deg):
+            if math.isfinite(signed):
+                self.yaw_checks.append((b, a, signed, False))
             return None, "rotation_mismatch"
         t_ab = rel["t_ab"]
-        if float(np.hypot(*t_ab[:2])) > c.max_offset_m:
+        off = float(np.hypot(*t_ab[:2]))
+        if not (np.isfinite(t_ab).all() and math.isfinite(off) and off <= c.max_offset_m):
             return None, "too_far"
         # ⚠️ 原先这里是 `(na.R @ t_ab)[:2]` —— PnP 的相对平移本来就有**完整三维**，
         # `[:2]` 把竖直分量丢掉了。这就是「z 没有观测」的真正原因：不是测不到，是被切片扔了。
@@ -554,16 +597,18 @@ class LoopCloser:
         z3 = na.R @ t_ab
         z = z3 if self.cfg.enable_z else z3[:2]
         resid = float(np.linalg.norm((self._x[b] - self._x[a]) - z)) * s
-        if resid > self._drift_radius(nb.dist_m - na.dist_m):
+        if not (math.isfinite(resid) and resid <= self._drift_radius(nb.dist_m - na.dist_m)):
             return None, "outside_drift_radius"
         sigma = (c.loop_sigma_m + c.loop_sigma_frac * float(np.linalg.norm(t_ab)) * s) / s
+        if not (math.isfinite(sigma) and sigma > 0.0):
+            return None, "invalid_sigma"
         info = {**{k: rel[k] for k in ("inliers", "coverage", "reproj_px")},
                 "rot_err_deg": round(yaw_err, 2), "correction_m": round(resid, 3),
-                "offset_m": round(float(np.hypot(*t_ab[:2])) * s, 3)}
+                "offset_m": round(off * s, 3)}
         self.yaw_checks.append((b, a, signed, True))
         return _Loop(a, b, z, sigma, info), "ok"
-    def optimize(self, iterations: int = 8) -> float:
-        """加权线性最小二乘（首节点固定）+ Cauchy IRLS；返回节点最大平移变化（追踪米）。
+    def optimize(self, iterations: int = 8) -> float | bool:
+        """加权线性最小二乘（首节点固定）+ Cauchy IRLS；返回节点最大平移变化（追踪米），失败返回 ``False``。
 
         法方程是加权图拉普拉斯，x、y 共用。用稀疏 LU：稠密 solve 在 853 帧、OpenBLAS 20 线程与
         VRChat 抢核时实测一次 6 s，IRLS 最多 8 次，建图线程握着导航锁，控制线程跟着卡死。"""
@@ -571,6 +616,8 @@ class LoopCloser:
         n = len(self._order)
         if n < 2:
             return 0.0
+        if not (math.isfinite(s) and s > 0.0):
+            return False
         # D = 2（只解 xy，默认）或 3（z 也进图，`enable_z=True`）。
         # ⚠️ 这里不要写死 2：`.reshape(-1, 2)` 会在 z 维存在时**静默截断**，
         # 而 `_solve_laplacian` 是按 Z 的列数决定维数的 ⇒ 两者必须一致。
@@ -580,6 +627,8 @@ class LoopCloser:
         for p, k in zip(self._order, self._order[1:]):
             path = max(0.0, self._nodes[k].dist_m - self._nodes[p].dist_m)
             sig = (c.odo_sigma0_m + c.odo_sigma_frac * path) / s
+            if not (math.isfinite(sig) and sig > 0.0):
+                return False
             edges.append((idx[p], idx[k], self._delta(self._nodes[k], self._nodes[p]), sig))
         old = {k: self._x[k].copy() for k in self._order}
         x0 = self._extend(self._nodes[self._order[0]].dr_xy)
@@ -594,27 +643,44 @@ class LoopCloser:
                       float).reshape(-1, D)
         lsig = np.array([L.sigma for L in self.loops], float)
         lw = np.array([L.weight for L in self.loops], float)
+        if self.loops and (not np.isfinite(lsig).all() or np.any(lsig <= 0.0)):
+            return False
         for _ in range(max(1, iterations)):
             I = np.concatenate([oi, li])
             J = np.concatenate([oj, lj])
             Z = np.concatenate([oz, lz])
             W = np.concatenate([ow, np.maximum(lw, 1e-6) / (lsig * lsig)])
-            x = _solve_laplacian(n, I, J, Z, W, x0)
+            if not (np.isfinite(Z).all() and np.isfinite(W).all() and np.isfinite(x0).all()):
+                return False
+            try:
+                x = np.asarray(_solve_laplacian(n, I, J, Z, W, x0), dtype=float)
+            except (np.linalg.LinAlgError, ValueError, RuntimeError):
+                return False
+            if x.shape != (n, D) or not np.isfinite(x).all():
+                return False
             if not self.loops:
                 break
             r = np.linalg.norm(x[lj] - x[li] - lz, axis=1)
-            w_new = 1.0 / (1.0 + (r / (c.robust_k * lsig)) ** 2)
+            denom = c.robust_k * lsig
+            if not np.isfinite(denom).all() or np.any(denom <= 0.0):
+                return False
+            w_new = 1.0 / (1.0 + (r / denom) ** 2)
+            if not np.isfinite(w_new).all():
+                return False
             changed = bool(np.any(np.abs(w_new - lw) > 1e-3))
             lw = w_new
             if not changed:
                 break
+        delta = max(float(np.linalg.norm(x[i] - old[k])) for k, i in idx.items())
+        if not math.isfinite(delta):
+            return False
         for L, w in zip(self.loops, lw):
             L.weight = float(w)
         for k, i in idx.items():
             self._x[k] = x[i]
         # ⚠️ 不能用 `np.hypot(*v)`：它只接受 2 个参数，三维时会 TypeError。
         # 用 `np.linalg.norm` 对任意维都对（D=2 时与 hypot 逐位同值）。
-        return max(float(np.linalg.norm(self._x[k] - old[k])) for k in self._order)
+        return delta
 
     def coverage(self) -> dict[str, Any]:
         """回环锚定情况：哪些帧没被任何回环约束过（> 直接决定该段位姿可信度）。
