@@ -2060,11 +2060,13 @@ class XSessionAlignTest(unittest.TestCase):
         with mock.patch.object(nav_online, "align_into_auto",
                                return_value={"ok": True, "old_sid": "OLD"}), \
              mock.patch.object(nav_online, "align_world_tree",
-                               side_effect=lambda d, c: seen.update(dir=d) or
+                               side_effect=lambda d, c, **kw: seen.update(
+                                   dir=d, world_scale=kw.get("world_scale")) or
                                {"ok": True, "aligned": 1, "skipped": 3, "refused": 0,
                                 "components": [1], "report": "r"}):
             nav._align_xsession("NEW", wd)
         self.assertEqual(seen.get("dir"), wd, "并树必须作用在同一个世界目录上")
+        self.assertEqual(seen.get("world_scale"), nav.cfg.world_scale)
         out = nav._align_out
         self.assertTrue(out["ok"], "并树不影响逐对采纳的结果字段")
         self.assertEqual(out["world_tree"]["aligned"], 1)
@@ -3673,8 +3675,8 @@ class Batch3OnlineFixesTest(unittest.TestCase):
                 release.wait(timeout=3.0)
                 return {"ok": True, "sid": sid, "scale": cfg_xs.loop.world_scale}
 
-            def _fake_tree(wd, cfg_xs):
-                seen_tree_scales.append(cfg_xs.loop.world_scale)
+            def _fake_tree(wd, cfg_xs, *, world_scale=None):
+                seen_tree_scales.append((cfg_xs.loop.world_scale, world_scale))
                 raise RuntimeError("stale tree error")
 
             with mock.patch.object(nav_online, "align_into_auto", side_effect=_fake_align), \
@@ -3695,7 +3697,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
                 th.join(timeout=3.0)
 
             self.assertEqual(seen_scales, [0.82])
-            self.assertEqual(seen_tree_scales, [0.82], "世界树 pass 也必须沿用捕获时的开关与配置拷贝")
+            self.assertEqual(seen_tree_scales, [(0.82, 0.82)], "世界树 pass 也必须沿用捕获时的开关与配置拷贝")
             self.assertIs(h.nav._align_out, sentinel, "旧代 align 线程不得覆写新会话的 _align_out")
             self.assertEqual(h.nav._errors, [], "旧代 align 线程错误不得污染新会话 _errors")
 
@@ -5068,6 +5070,627 @@ class Batch5AOnlineFixesTest(unittest.TestCase):
             rec2.close(None)
             self.assertEqual(nav2._errors, [])
             self.assertEqual(nav2._map_updates, 1)
+
+
+class Batch5BOnlineFixesTest(unittest.TestCase):
+    """Batch 5B 在线运行时修复回归：OR-14 / OR-20 / OR-13 / OR-11 / yaw_jump_seq / ST-8。"""
+
+    def test_or14_mem_poses_flushes_when_recording_unless_same_dir(self) -> None:
+        import os
+        from types import SimpleNamespace
+
+        pts = np.zeros((1, 3), np.float32)
+        g = np.zeros((16, 16), np.uint8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = [
+                ("distinct_dirs", root / "rec_a", root / "mem_b", 1),
+                ("same_dir_exact", root / "shared", root / "shared", 0),
+                ("same_dir_normalized", root / "sub" / ".." / "SHARED", str(root / "shared") + os.sep, 0),
+                ("both_empty_str", "", "", 1),
+                ("both_none", None, None, 1),
+                ("no_recorder", "NO_REC", root / "mem_only", 1),
+            ]
+            for label, rec_dir, mem_dir, expected_calls in cases:
+                now = [10.0]
+                nav = Batch0OnlineFixesTest._make_nav(
+                    cfg=OnlineNavConfig(loop_closure=False, map_min_interval_s=99.0, stereo_backend="sgbm"),
+                    clock=lambda _n=now: _n[0],
+                )
+                pose_calls: list[dict] = []
+
+                class _Mem:
+                    cfg = SimpleNamespace(thumb_width=16, pose_flush_s=1.0)
+                    dir = mem_dir
+
+                    def keyframe(self, k, feat, thumb, refresh):
+                        pass
+
+                    def poses(self, table, _calls=pose_calls):
+                        _calls.append(table)
+
+                nav._mem = _Mem()  # type: ignore[assignment]
+                if rec_dir != "NO_REC":
+                    class _Rec:
+                        images = False
+                        img_max_w = 0
+                        dir = rec_dir
+
+                        def keyframe(self, *a, **kw):
+                            pass
+
+                        def line(self, *a, **kw):
+                            pass
+
+                        def flush(self):
+                            pass
+
+                    nav.recorder = _Rec()  # type: ignore[assignment]
+
+                nav._mem_flushed_at = 0.0
+                nav._commit_keyframe(0, pts, np.eye(4), None, 10.0, "new", nav._mem, None, None, (g, g))
+
+                fired = [False]
+
+                class _OnceEvent(threading.Event):
+                    def wait(self, timeout: float | None = None, _f=fired, _nav=nav) -> bool:
+                        if not _f[0]:
+                            _f[0] = True
+                        else:
+                            _nav._stop.set()
+                        return True
+
+                nav._mapping_loop(gen=nav._gen, stop_ev=nav._stop, map_ev=_OnceEvent())
+                self.assertEqual(len(pose_calls), expected_calls, msg=label)
+                self.assertAlmostEqual(nav._mem_flushed_at, 10.0, msg=label)
+
+    def test_or20_perception_crash_stops_session_without_poisoning_new_gen(self) -> None:
+        from neko_anyadance_body.backend.nav_memory import NavMemoryStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_root = Path(tmp) / "rec"
+            mem_store = NavMemoryStore(Path(tmp) / "mem")
+            mode = {"kind": "open_fail"}
+            close_calls: list[str] = []
+
+            class _FlakySensors(FakeSensors):
+                def open(self) -> dict:
+                    if mode["kind"] == "open_fail":
+                        raise RuntimeError("SteamVR offline")
+                    return super().open()
+
+                def hmd_rotation(self) -> np.ndarray | None:
+                    if mode["kind"] == "runtime_fail":
+                        raise RuntimeError("tracking exploded")
+                    if mode["kind"] == "os_fail":
+                        raise OSError("access violation")
+                    return super().hmd_rotation()
+
+                def close(self) -> None:
+                    close_calls.append(mode["kind"])
+                    super().close()
+
+            nav = Batch0OnlineFixesTest._make_nav(
+                cfg=OnlineNavConfig(stereo_backend="sgbm", stereo_prewarm=False,
+                                    stereo_period_s=0.05, map_min_interval_s=30.0,
+                                    decoupled=True, loop_closure=False),
+                sensors_factory=_FlakySensors,
+                record_root=rec_root,
+                memory=mem_store,
+                world_identity=lambda: {"world_key": "wrld_or20"},
+            )
+            try:
+                # 1) sensors.open() 失败：停止当前会话所有线程，running -> False，可直接再次 start() 而不需 stop()。
+                with mock.patch.object(nav_online, "stereo_points", return_value=ground_and_wall(None)), \
+                     mock.patch.object(nav_online, "make_stereo_backend", return_value=_FakeMatcher()):
+                    nav.start(record=True)
+                    stop_1 = nav._stop
+                    map_1 = nav._map_event
+                    self.assertTrue(stop_1.wait(timeout=2.0))
+                    self.assertTrue(map_1.is_set())
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and nav.running:
+                        time.sleep(0.02)
+                    self.assertFalse(nav.running)
+                    st1 = nav.status()
+                    self.assertFalse(st1["running"])
+                    self.assertTrue(any("sensors_open" in e for e in st1["errors"]), st1["errors"])
+
+                    # 2) 不调 stop() 直接重开 -> runtime_fail：旧记忆已收尾，不报 session_already_active。
+                    mode["kind"] = "runtime_fail"
+                    close_calls.clear()
+                    st2_start = nav.start(record=True)
+                    self.assertNotIn("ok", st2_start)
+                    self.assertEqual(st2_start["memory"].get("world_key"), "wrld_or20")
+                    stop_2 = nav._stop
+                    self.assertIsNot(stop_2, stop_1)
+                    self.assertTrue(stop_2.wait(timeout=2.0))
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and nav.running:
+                        time.sleep(0.02)
+                    self.assertFalse(nav.running)
+                    self.assertEqual(close_calls, ["runtime_fail"])
+                    self.assertTrue(any("perception" in e and "tracking exploded" in e
+                                        for e in nav.status()["errors"]))
+
+                    # 3) OSError 路径同样关闭传感器并置 stop_ev。
+                    mode["kind"] = "os_fail"
+                    close_calls.clear()
+                    nav.start(record=False)
+                    self.assertTrue(nav._stop.wait(timeout=2.0))
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and nav.running:
+                        time.sleep(0.02)
+                    self.assertFalse(nav.running)
+                    self.assertEqual(close_calls, ["os_fail"])
+                    self.assertTrue(any("access violation" in e for e in nav.status()["errors"]))
+                    nav.stop()
+
+                    # 4) 若感知崩后仍有卡住的同代线程：start() 必须返回 ok=False (previous_session_threads_alive)。
+                    entered = threading.Event()
+                    release = threading.Event()
+
+                    def _stuck_map(gen=None, stop_ev=None, map_ev=None):
+                        entered.set()
+                        release.wait(timeout=5.0)
+
+                    mode["kind"] = "open_fail"
+                    try:
+                        with mock.patch.object(nav, "_mapping_loop", side_effect=_stuck_map):
+                            nav.start()
+                        self.assertTrue(entered.wait(timeout=2.0))
+                        self.assertTrue(nav._stop.wait(timeout=2.0))
+                        rej = nav.start()
+                        self.assertIs(rej["ok"], False)
+                        self.assertEqual(rej["reason"], "previous_session_threads_alive")
+                        self.assertEqual({"ok": True, **rej}["ok"], False)
+                    finally:
+                        release.set()
+                        nav.stop(timeout_s=2.0)
+            finally:
+                nav.stop(timeout_s=2.0)
+
+        # 5) 过期代号（gen != self._gen）感知线程崩溃绝不触碰新会话 stop_ev / map_ev / _finalize_pending / _errors。
+        class _OpenCrash(FakeSensors):
+            def open(self) -> dict:
+                raise RuntimeError("stale boom")
+
+        nav_s = Batch0OnlineFixesTest._make_nav(sensors_factory=_OpenCrash)
+        old_gen = nav_s._gen
+        old_stop = threading.Event()
+        old_map = threading.Event()
+        new_stop = threading.Event()
+        new_map = threading.Event()
+        nav_s._gen = old_gen + 1
+        nav_s._stop = new_stop
+        nav_s._map_event = new_map
+        nav_s._finalize_pending = False
+        nav_s._errors.clear()
+        nav_s._perception_loop(gen=old_gen, stop_ev=old_stop, stereo_q=nav_s._stereo_q, map_ev=old_map)
+        self.assertFalse(new_stop.is_set())
+        self.assertFalse(new_map.is_set())
+        self.assertFalse(old_stop.is_set())
+        self.assertFalse(old_map.is_set())
+        self.assertFalse(nav_s._finalize_pending)
+        self.assertEqual(nav_s._errors, [])
+
+    def test_or13_dead_reckoner_decays_feedforward_while_keeping_v(self) -> None:
+        dr = DeadReckoner(S, osc_lag_s=0.18, zoh_max_s=2.5, zoh_fade_s=1.0)
+        r0 = hmd_to_base_rotation(hmd_yaw(0.0))
+        dr.update(0.0, r0, [osc(0.0, 0.0, 4.0)])
+
+        # u = 2.0 <= zoh_max_s -> w = 1.0，满额前馈。
+        T2 = dr.update(2.0, r0, [])
+        np.testing.assert_allclose(T2[:2, 3] - dr.xy, [4.0 * 0.18 / S, 0.0], atol=1e-9)
+
+        # u = 3.0 -> 淡出中点 w = 0.5，前馈减半。
+        T3 = dr.update(3.0, r0, [])
+        np.testing.assert_allclose(T3[:2, 3] - dr.xy, [0.5 * 4.0 * 0.18 / S, 0.0], atol=1e-9)
+
+        # u = 4.0 > 3.5 -> w = 0.0，原地旋转 0/90/180/270° 零假圆弧，且保留 self._v。
+        T4 = dr.update(4.0, r0, [])
+        frozen_xy = dr.xy.copy()
+        np.testing.assert_allclose(T4[:2, 3], frozen_xy, atol=1e-12)
+        for deg in (90.0, 180.0, 270.0, 0.0):
+            Tr = dr.update(4.0 + deg / 360.0 + 0.1, hmd_to_base_rotation(hmd_yaw(deg)), [])
+            np.testing.assert_allclose(Tr[:2, 3], frozen_xy, atol=1e-12)
+        self.assertEqual(dr._v, (0.0, 4.0))
+
+        # 与 _pose_trust 联动：保留 self._v 使其仍能判定 pose_frozen=True。
+        nav = Batch0OnlineFixesTest._make_nav(cfg=OnlineNavConfig(osc_zoh_max_s=2.5, osc_zoh_fade_s=1.0))
+        nav.dr = dr
+        gap, frozen = nav._pose_trust(5.0)
+        self.assertAlmostEqual(gap, 5.0)
+        self.assertTrue(frozen)
+
+        # zoh_fade_s=0 关闭封顶时与 _hold_dt 一致，前馈权重保持 1.0。
+        dr_nocap = DeadReckoner(S, osc_lag_s=0.18, zoh_max_s=2.5, zoh_fade_s=0.0)
+        dr_nocap.update(0.0, r0, [osc(0.0, 0.0, 2.0)])
+        Tn = dr_nocap.update(10.0, r0, [])
+        np.testing.assert_allclose(Tn[:2, 3] - dr_nocap.xy, [2.0 * 0.18 / S, 0.0], atol=1e-9)
+
+    def test_or11_pose_trust_captured_at_capture_time_before_osc_recovery(self) -> None:
+        from types import SimpleNamespace
+
+        pts = ground_and_wall(None)
+        z = np.zeros((16, 16), np.uint8)
+
+        # 1) 解耦路径：采集拍冻结 -> OSC 恢复后双目/建图线程才消费 -> events 与 _kf_frozen 仍保留 frozen=True。
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(decoupled=True, loop_closure=False, stereo_backend="sgbm",
+                                stereo_period_s=0.01, stereo_min_period_s=0.0,
+                                map_min_interval_s=99.0, osc_zoh_max_s=0.5),
+            clock=lambda: 4.9,
+        )
+        nav.dr._v = (0.0, 1.0)
+        nav.dr._v_at = 0.0
+        nav.dr._last_ts = 0.0
+        nav.dr._t = 0.0
+        with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([5.0])):
+            nav._perception_loop()
+        self.assertEqual(nav._stereo_q.qsize(), 1)
+        job = nav._stereo_q.get_nowait()
+        self.assertGreaterEqual(len(job), 17)
+        self.assertAlmostEqual(job[16][0], 5.0)
+        self.assertTrue(job[16][1])
+
+        # 在双目消费前恢复 OSC 新包（速度 0，时间戳 5.1 > 5.0）。
+        nav.dr.update(5.1, np.eye(3), [osc(5.1, 0.0, 0.0)])
+        self.assertFalse(nav._pose_trust(5.0)[1])
+        nav._stereo_q.put(job)
+        orig_commit = nav._commit_keyframe
+
+        def _commit_stop(*a, **kw):
+            orig_commit(*a, **kw)
+            nav._stop.set()
+
+        with mock.patch.object(nav, "_make_matcher", return_value=_FakeMatcher()), \
+             mock.patch.object(nav_online, "stereo_points", return_value=pts), \
+             mock.patch.object(nav, "_commit_keyframe", side_effect=_commit_stop):
+            nav._stereo_worker_loop()
+
+        events: list[dict] = []
+
+        class _Rec:
+            images = False
+            img_max_w = 0
+            def keyframe(self, *a, **kw): pass
+            def line(self, name, obj):
+                if name == "events" and obj.get("kind") == "kf":
+                    events.append(obj)
+            def flush(self): pass
+
+        nav.recorder = _Rec()  # type: ignore[assignment]
+        nav._stop = threading.Event()
+        fired = [False]
+
+        class _OnceEvent(threading.Event):
+            def wait(self, timeout: float | None = None) -> bool:
+                if not fired[0]:
+                    fired[0] = True
+                else:
+                    nav._stop.set()
+                return True
+
+        nav._mapping_loop(gen=nav._gen, stop_ev=nav._stop, map_ev=_OnceEvent())
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0]["pose_frozen"])
+        self.assertAlmostEqual(events[0]["pose_gap_s"], 5.0)
+        self.assertEqual(nav._kf_frozen, 1)
+
+        # 2) 内联路径：matcher.compute 期间 OSC 恢复，仍保留采集拍 pose_trust。
+        nav_i = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(decoupled=False, loop_closure=False, stereo_backend="sgbm",
+                                stereo_period_s=0.01, osc_zoh_max_s=0.5),
+            clock=lambda: 4.9,
+        )
+        nav_i.dr._v = (0.0, 2.0)
+        nav_i.dr._v_at = 0.0
+        nav_i.dr._last_ts = 0.0
+        nav_i.dr._t = 0.0
+
+        class _RecoverMatcher(_FakeMatcher):
+            def compute(self, left, right):
+                nav_i.dr.update(5.1, np.eye(3), [osc(5.1, 0.0, 0.0)])
+                return super().compute(left, right)
+
+        with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([5.0])), \
+             mock.patch.object(nav_i, "_make_matcher", return_value=_RecoverMatcher()), \
+             mock.patch.object(nav_online, "stereo_points", return_value=pts):
+            nav_i._perception_loop()
+        kf_items = [it for kd, it in nav_i._pending if kd == "kf"]
+        self.assertEqual(len(kf_items), 1)
+        self.assertAlmostEqual(kf_items[0][12][0], 5.0)
+        self.assertTrue(kf_items[0][12][1])
+
+        # 3) _finalize_stopped_session 积压路径 + 旧 12-tuple 回退。
+        nav_f = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(loop_closure=False, osc_zoh_max_s=0.5),
+            clock=lambda: 5.5,
+        )
+        nav_f.dr.update(5.1, np.eye(3), [osc(5.1, 0.0, 0.0)])
+        fin_events: list[dict] = []
+        nav_f.recorder = SimpleNamespace(
+            images=False, img_max_w=0, keyframes=0, dropped=0, bytes=0, stopped="closed",
+            keyframe=lambda *a, **kw: None,
+            line=lambda name, obj: fin_events.append(obj) if name == "events" and obj.get("kind") == "kf" else None,
+            flush=lambda: None, close=lambda *a: None, write_meta_tail=lambda *a: None,
+        )  # type: ignore[assignment]
+        nav_f._commit_keyframe(0, pts, np.eye(4), None, 5.0, "new", None, None, None, (z, z),
+                               pose_trust=(5.0, True), yaw_jump_seq=2)
+        # 旧 12-tuple（无 pose_trust 与 jump_seq）安全回退到 live _pose_trust(5.0) -> (0.0, False)。
+        nav_f._pending.append(("kf", (1, pts, np.eye(4), 0.0, None, 5.0, False, None, None, None, False, "hmd")))
+        nav_f._finalize_stopped_session()
+        self.assertEqual(len(fin_events), 2)
+        self.assertTrue(fin_events[0]["pose_frozen"])
+        self.assertAlmostEqual(fin_events[0]["pose_gap_s"], 5.0)
+        self.assertFalse(fin_events[1]["pose_frozen"])
+        self.assertAlmostEqual(fin_events[1]["pose_gap_s"], 0.0)
+
+        # 4) 旧 11-tuple / 15-tuple 向后兼容。
+        nav_leg = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(decoupled=True, loop_closure=False, stereo_backend="sgbm",
+                                stereo_min_period_s=0.0, osc_zoh_max_s=0.5),
+        )
+        nav_leg.dr._v = (0.0, 1.0)
+        nav_leg.dr._v_at = 0.0
+        old_job = (1, 5.0, z, z, None, None, np.eye(3), 100.0, 8.0, 8.0, 0.126, "new", np.eye(4), 0.0, 0.0)
+        nav_leg._stereo_q.put(old_job)
+        oc = nav_leg._commit_keyframe
+        with mock.patch.object(nav_leg, "_make_matcher", return_value=_FakeMatcher()), \
+             mock.patch.object(nav_online, "stereo_points", return_value=pts), \
+             mock.patch.object(nav_leg, "_commit_keyframe", side_effect=lambda *a, **kw: (oc(*a, **kw), nav_leg._stop.set())):
+            nav_leg._stereo_worker_loop()
+        self.assertTrue(nav_leg._pending[0][1][12][1])
+        self.assertEqual(nav_leg._pending[0][1][13], 0)
+
+    def test_yaw_jump_seq_calls_break_segment_causally_and_disables_refresh(self) -> None:
+        from neko_anyadance_body.backend.nav_loop import LoopCloser, LoopConfig
+        from neko_anyadance_body.backend.stereo_backend import StereoBusy
+
+        pts = np.zeros((1, 3), np.float32)
+        z = np.zeros((16, 16), np.uint8)
+
+        # 1) _perception_loop 检测到 yaw_jump 时递增 _yaw_jump_seq，并随 job[17] 捕获。
+        yaws = [0.0, 0.0, 90.0]
+
+        class _YawSensors(FakeSensors):
+            def __init__(self) -> None:
+                super().__init__()
+                self.i = 0
+            def hmd_rotation(self) -> np.ndarray | None:
+                d = yaws[min(self.i, len(yaws) - 1)]
+                self.i += 1
+                return hmd_yaw(d)
+
+        nav_p = Batch0OnlineFixesTest._make_nav(
+            sensors_factory=_YawSensors,
+            cfg=OnlineNavConfig(decoupled=True, loop_closure=False, stereo_backend="sgbm",
+                                stereo_period_s=0.04, pose_hz=20.0,
+                                yaw_jump_dps=400.0, yaw_jump_min_deg=10.0),
+            clock=lambda: 0.99,
+        )
+        captured_jobs: list[tuple] = []
+        with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([1.0, 1.05, 1.10])), \
+             mock.patch.object(nav_p, "_offer_stereo", side_effect=lambda job, is_kf, stereo_q=None: (captured_jobs.append(job), True)[1]):
+            nav_p._perception_loop()
+        self.assertEqual(nav_p._yaw_jump_seq, 1)
+        self.assertEqual([j[17] for j in captured_jobs], [0, 0, 1])
+
+        # 2) StereoBusy 丢弃跳变后的首帧，后续帧仍携带 jump_seq=1 并触发 break_segment；
+        #    跳变前已在途的帧（seq=0）不提前断段；跨 jump 的 refresh 被强制置 False。
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(decoupled=True, loop_closure=True, stereo_backend="sgbm",
+                                stereo_min_period_s=0.0, map_max_kf_per_batch=10,
+                                map_min_interval_s=99.0),
+        )
+        jobs = [
+            (1, 1.0, z, z, None, None, np.eye(3), 100.0, 8.0, 8.0, 0.126, "new", np.eye(4), 0.0, 0.0, "hmd", (0.0, False), 0),
+            (2, 1.1, z, z, None, None, np.eye(3), 100.0, 8.0, 8.0, 0.126, "new", np.eye(4), 0.5, 0.0, "hmd", (0.0, False), 0),
+            (3, 1.2, z, z, None, None, np.eye(3), 100.0, 8.0, 8.0, 0.126, "new", np.eye(4), 1.0, 0.0, "hmd", (0.0, False), 1),  # StereoBusy 丢弃
+            (4, 1.3, z, z, None, None, np.eye(3), 100.0, 8.0, 8.0, 0.126, "refresh", np.eye(4), 1.0, 0.0, "hmd", (0.0, False), 1),
+            (5, 1.4, z, z, None, None, np.eye(3), 100.0, 8.0, 8.0, 0.126, "refresh", np.eye(4), 1.0, 0.0, "hmd", (0.0, False), 1),
+            (6, 1.5, z, z, None, None, np.eye(3), 100.0, 8.0, 8.0, 0.126, "new", np.eye(4), 1.5, 0.0, "hmd", (0.0, False), 3),
+        ]
+        idx = [0]
+
+        class _BusyThird(_FakeMatcher):
+            def compute(self, left, right):
+                if idx[0] == 3:
+                    raise StereoBusy("busy")
+                return super().compute(left, right)
+
+        class _SeqQ:
+            def get(self, timeout=None):
+                if idx[0] >= len(jobs):
+                    nav._stop.set()
+                    return jobs[-1]
+                j = jobs[idx[0]]
+                idx[0] += 1
+                return j
+
+        with mock.patch.object(nav, "_make_matcher", return_value=_BusyThird()), \
+             mock.patch.object(nav_online, "stereo_points", return_value=pts), \
+             mock.patch.object(nav_online, "extract_features", return_value=None):
+            nav._stereo_worker_loop(gen=nav._gen, stop_ev=nav._stop, stereo_q=_SeqQ(), map_ev=nav._map_event)
+
+        self.assertEqual(nav._stereo_drops["busy"], 1)
+        self.assertEqual(len(nav._pending), 5)
+
+        call_log: list[str] = []
+        dropped: list[int] = []
+        real_lc = LoopCloser(LoopConfig())
+
+        class _SpyLoops:
+            def break_segment(self):
+                call_log.append("break")
+                real_lc.break_segment()
+            def add_keyframe(self, k, T, dist, feat):
+                call_log.append(f"kf:{k}")
+                return real_lc.add_keyframe(k, T, dist, feat)
+            def pose(self, k):
+                return real_lc.pose(k)
+            def status(self):
+                return real_lc.status()
+            def offset(self):
+                return real_lc.offset()
+
+        nav.loops = _SpyLoops()  # type: ignore[assignment]
+        nav._stop = threading.Event()
+        fired = [False]
+
+        class _OnceEvent(threading.Event):
+            def wait(self, timeout: float | None = None) -> bool:
+                if not fired[0]:
+                    fired[0] = True
+                else:
+                    nav._stop.set()
+                return True
+
+        with mock.patch.object(nav.mapper, "drop_points", side_effect=dropped.append):
+            nav._mapping_loop(gen=nav._gen, stop_ev=nav._stop, map_ev=_OnceEvent())
+
+        self.assertEqual(call_log, ["kf:0", "kf:1", "break", "kf:2", "kf:3", "break", "kf:4"])
+        # kf:2 是跨跳变 refresh -> 强制 refresh=False，不得 drop_points(1)；
+        # kf:3 是同段 refresh -> 保持 refresh=True，drop_points(2)。
+        self.assertEqual(dropped, [2])
+        self.assertEqual(nav._kf_refreshed, 1)
+        self.assertEqual(nav._last_applied_jump_seq, 3)
+
+        # 3) _reset() 归零计数器；无 break_segment 的桩 loops 不报错；loop_closure=False 同样推进序号并禁用跨跳 refresh。
+        nav._reset()
+        self.assertEqual(nav._yaw_jump_seq, 0)
+        self.assertEqual(nav._last_applied_jump_seq, 0)
+        nav.loops = None
+        nav._commit_keyframe(0, pts, np.eye(4), None, 1.0, "new", None, None, None, (z, z), yaw_jump_seq=0)
+        nav._commit_keyframe(1, pts, np.eye(4), None, 2.0, "refresh", None, None, None, (z, z), yaw_jump_seq=1)
+        nav._commit_keyframe(2, pts, np.eye(4), None, 3.0, "refresh", None, None, None, (z, z), yaw_jump_seq=1)
+        nav._stop = threading.Event()
+        fired2 = [False]
+
+        class _Once2(threading.Event):
+            def wait(self, timeout: float | None = None) -> bool:
+                if not fired2[0]:
+                    fired2[0] = True
+                else:
+                    nav._stop.set()
+                return True
+
+        dropped2: list[int] = []
+        with mock.patch.object(nav.mapper, "drop_points", side_effect=dropped2.append):
+            nav._mapping_loop(gen=nav._gen, stop_ev=nav._stop, map_ev=_Once2())
+        self.assertEqual(dropped2, [1])
+        self.assertEqual(nav._last_applied_jump_seq, 1)
+
+    def test_st8_openvr_sensors_validates_eye_pair_in_open_and_rebuild(self) -> None:
+        import ctypes
+        from types import SimpleNamespace
+        from neko_anyadance_body.backend import openvr_mirror, wgc_capture
+
+        class _Sys:
+            def getEyeToHeadTransform(self, eye: int):
+                return [[1, 0, 0, -0.063 if eye == 0 else 0.063], [0, 1, 0, 0], [0, 0, 1, 0]]
+
+        def _make_fake_vr():
+            vr = SteamVROpenGuardTest._FakeOpenVR(system=_Sys())
+            vr.VRCompositor = lambda: object()
+            vr.k_unMaxTrackedDeviceCount = 2
+            vr.TrackedDevicePose_t = ctypes.c_byte
+            return vr
+
+        def _eye_factory(specs: list[dict], created: list[object]):
+            class _Eye:
+                def __init__(self, comp, dev, ctx, eye, gpu_downscale=None) -> None:
+                    sp = specs[0 if eye == 0 else 1]
+                    self.desc = {"Width": 640, "Height": 360}
+                    self.gpu_size = (320, 180)
+                    if "ptr" in sp:
+                        self.texture_ptr = sp["ptr"]
+                    if "stage" in sp:
+                        self._stage_size = sp["stage"]
+                    self.closed = False
+                    created.append(self)
+
+                def close(self) -> None:
+                    self.closed = True
+            return _Eye
+
+        bad_cases = [
+            ("dup_ptr", [{"ptr": 0x1000, "stage": (320, 180)}, {"ptr": 0x1000, "stage": (320, 180)}], "texture_ptr"),
+            ("stage_mismatch", [{"ptr": 0x1000, "stage": (320, 180)}, {"ptr": 0x2000, "stage": (640, 360)}], "_stage_size"),
+        ]
+        for label, specs, pat in bad_cases:
+            created: list[object] = []
+            released: list[object] = []
+            fake_vr = _make_fake_vr()
+            sentinel = object()
+            prev = sys.modules.get("openvr", sentinel)
+            sys.modules["openvr"] = fake_vr  # type: ignore[assignment]
+            try:
+                sens = nav_online.OpenVRSensors()
+                with mock.patch.object(openvr_mirror, "MirrorEye", _eye_factory(specs, created)), \
+                     mock.patch.object(openvr_mirror, "create_device", return_value=(ctypes.c_void_p(1), ctypes.c_void_p(2))), \
+                     mock.patch.object(openvr_mirror, "projection_intrinsics", return_value=(300.0, 300.0, 160.0, 90.0)), \
+                     mock.patch.object(wgc_capture, "_release", side_effect=released.append):
+                    # 若 openvr_mirror 尚未导出 validate_stereo_eyes，测 fallback；若已导出，测其契约。
+                    with self.assertRaisesRegex(RuntimeError, pat, msg=label):
+                        sens.open()
+                self.assertEqual(len(created), 2, msg=label)
+                self.assertTrue(all(e.closed for e in created), msg=label)
+                self.assertEqual(len(released), 2, msg=label)
+                self.assertEqual(fake_vr.shutdown_calls, 1, msg=label)
+                self.assertEqual(sens._eyes, [], msg=label)
+            finally:
+                if prev is sentinel:
+                    sys.modules.pop("openvr", None)
+                else:
+                    sys.modules["openvr"] = prev
+
+        # 显式验证：openvr_mirror 存在 validate_stereo_eyes 时会被委托调用；缺失时 fallback 同样生效。
+        delegate_calls: list[tuple[object, object]] = []
+
+        def _fake_validate(left, right) -> None:
+            delegate_calls.append((left, right))
+            if int(left.texture_ptr) == int(right.texture_ptr):
+                raise RuntimeError("delegated dup texture_ptr")
+
+        for label, specs, pat in bad_cases:
+            created_rb: list[object] = []
+            sens_rb = nav_online.OpenVRSensors()
+            sens_rb._vr = SimpleNamespace(Eye_Left=0, Eye_Right=1, VRCompositor=lambda: object())
+            sens_rb._system = _Sys()
+            sens_rb._device, sens_rb._context = object(), object()
+            sens_rb.baseline_m, sens_rb.size, sens_rb.fx, sens_rb.rebuilds = 0.14, (800, 450), 420.0, 3
+            with mock.patch.object(openvr_mirror, "MirrorEye", _eye_factory(specs, created_rb)), \
+                 mock.patch.object(openvr_mirror, "projection_intrinsics", return_value=(300.0, 300.0, 160.0, 90.0)):
+                self.assertFalse(sens_rb.rebuild_eyes(recreate_device=False), msg=label)
+            self.assertEqual(len(created_rb), 2, msg=label)
+            self.assertTrue(all(e.closed for e in created_rb), msg=label)
+            self.assertEqual(sens_rb._eyes, [], msg=label)
+            self.assertAlmostEqual(sens_rb.baseline_m, 0.14, msg=label)
+            self.assertEqual(sens_rb.size, (800, 450), msg=label)
+            self.assertEqual(sens_rb.fx, 420.0, msg=label)
+            self.assertEqual(sens_rb.rebuilds, 3, msg=label)
+
+        # 委托 validate_stereo_eyes（含成功与拒绝）+ 无属性桩跳过校验。
+        sens_ok = nav_online.OpenVRSensors()
+        sens_ok._vr = SimpleNamespace(Eye_Left=0, Eye_Right=1, VRCompositor=lambda: object())
+        sens_ok._system = _Sys()
+        sens_ok._device, sens_ok._context = object(), object()
+        good_specs = [{"ptr": 0x1000, "stage": (320, 180)}, {"ptr": 0x2000, "stage": (320, 180)}]
+        with mock.patch.object(openvr_mirror, "MirrorEye", _eye_factory(good_specs, [])), \
+             mock.patch.object(openvr_mirror, "projection_intrinsics", return_value=(300.0, 300.0, 160.0, 90.0)), \
+             mock.patch.object(openvr_mirror, "validate_stereo_eyes", _fake_validate, create=True):
+            self.assertTrue(sens_ok.rebuild_eyes(recreate_device=False))
+            self.assertEqual(len(delegate_calls), 1)
+
+        stub_specs = [{}, {"ptr": None, "stage": None}]
+        with mock.patch.object(openvr_mirror, "MirrorEye", _eye_factory(stub_specs, [])), \
+             mock.patch.object(openvr_mirror, "projection_intrinsics", return_value=(300.0, 300.0, 160.0, 90.0)), \
+             mock.patch.object(openvr_mirror, "validate_stereo_eyes", _fake_validate, create=True):
+            self.assertTrue(sens_ok.rebuild_eyes(recreate_device=False))
+            self.assertEqual(len(delegate_calls), 1)
 
 
 if __name__ == "__main__":

@@ -361,6 +361,9 @@ def test_semantic_vlm_worker_config_and_online_navigator_wiring(tmp_path: Path) 
         def info(self) -> dict[str, object]:
             return {"size": [1080, 606], "fx": self.fx, "cx": self.cx, "cy": self.cy, "baseline_m": self.baseline_m}
 
+        def open(self) -> dict[str, object]:
+            return self.info()
+
         def hmd_rotation(self) -> np.ndarray | None:
             return None
 
