@@ -4288,3 +4288,185 @@ def test_dsh_nav_ctl_forwards_goal_snapped_m(capsys: pytest.CaptureFixture[str],
             assert "goal_snapped_m" not in payload
         else:
             assert payload["goal_snapped_m"] == expected
+
+
+def test_loop_closer_stationary_chain_resists_stretch() -> None:
+    """原地静止边（path==0 且 Δdr==0）应刚性锚定，不再被跨段回环拉成 0.5–0.9 m 重影条。"""
+    from backend.nav_loop import LoopCloser, LoopConfig, _Loop
+
+    ws = 0.65
+    lc = LoopCloser(LoopConfig(world_scale=ws, bow_candidates=0, odo_sigma0_m=0.06, odo_sigma_frac=0.06,
+                               loop_sigma_m=0.05, loop_sigma_frac=0.0))
+    k = 0
+    for i in range(6):
+        T = np.eye(4)
+        T[0, 3] = i * 0.5 / ws
+        lc.add_keyframe(k, T, i * 0.5, None)
+        k += 1
+    stay_start = k - 1
+    T_stay = np.eye(4)
+    T_stay[0, 3] = 5 * 0.5 / ws
+    for _ in range(60):
+        lc.add_keyframe(k, T_stay, 5 * 0.5, None)
+        k += 1
+    stay_end = k - 1
+    for i in range(1, 6):
+        T = np.eye(4)
+        T[0, 3] = (5 + i) * 0.5 / ws
+        lc.add_keyframe(k, T, (5 + i) * 0.5, None)
+        k += 1
+    last = k - 1
+    # 施加一条 2.0 m 纵向拉偏回环，验证 60 帧静止点内部仍紧致（< 0.02 m）
+    z_vec = np.array([10 * 0.5 / ws, 2.0 / ws])
+    lc.loops.append(_Loop(0, last, z_vec, 0.05, {"inliers": 80}, weight=1.0))
+    assert lc.optimize() is not False
+    ps = lc.poses()
+    p0 = ps[stay_start][:2, 3] * ws
+    spread = max(float(np.linalg.norm(ps[i][:2, 3] * ws - p0)) for i in range(stay_start, stay_end + 1))
+    assert spread < 0.02, f"stationary spread too large: {spread:.4f} m"
+
+
+def test_stereo_frame_fingerprint_and_osc_lag_default() -> None:
+    """冻帧指纹跳过小图/纯平帧，精准区分纹理变化；osc_lag_s 默认值为 0.12 s。"""
+    from backend.nav_online import DeadReckoner, OnlineNavConfig, stereo_frame_fingerprint
+
+    assert OnlineNavConfig().osc_lag_s == pytest.approx(0.12)
+    assert DeadReckoner(1.0).lag == pytest.approx(0.12)
+
+    small = np.zeros((32, 32), dtype=np.uint8)
+    assert stereo_frame_fingerprint(small, small) is None
+    flat = np.full((90, 160), 128, dtype=np.uint8)
+    assert stereo_frame_fingerprint(flat, flat) is None
+
+    rng = np.random.default_rng(123)
+    img_l = rng.integers(0, 256, size=(90, 160), dtype=np.uint8)
+    img_r = rng.integers(0, 256, size=(90, 160), dtype=np.uint8)
+    fp1 = stereo_frame_fingerprint(img_l, img_r)
+    assert fp1 is not None
+    assert stereo_frame_fingerprint(img_l.copy(), img_r.copy()) == fp1
+    img_l2 = img_l.copy()
+    img_l2[10, 20] = np.uint8((int(img_l2[10, 20]) + 1) % 256)
+    assert stereo_frame_fingerprint(img_l2, img_r) != fp1
+
+
+def test_nav_grid_astar_scipy_matches_heapq_and_invalidates_on_mutation() -> None:
+    """大图 scipy Dijkstra 与 heapq A* 最优代价一致，且原地改 center 时自动失效缓存。"""
+    from backend.nav_grid import FREE, OCC, GridMeta, NavGrid
+
+    g = np.full((90, 90), FREE, dtype=np.uint8)
+    g[25:65, 45] = OCC
+    g[45, 45] = FREE  # 单格门洞
+    ng = NavGrid(g, GridMeta(resolution_m=0.1, origin_xy_m=(0.0, 0.0), world_scale=1.0))
+    ng.build(radius_m=0.2)
+    cost = ng._cost()
+    s, t = (15, 15), (75, 75)
+    assert ng._astar(s, s) == [s]
+    p_sp = ng._astar(s, t)
+    p_hq = ng._astar_heapq(s, t, cost)
+    assert p_sp is not None and p_hq is not None
+
+    def _pc(path: list[tuple[int, int]]) -> float:
+        return sum(math.hypot(r1 - r0, c1 - c0) * float(cost[r1, c1]) for (r0, c0), (r1, c1) in zip(path, path[1:]))
+
+    assert abs(_pc(p_sp) - _pc(p_hq)) < 1e-9
+
+    # cost[s] == inf 时仍应与 heapq 一致向外展开
+    cost_inf = cost.copy()
+    cost_inf[s] = np.inf
+    p_sp_inf = ng._astar_scipy(s, t, cost_inf)
+    p_hq_inf = ng._astar_heapq(s, t, cost_inf)
+    assert p_sp_inf is not None and p_hq_inf is not None
+
+    # 原地堵死整条中线：缓存 CRC 必须失效并返回 None
+    ng.center[:, 45] = False
+    assert ng._astar(s, t) is None
+
+
+def test_stall_scan_accumulates_time_across_reason_flips() -> None:
+    """blocked 原因在中途交替抖动（< STALL_SCAN_S）时应累计已扫时长，不能无限刷新扫描预算。"""
+    from backend.nav_grid import FREE, GridMeta, NavGrid
+    from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession
+
+    now = [0.0]
+    m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    sess = NavSession(m, radius_m=0.25, clock=lambda: now[0])
+    sess.ng = NavGrid(np.full((20, 20), FREE, np.uint8), GridMeta(0.1, (-1.0, -1.0), 1.0))
+    sess.goto((5.0, 5.0))
+    sess._awaiting = False
+    sess.follower = None
+    est = {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1}
+    reasons = ["start_obstacle", "start_too_narrow"]
+    # 每次切原因后等过 STALL_S (2.5s) 并扫 4.0s（< STALL_SCAN_S 6.0s），重复 10 轮后预算必须耗尽
+    for i in range(10):
+        sess.last = {"reason": reasons[i % 2]}
+        sess.step(est)
+        now[0] += sess.STALL_S + 0.1
+        sess.step(est)
+        now[0] += 4.0
+        sess.step(est)
+    assert sess._scan_budget == 0
+    now[0] += sess.STALL_S + 0.1
+    assert sess.step(est)["state"] == "blocked"
+
+
+def test_osc_isolated_receiver_preserves_timestamps_under_parent_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """独立 OSC 接收子进程在主进程延迟消费时仍保留各 UDP 包到达时的真实 perf_counter() 时间戳。"""
+    import socket
+    import threading
+    import time
+    from tests import _bootstrap  # noqa: F401
+    from neko_anyadance_body.config import VrchatOscConfig
+    from neko_anyadance_body.osc import VrchatOscBridge, encode_osc_message
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    bridge = VrchatOscBridge(VrchatOscConfig(
+        listen_host="127.0.0.1",
+        listen_port=port,
+        allowed_sender="127.0.0.1",
+    ))
+    gate = threading.Event()
+    orig_recv = bridge._receive_once
+
+    def _gated_recv() -> None:
+        gate.wait(timeout=1.0)
+        orig_recv()
+
+    monkeypatch.setattr(bridge, "_receive_once", _gated_recv)
+    bridge.start()
+    try:
+        assert bridge.snapshot()["receiver_isolated"] is True
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        send_ts: list[float] = []
+        try:
+            sender.sendto(encode_osc_message("/avatar/parameters/VelocityX", (0.0,)), ("127.0.0.1", port))
+            time.sleep(0.02)
+            for v in (3.0, 1.5, 0.0):
+                send_ts.append(time.perf_counter())
+                sender.sendto(encode_osc_message("/avatar/parameters/VelocityZ", (v,)), ("127.0.0.1", port))
+                time.sleep(0.06)
+        finally:
+            sender.close()
+        # 模拟主进程卡顿 150 ms 后才释放消费
+        time.sleep(0.15)
+        wake_t = time.perf_counter()
+        gate.set()
+        deadline = time.perf_counter() + 2.0
+        hist = []
+        while time.perf_counter() < deadline:
+            hist = bridge.motion_history()
+            if len(hist) >= 3:
+                break
+            time.sleep(0.01)
+        assert len(hist) >= 3
+        got_ts = [h["velocity_z_timestamp"] for h in hist[-3:]]
+        # 时间戳应早于主进程醒来时刻，且首尾跨度接近真实发送间隔（~120 ms，而非挤在 <10 ms 内）
+        assert got_ts[0] < wake_t - 0.15
+        assert 0.07 <= (got_ts[2] - got_ts[0]) <= 0.25
+    finally:
+        gate.set()
+        bridge.stop()
+    assert bridge._receive_proc is None

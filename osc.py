@@ -12,9 +12,12 @@ import itertools
 import json
 import math
 import os
+import queue
 import re
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterable
@@ -24,6 +27,108 @@ from .config import VrchatOscConfig
 
 
 MAX_OSC_PACKET_BYTES = 65535
+_OSC_RELAY_HDR = struct.Struct("<ddHHH")
+_OSC_RELAY_HANDSHAKE = struct.Struct("<HH")
+_OSC_RELAY_SCRIPT = r"""
+from collections import deque
+import os, socket, struct, sys, threading, time
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+max_bytes = int(sys.argv[3])
+out = sys.stdout.buffer
+sock = None
+try:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+    except OSError:
+        pass
+    sock.bind((host, port))
+    bound_port = int(sock.getsockname()[1])
+    out.write(struct.pack("<HH", 0, bound_port))
+    out.flush()
+except OSError as exc:
+    msg = str(exc).encode("utf-8", "replace")[:512]
+    code = (int(getattr(exc, "errno", 0) or 1) & 0xFFFF) or 1
+    out.write(struct.pack("<HH", code, len(msg)) + msg)
+    out.flush()
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    os._exit(0)
+
+def _watch_parent():
+    try:
+        sys.stdin.buffer.read(1)
+    except Exception:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+    os._exit(0)
+
+buf = deque(maxlen=4096)
+cond = threading.Condition()
+pack_hdr = struct.Struct("<ddHHH").pack
+
+def _writer():
+    write = out.write
+    flush = out.flush
+    while True:
+        with cond:
+            while not buf:
+                cond.wait()
+            batch = list(buf)
+            buf.clear()
+        try:
+            write(b"".join(batch))
+            flush()
+        except OSError:
+            os._exit(0)
+
+threading.Thread(target=_watch_parent, daemon=True).start()
+threading.Thread(target=_writer, daemon=True).start()
+perf = time.perf_counter
+wall = time.time
+recv = sock.recvfrom
+try:
+    while True:
+        pkt, addr = recv(max_bytes)
+        ts = perf()
+        tw = wall()
+        ip_b = str(addr[0]).encode("ascii", "replace")[:64]
+        frame = pack_hdr(ts, tw, len(ip_b), int(addr[1]) & 0xFFFF, len(pkt)) + ip_b + pkt
+        with cond:
+            buf.append(frame)
+            cond.notify()
+except OSError:
+    pass
+finally:
+    try:
+        sock.close()
+    except OSError:
+        pass
+"""
+
+
+def _read_exact(stream: Any, n: int) -> bytes | None:
+    """从无缓冲管道阻塞读满 n 字节；遇到 EOF 或错误返回 None。"""
+    chunks: list[bytes] = []
+    got = 0
+    while got < n:
+        try:
+            part = stream.read(n - got)
+        except OSError:
+            return None
+        if not part:
+            return None
+        chunks.append(part)
+        got += len(part)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 _INPUT_ADDRESSES = {
     ("grab", "left"): "/input/GrabLeft",
     ("grab", "right"): "/input/GrabRight",
@@ -323,17 +428,22 @@ class VrchatOscBridge:
         # perf_counter（2026-10-24），两边不同域会让 DeadReckoner 的 dt 出现 ±16 ms 偏移。
         clock: Callable[[], float] = time.perf_counter,
         wall_clock: Callable[[], float] = time.time,
+        isolated_receiver: bool | None = None,
     ) -> None:
         self.config = config
         self.logger = logger
         self._clock = clock
         self._wall_clock = wall_clock
+        self._isolated_receiver = isolated_receiver
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._send_socket: socket.socket | None = None
         self._receive_socket: socket.socket | None = None
+        self._receive_proc: subprocess.Popen[bytes] | None = None
+        self._pipe_thread: threading.Thread | None = None
+        self._pipe_queue: queue.Queue[tuple[float, float, str, int, bytes]] = queue.Queue(maxsize=4096)
         self._scheduled: list[_ScheduledInput] = []
         self._schedule_sequence = itertools.count()
         self._pulse_sequence = itertools.count()
@@ -385,36 +495,177 @@ class VrchatOscBridge:
             self._record_error(f"could not create OSC send socket: {exc}")
             return
         receiver = None
-        try:
-            receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            receiver.bind((self.config.listen_host, self.config.listen_port))
-            receiver.settimeout(0.02)
-            self._receive_socket = receiver
-            with self._lock:
-                self._receiver_listening = True
-        except OSError as exc:
-            # bind 失败时 receiver 已经持有一个 OS socket。它是局部变量，出作用域后
-            # 会被 GC，但异常 traceback 一旦把它挂住，FD 就一直不释放——重试 start()
-            # 会逐个累积到 EMFILE。而此时 self._receive_socket 仍是 None，stop()
-            # （全文件唯一的回收点）根本拿不到它，所以必须在这里就关掉。
-            # socket.close() 幂等，与 stop() 不会重复关。
-            if receiver is not None:
-                try:
-                    receiver.close()
-                except OSError:
-                    pass
-            self._receive_socket = None
-            self._record_error(
-                f"could not listen on {self.config.listen_host}:{self.config.listen_port}: {exc}"
+        use_isolated = (
+            self._isolated_receiver is True
+            or (
+                self._isolated_receiver is None
+                and self._clock is time.perf_counter
+                and self._wall_clock is time.time
+                and getattr(sys, "executable", None)
+                and not getattr(sys, "frozen", False)
             )
+        )
+        bound_handled = False
+        if use_isolated:
+            bound_handled = self._start_isolated_receiver()
+        if not bound_handled:
+            try:
+                receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                receiver.bind((self.config.listen_host, self.config.listen_port))
+                receiver.settimeout(0.02)
+                self._receive_socket = receiver
+                with self._lock:
+                    self._receiver_listening = True
+            except OSError as exc:
+                # bind 失败时 receiver 已经持有一个 OS socket。它是局部变量，出作用域后
+                # 会被 GC，但异常 traceback 一旦把它挂住，FD 就一直不释放——重试 start()
+                # 会逐个累积到 EMFILE。而此时 self._receive_socket 仍是 None，stop()
+                # （全文件唯一的回收点）根本拿不到它，所以必须在这里就关掉。
+                # socket.close() 幂等，与 stop() 不会重复关。
+                if receiver is not None:
+                    try:
+                        receiver.close()
+                    except OSError:
+                        pass
+                self._receive_socket = None
+                self._record_error(
+                    f"could not listen on {self.config.listen_host}:{self.config.listen_port}: {exc}"
+                )
         self._thread = threading.Thread(target=self._run, name="neko-vrchat-osc", daemon=True)
         self._thread.start()
+
+    def _start_isolated_receiver(self) -> bool:
+        """在独立轻量 Python 子进程中接收 UDP 并打系统级 perf_counter()，避免主进程 GIL 拖晚 OSC 时间戳。
+
+        返回 True 表示已完成监听或已确认 bind 失败（无需退回同进程重复 bind）；
+        返回 False 表示子进程启动/握手异常，调用方应退回同进程 socket 接收。
+        """
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-S", "-u", "-c", _OSC_RELAY_SCRIPT,
+                    str(self.config.listen_host),
+                    str(int(self.config.listen_port)),
+                    str(int(MAX_OSC_PACKET_BYTES)),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                creationflags=creationflags,
+            )
+            assert proc.stdout is not None
+            # 限时等待子进程返回 4 字节 bind 握手，防止异常阻塞 start()。
+            hdr_box: list[bytes | None] = [None]
+            def _wait_hdr() -> None:
+                hdr_box[0] = _read_exact(proc.stdout, _OSC_RELAY_HANDSHAKE.size)
+            ht = threading.Thread(target=_wait_hdr, name="neko-osc-handshake", daemon=True)
+            ht.start()
+            ht.join(timeout=2.0)
+            hdr = hdr_box[0]
+            if ht.is_alive() or hdr is None:
+                self._terminate_proc(proc)
+                return False
+            code, arg = _OSC_RELAY_HANDSHAKE.unpack(hdr)
+            if code != 0:
+                msg_b = _read_exact(proc.stdout, arg) if arg > 0 else b""
+                msg = (msg_b or b"bind failed").decode("utf-8", "replace")
+                self._terminate_proc(proc)
+                self._record_error(
+                    f"could not listen on {self.config.listen_host}:{self.config.listen_port}: {msg}"
+                )
+                return True
+            self._pipe_queue = queue.Queue(maxsize=4096)
+            self._receive_proc = proc
+            with self._lock:
+                self._receiver_listening = True
+            self._pipe_thread = threading.Thread(
+                target=self._pipe_reader_loop,
+                args=(proc,),
+                name="neko-osc-pipe",
+                daemon=True,
+            )
+            self._pipe_thread.start()
+            return True
+        except OSError:
+            if proc is not None:
+                self._terminate_proc(proc)
+            return False
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    def _pipe_reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        stream = proc.stdout
+        if stream is None:
+            return
+        hdr_size = _OSC_RELAY_HDR.size
+        unpack_hdr = _OSC_RELAY_HDR.unpack
+        q = self._pipe_queue
+        while not self._stop_event.is_set():
+            hdr = _read_exact(stream, hdr_size)
+            if hdr is None:
+                break
+            ts, tw, ip_len, port, pkt_len = unpack_hdr(hdr)
+            if ip_len > 256 or pkt_len > MAX_OSC_PACKET_BYTES:
+                break
+            ip_b = _read_exact(stream, ip_len) if ip_len else b""
+            pkt = _read_exact(stream, pkt_len) if pkt_len else b""
+            if ip_b is None or pkt is None:
+                break
+            item = (ts, tw, ip_b.decode("ascii", "replace"), int(port), pkt)
+            try:
+                q.put_nowait(item)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(item)
+                except queue.Full:
+                    pass
+        if not self._stop_event.is_set() and self._receive_proc is proc:
+            with self._lock:
+                self._receiver_listening = False
+            self._record_error("isolated OSC receiver exited unexpectedly")
 
     def stop(self, timeout: float = 2.0) -> None:
         if self.config.enabled and self._send_socket is not None:
             self.cancel_scheduled_inputs(release=True)
         self._stop_event.set()
         self._wake_event.set()
+        proc = self._receive_proc
+        self._receive_proc = None
+        if proc is not None:
+            self._terminate_proc(proc)
+        pipe_thread = self._pipe_thread
+        if pipe_thread and pipe_thread.is_alive():
+            pipe_thread.join(timeout)
+        self._pipe_thread = None
         receiver = self._receive_socket
         if receiver is not None:
             try:
@@ -848,9 +1099,18 @@ class VrchatOscBridge:
             return {"blob_bytes": len(value)}
         return value
 
-    def _handle_message(self, address: str, arguments: tuple[Any, ...]) -> None:
-        now_wall = self._wall_clock()
-        now_mono = self._clock()
+    def _handle_message(
+        self,
+        address: str,
+        arguments: tuple[Any, ...],
+        *,
+        now_mono: float | None = None,
+        now_wall: float | None = None,
+    ) -> None:
+        if now_wall is None:
+            now_wall = self._wall_clock()
+        if now_mono is None:
+            now_mono = self._clock()
         if address == "/avatar/change" and arguments:
             avatar_id = str(arguments[0])[:256]
             with self._lock:
@@ -916,7 +1176,52 @@ class VrchatOscBridge:
         self._param_history.append({"seq": next(self._param_seq), "timestamp": timestamp,
                                     "name": name, "value": value})
 
+    def _ingest_packet(
+        self,
+        packet: bytes,
+        sender: tuple[str, int],
+        *,
+        now_mono: float | None = None,
+        now_wall: float | None = None,
+    ) -> None:
+        if self.config.allowed_sender and sender[0] != self.config.allowed_sender:
+            with self._lock:
+                self._rejected_packets += 1
+            return
+        try:
+            messages = decode_osc_packet(packet)
+        except OscProtocolError as exc:
+            with self._lock:
+                self._rejected_packets += 1
+            self._record_error(f"rejected OSC packet: {exc}")
+            return
+        mono = float(now_mono) if (now_mono is not None and math.isfinite(now_mono)) else self._clock()
+        wall = float(now_wall) if (now_wall is not None and math.isfinite(now_wall)) else self._wall_clock()
+        with self._lock:
+            self._received_packets += 1
+            self._decoded_messages += len(messages)
+            self._last_receive_at_monotonic = mono
+            self._last_receive_at_unix = wall
+            self._last_error = None
+        for address, arguments in messages:
+            self._handle_message(address, arguments, now_mono=mono, now_wall=wall)
+
     def _receive_once(self) -> None:
+        if self._receive_proc is not None:
+            q = self._pipe_queue
+            try:
+                first = q.get(timeout=0.02)
+            except queue.Empty:
+                return
+            ts, tw, ip, port, pkt = first
+            self._ingest_packet(pkt, (ip, port), now_mono=ts, now_wall=tw)
+            for _ in range(127):
+                try:
+                    ts, tw, ip, port, pkt = q.get_nowait()
+                except queue.Empty:
+                    break
+                self._ingest_packet(pkt, (ip, port), now_mono=ts, now_wall=tw)
+            return
         receiver = self._receive_socket
         if receiver is None:
             self._wake_event.wait(0.02)
@@ -930,27 +1235,7 @@ class VrchatOscBridge:
             if not self._stop_event.is_set():
                 self._record_error(f"OSC receive failed: {exc}")
             return
-        if self.config.allowed_sender and sender[0] != self.config.allowed_sender:
-            with self._lock:
-                self._rejected_packets += 1
-            return
-        try:
-            messages = decode_osc_packet(packet)
-        except OscProtocolError as exc:
-            with self._lock:
-                self._rejected_packets += 1
-            self._record_error(f"rejected OSC packet: {exc}")
-            return
-        now_mono = self._clock()
-        now_wall = self._wall_clock()
-        with self._lock:
-            self._received_packets += 1
-            self._decoded_messages += len(messages)
-            self._last_receive_at_monotonic = now_mono
-            self._last_receive_at_unix = now_wall
-            self._last_error = None
-        for address, arguments in messages:
-            self._handle_message(address, arguments)
+        self._ingest_packet(packet, sender)
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -974,6 +1259,7 @@ class VrchatOscBridge:
                 "send_target": f"{self.config.send_host}:{self.config.send_port}",
                 "listen_address": f"{self.config.listen_host}:{self.config.listen_port}",
                 "receiver_listening": self._receiver_listening,
+                "receiver_isolated": self._receive_proc is not None,
                 "thread_alive": self.thread_alive,
                 "connection": "detected" if self._last_receive_at_monotonic is not None else "unknown",
                 "avatar_id": self._avatar_id,

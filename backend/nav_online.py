@@ -39,6 +39,7 @@ import queue
 import sys
 import threading
 import time
+import zlib
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -95,7 +96,7 @@ class OnlineNavConfig:
     # 只是噪声变了；但跨会话记忆不能混用）。0.126 = 自编驱动；发行版驱动是 0.063。0 表示不检查。
     expected_baseline_m: float = 0.126
     baseline_tol_m: float = 0.01
-    osc_lag_s: float = 0.18          # OSC 速度比画面晚到约 0.18 s（run5/run6 局部窗口回放扫描最优 0.175–0.2）
+    osc_lag_s: float = 0.12          # OSC 速度比画面晚到约 0.12 s（2026-12-18/19 四场 ORB PnP + ZOH 标定最优 0.08–0.12 s；原 0.18 s 略过冲，与镜像帧龄 ~55 ms 一致）
     # OSC VelocityX/Z 乘这个系数再积分（米 = k × ∫|OSC|）。
     # 1.0（2026-10-14 由 0.85 改回）：两种不依赖初值、不按结果筛选的视觉法都给 k≈1.0 ——
     # ORB des3d+RANSAC 六场逐对中位 0.93–1.08、前进/后退/横移/斜向各档无系统差；稠密光流去失败对 0.99–1.02。
@@ -700,7 +701,7 @@ class DeadReckoner:
     每 ~0.09 s 就有新报文（20260929 录制实测 ~11.7 Hz），碰不到这个上限。
     """
 
-    def __init__(self, world_scale: float, osc_lag_s: float = 0.18, *,
+    def __init__(self, world_scale: float, osc_lag_s: float = 0.12, *,
                  zoh_max_s: float = 2.5, zoh_fade_s: float = 1.0, speed_scale: float = 1.0,
                  enable_vertical: bool = False,
                  heading_at: Callable[[float], float | None] | None = None) -> None:
@@ -1115,6 +1116,28 @@ def stereo_lr_consistent(
     scores.sort(reverse=True)
     top2 = float(scores[1])
     return (top2 >= float(min_ncc)), top2
+
+
+def stereo_frame_fingerprint(left: Any, right: Any) -> tuple[tuple[int, int], int, int] | None:
+    """轻量双目灰度帧指纹 ``(shape, crc_left, crc_right)``；单测小图或纯平帧返回 ``None``（不做冻帧去重）。
+
+    用于拦截 SteamVR 异步重投影期间镜像纹理连续返回字节完全一致的冻帧（如 20261219_022103
+    中 ``kf 492==493==494`` 在 ``ft_ts`` 仍递增时被贴到相距 1.36 m 的三个位姿上）。
+    """
+    if left is None or right is None:
+        return None
+    l_arr = np.asarray(left)
+    r_arr = np.asarray(right)
+    if l_arr.ndim != 2 or r_arr.ndim != 2 or l_arr.shape != r_arr.shape:
+        return None
+    h, w = int(l_arr.shape[0]), int(l_arr.shape[1])
+    if h < 64 or w < 120:
+        return None
+    sl = np.ascontiguousarray(l_arr[::2, ::2])
+    sr = np.ascontiguousarray(r_arr[::2, ::2])
+    if float(sl.std()) < 6.0 and float(sr.std()) < 6.0:
+        return None
+    return ((h, w), zlib.crc32(sl) & 0xFFFFFFFF, zlib.crc32(sr) & 0xFFFFFFFF)
 
 
 class OpenVRSensors:
@@ -1825,6 +1848,8 @@ class OnlineNavigator:
         self._kf_fast_turn = 0
         self._kf_airborne_skipped = 0
         self._kf_lr_mismatch_skipped = 0
+        self._kf_frozen_frame_skipped = 0
+        self._last_kf_stereo_fp: tuple[tuple[int, int], int, int] | None = None
         self._kf_dashboard_skipped = 0
         self._dashboard_visible = False
         self._ft_used = 0
@@ -2217,6 +2242,7 @@ class OnlineNavigator:
                     "kf_fast_turn": int(self._kf_fast_turn),
                     "kf_airborne_skipped": int(self._kf_airborne_skipped),
                     "kf_lr_mismatch_skipped": int(self._kf_lr_mismatch_skipped),
+                    "kf_frozen_frame_skipped": int(self._kf_frozen_frame_skipped),
                     "kf_dashboard_skipped": int(self._kf_dashboard_skipped),
                     "kf_unique": int(self._kf_unique),
                     "kf_refreshed": int(self._kf_refreshed),
@@ -3814,6 +3840,14 @@ class OnlineNavigator:
                                 policy.undo()
                                 kf_kind = None
                                 self._kf_lr_mismatch_skipped += 1
+                            inline_fp = None
+                            if kf_kind is not None:
+                                inline_fp = stereo_frame_fingerprint(pair[0], pair[1])
+                                if (kf_kind != "refresh" and inline_fp is not None
+                                        and inline_fp == self._last_kf_stereo_fp):
+                                    policy.undo()
+                                    kf_kind = None
+                                    self._kf_frozen_frame_skipped += 1
                             new_kf = kf_kind is not None
                             if new_kf and snap_devices is not None:
                                 snap_devices = self._record_devices(rec, snap_devices, tick)
@@ -3836,6 +3870,8 @@ class OnlineNavigator:
                                 self._stereo_at = tick
                                 self._stereo_ms = near_state[3]
                             if new_kf:
+                                if inline_fp is not None:
+                                    self._last_kf_stereo_fp = inline_fp
                                 self._commit_keyframe(kf_id, pts, T_img, feat, tick, kf_kind,
                                                       mem, left_rgb, rgb, pair,
                                                       intr=(float(sensors.fx), float(sensors.cx), float(sensors.cy),
@@ -4236,6 +4272,17 @@ class OnlineNavigator:
                         self._kf_lr_mismatch_skipped += 1
                     kf_failed = True
                     continue
+                frame_fp = stereo_frame_fingerprint(left, right)
+                if kf_kind != "refresh" and frame_fp is not None:
+                    with self._state_lock:
+                        if self._is_stale(gen, stop_ev):
+                            return
+                        is_dup_frame = frame_fp == self._last_kf_stereo_fp
+                        if is_dup_frame:
+                            self._kf_frozen_frame_skipped += 1
+                    if is_dup_frame:
+                        kf_failed = True
+                        continue
                 feat = None
                 if self.loops is not None or self._mem is not None:
                     if orb is None:
@@ -4248,6 +4295,8 @@ class OnlineNavigator:
                         return
                     kid = self._kf_next_id
                     self._kf_next_id += 1
+                    if frame_fp is not None:
+                        self._last_kf_stereo_fp = frame_fp
                     mem_ref = self._mem
                 self._commit_keyframe(kid, pts, T, feat, tick, kf_kind, mem_ref,
                                       rgb[0] if rgb is not None else None, rgb, (left, right),
@@ -5663,6 +5712,7 @@ class OnlineNavigator:
             "keyframes_deferred": 0 if self._kf_policy is None else self._kf_policy.deferred,
             "kf_airborne_skipped": int(self._kf_airborne_skipped),
             "kf_lr_mismatch_skipped": int(self._kf_lr_mismatch_skipped),
+            "kf_frozen_frame_skipped": int(self._kf_frozen_frame_skipped),
             "kf_dashboard_skipped": int(self._kf_dashboard_skipped),
             "dashboard_visible": bool(self._dashboard_visible),
             "kf_fast_turn": int(self._kf_fast_turn),

@@ -861,10 +861,16 @@ class LoopCloser:
             if k in self._segment_starts:
                 continue
             path = max(0.0, self._nodes[k].dist_m - self._nodes[p].dist_m)
-            sig = (c.odo_sigma0_m + c.odo_sigma_frac * path) / s
+            delta = self._delta(self._nodes[k], self._nodes[p])
+            # 原地静止/仅旋转边（path==0 且 Δdr==0）：不能再套用 odo_sigma0_m=0.06 m，
+            # 否则闲置补帧或原地打转几十帧会在回环优化时把同一个物理点拉成 0.5–0.9 m 重影条。
+            if path <= 1e-6 and float(np.linalg.norm(delta)) <= 1e-6:
+                sig = min(float(c.odo_sigma0_m), 0.002) / s
+            else:
+                sig = (c.odo_sigma0_m + c.odo_sigma_frac * path) / s
             if not (math.isfinite(sig) and sig > 0.0):
                 return False
-            edges.append((idx[p], idx[k], self._delta(self._nodes[k], self._nodes[p]), sig))
+            edges.append((idx[p], idx[k], delta, sig))
         old = {k: self._x[k].copy() for k in self._order}
         x0 = self._extend(self._nodes[self._order[0]].dr_xy)
         x = np.array([self._x[k] for k in self._order])

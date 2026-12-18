@@ -2300,6 +2300,7 @@ class NavSession:
         self._stuck_since: float | None = None
         self._stuck_key: tuple[str, str] | None = None
         self._scan_turn_since: float | None = None
+        self._scan_turn_accum_s: float = 0.0
         self._scan_budget = self.STALL_SCAN_TURNS
         # 临时障碍：[(x_world, y_world, expires_at), ...]，导航系世界米。
         # 只在「扫描也用完了还是卡」时才写，且带 TTL —— 不留永久疤痕。
@@ -2363,6 +2364,7 @@ class NavSession:
         self._stuck_key = None
         self._stuck_fwd = None
         self._scan_turn_since = None
+        self._scan_turn_accum_s = 0.0
         self._local_turn_since = None
         self._local_turn_sign = 0.0
         if reset_budget:
@@ -2850,7 +2852,13 @@ class NavSession:
         key = (state, reason)
         now = self._clock()
         if self._stuck_key != key:
-            # 换了停住的原因 ⇒ 重新计时，并记下刚开始被挡住时的初始朝向（避免扫完 3 轮拍在空地上）
+            # 换了停住的原因 ⇒ 重新计时，但保留本轮已扫过的累计时长，
+            # 防止 start_obstacle / start_too_narrow / wait_map 交替抖动无限刷新 STALL_SCAN_S。
+            if self._scan_turn_since is not None:
+                self._scan_turn_accum_s += max(0.0, now - self._scan_turn_since)
+                while self._scan_turn_accum_s >= self.STALL_SCAN_S and self._scan_budget > 0:
+                    self._scan_turn_accum_s -= self.STALL_SCAN_S
+                    self._scan_budget -= 1
             self._stuck_key, self._stuck_since = key, now
             self._stuck_fwd = self._last_fwd
             if self._stuck_xy is None:
@@ -2873,9 +2881,10 @@ class NavSession:
             return None
         if self._scan_turn_since is None:
             self._scan_turn_since = now
-        elif now - self._scan_turn_since >= self.STALL_SCAN_S:
+        elif self._scan_turn_accum_s + (now - self._scan_turn_since) >= self.STALL_SCAN_S:
             # 扫满还是同一个卡法 ⇒ 扣一次额度、重新计时
             self._scan_budget -= 1
+            self._scan_turn_accum_s = 0.0
             self._stuck_since, self._scan_turn_since = now, None
             return None
         return {"state": "stalled_scan", "reason": "stall_" + str(reason),
