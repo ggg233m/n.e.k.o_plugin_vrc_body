@@ -181,7 +181,7 @@ class SemanticConfig:
     min_luma: float = 10.0
     img_width: int = 720
     img_height: int = 405
-    vlm_timeout_s: float = 60.0
+    vlm_timeout_s: float = 25.0
     stamp_hazards: bool = True
     hazard_min_kfs: int = 2   # 至少被 N 个独立关键帧观测到的危险区才参与刷写，防单帧误判
     hazard_hard_block: bool = False  # 默认 False：VLM 文本无权直接写硬墙 OCC，只写软代价 WATER
@@ -417,6 +417,9 @@ class IncrementalSemanticMap:
         self._reserved_total: int = 0
         self._reserved_revisit: int = 0
         self._committed_kfs: int = 0
+        self._vlm_landmarks_total: int = 0
+        self._rejected_total: int = 0
+        self._rejected_reasons: dict[str, int] = {}
         self._released_tickets: int = 0
         self._stale_commits: int = 0
         self._obs_evicted_topk: int = 0
@@ -455,6 +458,9 @@ class IncrementalSemanticMap:
             self._merged_into.clear()
             self._walked_cleared_obs.clear()
             self._co_exclude.clear()
+            self._vlm_landmarks_total = 0
+            self._rejected_total = 0
+            self._rejected_reasons.clear()
             self._next_eid = 1
             self._revision += 1
 
@@ -784,6 +790,12 @@ class IncrementalSemanticMap:
                 self._tickets[ticket.kf_id] = _TicketState(ticket=ticket, status="completed", completed_t=t_now)
                 self._rebuild_cov_grid_locked()
             self._committed_kfs += 1
+            self._vlm_landmarks_total += len(landmarks)
+            for rj in rejected:
+                self._rejected_total += 1
+                r_raw = str((rj.get("reason") if isinstance(rj, dict) else rj) or "unknown")
+                r_key = r_raw.split("(", 1)[0].strip() or "unknown"
+                self._rejected_reasons[r_key] = self._rejected_reasons.get(r_key, 0) + 1
 
             added = 0
             for lm, obb, cl_pts in accepted:
@@ -1581,6 +1593,9 @@ class IncrementalSemanticMap:
                 "reserved_total": self._reserved_total,
                 "reserved_revisit": self._reserved_revisit,
                 "committed_kfs": self._committed_kfs,
+                "vlm_landmarks_total": self._vlm_landmarks_total,
+                "rejected_total": self._rejected_total,
+                "rejected_reasons": dict(self._rejected_reasons),
                 "released_tickets": self._released_tickets,
                 "stale_commits": self._stale_commits,
                 "obs_evicted_topk": self._obs_evicted_topk,

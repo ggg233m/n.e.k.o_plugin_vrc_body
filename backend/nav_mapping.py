@@ -2171,6 +2171,10 @@ class NavSession:
     # 只是从「静默卡死」变成「转几圈再卡死」。临时障碍改的是搜索空间本身。
     BLOCK_TTL_S = 30.0          # 临时障碍存活多久（秒）；过期自动消失，不留永久疤痕
     BLOCK_R_M = 0.45            # 标记半径（世界米）；比 radius_m 0.25 宽，留出贴边通过余量
+    MIN_EXPLORE_DIST_M = 0.65   # 探索前沿最小路径距离（世界米），避免选到 0.18 m 贴脸点触发 arrived->replan 活锁
+    LOCAL_TURN_ALIGN_RAD = math.radians(20.0)   # local_stop 下仍允许原地转向目标，直到落入前向近距锥（~20°）
+    LOCAL_TURN_MAX_S = 4.0                      # 单次 local_stop 原地转向兜底上限（防冻结朝向桩无限转）
+    BLOCKED_HEADING_RAD = math.radians(35.0)    # 刚被近距障碍堵死的方向扇区半角；扫开后禁止原地 turning 立刻折返
 
     def __init__(self, mapper: KeyframeGridMapper, *, radius_m: float = 0.25,
                  keep_m: float = 1.0, follow_cfg: Any = None,
@@ -2196,6 +2200,11 @@ class NavSession:
         self._block_marked_for: tuple[str, str] | None = None
         self._stuck_xy: tuple[float, float] | None = None
         self._stuck_fwd: tuple[float, float] | None = None
+        self._blocked_fwd: tuple[float, float] | None = None
+        self._blocked_xy: tuple[float, float] | None = None
+        self._blocked_until: float = -math.inf
+        self._local_turn_since: float | None = None
+        self._local_turn_sign: float = 0.0
         self._last_xy: tuple[float, float] | None = None
         self._last_fwd: tuple[float, float] | None = None
         # 跨会话世界先验（P0.3b）：callable 返回已投影到本会话帧的 ``nav_prior.PriorOverlay``，
@@ -2242,10 +2251,15 @@ class NavSession:
         self._stuck_key = None
         self._stuck_fwd = None
         self._scan_turn_since = None
+        self._local_turn_since = None
+        self._local_turn_sign = 0.0
         if reset_budget:
             self._scan_budget = self.STALL_SCAN_TURNS
             self._block_marked_for = None
             self._stuck_xy = None
+            self._blocked_fwd = None
+            self._blocked_xy = None
+            self._blocked_until = -math.inf
 
     def _intent(self, mode: str, anchor: Any = None, goal_req: tuple[float, float] | None = None) -> None:
         self.mode, self._anchor, self._goal_req, self.follower = mode, anchor, goal_req, None
@@ -2367,19 +2381,28 @@ class NavSession:
             info["blocks_retracted"] = True
 
         if mode == "explore":
-            fs = frontiers(ng, here)
+            fs = frontiers(ng, here, limit=12)
             if not fs and saved:
                 _retract_blocks()
-                fs = frontiers(ng, here)
+                fs = frontiers(ng, here, limit=12)
             info["frontiers"] = len(fs)
             if not fs:
                 res["mode"], res["anchor"] = "done", None
                 info["reason"] = "no_frontier"
                 return res
+            min_d = float(self.MIN_EXPLORE_DIST_M)
+            far = [f for f in fs if float(f.path_dist_m) >= min_d]
+            if not far:
+                # 所有前沿都在贴脸到点容差附近：不发极短瞬到路径（避免 arrived -> replan 零速活锁），
+                # 交由 step() 中的 _stall_scan 原地转头换视角。
+                res["anchor"] = None
+                info["accepted"] = False
+                info["reason"] = "frontier_too_close"
+                return res
             cur = self._resolve(anchor)
-            pick = fs[0]
+            pick = far[0]
             if cur is not None:
-                near = [f for f in fs if math.hypot(f.goal_xy_m[0] - cur[0], f.goal_xy_m[1] - cur[1]) <= self.keep_m]
+                near = [f for f in far if math.hypot(f.goal_xy_m[0] - cur[0], f.goal_xy_m[1] - cur[1]) <= self.keep_m]
                 if near:
                     pick = near[0]
             anchor = res["anchor"] = self._anchor_of(pick.goal_xy_m)
@@ -2565,6 +2588,48 @@ class NavSession:
         return [{"x": round(x, 3), "y": round(y, 3), "left_s": round(t - now, 1)}
                 for x, y, t in self._blocks if t > now]
 
+    @staticmethod
+    def _wrap_rad(a: float) -> float:
+        return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+    def _follower_goal_err(self, xy: tuple[float, float], theta: float) -> tuple[float, float] | None:
+        """返回 (相对当前朝向的误差 err_rad, 目标世界朝向 goal_th_rad)；无 local_goal 或已在终点容差内时返回 None。"""
+        fol = self.follower
+        fn = getattr(fol, "local_goal", None)
+        if not callable(fn):
+            return None
+        path = getattr(fol, "path", None)
+        if path is not None and len(path):
+            tol = float(getattr(getattr(fol, "cfg", None), "goal_tol_m", 0.3))
+            if math.hypot(float(path[-1][0]) - xy[0], float(path[-1][1]) - xy[1]) <= tol:
+                return None
+        dx_r, dz_f = fn(xy, theta)
+        if not (math.isfinite(dx_r) and math.isfinite(dz_f)) or math.hypot(dx_r, dz_f) <= 1e-4:
+            return None
+        err = math.atan2(-float(dx_r), float(dz_f))
+        return err, self._wrap_rad(theta + err)
+
+    def _is_heading_blocked(self, here: tuple[float, float] | None,
+                            goal_th: float, now: float) -> bool:
+        if here is None or self._blocked_fwd is None or self._blocked_xy is None or now >= self._blocked_until:
+            return False
+        if math.hypot(here[0] - self._blocked_xy[0], here[1] - self._blocked_xy[1]) >= 0.35:
+            return False
+        blk_th = math.atan2(self._blocked_fwd[1], self._blocked_fwd[0])
+        return abs(self._wrap_rad(goal_th - blk_th)) <= self.BLOCKED_HEADING_RAD
+
+    def _record_local_block(self, here: tuple[float, float], fwd: tuple[float, float] | None,
+                            key: tuple[str, str], now: float) -> None:
+        """在受阻方向拍临时障碍并记住受阻朝向（跨越异步 replan 的 wait_map 窗口不丢失）。"""
+        use_fwd = fwd or self._last_fwd
+        self._mark_blocked(here, use_fwd)
+        self._block_marked_for = key
+        self._stuck_xy = here
+        if use_fwd is not None and math.hypot(use_fwd[0], use_fwd[1]) > 1e-6:
+            self._blocked_fwd = (float(use_fwd[0]), float(use_fwd[1]))
+            self._blocked_xy = (float(here[0]), float(here[1]))
+            self._blocked_until = now + self.BLOCK_TTL_S
+
     def _stall_scan(self, est: dict[str, Any], state: str, reason: str,
                     idle: dict[str, float]) -> dict[str, Any] | None:
         """卡住超过 STALL_S 就原地扫一圈，返回扫描指令；还不到时候 / 额度用完返回 None。
@@ -2600,9 +2665,7 @@ class NavSession:
             if state == "stopped" and self._block_marked_for != key:
                 here = self._last_xy
                 if here is not None:
-                    self._mark_blocked(here, self._stuck_fwd or self._last_fwd)
-                    self._block_marked_for = key
-                    self._stuck_xy = here
+                    self._record_local_block(here, self._stuck_fwd, key, now)
                     self._need_update(est)
             return None
         if self._scan_turn_since is None:
@@ -2647,14 +2710,79 @@ class NavSession:
                 "state": "blocked", "reason": why, **idle}
         out = self.follower.step(est, local_stop=local_stop)
         if out["state"] == "replan":
+            self._local_turn_since = None
+            self._local_turn_sign = 0.0
             self._need_update(est)
             return {**out, "forward": 0.0, "turn_rate": 0.0}
+        now = self._clock()
+        loc_ok = (est.get("state") == "localized" and self._last_xy is not None and est.get("theta") is not None)
+        cur_th = float(est["theta"]) if loc_ok else 0.0
         if out["state"] == "stopped":
+            reason = str(out.get("reason", "stopped"))
+            # 仅当目标已落入前向近距锥（|err| <= 20°）时，近距障碍才应截停；若目标在锥外、
+            # 未处于扫视中且非刚标堵朝向，允许保持 forward=0 继续原地转向目标，避免在角落
+            # 转身掠过墙角时被 local_stop 截停 → _stall_scan 反向扫回 → 无限左右摆动。
+            stop_sig = float(getattr(getattr(self.follower, "cfg", None), "stop_sigma_m", 0.9))
+            if (reason == "local_obstacle" and self._scan_turn_since is None
+                    and self._scan_budget > 0
+                    and loc_ok and self._last_xy is not None
+                    and float(est.get("sigma_m", 0.0)) <= stop_sig):
+                ge = self._follower_goal_err(self._last_xy, cur_th)
+                if ge is not None:
+                    err, goal_th = ge
+                    if (abs(err) > self.LOCAL_TURN_ALIGN_RAD
+                            and not self._is_heading_blocked(self._last_xy, goal_th, now)):
+                        if self._local_turn_since is None:
+                            self._local_turn_since = now
+                        if (now - self._local_turn_since) <= self.LOCAL_TURN_MAX_S:
+                            if abs(err) > math.radians(165.0) and self._local_turn_sign != 0.0:
+                                sign = self._local_turn_sign
+                            else:
+                                sign = 1.0 if err > 0.0 else -1.0
+                                self._local_turn_sign = sign
+                            max_tr = float(getattr(
+                                getattr(self.follower, "cfg", None), "max_turn_rate", math.radians(90.0),
+                            ))
+                            return {"state": "turning", "forward": 0.0,
+                                    "turn_rate": sign * max_tr, "reason": "local_obstacle_turn"}
             # local_obstacle 原本唯一出口是"障碍物自己离开"，现在多一条"扫一圈换视角"。
-            scanned = self._stall_scan(est, "stopped", str(out.get("reason", "stopped")), idle)
+            scanned = self._stall_scan(est, "stopped", reason, idle)
             if scanned is not None:
                 return scanned
             return out
+        self._local_turn_since = None
+        self._local_turn_sign = 0.0
+        if out["state"] == "turning" and loc_ok and self._last_xy is not None:
+            # _stall_scan 把障碍刚转出前向锥后，PathFollower 若想立刻原地 turning 折回刚被堵死的
+            # 方向扇区（±35°），禁止直接甩头撞回：首次折返立即拍临时障碍并触发重规划；
+            # 若重规划仍指向同一受阻方向，则继续单向扫视直至额度耗尽后安静停住。
+            ge = self._follower_goal_err(self._last_xy, cur_th)
+            if ge is not None:
+                _err, goal_th = ge
+                key_obs = ("stopped", "local_obstacle")
+                in_obs_scan = (
+                    self._stuck_key == key_obs
+                    and self._scan_turn_since is not None
+                    and self._stuck_fwd is not None
+                    and (self._stuck_xy is None
+                         or math.hypot(self._last_xy[0] - self._stuck_xy[0],
+                                       self._last_xy[1] - self._stuck_xy[1]) < 0.25)
+                )
+                aims_stuck = False
+                if in_obs_scan and self._stuck_fwd is not None:
+                    st_th = math.atan2(self._stuck_fwd[1], self._stuck_fwd[0])
+                    aims_stuck = abs(self._wrap_rad(goal_th - st_th)) <= self.BLOCKED_HEADING_RAD
+                if aims_stuck or self._is_heading_blocked(self._last_xy, goal_th, now):
+                    if self._block_marked_for != key_obs:
+                        self._record_local_block(self._last_xy, self._stuck_fwd, key_obs, now)
+                        self._need_update(est)
+                        return {"state": "wait_map", "reason": "replan_after_local_block", **idle}
+                    if self.last.get("blocks_retracted") and self._scan_budget > 1:
+                        self._scan_budget = 1
+                    scanned = self._stall_scan(est, "stopped", "local_obstacle", idle)
+                    if scanned is not None:
+                        return scanned
+                    return {"state": "stopped", "reason": "local_obstacle", **idle}
         if out["state"] == "following":
             # 只有真正前进移动 >=0.20 m 才清卡住计时；原地 turning 或 1 拍抖动不清计时，
             # 防止 stopped ↔ turning 原地拉锯导致 _stall_scan 永远凑不满 STALL_S。

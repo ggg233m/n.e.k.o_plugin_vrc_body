@@ -2433,7 +2433,7 @@ def test_sm8_roll_extraction_passthrough_gate_and_range_defaults(tmp_path: Path,
     assert cfg_def.max_range_world_m == pytest.approx(3.775)
     assert cfg_def.carve_max_range_m == pytest.approx(3.5)
     assert cfg_def.max_abs_roll_deg == pytest.approx(20.0)
-    assert cfg_def.vlm_timeout_s == pytest.approx(60.0)
+    assert cfg_def.vlm_timeout_s == pytest.approx(25.0)
     cov_sig = inspect.signature(nav_sem._extract_local_cov_voxels)
     assert cov_sig.parameters["max_range_m"].default == pytest.approx(3.575)
 
@@ -3328,3 +3328,348 @@ def test_semantic_decor_prop_co_exclude_and_q_score_cap(monkeypatch: pytest.Monk
     assert by_kf[1].clipped is True and by_kf[2].clipped is False
     assert by_kf[2].quality_score > by_kf[1].quality_score
     assert seen_clipped[by_kf[1].obs_id] is True and seen_clipped[by_kf[2].obs_id] is False
+
+
+def test_semantic_rejection_counters_and_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """commit_vlm_result 统计 VLM 原始框数与聚合 rejected_reasons；reset_session 清零。"""
+    import backend.nav_semantic as nav_sem
+    from backend.nav_semantic import CoverageTicket
+
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0))
+    sm._poses[1] = _pose(0.0, 0.0)
+    sm._poses[2] = _pose(0.0, 0.0)
+    intr = PinholeIntrinsics(720, 405, 300.0, 300.0, 360.0, 202.5)
+    pts = np.zeros((10, 3), np.float32)
+
+    batches = [
+        ([], [{"label": "a", "reason": "too_far"}, {"label": "b", "reason": "same_frame_nms_dup(ios=0.82)"}], {"floor_z": 0.0}),
+        ([], [{"label": "c", "reason": "same_frame_nms_dup(ios=0.71)"}], {"floor_z": 0.0}),
+    ]
+    idx = [0]
+
+    def _fake_extract(*_a, **_kw):
+        out = batches[idx[0]]
+        idx[0] += 1
+        return out
+
+    monkeypatch.setattr(nav_sem, "extract_frame_obbs", _fake_extract)
+    tk1 = CoverageTicket(sm._session_id, 1, 1.0, False, 0.9, np.zeros((1, 2), np.float32))
+    tk2 = CoverageTicket(sm._session_id, 2, 2.0, False, 0.9, np.zeros((1, 2), np.float32))
+    sm.commit_vlm_result(tk1, [{"label": "a", "bbox_2d": [100, 100, 200, 200]}] * 3, pts, intr, now_s=1.0)
+    sm.commit_vlm_result(tk2, [{"label": "c", "bbox_2d": [100, 100, 200, 200]}] * 2, pts, intr, now_s=2.0)
+
+    st = sm.status()
+    assert st["vlm_landmarks_total"] == 5
+    assert st["rejected_total"] == 3
+    assert st["rejected_reasons"] == {"too_far": 1, "same_frame_nms_dup": 2}
+
+    sm.reset_session("s_new")
+    st2 = sm.status()
+    assert st2["vlm_landmarks_total"] == 0
+    assert st2["rejected_total"] == 0
+    assert st2["rejected_reasons"] == {}
+
+
+def test_explore_skips_close_frontiers_and_scans_when_all_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """explore 跳过 < MIN_EXPLORE_DIST_M 的贴脸前沿，避免 0.18m arrived->replan 活锁；全贴脸时触发 frontier_too_close。"""
+    import neko_anyadance_body.backend.nav_mapping as nm
+    from neko_anyadance_body.backend.nav_mapping import Frontier, KeyframeGridMapper, MapperConfig, NavSession
+
+    # 铺一块密集 4.4x4.0 m 平地（确保每 0.1m 格 >= min_pts）
+    gx, gy = np.meshgrid(np.linspace(0.2, 4.5, 110), np.linspace(-2.0, 2.0, 100))
+    pts = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, -1.73, dtype=np.float32)]).astype(np.float32)
+    mapper = KeyframeGridMapper(MapperConfig(world_scale=1.0))
+    mapper.add_keyframe(0, pts, np.eye(4, dtype=float))
+
+    now = [0.0]
+    sess = NavSession(mapper, radius_m=0.25, clock=lambda: now[0])
+    est = {"state": "localized", "xy": (1.5, 0.0), "theta": 0.0}
+
+    # 1) 同时存在 0.18m 贴脸前沿和 1.6m 远前沿 -> 跳过 0.18m，选 1.6m
+    monkeypatch.setattr(
+        nm, "frontiers",
+        lambda *_a, **_kw: [
+            Frontier((1.68, 0.0), 0.18, 0.8),
+            Frontier((3.10, 0.0), 1.60, 1.0),
+        ],
+    )
+    sess.explore()
+    info = sess.on_map_update(est)
+    assert info["accepted"] is True
+    assert sess.goal_xy() == pytest.approx((3.10, 0.0), abs=1e-3)
+
+    # 2) 全部前沿 < MIN_EXPLORE_DIST_M -> 返回 frontier_too_close，不发瞬到路径，并在 STALL_S 后原地扫视
+    monkeypatch.setattr(
+        nm, "frontiers",
+        lambda *_a, **_kw: [Frontier((1.68, 0.0), 0.18, 0.8)],
+    )
+    info2 = sess.on_map_update(est)
+    assert info2["accepted"] is False
+    assert info2["reason"] == "frontier_too_close"
+    assert sess.mode == "explore" and sess.goal_xy() is None
+    st0 = sess.step(est)
+    assert st0["state"] == "blocked" and st0["reason"] == "frontier_too_close"
+    now[0] += sess.STALL_S + 0.1
+    st1 = sess.step(est)
+    assert st1["state"] == "stalled_scan" and st1["turn_rate"] != 0.0
+
+
+def test_dashboard_visible_skips_keyframes_and_blocks_drive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """SteamVR Dashboard 打开时跳过双目/关键帧入图并清近距，控制环以 dashboard_visible 停车。"""
+    import json
+    import threading
+    from types import SimpleNamespace
+    import neko_anyadance_body.backend.nav_online as nav_online
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator, OpenVRSensors, SessionRecorder
+
+    # 1) OpenVRSensors.is_dashboard_visible 读 VROverlay().isDashboardVisible()，异常安全，close 清空
+    vis = [True]
+    s = OpenVRSensors()
+    assert s.is_dashboard_visible() is False
+    s._system = object()
+    s._vr = SimpleNamespace(VROverlay=lambda: SimpleNamespace(isDashboardVisible=lambda: vis[0]))
+    assert s.is_dashboard_visible() is True
+    vis[0] = False
+    assert s.is_dashboard_visible() is False
+    s._overlay = SimpleNamespace(isDashboardVisible=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert s.is_dashboard_visible() is False
+    s.close()
+    assert s._overlay is None and s.is_dashboard_visible() is False
+
+    # 2) _perception_loop：前 2 拍 Dashboard=True（不入 _stereo_q、清 _near、计 _kf_dashboard_skipped），第 3 拍关闭恢复
+    done_ev = threading.Event()
+    nav_holder: list[OnlineNavigator] = []
+    t_now = [0.0]
+
+    def _clk() -> float:
+        t_now[0] += 0.05
+        return t_now[0]
+
+    class _DashSensors:
+        fx = 300.0; cx = 16.0; cy = 12.0; baseline_m = 0.126; size = (32, 24)
+        def __init__(self) -> None:
+            self.calls = 0
+            self.last_stereo_rotation = None
+        def open(self) -> dict[str, object]:
+            return {"size": [32, 24], "fx": 300.0, "cx": 16.0, "cy": 12.0, "baseline_m": 0.126}
+        def hmd_rotation(self) -> np.ndarray:
+            return np.eye(3, dtype=float)
+        def is_dashboard_visible(self) -> bool:
+            return self.calls <= 2
+        def read_stereo(self):
+            self.calls += 1
+            if self.calls == 2 and nav_holder:
+                # 在 Dashboard=True 期间校验 _near 被清零且 _control_step 报 dashboard_visible
+                nav = nav_holder[0]
+                assert nav._near is False and nav._near_pts == 0
+                assert nav._stereo_q.empty()
+                assert nav.status()["dashboard_visible"] is True
+            if self.calls <= 3:
+                z = np.zeros((24, 32), np.uint8)
+                return z, z
+            done_ev.set()
+            if nav_holder:
+                nav_holder[0]._stop.set()
+            return None
+        def close(self) -> None:
+            pass
+
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(decoupled=True, loop_closure=False, pose_hz=100.0, stereo_period_s=0.01, stereo_prewarm=False),
+        sensors_factory=_DashSensors, clock=_clk,
+    )
+    nav_holder.append(nav)
+    nav._reset()
+    nav._started_at = 0.0
+    nav._near, nav._near_pts = True, 9999
+    rec_dir = tmp_path / "sess"
+    nav.recorder = SessionRecorder(rec_dir, 10e6, {"test": True}, images=False)
+    th = threading.Thread(target=nav._perception_loop, daemon=True)
+    th.start()
+    assert done_ev.wait(timeout=3.0)
+    th.join(timeout=3.0)
+
+    assert nav._kf_dashboard_skipped == 2
+    assert nav._dashboard_visible is False
+    assert nav._stereo_q.qsize() == 1  # 仅第 3 拍（Dashboard=False）入队
+    assert nav.status()["kf_dashboard_skipped"] == 2
+
+    # 3) _control_tick 在 _dashboard_visible=True 且无双目帧时优先报 dashboard_visible 而非 stereo_stale
+    nav._dashboard_visible = True
+    nav._stereo_at = None
+    nav.session.mode = "goto"
+    nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav._control_tick(10.0)
+    assert nav._drive_block == "dashboard_visible"
+
+    nav._stop_session(0.5)
+    meta = json.loads((rec_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["final"]["kf_dashboard_skipped"] == 2
+
+
+def test_align_landmark_updates_last_step_on_arrived_and_arrived_view() -> None:
+    """align_landmark 收敛到 arrived / arrived_view 时必须同步覆盖 _last_step，不残留陈旧 turn_rate。"""
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    turns: list[float] = []
+    stops: list[int] = []
+    block_reason: list[str | None] = [None]
+    nav = OnlineNavigator(
+        motion_history=lambda: [],
+        send_move=lambda _f, _ms: None,
+        send_turn=turns.append,
+        stop_motion=lambda: stops.append(1),
+        drive_block_reason=lambda: block_reason[0],
+        cfg=OnlineNavConfig(loop_closure=False, control_hz=10.0),
+    )
+    nav.session.mode = "idle"
+    nav._last_step = {"state": "arrived", "reason": "ok", "forward": 0.0, "turn_rate": 0.0}
+    nav._active_landmark = {
+        "label": "sofa", "state": "approaching",
+        "entity_xy_world": [0.0, 2.0], "view_yaw_deg": 90.0,
+    }
+    nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+
+    # 未对齐 -> align_landmark
+    nav._control_tick(1.0)
+    assert nav._last_step["state"] == "align_landmark"
+    assert nav._last_step["turn_rate"] != 0.0
+    assert len(turns) == 1
+
+    # 对齐完成（误差 5° <= 12°）-> act 与 _last_step 同步置 arrived，turn_rate 归零并触发 _halt
+    nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": np.deg2rad(85.0), "sigma_m": 0.2}  # type: ignore[method-assign]
+    nav._moving = True
+    stops.clear()
+    nav._control_tick(1.1)
+    assert nav._active_landmark["state"] == "arrived"
+    assert nav._last_step == {"state": "arrived", "reason": "sofa", "forward": 0.0, "turn_rate": 0.0}
+    assert nav._moving is False and len(turns) == 1 and len(stops) >= 1
+
+    # 对齐期间驱动被阻断 -> act 与 _last_step 同步置 arrived_view，turn_rate 归零并触发 _halt
+    nav._active_landmark = {
+        "label": "lamp", "state": "approaching",
+        "entity_xy_world": [0.0, 2.0], "view_yaw_deg": 90.0,
+    }
+    nav._last_step = {"state": "align_landmark", "reason": "lamp", "forward": 0.0, "turn_rate": -0.785}
+    nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+    block_reason[0] = "disarmed"
+    nav._moving = True
+    turns.clear()
+    stops.clear()
+    nav._control_tick(1.2)
+    assert nav._active_landmark["state"] == "arrived_view"
+    assert nav._last_step == {"state": "arrived_view", "reason": "lamp", "forward": 0.0, "turn_rate": 0.0}
+    assert nav._moving is False and turns == [] and len(stops) >= 1
+
+
+def test_corner_local_obstacle_turn_and_no_stall_scan_pingpong() -> None:
+    """复现 20261219_004714 角落左右摆动：转身掠墙角不被截停，且扫开后不甩头折回受阻扇区。"""
+    from backend.nav_follow import FollowConfig, PathFollower
+    from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession
+
+    def _make_sess(now_ref: list[float], replans: list[int]) -> NavSession:
+        m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+        sess = NavSession(
+            m, radius_m=0.32, follow_cfg=FollowConfig(),
+            request_update=lambda: replans.append(1),
+            clock=lambda: now_ref[0],
+        )
+        sess.mode = "explore"
+        return sess
+
+    def _wrap_deg(a: float) -> float:
+        return (a + 180.0) % 360.0 - 180.0
+
+    # (a) 目标在 -20.5°，墙角占 [+15°, +120°]：从 +145° 顺时针转身掠过墙角应一路转通，0 次反向摆动
+    now = [0.0]
+    replans: list[int] = []
+    sess = _make_sess(now, replans)
+    gx, gy = 3.0 * math.cos(math.radians(-20.5)), 3.0 * math.sin(math.radians(-20.5))
+    sess.follower = PathFollower([[0.0, 0.0], [gx, gy]], FollowConfig())
+    yaw_deg = 145.0
+    dt = 0.1
+    turn_signs: list[int] = []
+    saw_local_turn = False
+    reached_following = False
+    for _ in range(40):
+        local_stop = 15.0 <= yaw_deg <= 120.0
+        est = {"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(yaw_deg), "sigma_m": 0.1}
+        out = sess.step(est, local_stop=local_stop)
+        assert not (local_stop and out["forward"] > 0.0)
+        if out["state"] == "turning" and out.get("reason") == "local_obstacle_turn":
+            saw_local_turn = True
+        tr = float(out["turn_rate"])
+        if abs(tr) > 1e-6:
+            turn_signs.append(1 if tr > 0.0 else -1)
+            yaw_deg = _wrap_deg(yaw_deg + math.degrees(tr) * dt)
+        if out["state"] == "following":
+            reached_following = True
+            break
+        now[0] += dt
+    flips = sum(1 for a, b in zip(turn_signs, turn_signs[1:]) if a != b)
+    assert saw_local_turn is True
+    assert reached_following is True
+    assert flips == 0 and now[0] < 3.0
+
+    # (a2) ±180° 附近锁定转向符号，不因微小误差抖动
+    now = [0.0]
+    sess_pi = _make_sess(now, [])
+    sess_pi.follower = PathFollower([[0.0, 0.0], [-3.0, 0.0]], FollowConfig())  # 目标 180°
+    o1 = sess_pi.step({"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(2.0), "sigma_m": 0.1}, local_stop=True)
+    now[0] += 0.1
+    o2 = sess_pi.step({"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(-2.0), "sigma_m": 0.1}, local_stop=True)
+    assert o1["reason"] == "local_obstacle_turn" and o2["reason"] == "local_obstacle_turn"
+    assert o1["turn_rate"] * o2["turn_rate"] > 0.0
+
+    # (a3) 朝向冻结超过 LOCAL_TURN_MAX_S 时兜底退回 stopped/stalled_scan
+    now[0] = sess_pi.LOCAL_TURN_MAX_S + 0.2
+    o3 = sess_pi.step({"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(-2.0), "sigma_m": 0.1}, local_stop=True)
+    assert o3["state"] == "stopped" and o3["turn_rate"] == 0.0
+
+    # (b) 目标直指墙后 +45°（墙占 [+15°, +115°]）：扫出到 +120° 后禁止甩回 +45°，
+    #     立即拍临时障碍并请求重规划；即使重规划撤块仍指 +45°，也不得出现反向摆动，最终安静停住。
+    now = [0.0]
+    replans = []
+    sess2 = _make_sess(now, replans)
+    wx, wy = 3.0 * math.cos(math.radians(45.0)), 3.0 * math.sin(math.radians(45.0))
+    sess2.follower = PathFollower([[0.0, 0.0], [wx, wy]], FollowConfig())
+    yaw_deg = 45.0
+    neg_turns = 0
+    saw_replan_after_block = False
+    for _ in range(260):
+        local_stop = 15.0 <= yaw_deg <= 115.0
+        est = {"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(yaw_deg), "sigma_m": 0.1}
+        out = sess2.step(est, local_stop=local_stop)
+        if out.get("reason") == "replan_after_local_block":
+            saw_replan_after_block = True
+            assert len(sess2.blocks_status()) == 1
+            # 模拟异步重规划：先经历 1 拍 wait_map，再以 blocks_retracted=True 还原同方向路径
+            now[0] += dt
+            wm = sess2.step(est, local_stop=local_stop)
+            assert wm["state"] == "wait_map"
+            sess2._awaiting = False
+            sess2.last = {"blocks_retracted": True, "accepted": True}
+            sess2.follower = PathFollower([[0.0, 0.0], [wx, wy]], FollowConfig())
+            now[0] += dt
+            continue
+        tr = float(out["turn_rate"])
+        if tr < -1e-6:
+            neg_turns += 1
+        if abs(tr) > 1e-6:
+            yaw_deg = _wrap_deg(yaw_deg + math.degrees(tr) * dt)
+        now[0] += dt
+    assert saw_replan_after_block is True
+    assert neg_turns == 0
+    assert sess2._scan_budget == 0
+    final_out = sess2.step({"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(yaw_deg), "sigma_m": 0.1}, local_stop=False)
+    assert final_out["state"] == "stopped" and final_out["turn_rate"] == 0.0
+
+    # (c) 若重规划给出绕行路径（+144°，距受阻 +45° 为 99° > 35°），立刻放行转向
+    sess2.follower = PathFollower(
+        [[0.0, 0.0], [3.0 * math.cos(math.radians(144.0)), 3.0 * math.sin(math.radians(144.0))]],
+        FollowConfig(),
+    )
+    detour = sess2.step({"state": "localized", "xy": (0.0, 0.0), "theta": math.radians(120.0), "sigma_m": 0.1}, local_stop=False)
+    assert detour["state"] == "following" and detour["forward"] > 0.0

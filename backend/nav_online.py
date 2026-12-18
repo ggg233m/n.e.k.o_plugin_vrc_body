@@ -1129,6 +1129,7 @@ class OpenVRSensors:
         self._vr: Any = None
         self._system: Any = None
         self._compositor: Any = None
+        self._overlay: Any = None
         self._inited = False          # init 成功过才允许 shutdown（见 close）
         self._device = self._context = None
         self._eyes: list[Any] = []
@@ -1185,6 +1186,12 @@ class OpenVRSensors:
             self._device, self._context = create_device()
             compositor = openvr.VRCompositor()
             self._compositor = compositor
+            get_ov = getattr(openvr, "VROverlay", None)
+            if callable(get_ov):
+                try:
+                    self._overlay = get_ov()
+                except Exception:  # noqa: BLE001 - 仅用于检测 Dashboard，失败不阻断 open()
+                    self._overlay = None
             for eye in (openvr.Eye_Left, openvr.Eye_Right):
                 self._eyes.append(MirrorEye(compositor, self._device, self._context, eye,
                                             gpu_downscale=(self.target_width, 1)))
@@ -1496,9 +1503,29 @@ class OpenVRSensors:
                         "T": [[round(float(m[a][b]), 4) for b in range(4)] for a in range(3)]})
         return out
 
+    def is_dashboard_visible(self) -> bool:
+        """检测 SteamVR Dashboard 悬浮菜单是否正在显示（避免把悬浮窗当成眼前 1 m 实体墙建进地图）。"""
+        ov = self._overlay
+        if ov is None and self._vr is not None and self._system is not None:
+            get_ov = getattr(self._vr, "VROverlay", None)
+            if callable(get_ov):
+                try:
+                    ov = self._overlay = get_ov()
+                except Exception:  # noqa: BLE001
+                    ov = None
+        if ov is not None:
+            fn = getattr(ov, "isDashboardVisible", None)
+            if callable(fn):
+                try:
+                    return bool(fn())
+                except Exception:  # noqa: BLE001
+                    return False
+        return False
+
     def close(self) -> None:
         self._close_eyes()
         self._compositor = None
+        self._overlay = None
         self._reset_ft_state()
         self._release_device()
         # 只有 init 成功过才 shutdown：失败路径上再调一次 VR_Shutdown，本身就是又一次
@@ -1743,6 +1770,8 @@ class OnlineNavigator:
         self._kf_fast_turn = 0
         self._kf_airborne_skipped = 0
         self._kf_lr_mismatch_skipped = 0
+        self._kf_dashboard_skipped = 0
+        self._dashboard_visible = False
         self._ft_used = 0
         self._ft_fallback = 0
         self._vert_grounded: bool | None = None
@@ -2093,6 +2122,7 @@ class OnlineNavigator:
                     "kf_fast_turn": int(self._kf_fast_turn),
                     "kf_airborne_skipped": int(self._kf_airborne_skipped),
                     "kf_lr_mismatch_skipped": int(self._kf_lr_mismatch_skipped),
+                    "kf_dashboard_skipped": int(self._kf_dashboard_skipped),
                     "kf_unique": int(self._kf_unique),
                     "kf_refreshed": int(self._kf_refreshed),
                     "map_updates": int(self._map_updates),
@@ -3388,6 +3418,28 @@ class OnlineNavigator:
                         if self._is_stale(gen, stop_ev):
                             break
                         if pair is not None:
+                            dash_fn = getattr(sensors, "is_dashboard_visible", None)
+                            dash_vis = False
+                            if callable(dash_fn):
+                                try:
+                                    dash_vis = bool(dash_fn())
+                                except Exception:  # noqa: BLE001
+                                    dash_vis = False
+                            self._dashboard_visible = dash_vis
+                            if dash_vis:
+                                # SteamVR Dashboard 悬浮窗会直接覆盖在镜像眼画面上（实测 20261219_001359
+                                # 打出 1.5–3.4 万个近带假障碍点）：跳过 LAS2、近距避障与关键帧入图，
+                                # 并由 _control_step 以 drive_block="dashboard_visible" 安全停车。
+                                with self._state_lock:
+                                    if self._is_stale(gen, stop_ev):
+                                        break
+                                    self._near, self._near_pts = False, 0
+                                yaw_d = math.atan2(r_ob[1, 0], r_ob[0, 0])
+                                if policy.decide(tick, T[:2, 3], yaw_d, 0.0) is not None:
+                                    policy.undo()
+                                    self._kf_dashboard_skipped += 1
+                                self._rate_stereo.mark(tick)
+                                continue
                             # 双目/关键帧优先用与镜像纹理同帧的合成器 m_HmdPose 旋转，
                             # 不可用或与本拍 r_ob 夹角超过 _FT_MAX_ANGLE_DEG 时回退到 hmd_rotation()（predict=0.0）；
                             # DeadReckoner / self._pose / 控制回路仍保持最新 r_ob / T。
@@ -3545,6 +3597,7 @@ class OnlineNavigator:
             try:
                 with self._state_lock:
                     if not self._is_stale(gen, stop_ev):
+                        self._dashboard_visible = False
                         self._pacer_telemetry["pose"] = pacer.telemetry()
                         self._pacer_telemetry["stereo_gate"] = gate.telemetry()
                         self._pacer_telemetry["trail_gate"] = trail_gate.telemetry()
@@ -4413,6 +4466,12 @@ class OnlineNavigator:
                                 err_deg = math.degrees(_wrap(tgt_yaw - float(est["theta"])))
                                 if abs(err_deg) <= 12.0:
                                     act["state"] = "arrived"
+                                    self._last_step = {
+                                        "state": "arrived",
+                                        "reason": str(act["label"]),
+                                        "forward": 0.0,
+                                        "turn_rate": 0.0,
+                                    }
                                 else:
                                     step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
                                     self._send_turn(step_deg)
@@ -4422,6 +4481,12 @@ class OnlineNavigator:
                                     return
                             elif block is not None:
                                 act["state"] = "arrived_view"
+                                self._last_step = {
+                                    "state": "arrived_view",
+                                    "reason": str(act["label"]),
+                                    "forward": 0.0,
+                                    "turn_rate": 0.0,
+                                }
             self._drive_block = None
             self._reset_avoid()
             self._halt()
@@ -4434,6 +4499,9 @@ class OnlineNavigator:
             block = est.get("reason", "pose_stale")
         # 同 _est()：max(0.0, ...) 只保证报告值为非负，**不**能让跨域错误触发出停车。
         # 安全性来自 tick 与 _stereo_at 同域（都是 Pacer 的 Tick.actual / perf_counter）。
+        if block is None and self._dashboard_visible:
+            # SteamVR Dashboard 遮挡镜像眼，暂停自主移动且不误报 stereo_stale。
+            block = "dashboard_visible"
         if block is None and (stereo_at is None or max(0.0, tick - stereo_at) > c.stereo_stale_s):
             # 双目断了就没有近距急停，不能盲走。
             block = "stereo_stale"
@@ -5032,6 +5100,8 @@ class OnlineNavigator:
             "keyframes_deferred": 0 if self._kf_policy is None else self._kf_policy.deferred,
             "kf_airborne_skipped": int(self._kf_airborne_skipped),
             "kf_lr_mismatch_skipped": int(self._kf_lr_mismatch_skipped),
+            "kf_dashboard_skipped": int(self._kf_dashboard_skipped),
+            "dashboard_visible": bool(self._dashboard_visible),
             "kf_fast_turn": int(self._kf_fast_turn),
             "map_updates": self._map_updates,
             # 节流自适应（2026-10-29）：跳过节流的次数，与上一轮看到的积压帧数。
