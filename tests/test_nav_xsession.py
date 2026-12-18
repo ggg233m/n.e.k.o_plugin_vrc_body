@@ -1512,5 +1512,413 @@ class TestLx13ShortMapKfBudget(XSessionTestBase):
         self.assertEqual(tr.status()["verified"], 2)
 
 
+class TestLx15CacheWriteBackAndElastic(XSessionTestBase):
+    """LX-15：max_docs 缓存一致与失效、首次重建 write_back、_elastic_merge 权重/边界、
+    align_world_tree world_scale 透传、write_back max_docs/_bow._cap 截断。"""
+
+    def _add_session(self, wdir: Path, sid: str, seed: int, n_kf: int = 2) -> list[tuple]:
+        rng = np.random.default_rng(seed)
+        W, des = make_place(rng, np.array([20.0 + seed, 0.0, 0.5]), 1.2, 90)
+        views = [view_of(W, des, np.array([18.0 + seed - 0.1 * i, 0.0, 0.0])) for i in range(n_kf)]
+        write_session(wdir, sid, [(i, *views[i]) for i in range(n_kf)],
+                      eye(n_kf), [2.0 * i for i in range(n_kf)])
+        return views
+
+    def _write_merged(self, wdir: Path, sid: str, base: str, dx: float = 0.2) -> Path:
+        xdir = wdir / "xsession"
+        xdir.mkdir(parents=True, exist_ok=True)
+        with np.load(wdir / "sessions" / sid / "poses.npz") as z:
+            ids = np.asarray(z["ids"], np.int64)
+            T = np.asarray(z["T_map"], np.float64).copy()
+            dist = np.asarray(z["dist_m"], np.float64)
+        T[:, 0, 3] += dx
+        mp = xdir / f"merged_{sid}_into_{base}.npz"
+        np.savez_compressed(mp, ids=ids, T_map=T, dist_m=dist, base_sid=base, parent_sid=base)
+        return mp
+
+    def test_load_index_hits_cache_when_exceeding_max_docs_and_invalidates_on_changes(self) -> None:
+        self._add_session(self.wdir, "C", seed=31, n_kf=2)
+        cfg4 = XSessionConfig(vocab=str(self.vpath), min_session_kf=2, max_docs=4, loop=self.cfg.loop)
+        idx0, _ = build_index(cfg4, self.wdir, exclude_sid=None)
+        assert idx0 is not None
+        self.assertEqual(idx0.sessions(), ["B", "C"])
+        self.assertEqual(idx0.n_docs, 4)
+        self.assertEqual(idx0.manifest.get("max_docs"), 4)
+
+        # 总文档 6 > max_docs=4：仍应命中缓存，不得触发 build_index
+        with mock.patch.object(XS, "build_index", side_effect=AssertionError("unexpected rebuild")):
+            idx1, info1 = load_index(cfg4, self.wdir, exclude_sid=None)
+        assert idx1 is not None
+        self.assertEqual(info1.get("source"), "cache")
+        self.assertEqual(idx1.sessions(), ["B", "C"])
+
+        # 被淘汰的旧会话 A 换表：不影响当前截断集 [B, C]，继续命中缓存
+        self._write_merged(self.wdir, "A", "Z", dx=0.5)
+        _, info_ev = load_index(cfg4, self.wdir, exclude_sid=None)
+        self.assertEqual(info_ev.get("source"), "cache")
+
+        # 兼容旧版 manifest（缺 max_docs 键）：截断集一致仍命中，扩大 max_docs 后重建
+        mpath = self.wdir / "xsession" / "manifest.json"
+        legacy = json.loads(mpath.read_text(encoding="utf-8"))
+        legacy.pop("max_docs", None)
+        mpath.write_text(json.dumps(legacy), encoding="utf-8")
+        _, info_leg = load_index(cfg4, self.wdir, exclude_sid=None)
+        self.assertEqual(info_leg.get("source"), "cache")
+        cfg10 = XSessionConfig(vocab=str(self.vpath), min_session_kf=2, max_docs=10, loop=self.cfg.loop)
+        idx_big, info_big = load_index(cfg10, self.wdir, exclude_sid=None)
+        assert idx_big is not None
+        self.assertEqual(info_big.get("source"), "rebuild")
+        self.assertEqual(idx_big.sessions(), ["A", "B", "C"])
+
+        # manifest 记录的 max_docs 变化（无论缩小/扩大，即使会话集未变）均重建
+        cfg20 = XSessionConfig(vocab=str(self.vpath), min_session_kf=2, max_docs=20, loop=self.cfg.loop)
+        idx20, info20 = load_index(cfg20, self.wdir, exclude_sid=None)
+        assert idx20 is not None
+        self.assertEqual(info20.get("source"), "rebuild")
+        self.assertEqual(idx20.manifest.get("max_docs"), 20)
+        cfg2 = XSessionConfig(vocab=str(self.vpath), min_session_kf=2, max_docs=2, loop=self.cfg.loop)
+        idx2, info2 = load_index(cfg2, self.wdir, exclude_sid=None)
+        assert idx2 is not None
+        self.assertEqual(info2.get("source"), "rebuild")
+        self.assertEqual(idx2.sessions(), ["C"])
+
+        # 非法 max_docs 字段（bool / null）触发重建
+        for bad_md in (True, None, "oops"):
+            doc = json.loads(mpath.read_text(encoding="utf-8"))
+            doc["max_docs"] = bad_md
+            mpath.write_text(json.dumps(doc), encoding="utf-8")
+            _, info_bad = load_index(cfg4, self.wdir, exclude_sid=None)
+            self.assertEqual(info_bad.get("source"), "rebuild")
+
+        # 已包含会话 B 换表 → 重建
+        self._write_merged(self.wdir, "B", "A", dx=0.3)
+        _, info_tbl = load_index(cfg4, self.wdir, exclude_sid=None)
+        self.assertEqual(info_tbl.get("source"), "rebuild")
+
+        # 新增更新会话 D → 重建为 [C, D]；exclude_sid="D" 仍按 [B, C] 命中缓存
+        self._add_session(self.wdir, "D", seed=41, n_kf=2)
+        idx_d, info_d = load_index(cfg4, self.wdir, exclude_sid=None)
+        assert idx_d is not None
+        self.assertEqual(info_d.get("source"), "rebuild")
+        self.assertEqual(idx_d.sessions(), ["C", "D"])
+        idx_ex, _ = build_index(cfg4, self.wdir, exclude_sid="D")
+        assert idx_ex is not None and idx_ex.sessions() == ["B", "C"]
+        _, info_ex = load_index(cfg4, self.wdir, exclude_sid="D")
+        self.assertEqual(info_ex.get("source"), "cache")
+
+    def test_write_back_first_rebuild_including_self_returns_written_true(self) -> None:
+        wdir_new = self.root / "wrld_fresh"
+        tr = self.tr = XSessionTracker(self.cfg, wdir_new, "S1",
+                                       session_dir=wdir_new / "sessions" / "S1")
+        self.assertTrue(tr.wait_ready(30.0))
+        self.assertFalse(tr.ready)
+        self.assertIsNone(tr._index)
+        views = self._add_session(wdir_new, "S1", seed=51, n_kf=2)
+        for i, v in enumerate(views):
+            tr.on_keyframe(i, feat_from(*v), 2.0 * i, np.eye(3), False)
+        table = {"ids": np.array([0, 1]), "T_map": np.asarray(eye(2)), "dist_m": np.array([0.0, 2.0])}
+
+        # 写盘失败时返回 written=False 且不占位 self._index，允许后续重试
+        with mock.patch.object(XS, "_save_index", side_effect=OSError("disk full")):
+            wb_fail = tr.write_back(table)
+        self.assertFalse(wb_fail["written"])
+        self.assertTrue(wb_fail.get("rebuilt"))
+        self.assertEqual(wb_fail.get("reason"), "cache_write_failed")
+        self.assertIsNone(tr._index)
+
+        # 正常首次重建含本会话：必须返回 written=True（不跳过下游 align_into_auto / align_world_tree）
+        wb = tr.write_back(table)
+        self.assertTrue(wb["written"], wb)
+        self.assertTrue(wb.get("rebuilt"))
+        self.assertEqual(wb.get("docs"), 2)
+        self.assertNotIn("reason", wb)
+        self.assertTrue(tr.ready)
+
+        # 双重 stop 防护仍生效
+        wb2 = tr.write_back(table)
+        self.assertFalse(wb2["written"])
+        self.assertEqual(wb2.get("reason"), "already_written")
+
+        # 持久化缓存可直接命中
+        idx, info = load_index(self.cfg, wdir_new, exclude_sid=None)
+        assert idx is not None
+        self.assertEqual(info.get("source"), "cache")
+        self.assertEqual(idx.sessions(), ["S1"])
+
+        # 重建时磁盘尚无本会话（仅有旧会话 A）：重建后回落增量追加本会话 S2
+        tr2 = XSessionTracker(self.cfg, self.wdir, "S2")
+        self.assertTrue(tr2.wait_ready(30.0))
+        tr2._index = None
+        tr2.on_keyframe(0, feat_from(*self.a0), 0.0, np.eye(3), False)
+        tr2.on_keyframe(1, feat_from(*self.a0), 2.0, np.eye(3), False)
+        wb_app = tr2.write_back(table)
+        self.assertTrue(wb_app["written"], wb_app)
+        self.assertTrue(wb_app.get("rebuilt"))
+        self.assertEqual(wb_app.get("docs"), 2)
+        self.assertEqual([s["sid"] for s in wb_app["sessions"]], ["A", "B", "S2"])
+
+    def test_elastic_merge_sqrt_cauchy_single_tail_and_zero_train_med(self) -> None:
+        # 1) 验证 IRLS 第 2 轮传入 least_squares 的权重为 aw * sqrt(cau)（非 aw * cau）
+        from scipy.optimize import least_squares as real_lsq
+        T = np.asarray([np.eye(4)], dtype=np.float64)
+        dist = np.array([0.0], dtype=np.float64)
+        anchors = [
+            {"row": 0, "ax": 0.0, "ay": 0.0, "ayaw": 0.0, "w": 1.0, "dist": 0.0},
+            {"row": 0, "ax": 1.6, "ay": 0.0, "ayaw": 0.0, "w": 1.0, "dist": 0.0},
+        ]
+        seen_w: list[np.ndarray] = []
+
+        def fake_lsq(fn, x0, args=(), **kw):
+            seen_w.append(np.asarray(args[1], dtype=np.float64).copy())
+            # 固定返回 x=0 使残差严格为 e=[0.0, 1.6] ⇒ cau=[1.0, 1/(1+4)=0.2]
+            return SimpleNamespace(success=True, x=np.zeros_like(x0))
+
+        with mock.patch("scipy.optimize.least_squares", side_effect=fake_lsq):
+            m_w = XS._elastic_merge(T, dist, anchors, np.eye(3), np.zeros(3),
+                                    elastic=0.15, tail_m=100.0, holdout_frac=0.0,
+                                    seed=7, irls_rounds=2)
+        self.assertTrue(m_w["sol_success"])
+        self.assertEqual(len(seen_w), 2)
+        np.testing.assert_allclose(seen_w[0], [1.0, 1.0], atol=1e-12)
+        np.testing.assert_allclose(seen_w[1], np.sqrt([1.0, 0.2]), atol=1e-12)
+
+        # 端到端单节点解析解：第 1 轮均权得 x1=0.8 ⇒ e=[0.8, 0.8]；改不等初权 w=[4, 1] 使两锚残差分离
+        anchors_asym = [
+            {"row": 0, "ax": 0.0, "ay": 0.0, "ayaw": 0.0, "w": 4.0, "dist": 0.0},
+            {"row": 0, "ax": 2.0, "ay": 0.0, "ayaw": 0.0, "w": 1.0, "dist": 0.0},
+        ]
+        with mock.patch("scipy.optimize.least_squares", side_effect=real_lsq):
+            m_real = XS._elastic_merge(T, dist, anchors_asym, np.eye(3), np.zeros(3),
+                                       elastic=0.15, tail_m=100.0, holdout_frac=0.0,
+                                       seed=7, irls_rounds=2)
+        # Round 1: x1 = 1*2 / 5 = 0.4; e1 = [0.4, 1.6]; cau = [1/1.25, 1/5] = [0.8, 0.2]
+        # Round 2 (sqrt(cau) ⇒ squared weight = w * cau): x2 = (1*0.2*2) / (4*0.8 + 1*0.2) = 0.4 / 3.4
+        expected_x2 = (1.0 * 0.2 * 2.0) / (4.0 * 0.8 + 1.0 * 0.2)
+        self.assertAlmostEqual(float(m_real["xy"][0, 0]), expected_x2, places=6)
+
+        # 2) 仅 1 个尾段锚行且无头段锚时不得清空 tr_an（holdout_frac > 1 也安全）
+        T5 = np.asarray(eye(5), dtype=np.float64)
+        d5 = np.array([6.0, 7.0, 8.0, 9.0, 10.0], dtype=np.float64)
+        one_tail = [{"row": 4, "ax": 0.0, "ay": 0.0, "ayaw": 0.0, "w": 10.0, "dist": 10.0}]
+        for hf in (0.3, 1.0, 2.5):
+            m1 = XS._elastic_merge(T5, d5, one_tail, np.eye(3), np.zeros(3),
+                                   elastic=0.15, tail_m=5.0, holdout_frac=hf, seed=7, irls_rounds=2)
+            self.assertEqual(m1["n_train"], 1)
+            self.assertEqual(m1["n_holdout"], 0)
+            self.assertTrue(m1["sol_success"] and m1["x_finite"])
+            self.assertIsNotNone(m1["train_med"])
+            self.assertAlmostEqual(float(m1["train_med"]), 0.0, places=9)
+        two_tail = [
+            {"row": 3, "ax": 0.0, "ay": 0.0, "ayaw": 0.0, "w": 10.0, "dist": 9.0},
+            {"row": 4, "ax": 0.0, "ay": 0.0, "ayaw": 0.0, "w": 10.0, "dist": 10.0},
+        ]
+        m2 = XS._elastic_merge(T5, d5, two_tail, np.eye(3), np.zeros(3),
+                               elastic=0.15, tail_m=5.0, holdout_frac=1.0, seed=7, irls_rounds=2)
+        self.assertEqual((m2["n_train"], m2["n_holdout"]), (1, 1))
+
+        # 3) train_med == 0.0 不得被真值判断吞掉（保留 0.0 且 thr=max(2*0, 1.0)=1.0）；全尾段 head_med=None
+        with tempfile.TemporaryDirectory() as td:
+            wa = Path(td) / "wrld_zero"
+            n = 10
+            kfs = [(r, np.zeros((1, 3), np.float32), np.zeros((1, 2), np.float32),
+                    np.ones((4, 32), np.uint8)) for r in range(n)]
+            poses = [_t4(np.eye(3), np.array([float(r), 0.0, 0.0])) for r in range(n)]
+            dists = [10.0 + float(r) for r in range(n)]
+            write_session(wa, "OLD", kfs, poses, dists)
+            write_session(wa, "NEW", kfs, poses, dists)
+            (wa / "xsession").mkdir(parents=True, exist_ok=True)
+            cons = [{"new_sid": "NEW", "new_kf": r, "old_sid": "OLD", "old_kf": r,
+                     "inliers": 100, "R_ab": np.eye(3).tolist(), "t_ab": [0.0, 0.0, 0.0]}
+                    for r in range(n)]
+            (wa / "xsession" / "constraints.jsonl").write_text(
+                "\n".join(json.dumps(c) for c in cons) + "\n", encoding="utf-8")
+            out_z = align_into(wa, "NEW", "OLD", tail_m=5.0, holdout_frac=0.0, write=True)
+            self.assertTrue(out_z["ok"] and out_z["written"], out_z)
+            self.assertEqual(out_z["train"]["med_m"], 0.0)
+            self.assertIsNotNone(out_z["train"]["med_m"])
+            self.assertIsNone(out_z["moved_m"]["head_med"])
+
+            stub_m = {
+                "xy": np.column_stack([np.arange(n, dtype=np.float64), np.zeros(n)]),
+                "yaw": np.zeros(n), "xy0": np.column_stack([np.arange(n, dtype=np.float64), np.zeros(n)]),
+                "head_u": np.zeros(n), "n_train": 3, "n_holdout": 0,
+                "train_med": 0.0, "train_p90": 0.0, "holdout_med": None, "holdout_p90": None,
+                "e_train": np.array([0.5, 1.5, 2.5]),
+                "moved": np.zeros(n), "sol_success": True, "x_finite": True,
+            }
+            with mock.patch.object(XS, "_elastic_merge", return_value=stub_m):
+                out_s = align_into(wa, "NEW", "OLD", tail_m=5.0, write=True)
+            rec = json.loads(Path(out_s["align"]).read_text(encoding="utf-8"))
+            self.assertEqual(out_s["train"]["med_m"], 0.0)
+            self.assertEqual(rec["train"]["med_m"], 0.0)
+            # thr = max(2*0.0, 1.0) = 1.0（若 0.0 被误当假值回退 1.0 则 thr=2.0 会把 1.5 判 True）
+            self.assertEqual(rec["inlier"], [True, False, False])
+
+            stub_nan = {**stub_m, "train_med": float("nan")}
+            with mock.patch.object(XS, "_elastic_merge", return_value=stub_nan):
+                out_n = align_into(wa, "NEW", "OLD", tail_m=5.0, write=True)
+            rec_n = json.loads(Path(out_n["align"]).read_text(encoding="utf-8"))
+            self.assertIsNone(out_n["train"]["med_m"])
+            self.assertEqual(rec_n["inlier"], [True, True, False])
+
+    def test_align_world_tree_passes_world_scale_with_backward_compat_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td) / "wrld_scale"
+            _chain_fixture(wt)
+            cfg = XSessionConfig(min_session_kf=2, align_tail_m=8.0, align_holdout_frac=0.5)
+
+            def _set_ws(sid: str, ws: float | None) -> None:
+                p = wt / "sessions" / sid / "session.json"
+                doc = json.loads(p.read_text(encoding="utf-8"))
+                if ws is None:
+                    doc.pop("world_scale", None)
+                else:
+                    doc["world_scale"] = ws
+                p.write_text(json.dumps(doc), encoding="utf-8")
+
+            _set_ws("A", 0.755)
+            _set_ws("B", 0.7550069214836606)          # 1% 容差内浮点尾巴
+            _set_ws("C", 0.840)                       # 11.3% 异缩放
+
+            # 默认 world_scale=None 不过滤（向后兼容）
+            out_all = align_world_tree(wt, cfg, write=False)
+            self.assertTrue(out_all["ok"], out_all)
+            self.assertEqual(sorted(out_all["sessions"]), ["A", "B", "C"])
+            self.assertEqual(out_all["excluded_sessions"], [])
+
+            # 指定 world_scale=0.755：仅保留 A/B，排除 C 且不为其生成 merged
+            out_755 = align_world_tree(wt, cfg, write=True, world_scale=0.755)
+            self.assertTrue(out_755["ok"], out_755)
+            self.assertEqual(sorted(out_755["sessions"]), ["A", "B"])
+            self.assertEqual(out_755["excluded_sessions"], ["C"])
+            self.assertTrue((wt / "xsession" / "merged_B_into_A.npz").is_file())
+            self.assertFalse((wt / "xsession" / "merged_C_into_B.npz").exists())
+
+            # 旧会话缺 world_scale 仍照收
+            _set_ws("A", None)
+            out_leg = align_world_tree(wt, cfg, write=False, world_scale=0.755)
+            self.assertEqual(sorted(out_leg["sessions"]), ["A", "B"])
+
+            # 切到 world_scale=0.840：仅保留 C
+            _set_ws("A", 0.755)
+            out_840 = align_world_tree(wt, cfg, write=False, world_scale=0.840)
+            self.assertEqual(sorted(out_840["sessions"]), ["C"])
+            self.assertEqual(out_840["excluded_sessions"], ["A", "B"])
+
+    def test_write_back_enforces_max_docs_bow_cap_and_invariants(self) -> None:
+        # B 已有 merged 表（验证 LX-10 表标记在 write_back 淘汰后仍完整保留）
+        mp_b = self._write_merged(self.wdir, "B", "A", dx=0.4)
+        cfg4 = XSessionConfig(vocab=str(self.vpath), min_session_kf=2, max_docs=4, loop=self.cfg.loop)
+        tr = self.tr = XSessionTracker(cfg4, self.wdir, "C", session_dir=self.wdir / "sessions" / "C")
+        self.assertTrue(tr.wait_ready(30.0) and tr.ready)
+        assert tr._index is not None
+        self.assertEqual(tr._index.sessions(), ["A", "B"])
+        self.assertEqual(tr.table_base("A"), "A")
+        self.assertEqual(tr.table_base("B"), "A")
+        self.assertIsNotNone(tr._index.index_of("A", 0))
+
+        views_c = self._add_session(self.wdir, "C", seed=61, n_kf=2)
+        for i, v in enumerate(views_c):
+            tr.on_keyframe(i, feat_from(*v), 2.0 * i, np.eye(3), False)
+        table = {"ids": np.array([0, 1]), "T_map": np.asarray(eye(2)), "dist_m": np.array([0.0, 2.0])}
+
+        # _save_index 失败不污染内存索引
+        with mock.patch.object(XS, "_save_index", side_effect=OSError("io fail")):
+            wb_err = tr.write_back(table)
+        self.assertFalse(wb_err["written"])
+        self.assertEqual(tr._index.sessions(), ["A", "B"])
+
+        # 写回 C(2) 触发 max_docs=4 淘汰最旧会话 A(2)，保留 [B, C]
+        wb = tr.write_back(table)
+        self.assertTrue(wb["written"], wb)
+        self.assertEqual(wb["docs"], 2)
+        self.assertEqual(wb.get("evicted"), ["A"])
+        idx = tr._index
+        self.assertEqual(idx.sessions(), ["B", "C"])
+        self.assertEqual(idx.n_docs, 4)
+        self.assertEqual(len(idx._bow), 4)
+        self.assertIsNone(idx.index_of("A", 0))
+        self.assertIsNotNone(idx.index_of("C", 0))
+        self.assertNotIn("A", idx.dirs)
+        self.assertIn("C", idx.dirs)
+        self.assertNotIn("A", tr._base_cache)
+
+        # 验证 manifest / built_wall 成对校验与 LX-10 merged 标记
+        man = json.loads((self.wdir / "xsession" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(man.get("max_docs"), 4)
+        self.assertEqual([s["sid"] for s in man["sessions"]], ["B", "C"])
+        self.assertTrue(man["sessions"][0]["table"].startswith(f"merged:{mp_b.name}:"))
+        self.assertEqual(man["sessions"][1]["table"], "raw")
+        with np.load(self.wdir / "xsession" / "index.npz") as z:
+            self.assertAlmostEqual(float(z["built_wall"]), float(man["built_wall"]), places=5)
+
+        # 与 build_index 口径一致，load_index 直接命中缓存
+        idx_l, info_l = load_index(cfg4, self.wdir, exclude_sid=None)
+        assert idx_l is not None
+        self.assertEqual(info_l.get("source"), "cache")
+        self.assertEqual(idx_l.sessions(), ["B", "C"])
+        self.assertEqual(idx_l.n_docs, 4)
+
+        # 重建后的 _bow 查询仅返回合法下标且可命中 C
+        q_words = idx.vocab.transform(views_c[0][2])
+        hits = idx.query(q_words, top_n=4)
+        self.assertTrue(all(0 <= di < 4 for di, _ in hits))
+        self.assertEqual(idx.sids[hits[0][0]], "C")
+
+        # max_docs=3（与 build_index 原子会话截断一致）：新增 D(2) 淘汰 B，保留 [C, D] 并命中缓存
+        cfg3 = XSessionConfig(vocab=str(self.vpath), min_session_kf=2, max_docs=3, loop=self.cfg.loop)
+        tr3 = XSessionTracker(cfg3, self.wdir, "D", session_dir=self.wdir / "sessions" / "D")
+        self.assertTrue(tr3.wait_ready(30.0) and tr3.ready)
+        views_d = self._add_session(self.wdir, "D", seed=71, n_kf=2)
+        for i, v in enumerate(views_d):
+            tr3.on_keyframe(i, feat_from(*v), 2.0 * i, np.eye(3), False)
+        wb3 = tr3.write_back(table)
+        self.assertTrue(wb3["written"], wb3)
+        self.assertEqual(tr3._index.sessions(), ["C", "D"])
+        _, info3 = load_index(cfg3, self.wdir, exclude_sid=None)
+        self.assertEqual(info3.get("source"), "cache")
+
+        # max_docs=2（清空全部旧会话，覆盖 keep_idx=[] 空切片）
+        cfg2 = XSessionConfig(vocab=str(self.vpath), min_session_kf=2, max_docs=2, loop=self.cfg.loop)
+        tr2 = XSessionTracker(cfg2, self.wdir, "E", session_dir=self.wdir / "sessions" / "E")
+        self.assertTrue(tr2.wait_ready(30.0) and tr2.ready)
+        views_e = self._add_session(self.wdir, "E", seed=81, n_kf=2)
+        for i, v in enumerate(views_e):
+            tr2.on_keyframe(i, feat_from(*v), 2.0 * i, np.eye(3), False)
+        wb2 = tr2.write_back(table)
+        self.assertTrue(wb2["written"], wb2)
+        self.assertEqual(tr2._index.sessions(), ["E"])
+        self.assertEqual(tr2._index.n_docs, 2)
+        self.assertEqual(len(tr2._index._bow), 2)
+        _, info2 = load_index(cfg2, self.wdir, exclude_sid=None)
+        self.assertEqual(info2.get("source"), "cache")
+
+        # 无淘汰但超过 _bow._cap：自动重建 _bow 扩容，不静默丢帧
+        cfg_big = XSessionConfig(vocab=str(self.vpath), min_session_kf=2, max_docs=100, loop=self.cfg.loop)
+        tr_b = XSessionTracker(cfg_big, self.wdir, "F")
+        self.assertTrue(tr_b.wait_ready(30.0) and tr_b.ready)
+        assert tr_b._index is not None
+        n_before = tr_b._index.n_docs
+        tr_b._index._bow._cap = n_before + 1
+        for i, v in enumerate(views_e):
+            tr_b.on_keyframe(i, feat_from(*v), 2.0 * i, np.eye(3), False)
+        wb_b = tr_b.write_back(table)
+        self.assertTrue(wb_b["written"], wb_b)
+        self.assertEqual(len(tr_b._index._bow), n_before + 2)
+        self.assertGreaterEqual(tr_b._index._bow._cap, n_before + 2)
+
+        # 本会话比已饱和的最新会话更旧 → 拒绝写回 evicted_by_max_docs 且不改动索引
+        tr_old = XSessionTracker(cfg4, self.wdir, "0_OLD")
+        self.assertTrue(tr_old.wait_ready(30.0) and tr_old.ready)
+        assert tr_old._index is not None
+        prev_sids = list(tr_old._index.sessions())
+        for i, v in enumerate(views_e):
+            tr_old.on_keyframe(i, feat_from(*v), 2.0 * i, np.eye(3), False)
+        wb_old = tr_old.write_back(table)
+        self.assertFalse(wb_old["written"])
+        self.assertEqual(wb_old.get("reason"), "evicted_by_max_docs")
+        self.assertEqual(tr_old._index.sessions(), prev_sids)
+
+
 if __name__ == "__main__":
     unittest.main()

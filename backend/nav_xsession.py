@@ -40,6 +40,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -347,6 +348,20 @@ def _scan_sessions(world_dir: Path, min_kf: int, world_scale: float | None = Non
     return out
 
 
+def _cap_sessions(sessions: list[dict[str, Any]], max_docs: int) -> list[dict[str, Any]]:
+    """按 ``max_docs`` 截断已按 sid 升序排列的会话列表，优先保留最新会话（sid 即时间戳）。"""
+    cap = max(0, int(max_docs))
+    kept: list[dict[str, Any]] = []
+    docs = 0
+    for s in reversed(sessions):
+        if docs >= cap:
+            break
+        kept.append(s)
+        docs += max(0, int(s.get("features") or 0))
+    kept.reverse()
+    return kept
+
+
 def _load_session_docs(
     sdir: Path, vocab: BowVocabulary,
 ) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, str] | None:
@@ -411,14 +426,7 @@ def build_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
     info["vocab_sha1"] = _sha1(vpath)
     sessions = [s for s in _scan_sessions(world_dir, cfg.min_session_kf, world_scale) if s["sid"] != exclude_sid]
     # 文档上限：优先保留最新会话（sid 即时间戳）。
-    kept: list[dict[str, Any]] = []
-    docs = 0
-    for s in reversed(sessions):
-        if docs >= cfg.max_docs:
-            break
-        kept.append(s)
-        docs += s["features"]
-    kept.reverse()
+    kept = _cap_sessions(sessions, cfg.max_docs)
     kfs_all, xy_all, R_all, dist_all, w_all, ip_all, sids_all, dirs = [], [], [], [], [], [], [], {}
     manifest_sessions: list[dict[str, Any]] = []
     offsets = [0]
@@ -445,7 +453,7 @@ def build_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
         info["reason"] = "no_sessions"
         return None, info
     manifest = {"schema": SCHEMA, "built_wall": time.time(), "vocab_sha1": info["vocab_sha1"],
-                "min_session_kf": cfg.min_session_kf,
+                "min_session_kf": cfg.min_session_kf, "max_docs": int(cfg.max_docs),
                 "sessions": manifest_sessions}
     idx = XSessionIndex(vocab, world_dir, sids_all, kfs_all,
                         np.concatenate(xy_all) if xy_all else np.zeros((0, 2), np.float32),
@@ -501,6 +509,10 @@ def load_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
     try:
         if int(manifest.get("schema", 0)) != SCHEMA or manifest.get("vocab_sha1") != _sha1(vpath):
             raise ValueError("manifest_mismatch")
+        if "max_docs" in manifest:
+            raw_max_docs = manifest["max_docs"]
+            if isinstance(raw_max_docs, bool) or int(raw_max_docs) != int(cfg.max_docs):
+                raise ValueError("manifest_max_docs_mismatch")
         raw_sessions = manifest.get("sessions", [])
         if not isinstance(raw_sessions, list):
             raise ValueError("manifest_bad_sessions")
@@ -509,7 +521,8 @@ def load_index(cfg: XSessionConfig, world_dir: Path, exclude_sid: str | None,
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         out = build_index(cfg, world_dir, exclude_sid, world_scale)
         return out[0], {"source": "rebuild", **out[1]}
-    have = {s["sid"]: s for s in _scan_sessions(world_dir, cfg.min_session_kf, world_scale) if s["sid"] != exclude_sid}
+    scanned = [s for s in _scan_sessions(world_dir, cfg.min_session_kf, world_scale) if s["sid"] != exclude_sid]
+    have = {s["sid"]: s for s in _cap_sessions(scanned, cfg.max_docs)}
     # 会话表标记也算有效性：会话被采纳后换了表（raw → merged），缓存必须重算。
     if have.keys() != want.keys() or any(
             (have[k]["features"], have[k].get("table", "raw")) != v for k, v in want.items()):
@@ -725,13 +738,15 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
         d = a["ayaw"] - yaw0[a["row"]]
         a["ayaw_adj"] = yaw0[a["row"]] + (d + math.pi) % (2 * math.pi) - math.pi
 
-    # 留出：尾段锚按 new_kf 分组（A/B 铁律——验证集不参与优化）
+    # 留出：尾段锚按 new_kf 分组（A/B 铁律——验证集不参与优化）；至少保留 1 个训练锚行
+    all_rows = {a["row"] for a in anchors}
     rows_tail = sorted({a["row"] for a in anchors if a["dist"] > tail_m})
     te_rows: set[int] = set()
-    if rows_tail and holdout_frac > 0:
+    if rows_tail and holdout_frac > 0 and len(all_rows) > 1:
+        frac = min(1.0, float(holdout_frac))
+        n_te = min(len(all_rows) - 1, len(rows_tail), max(1, int(frac * len(rows_tail))))
         rng = np.random.default_rng(seed)
-        te_rows = set(rng.choice(rows_tail, size=max(1, int(holdout_frac * len(rows_tail))),
-                                 replace=False).tolist())
+        te_rows = set(rng.choice(rows_tail, size=n_te, replace=False).tolist())
     tr_an = [a for a in anchors if a["row"] not in te_rows]
     te_an = [a for a in anchors if a["row"] in te_rows]
 
@@ -778,7 +793,7 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
                 break
             try:
                 sol = least_squares(residuals, x_init,
-                                    args=(tr_an, aw * cau), jac_sparsity=sparsity(tr_an),
+                                    args=(tr_an, aw * np.sqrt(cau)), jac_sparsity=sparsity(tr_an),
                                     method="trf", max_nfev=200)
             except (ValueError, np.linalg.LinAlgError):
                 sol_success = False
@@ -952,7 +967,8 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
         xdir.mkdir(parents=True, exist_ok=True)
         mp = xdir / f"merged_{new_sid}_into_{old_sid}.npz"
         jp = xdir / f"align_{new_sid}_into_{old_sid}.json"
-        tr_med_val = m["train_med"] if m["train_med"] is not None else 1.0
+        tr_med_f = _finite_float(m.get("train_med"))
+        tr_med_val = tr_med_f if tr_med_f is not None else 1.0
         thr = max(2.0 * float(tr_med_val), 1.0)       # 内外点掩码（供证据加权参考）
         rec = {"wall": round(time.time(), 1), "method": "anchored_pose_graph_v1",
                "new_sid": new_sid, "old_sid": old_sid, "parent_sid": old_sid,
@@ -1376,7 +1392,8 @@ def _brief_align(o: dict[str, Any]) -> dict[str, Any]:
 
 def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                      bridge_min: int | None = None, root: str | None = None,
-                     write: bool = True, force: bool = False) -> dict[str, Any]:
+                     write: bool = True, force: bool = False,
+                     world_scale: float | None = None) -> dict[str, Any]:
     """世界树 pass：把约束图里够格的桥**链式采纳**成"一个分量一个坐标系"（P0 §洞4）。
 
     步骤：1) 建有向约束图（``new → old`` 可采纳方向，边权 = 确认条数）；
@@ -1394,7 +1411,7 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
     if not (world_dir / "xsession" / "constraints.jsonl").is_file():
         return {"ok": False, "reason": "no_constraints"}
     edges_all = _constraint_edges(world_dir)
-    feats = {s["sid"]: int(s["features"]) for s in _scan_sessions(world_dir, cfg.min_session_kf)}
+    feats = {s["sid"]: int(s["features"]) for s in _scan_sessions(world_dir, cfg.min_session_kf, world_scale)}
     if root is not None and root not in feats:
         return {"ok": False, "reason": f"root_not_found:{root}"}
     nodes = sorted(feats)
@@ -1832,19 +1849,37 @@ class XSessionTracker:
                 self._thread.join(timeout=60.0)       # 装载完成再写，避免与后台重建竞争
             if self._index is None:                   # 首个会话 / 装载失败：重建一次（含本会话）
                 idx, binfo = build_index(self.cfg, self.world_dir, exclude_sid=None, world_scale=self.world_scale)
-                with self._lock:
-                    self._index, self._info = idx, binfo
                 if idx is None:
+                    with self._lock:
+                        self._index, self._info = None, binfo
                     out["reason"] = str(binfo.get("reason", "no_sessions"))
                     self._written = out
                     return out
+                has_self_rebuilt = any(isinstance(s, dict) and s.get("sid") == self.sid
+                                       for s in idx.manifest.get("sessions", []))
+                if has_self_rebuilt and binfo.get("cache_write") == "failed":
+                    # 缓存写盘失败时不占位 self._index，允许后续重试写回而非误报 already_written。
+                    out["rebuilt"] = True
+                    out["reason"] = "cache_write_failed"
+                    self._written = out
+                    return out
+                with self._lock:
+                    self._index, self._info = idx, binfo
+                    self._reason = "ok"
                 out["rebuilt"] = True
             idx = self._index
+            has_self = any(isinstance(s, dict) and s.get("sid") == self.sid
+                           for s in idx.manifest.get("sessions", []))
+            if out.get("rebuilt") and has_self:
+                self_docs = sum(1 for s in idx.sids if s == self.sid)
+                out.update(written=True, docs=self_docs, sessions=idx.manifest["sessions"])
+                self._written = out
+                return out
             if idx.manifest.get("vocab_sha1") != self._vocab_sha:
                 out["reason"] = "vocab_changed"
                 self._written = out
                 return out
-            if any(s.get("sid") == self.sid for s in idx.manifest.get("sessions", [])):
+            if has_self:
                 out["reason"] = "already_written"     # 双重 stop 防护
                 self._written = out
                 return out
@@ -1857,26 +1892,85 @@ class XSessionTracker:
                 out["reason"] = "poses_missing"
                 self._written = out
                 return out
+            max_docs = int(self.cfg.max_docs)
+            existing_meta = [dict(s) for s in idx.manifest.get("sessions", []) if isinstance(s, dict)]
+            new_entry = {"sid": self.sid, "features": len(ks), "table": "raw"}
+            combined_meta = sorted(existing_meta + [new_entry], key=lambda s: str(s.get("sid") or ""))
+            kept_meta = _cap_sessions(combined_meta, max_docs)
+            keep_set = {str(s["sid"]) for s in kept_meta}
+            if self.sid not in keep_set:
+                out["reason"] = "evicted_by_max_docs"
+                self._written = out
+                return out
+            evicted_sids = [str(s["sid"]) for s in existing_meta if str(s.get("sid") or "") not in keep_set]
             wparts = [self._words[k] for k in ks]
+            new_xy_add = np.asarray([T_map[row_of[k]][:2, 3] for k in ks], np.float32).reshape(len(ks), 2)
+            new_R_add = np.asarray([T_map[row_of[k]][:3, :3] for k in ks], np.float32).reshape(len(ks), 3, 3)
+            new_dist_add = np.asarray([dist[row_of[k]] for k in ks], np.float32).reshape(len(ks),)
             n0 = idx.n_docs
-            base = int(idx.indptr[-1]) if len(idx.indptr) else 0
-            idx.sids = idx.sids + [self.sid] * len(ks)
-            idx.kfs = idx.kfs + ks
-            idx.xy = np.concatenate([idx.xy, np.asarray([T_map[row_of[k]][:2, 3] for k in ks], np.float32)])
-            idx.R = np.concatenate([idx.R, np.asarray([T_map[row_of[k]][:3, :3] for k in ks], np.float32)])
-            idx.dist_m = np.concatenate([idx.dist_m, np.asarray([dist[row_of[k]] for k in ks], np.float32)])
-            idx.words = np.concatenate([idx.words, np.concatenate(wparts).astype(np.int16)])
-            counts = np.asarray([len(w) for w in wparts], np.int64)
-            idx.indptr = np.concatenate([idx.indptr, base + np.cumsum(counts)])
-            for j, w in enumerate(wparts):
-                idx._bow.add_words(n0 + j, w)
+            keep_idx = [i for i, s in enumerate(idx.sids) if s in keep_set]
+            evicted = len(keep_idx) < n0
+            if evicted:
+                keep_arr = np.asarray(keep_idx, dtype=np.intp)
+                sids_next = [idx.sids[i] for i in keep_idx] + [self.sid] * len(ks)
+                kfs_next = [idx.kfs[i] for i in keep_idx] + ks
+                xy_next = np.concatenate([idx.xy[keep_arr], new_xy_add])
+                R_next = np.concatenate([idx.R[keep_arr], new_R_add])
+                dist_next = np.concatenate([idx.dist_m[keep_arr], new_dist_add])
+                all_wparts = ([idx.words[idx.indptr[i]:idx.indptr[i + 1]] for i in keep_idx]
+                              + [np.asarray(w, np.int16) for w in wparts])
+                words_next = (np.concatenate(all_wparts).astype(np.int16, copy=False)
+                              if all_wparts else np.zeros(0, np.int16))
+                counts = np.asarray([len(w) for w in all_wparts], np.int64)
+                indptr_next = np.concatenate([[0], np.cumsum(counts)]) if len(counts) else np.zeros(1, np.int64)
+            else:
+                base = int(idx.indptr[-1]) if len(idx.indptr) else 0
+                sids_next = idx.sids + [self.sid] * len(ks)
+                kfs_next = idx.kfs + ks
+                xy_next = np.concatenate([idx.xy, new_xy_add])
+                R_next = np.concatenate([idx.R, new_R_add])
+                dist_next = np.concatenate([idx.dist_m, new_dist_add])
+                w_add = np.concatenate(wparts).astype(np.int16) if wparts else np.zeros(0, np.int16)
+                words_next = np.concatenate([idx.words, w_add])
+                counts = np.asarray([len(w) for w in wparts], np.int64)
+                indptr_next = np.concatenate([idx.indptr, base + np.cumsum(counts)])
+            dirs_next = {s: p for s, p in idx.dirs.items() if s in keep_set}
             if self.session_dir is not None:
-                idx.dirs[self.sid] = self.session_dir
-            idx.manifest = {**idx.manifest, "built_wall": time.time(),
-                            "sessions": list(idx.manifest.get("sessions", []))
-                            + [{"sid": self.sid, "features": len(ks), "table": "raw"}]}
-            _save_index(self.world_dir, idx, idx.manifest)
+                dirs_next[self.sid] = self.session_dir
+            manifest_next = {**idx.manifest, "built_wall": time.time(),
+                             "min_session_kf": int(self.cfg.min_session_kf),
+                             "max_docs": max_docs,
+                             "sessions": kept_meta}
+            # 先落盘再提交内存快照，避免 _save_index 失败留下半更新的 idx。
+            snap = SimpleNamespace(kfs=kfs_next, sids=sids_next, xy=xy_next, R=R_next,
+                                   dist_m=dist_next, words=words_next, indptr=indptr_next)
+            _save_index(self.world_dir, snap, manifest_next)  # type: ignore[arg-type]
+            idx.sids = sids_next
+            idx.kfs = kfs_next
+            idx.xy = xy_next
+            idx.R = R_next
+            idx.dist_m = dist_next
+            idx.words = words_next
+            idx.indptr = indptr_next
+            idx.dirs = dirs_next
+            idx.manifest = manifest_next
+            idx._kf_index = None
+            if evicted or len(kfs_next) > int(idx._bow._cap):
+                bow = BowIndex(idx.vocab, cap_docs=max(1024, len(kfs_next) * 4))
+                for j in range(len(kfs_next)):
+                    bow.add_words(j, words_next[indptr_next[j]:indptr_next[j + 1]])
+                idx._bow = bow
+                idx._kf_cache.clear()
+            else:
+                for j, w in enumerate(wparts):
+                    idx._bow.add_words(n0 + j, w)
+            for esid in evicted_sids:
+                self._base_cache.pop(esid, None)
+            with self._lock:
+                self._info = {**self._info, "sessions": len(kept_meta), "docs": len(kfs_next)}
             out.update(written=True, docs=len(ks), sessions=idx.manifest["sessions"])
+            if evicted_sids:
+                out["evicted"] = evicted_sids
         except Exception as exc:                      # noqa: BLE001 - 写回失败不能拖垮 stop
             out["reason"] = f"{type(exc).__name__}: {exc}"[:200]
         self._written = out
