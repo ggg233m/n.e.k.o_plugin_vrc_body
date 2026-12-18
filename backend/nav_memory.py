@@ -525,6 +525,131 @@ class NavMemoryStore:
         except OSError:
             raise KeyError("thumbnail_not_found") from None
 
+    def recall_semantic_keyframes(
+        self,
+        world_id: str,
+        *,
+        query: str | None = None,
+        entity_id: str | None = None,
+        exclude_session: str | None = None,
+        limit: int = 3,
+        max_sessions: int = 20,
+    ) -> list[dict[str, Any]]:
+        """在指定世界的历史会话 ``semantic_obbs.json`` 中按标签/实体 ID 召回有缩略图的关键帧（最新优先）。"""
+        lim = max(1, min(16, int(limit)))
+        eid_q = str(entity_id).strip().lower() if entity_id else ""
+        txt_q = " ".join(str(query or "").strip().lower().split())
+        toks = [t for t in txt_q.split(" ") if t]
+        if not eid_q and not toks:
+            return []
+        try:
+            with self._lock:
+                wdir = self._world(world_id)
+                sdirs = list(reversed(self._session_dirs(wdir)))
+        except (KeyError, ValueError):
+            return []
+        hits: list[tuple[float, int, dict[str, Any]]] = []
+        seen: set[tuple[str, int]] = set()
+        scanned = 0
+        for recency_idx, sdir in enumerate(sdirs):
+            sid = sdir.name
+            if exclude_session and sid == exclude_session:
+                continue
+            if scanned >= max(1, int(max_sessions)):
+                break
+            obbs_p = sdir / "semantic_obbs.json"
+            if not obbs_p.is_file():
+                continue
+            scanned += 1
+            data = _read_json(obbs_p)
+            if not isinstance(data, dict):
+                continue
+            ents = data.get("entities")
+            if not isinstance(ents, list):
+                continue
+            poses = data.get("poses") if isinstance(data.get("poses"), dict) else {}
+            ws = float(data.get("world_scale") or 1.0)
+            thumb_dir = sdir / "thumb"
+            for e in ents:
+                if not isinstance(e, dict):
+                    continue
+                eid = str(e.get("entity_id") or "")
+                lbl = str(e.get("label") or "")
+                fam = str(e.get("canonical_family") or "")
+                cat = str(e.get("category") or "")
+                sc = 0.0
+                if eid_q:
+                    if eid.lower() != eid_q:
+                        continue
+                    sc = 10.0
+                else:
+                    lbl_l = lbl.lower()
+                    hay = f"{lbl_l} {fam.lower()} {cat.lower()}"
+                    if lbl_l == txt_q:
+                        sc = 6.0
+                    elif txt_q in lbl_l:
+                        sc = 4.5
+                    elif txt_q in hay:
+                        sc = 3.5
+                    else:
+                        matched = sum(1 for t in toks if t in hay)
+                        if matched == 0:
+                            continue
+                        if matched == len(toks):
+                            sc = 2.8
+                        elif len(toks) > 1 and matched * 2 >= len(toks):
+                            sc = 1.5 * (matched / len(toks))
+                        else:
+                            continue
+                conf = float(e.get("confidence") or 0.5)
+                sc += 0.4 * max(0.0, min(1.0, conf))
+                cand_kfs: list[int] = []
+                bk = e.get("best_kf_id")
+                if bk is not None:
+                    try:
+                        cand_kfs.append(int(bk))
+                    except (TypeError, ValueError):
+                        pass
+                for raw_k in reversed(e.get("kf_ids") or ()):
+                    try:
+                        ki = int(raw_k)
+                    except (TypeError, ValueError):
+                        continue
+                    if ki not in cand_kfs:
+                        cand_kfs.append(ki)
+                for rank_i, ki in enumerate(cand_kfs[:2]):
+                    if (sid, ki) in seen:
+                        continue
+                    if not (thumb_dir / f"{ki:06d}.jpg").is_file():
+                        continue
+                    seen.add((sid, ki))
+                    xy_m = None
+                    T = poses.get(str(ki))
+                    if isinstance(T, list) and len(T) >= 2 and len(T[0]) >= 4 and len(T[1]) >= 4:
+                        try:
+                            xy_m = [round(float(T[0][3]) * ws, 2), round(float(T[1][3]) * ws, 2)]
+                        except (TypeError, ValueError):
+                            xy_m = None
+                    hits.append((
+                        sc - 0.15 * rank_i - 0.02 * recency_idx,
+                        -recency_idx,
+                        {
+                            "k": ki,
+                            "world_id": world_id,
+                            "session_id": sid,
+                            "source": "history",
+                            "entity_id": eid,
+                            "label": lbl,
+                            "category": cat,
+                            "confidence": round(conf, 2),
+                            "xy_m": xy_m,
+                            "has_thumb": True,
+                            "match_score": round(sc, 3),
+                        },
+                    ))
+        hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in hits[:lim]]
+
     def load_poses(self, world_id: str, session_id: str) -> dict[str, np.ndarray]:
         with self._lock:
             path = self._session(world_id, session_id) / "poses.npz"

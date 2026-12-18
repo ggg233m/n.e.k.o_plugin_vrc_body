@@ -5936,6 +5936,232 @@ class OnlineNavigator:
         summary = {k: v for k, v in entry.items() if k not in ("anchor_kf", "anchor_local")}
         return {**res, "mode": "goto_frontier", "frontier": summary}
 
+    def recall_keyframes(
+        self,
+        *,
+        entity_id: str | None = None,
+        query: str | None = None,
+        frontier_id: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        kf_id: int | None = None,
+        radius_m: float = 8.0,
+        limit: int = 3,
+        require_thumb: bool = True,
+    ) -> dict[str, Any]:
+        """按本场地标/文本/编号前沿/世界坐标或帧号召回 Top-K 关键帧（仅读已发布快照，不碰活 mapper）。"""
+        import urllib.parse as _up
+
+        lim = max(1, min(12, int(limit)))
+        rad = max(0.5, min(50.0, float(radius_m))) if math.isfinite(float(radius_m)) else 8.0
+        with self._nav_lock:
+            kf_poses = self._kf_poses_snap
+            thumb_kfs = self._thumb_kfs_snap
+            choices = self._frontier_choices
+        mem = self._mem
+        mem_st = mem.status() if mem is not None else {}
+        world_id = mem_st.get("world_id") or mem_st.get("world_key")
+        session_id = mem_st.get("session_id")
+        est = self._est()
+        here = (
+            (float(est["xy"][0]), float(est["xy"][1]))
+            if est.get("state") == "localized" and est.get("xy") is not None
+            else None
+        )
+
+        def _thumb_ok(k: int) -> bool:
+            return (int(k) in thumb_kfs) if thumb_kfs else (session_id is not None and world_id is not None)
+
+        def _thumb_url(k: int) -> str | None:
+            if not (world_id and session_id):
+                return None
+            return "/worldmodel/navmesh/memory/thumb?" + _up.urlencode(
+                {"world": str(world_id), "session": str(session_id), "k": int(k)}
+            )
+
+        def _make_item(
+            k: int, *, target_xy: tuple[float, float] | None = None, entity: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            ki = int(k)
+            pose = kf_poses.get(ki)
+            xy_m = [round(pose[0], 2), round(pose[1], 2)] if pose is not None else None
+            yaw_r = round(pose[2], 3) if pose is not None else None
+            dist_t = None
+            fcos = None
+            if pose is not None and target_xy is not None:
+                dx, dy = float(target_xy[0]) - pose[0], float(target_xy[1]) - pose[1]
+                d = math.hypot(dx, dy)
+                dist_t = round(d, 2)
+                if d > 1e-6:
+                    fcos = round((dx * math.cos(pose[2]) + dy * math.sin(pose[2])) / d, 3)
+            has_t = _thumb_ok(ki)
+            rec: dict[str, Any] = {
+                "k": ki,
+                "world_id": world_id,
+                "session_id": session_id,
+                "source": "current",
+                "xy_m": xy_m,
+                "yaw_rad": yaw_r,
+                "dist_to_target_m": dist_t,
+                "facing_cos": fcos,
+                "has_thumb": bool(has_t),
+                "thumb_url": _thumb_url(ki),
+            }
+            if entity is not None:
+                rec["entity_id"] = entity.get("entity_id")
+                rec["label"] = entity.get("label")
+                rec["category"] = entity.get("category")
+            return rec
+
+        def _diverse_pick(cands: list[tuple[float, int, dict[str, Any] | None]],
+                          target_xy: tuple[float, float] | None, *, force_first: int | None = None) -> list[dict[str, Any]]:
+            # 按分数降序，结合位移 >=0.5 m 或朝向差 >=25° 去重，避免返回 3 张几乎同视角帧。
+            ranked = sorted(cands, key=lambda it: it[0], reverse=True)
+            picked: list[dict[str, Any]] = []
+            used_k: set[int] = set()
+            used_poses: list[tuple[float, float, float]] = []
+
+            def _accept(ki: int, ent: dict[str, Any] | None, ignore_div: bool = False) -> bool:
+                if ki in used_k:
+                    return False
+                if require_thumb and not _thumb_ok(ki):
+                    return False
+                pose = kf_poses.get(ki)
+                if (not ignore_div) and pose is not None and used_poses:
+                    for ux, uy, uyaw in used_poses:
+                        if math.hypot(pose[0] - ux, pose[1] - uy) < 0.5:
+                            dyaw = abs((pose[2] - uyaw + math.pi) % (2.0 * math.pi) - math.pi)
+                            if dyaw < math.radians(25.0):
+                                return False
+                used_k.add(ki)
+                if pose is not None:
+                    used_poses.append(pose)
+                picked.append(_make_item(ki, target_xy=target_xy, entity=ent))
+                return True
+
+            if force_first is not None:
+                for _sc, ki, ent in ranked:
+                    if ki == int(force_first):
+                        _accept(ki, ent, ignore_div=True)
+                        break
+            for _sc, ki, ent in ranked:
+                if len(picked) >= lim:
+                    break
+                _accept(ki, ent, ignore_div=False)
+            if len(picked) < lim:
+                for _sc, ki, ent in ranked:
+                    if len(picked) >= lim:
+                        break
+                    _accept(ki, ent, ignore_div=True)
+            return picked
+
+        def _pose_cands(tx: float, ty: float, entity: dict[str, Any] | None = None) -> list[tuple[float, int, dict[str, Any] | None]]:
+            out_c: list[tuple[float, int, dict[str, Any] | None]] = []
+            for ki, (kx, ky, kyaw) in kf_poses.items():
+                dx, dy = tx - kx, ty - ky
+                d = math.hypot(dx, dy)
+                if d > rad:
+                    continue
+                ca = (dx * math.cos(kyaw) + dy * math.sin(kyaw)) / d if d > 1e-6 else 1.0
+                sc = (ca + 0.35) / (abs(d - 2.5) + 1.0)
+                if ca < -0.2:
+                    sc *= 0.25
+                out_c.append((sc, ki, entity))
+            return out_c
+
+        if kf_id is not None:
+            ki = int(kf_id)
+            return {
+                "ok": True, "mode": "kf", "world_id": world_id, "session_id": session_id,
+                "target": {"kf_id": ki}, "keyframes": [_make_item(ki)],
+            }
+
+        if entity_id or (query and str(query).strip()):
+            sm = self._semantic
+            if sm is None:
+                return {
+                    "ok": False, "mode": "landmark", "reason": f"semantic_inactive:{self._semantic_reason}",
+                    "world_id": world_id, "session_id": session_id, "keyframes": [],
+                }
+            if entity_id:
+                eid_s = str(entity_id).strip()
+                all_e = list(sm.list_landmarks(include_neighbors=False, include_overhead=True) or ())
+                matched = [e for e in all_e if str(e.get("entity_id") or "") == eid_s]
+                target_info: dict[str, Any] = {"entity_id": eid_s}
+            else:
+                q_s = str(query).strip()
+                matched = list(sm.query_landmark(
+                    q_s, ref_xy_world=here, include_neighbors=False, include_overhead=True,
+                ) or ())
+                target_info = {"query": q_s}
+            if not matched:
+                return {
+                    "ok": True, "mode": "landmark", "reason": "landmark_not_found",
+                    "world_id": world_id, "session_id": session_id, "target": target_info, "keyframes": [],
+                }
+            cands_l: list[tuple[float, int, dict[str, Any] | None]] = []
+            first_bk: int | None = None
+            cw0 = matched[0].get("center_map_world")
+            txy = (float(cw0[0]), float(cw0[1])) if cw0 and len(cw0) >= 2 else None
+            for e_idx, e in enumerate(matched[:6]):
+                bk = e.get("best_kf_id")
+                klist: list[int] = []
+                if bk is not None:
+                    bki = int(bk)
+                    klist.append(bki)
+                    if first_bk is None:
+                        first_bk = bki
+                for raw_k in reversed(e.get("kf_ids") or ()):
+                    ki = int(raw_k)
+                    if ki not in klist:
+                        klist.append(ki)
+                for r_i, ki in enumerate(klist):
+                    cands_l.append((10.0 - e_idx * 1.5 - r_i * 0.25, ki, e))
+            return {
+                "ok": True, "mode": "landmark", "world_id": world_id, "session_id": session_id,
+                "target": target_info, "keyframes": _diverse_pick(cands_l, txy, force_first=first_bk),
+            }
+
+        if frontier_id and str(frontier_id).strip():
+            fid = str(frontier_id).strip().upper()
+            if fid.isdigit():
+                fid = f"F{fid}"
+            entry = choices.get(fid)
+            if entry is None:
+                return {
+                    "ok": False, "mode": "frontier", "reason": "frontier_not_found",
+                    "id": fid, "available_ids": sorted(choices.keys()),
+                    "world_id": world_id, "session_id": session_id, "keyframes": [],
+                }
+            gx, gy = float(entry["goal_xy_m"][0]), float(entry["goal_xy_m"][1])
+            anc_kf, anc_local = entry.get("anchor_kf"), entry.get("anchor_local")
+            if anc_kf is not None and anc_local is not None and int(anc_kf) in kf_poses:
+                kx, ky, kyaw = kf_poses[int(anc_kf)]
+                ck, sk = math.cos(kyaw), math.sin(kyaw)
+                gx = kx + ck * float(anc_local[0]) - sk * float(anc_local[1])
+                gy = ky + sk * float(anc_local[0]) + ck * float(anc_local[1])
+            tkf = entry.get("thumb_kf")
+            cands_f = _pose_cands(gx, gy)
+            if tkf is not None and all(ki != int(tkf) for _, ki, _ in cands_f):
+                cands_f.append((9.0, int(tkf), None))
+            return {
+                "ok": True, "mode": "frontier", "world_id": world_id, "session_id": session_id,
+                "target": {"frontier_id": fid, "goal_xy_m": [round(gx, 2), round(gy, 2)]},
+                "keyframes": _diverse_pick(cands_f, (gx, gy), force_first=None if tkf is None else int(tkf)),
+            }
+
+        if x is not None and y is not None:
+            tx, ty = float(x), float(y)
+            if not (math.isfinite(tx) and math.isfinite(ty)):
+                return {"ok": False, "mode": "xy", "reason": "x_y_must_be_finite", "keyframes": []}
+            return {
+                "ok": True, "mode": "xy", "world_id": world_id, "session_id": session_id,
+                "target": {"xy_m": [round(tx, 2), round(ty, 2)], "radius_m": round(rad, 2)},
+                "keyframes": _diverse_pick(_pose_cands(tx, ty), (tx, ty)),
+            }
+
+        return {"ok": False, "reason": "target_required", "keyframes": []}
+
     # ---- 外部控制头（VLA 头 A）的输入口 ----
     def policy_frame(self) -> tuple[np.ndarray, float] | None:
         """最近一帧左目 RGB 及采集时刻（perf_counter 域）；需要 ``policy_frames``。"""

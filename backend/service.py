@@ -56,7 +56,7 @@ from .vision import (
 from .world_state import WorldStateStore
 from .world_model import WorldModel
 from .time_alignment import TimeAlignmentBuffer
-from .nav_memory import NavMemoryStore, config_from_plugin as nav_memory_config
+from .nav_memory import NavMemoryStore, config_from_plugin as nav_memory_config, world_dir_name
 from .nav_online import OnlineNavConfig, OnlineNavigator
 from .nav_prior import prior_meta
 
@@ -682,6 +682,134 @@ class BackendService:
         if frontier_id is None or not str(frontier_id).strip():
             return {"ok": False, "reason": "frontier_id_required"}
         return self.navmesh.goto_frontier(str(frontier_id))
+
+    def navmesh_recall_keyframes(
+        self,
+        *,
+        entity_id: Any = None,
+        query: Any = None,
+        frontier_id: Any = None,
+        x: Any = None,
+        y: Any = None,
+        kf_id: Any = None,
+        radius_m: Any = 8.0,
+        limit: Any = 3,
+        include_history: bool = False,
+        world: Any = None,
+        session: Any = None,
+    ) -> dict[str, Any]:
+        import urllib.parse as _up
+
+        try:
+            lim = max(1, min(12, int(limit)))
+        except (TypeError, ValueError):
+            lim = 3
+        try:
+            rad = max(0.5, min(50.0, float(radius_m)))
+        except (TypeError, ValueError):
+            rad = 8.0
+        fx = fy = None
+        if x is not None or y is not None:
+            try:
+                fx, fy = float(x), float(y)
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "x_y_must_be_numbers", "keyframes": []}
+        ki = None
+        if kf_id is not None and str(kf_id).strip() != "":
+            try:
+                ki = int(kf_id)
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "kf_must_be_int", "keyframes": []}
+
+        eid_s = None if entity_id is None or not str(entity_id).strip() else str(entity_id).strip()
+        q_s = None if query is None or not str(query).strip() else str(query).strip()
+        fid_s = None if frontier_id is None or not str(frontier_id).strip() else str(frontier_id).strip()
+        if ki is None and eid_s is None and q_s is None and fid_s is None and fx is None:
+            return {"ok": False, "reason": "target_required", "keyframes": []}
+
+        def _resolve_world_id(cur_wid: str | None) -> str | None:
+            if world is not None and str(world).strip():
+                raw_w = str(world).strip()
+                try:
+                    self.navmesh_memory._world(raw_w)
+                    return raw_w
+                except (KeyError, ValueError):
+                    return world_dir_name(raw_w)
+            if cur_wid:
+                return cur_wid
+            ident = self.world_model.identity() if getattr(self, "world_model", None) is not None else None
+            wk = ident.get("world_key") if isinstance(ident, dict) else None
+            return world_dir_name(str(wk)) if wk else None
+
+        # 直接按 (world, session, k) 取任意场次缩略图（即使 navmesh 当前已停止）
+        if ki is not None and (session is not None and str(session).strip()):
+            wid = _resolve_world_id(None)
+            sid = str(session).strip()
+            has_t = False
+            if wid:
+                try:
+                    self.navmesh_memory.thumbnail(wid, sid, ki)
+                    has_t = True
+                except (KeyError, ValueError, OSError):
+                    has_t = False
+            url = (
+                "/worldmodel/navmesh/memory/thumb?" + _up.urlencode({"world": wid, "session": sid, "k": ki})
+                if wid else None
+            )
+            return {
+                "ok": True, "mode": "kf", "world_id": wid, "session_id": sid,
+                "target": {"kf_id": ki},
+                "keyframes": [{"k": ki, "world_id": wid, "session_id": sid, "source": "explicit",
+                               "has_thumb": has_t, "thumb_url": url}],
+            }
+
+        cur_res: dict[str, Any] = {"ok": False, "keyframes": []}
+        if getattr(self.navmesh, "running", False):
+            cur_res = self.navmesh.recall_keyframes(
+                entity_id=eid_s, query=q_s, frontier_id=fid_s, x=fx, y=fy, kf_id=ki,
+                radius_m=rad, limit=lim,
+            )
+        items = list(cur_res.get("keyframes") or ())
+        wid = _resolve_world_id(cur_res.get("world_id"))
+        cur_sid = cur_res.get("session_id")
+        out: dict[str, Any] = {
+            "ok": bool(cur_res.get("ok")),
+            "mode": cur_res.get("mode") or ("landmark" if (eid_s or q_s) else "xy"),
+            "world_id": wid,
+            "session_id": cur_sid,
+            "target": cur_res.get("target") or ({"entity_id": eid_s} if eid_s else ({"query": q_s} if q_s else {})),
+            "keyframes": items,
+        }
+        if not out["ok"] and cur_res.get("reason"):
+            out["reason"] = cur_res["reason"]
+        elif not out["ok"] and not include_history:
+            out["reason"] = "navmesh_not_running"
+
+        if include_history:
+            if fx is not None or fid_s is not None:
+                out["history_skipped_reason"] = "different_session_frames"
+            elif (eid_s or q_s) and wid:
+                need = max(0, lim - len(items))
+                hist = (
+                    self.navmesh_memory.recall_semantic_keyframes(
+                        wid, query=q_s, entity_id=eid_s, exclude_session=cur_sid, limit=need,
+                    )
+                    if need > 0 else []
+                )
+                for h in hist:
+                    h["thumb_url"] = "/worldmodel/navmesh/memory/thumb?" + _up.urlencode(
+                        {"world": wid, "session": h["session_id"], "k": int(h["k"])}
+                    )
+                items.extend(hist)
+                out["history_count"] = len(hist)
+                out["ok"] = True
+                if not items and not out.get("reason"):
+                    out["reason"] = "landmark_not_found"
+                elif items:
+                    out.pop("reason", None)
+            elif eid_s or q_s:
+                out["history_skipped_reason"] = "world_unknown"
+        return out
 
     def navmesh_stop(self) -> dict[str, Any]:
         return {"ok": True, **self.navmesh.stop()}

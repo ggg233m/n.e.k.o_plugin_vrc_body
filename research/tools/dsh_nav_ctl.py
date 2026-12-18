@@ -210,6 +210,7 @@ def _compact_landmarks(res: dict[str, Any], limit: int) -> dict[str, Any]:
             "label": e.get("label"),
             "cat": e.get("category"),
             "nkf": len(e.get("kf_ids") or []),
+            "best_kf": e.get("best_kf_id"),
             "dist_m": e.get("dist_m"),
             "xy_m": [round(float(cw[0]), 2), round(float(cw[1]), 2)] if len(cw) >= 2 else None,
             "sz_m": [round(float(v), 2) for v in sz[:3]] if sz else None,
@@ -484,6 +485,20 @@ def _build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("frontiers", help="List deduplicated numbered major frontiers (F1..Fk)")
     sp.add_argument("--limit", type=int, default=8)
 
+    sp = sub.add_parser("recall-kf", help="Recall keyframe thumbnails by landmark, query, frontier, (x, y), or kf id")
+    g_rc = sp.add_mutually_exclusive_group(required=True)
+    g_rc.add_argument("--id", dest="entity_id", help="Exact landmark entity_id")
+    g_rc.add_argument("-q", "--query", help="English landmark query string")
+    g_rc.add_argument("--frontier", dest="frontier_id", help="Numbered frontier id (e.g. F1 or 1)")
+    g_rc.add_argument("--xy", nargs=2, type=float, metavar=("X", "Y"), help="World-meter coordinate (current session only)")
+    g_rc.add_argument("-k", "--kf", type=int, dest="kf_id", help="Direct keyframe index")
+    sp.add_argument("--limit", type=int, default=3)
+    sp.add_argument("--radius", type=float, default=8.0, help="Search radius in world meters for --xy/--frontier")
+    sp.add_argument("--history", action="store_true", help="Also search past sessions' semantic_obbs.json (for --id/-q)")
+    sp.add_argument("--world", default=None, help="Optional world_id or world_key (for --history or -k)")
+    sp.add_argument("--session", default=None, help="Optional session_id (for direct -k fetch)")
+    sp.add_argument("--out-dir", default=None, help="Optional directory to download recalled JPEG thumbnails")
+
     sp = sub.add_parser("start", help="Start online navmesh session")
     sp.add_argument("--record", action="store_true", help="Record session to navmesh_recordings/")
     sp.add_argument("--no-images", action="store_true", help="Skip saving lossless kf_img PNGs when recording")
@@ -612,6 +627,39 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "frontiers":
         return _emit(cli.get("/worldmodel/navmesh/frontiers", {"limit": max(1, min(16, int(args.limit)))}))
+
+    if cmd == "recall-kf":
+        params: dict[str, Any] = {
+            "id": args.entity_id,
+            "q": args.query,
+            "frontier": args.frontier_id,
+            "x": None if not args.xy else _clamp(args.xy[0], -500.0, 500.0),
+            "y": None if not args.xy else _clamp(args.xy[1], -500.0, 500.0),
+            "k": args.kf_id,
+            "limit": max(1, min(12, int(args.limit))),
+            "radius": _clamp(args.radius, 0.5, 50.0),
+            "history": "1" if args.history else None,
+            "world": args.world,
+            "session": args.session,
+        }
+        res = cli.get("/worldmodel/navmesh/recall_kf", params)
+        if args.out_dir and res.get("ok") and isinstance(res.get("keyframes"), list):
+            odir = Path(args.out_dir).resolve()
+            odir.mkdir(parents=True, exist_ok=True)
+            for idx, item in enumerate(res["keyframes"], 1):
+                turl = item.get("thumb_url")
+                if not isinstance(turl, str) or not turl:
+                    continue
+                jpg = cli.get_bytes(turl)
+                if jpg:
+                    src = str(item.get("source") or "kf")
+                    sid = str(item.get("session_id") or "s")
+                    ki = int(item.get("k", 0))
+                    tp = odir / f"{idx:02d}_{src}_{sid}_kf{ki}.jpg"
+                    tp.write_bytes(jpg)
+                    item["path"] = str(tp)
+                    item["bytes"] = len(jpg)
+        return _emit(res)
 
     if cmd == "start":
         body: dict[str, Any] = {

@@ -396,6 +396,22 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             q = parse_qs(urlsplit(self.path).query)
             self._json(200, self.server.service.navmesh_frontiers(limit=q.get("limit", ["8"])[0]))
             return
+        if path == "/worldmodel/navmesh/recall_kf":
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            self._json(200, self.server.service.navmesh_recall_keyframes(
+                entity_id=q.get("id") or q.get("entity_id"),
+                query=q.get("q") or q.get("query"),
+                frontier_id=q.get("frontier") or q.get("frontier_id"),
+                x=q.get("x"),
+                y=q.get("y"),
+                kf_id=q.get("k") if "k" in q else q.get("kf"),
+                radius_m=q.get("radius", "8.0"),
+                limit=q.get("limit", "3"),
+                include_history=str(q.get("history", "0")).lower() in {"1", "true", "yes"},
+                world=q.get("world"),
+                session=q.get("session"),
+            ))
+            return
         if path == "/worldmodel/navmesh/coverage":
             self._json(200, self.server.service.navmesh_coverage())
             return

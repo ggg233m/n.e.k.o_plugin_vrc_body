@@ -5232,3 +5232,104 @@ def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, c
     })
     assert ctl.main(["goto-frontier", "F2"]) == 0
     assert json.loads(capsys.readouterr().out)["frontier"]["id"] == "F2"
+
+
+def test_recall_keyframes_landmark_frontier_xy_and_history(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """recall_keyframes 支持地标/查询/前沿（含回环锚点）/坐标（朝向优先+视角去重）/帧号、历史场次 semantic_obbs.json 与 CLI 下载。"""
+    import importlib.util, json
+    from types import SimpleNamespace
+    from backend.nav_memory import NavMemoryStore, world_dir_name
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from neko_anyadance_body.backend.service import BackendService
+
+    store = NavMemoryStore(tmp_path / "mem")
+    w_hist, why = store.begin({"world_key": "wrld_r", "world_name": "R", "world_source": "manual_id"}, {})
+    assert w_hist is not None and why is None
+    wid = world_dir_name("wrld_r")
+    h_dir = w_hist.dir
+    h_sid = w_hist.session_id
+    store.end(None)
+    (h_dir / "thumb").mkdir(parents=True, exist_ok=True)
+    (h_dir / "thumb" / "000012.jpg").write_bytes(b"\xff\xd8\xffhist12")
+    (h_dir / "semantic_obbs.json").write_text(json.dumps({
+        "version": 1, "session_id": h_sid, "world_scale": 1.0,
+        "entities": [
+            {"entity_id": "ent_9", "label": "christmas tree", "canonical_family": "plant",
+             "category": "prop", "best_kf_id": 12, "kf_ids": [12, 13], "confidence": 0.9},
+        ],
+        "poses": {"12": [[1, 0, 0, 3.0], [0, 1, 0, -2.0], [0, 0, 1, 0.0], [0, 0, 0, 1]]},
+    }), encoding="utf-8")
+
+    # 1) NavMemoryStore 历史场次召回（仅返回有 thumb 文件的帧）
+    hist_hits = store.recall_semantic_keyframes(wid, query="tree", limit=3)
+    assert len(hist_hits) == 1 and hist_hits[0]["k"] == 12 and hist_hits[0]["session_id"] == h_sid
+    assert hist_hits[0]["xy_m"] == [3.0, -2.0] and hist_hits[0]["source"] == "history"
+    assert store.recall_semantic_keyframes(wid, query="tree", exclude_session=h_sid) == []
+
+    # 2) OnlineNavigator 本场召回：xy 朝向优先 + 视角去重、地标、前沿（回环锚点）、帧号
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda *a: None, send_turn=lambda *a: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False),
+    )
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+    nav._mem = SimpleNamespace(status=lambda: {"world_id": wid, "world_key": "wrld_r", "session_id": "s_cur"})  # type: ignore[assignment]
+    nav._kf_poses_snap = {
+        1: (0.0, 0.0, 0.0),          # 朝向 (3, 0)
+        2: (0.1, 0.0, 0.05),         # 与 k=1 几乎同位同朝向（应被去重）
+        3: (3.0, -2.5, math.pi / 2), # 朝向 (3, 0) 的另一侧视角
+        4: (0.0, 0.0, math.pi),      # 背向 (3, 0)
+        5: (2.0, 0.0, 0.0),          # 无缩略图
+    }
+    nav._thumb_kfs_snap = frozenset({1, 2, 3, 4})
+    nav._semantic = SimpleNamespace(  # type: ignore[assignment]
+        list_landmarks=lambda **kw: [
+            {"entity_id": "e1", "label": "snowman", "category": "prop",
+             "best_kf_id": 3, "kf_ids": [1, 3, 5], "center_map_world": [3.0, 0.0, 0.5]},
+        ],
+        query_landmark=lambda q, **kw: [
+            {"entity_id": "e1", "label": "snowman", "category": "prop",
+             "best_kf_id": 3, "kf_ids": [1, 3, 5], "center_map_world": [3.0, 0.0, 0.5]},
+        ] if "snow" in q.lower() else [],
+    )
+    nav._frontier_choices = {
+        "F1": {"id": "F1", "goal_xy_m": [3.0, 0.0], "thumb_kf": 1, "anchor_kf": 1, "anchor_local": (3.0, 0.0)},
+    }
+
+    r_xy = nav.recall_keyframes(x=3.0, y=0.0, limit=2)
+    xy_ks = {x["k"] for x in r_xy["keyframes"]}
+    assert r_xy["ok"] is True and len(xy_ks) == 2 and 3 in xy_ks and len(xy_ks & {1, 2}) == 1
+    assert all(x["k"] != 5 and x["thumb_url"] for x in r_xy["keyframes"])
+
+    r_lm = nav.recall_keyframes(entity_id="e1", limit=3)
+    assert r_lm["ok"] is True and r_lm["keyframes"][0]["k"] == 3 and all(x["k"] != 5 for x in r_lm["keyframes"])
+
+    r_fr = nav.recall_keyframes(frontier_id="1", limit=2)
+    assert r_fr["ok"] is True and r_fr["keyframes"][0]["k"] == 1
+
+    # 3) BackendService 合并本场 + 历史；xy + history 标明 different_session_frames
+    svc = object.__new__(BackendService)
+    svc.navmesh = nav
+    svc.navmesh_memory = store
+    svc.world_model = SimpleNamespace(identity=lambda: {"world_key": "wrld_r"})
+    r_hist = svc.navmesh_recall_keyframes(query="christmas tree", limit=3, include_history=True)
+    assert r_hist["ok"] is True and r_hist["history_count"] == 1 and r_hist["keyframes"][0]["k"] == 12
+    assert "world=" + wid in r_hist["keyframes"][0]["thumb_url"]
+    r_xy_h = svc.navmesh_recall_keyframes(x=3.0, y=0.0, include_history=True)
+    assert r_xy_h.get("history_skipped_reason") == "different_session_frames"
+
+    # 4) dsh_nav_ctl recall-kf --out-dir 下载 JPEG，landmarks 精简输出含 best_kf
+    spec = importlib.util.spec_from_file_location("dsh_ctl_rc", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    comp = ctl._compact_landmarks({"available": True, "entities": [
+        {"entity_id": "e1", "label": "snowman", "kf_ids": [1, 3], "best_kf_id": 3, "center_map_world": [1, 2, 0]},
+    ]}, 10)
+    assert comp["entities"][0]["best_kf"] == 3
+    monkeypatch.setattr(ctl.NavClient, "get", lambda self, path, params=None, **kw: r_hist)
+    monkeypatch.setattr(ctl.NavClient, "get_bytes", lambda self, path, params=None, **kw: b"\xff\xd8\xffok")
+    odir = tmp_path / "rec"
+    assert ctl.main(["recall-kf", "-q", "christmas tree", "--history", "--out-dir", str(odir)]) == 0
+    out_j = json.loads(capsys.readouterr().out)
+    assert out_j["ok"] is True and Path(out_j["keyframes"][0]["path"]).exists()
