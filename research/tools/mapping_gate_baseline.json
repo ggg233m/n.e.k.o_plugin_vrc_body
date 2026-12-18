@@ -1,16 +1,16 @@
 {
   "20260929_045615": {
     "R1.5": {
-      "free_pct": 69.653,
-      "known_obstacle_pct": 20.219
+      "free_pct": 70.694,
+      "known_obstacle_pct": 19.191
     },
     "R2.5": {
-      "free_pct": 64.554,
-      "known_obstacle_pct": 20.755
+      "free_pct": 65.395,
+      "known_obstacle_pct": 19.87
     },
     "R3.0": {
-      "free_pct": 61.108,
-      "known_obstacle_pct": 20.574
+      "free_pct": 61.915,
+      "known_obstacle_pct": 19.692
     },
     "astar_probes": [
       {
@@ -26,34 +26,42 @@
       },
       {
         "accepted": false,
-        "goal": 3013,
+        "goal": 1044,
         "n_wp": 0,
         "reason": "goal_too_narrow",
-        "start": 2953
+        "start": 984
       },
       {
-        "accepted": false,
-        "goal": 3013,
-        "n_wp": 0,
-        "reason": "goal_too_narrow",
-        "start": 2953
+        "accepted": true,
+        "corridor_half_width_m": 0.2716,
+        "goal": 2028,
+        "len_m": 0.0,
+        "n_wp": 1,
+        "reason": "ok",
+        "start": 1968,
+        "start_snapped_m": 0.0,
+        "wp_sha": "6e3f90b011ae4976bdaa0a969b9d7cb65c2b2442a6e6721af4e71885487909a9"
       },
       {
-        "accepted": false,
+        "accepted": true,
+        "corridor_half_width_m": 0.2716,
         "goal": 3013,
-        "n_wp": 0,
-        "reason": "goal_too_narrow",
-        "start": 2953
+        "len_m": 0.0,
+        "n_wp": 1,
+        "reason": "ok",
+        "start": 2953,
+        "start_snapped_m": 0.0,
+        "wp_sha": "6e3f90b011ae4976bdaa0a969b9d7cb65c2b2442a6e6721af4e71885487909a9"
       }
     ],
     "build": {
       "avatar_radius_m": 0.25,
       "cell_world_m": 0.0755,
-      "largest_region_share": 0.515,
-      "observed_free_m2": 398.4,
-      "obstacle_m2": 103.1,
-      "regions": 192,
-      "walkable_center_m2": 209.8
+      "largest_region_share": 0.522,
+      "observed_free_m2": 403.7,
+      "obstacle_m2": 98.9,
+      "regions": 85,
+      "walkable_center_m2": 212.3
     },
     "config": {
       "range_m": 3.0,
@@ -61,15 +69,15 @@
       "recorded_not_in_dataclass": [],
       "started": "2026-09-29 04:56"
     },
-    "corridor_blockers": 8502,
-    "free_cells": 69895,
-    "grid_sha256": "3abfd9531bd4590376ea658d7e59078b25e3d57bfbc7f9c74d1e127e8a185e2d",
-    "occ_cells": 18093,
+    "corridor_blockers": 7870,
+    "free_cells": 70818,
+    "grid_sha256": "9feaada15e5a3f56236c03893470eb164a98c253a95a66e44f1572d0f6349ba2",
+    "occ_cells": 17353,
     "occ_shape": {
-      "boundary_frac_pct": 43.1,
-      "cells": 18093,
-      "components": 320,
-      "in_blocks": 16760,
+      "boundary_frac_pct": 44.39,
+      "cells": 17353,
+      "components": 314,
+      "in_blocks": 16080,
       "thickness_p50_m": 0.28
     },
     "origin_xy_m": [
@@ -78,7 +86,8 @@
     ],
     "replay": {
       "n_kf": 3014,
-      "n_refresh": 0
+      "n_refresh": 0,
+      "trail_skipped": 0
     },
     "resolution_m": 0.1,
     "sensors": {
@@ -95,7 +104,7 @@
       441,
       524
     ],
-    "unk_cells": 143096,
+    "unk_cells": 142913,
     "world_scale": 0.755
   },
   "20261001_044120": {
@@ -120,26 +129,18 @@
         "start": 0
       },
       {
-        "accepted": true,
-        "corridor_half_width_m": 0.2716,
-        "goal": 12,
-        "len_m": 1.046,
-        "n_wp": 4,
-        "reason": "ok",
-        "start": 9,
-        "start_snapped_m": 0.0,
-        "wp_sha": "251d56dd5d0865c2420d289daa77a8dcf771f08dd66ee7926456c00a7ef6ba22"
+        "accepted": false,
+        "goal": 6,
+        "n_wp": 0,
+        "reason": "goal_too_narrow",
+        "start": 3
       },
       {
-        "accepted": true,
-        "corridor_half_width_m": 0.2716,
-        "goal": 12,
-        "len_m": 1.046,
-        "n_wp": 4,
-        "reason": "ok",
-        "start": 9,
-        "start_snapped_m": 0.0,
-        "wp_sha": "251d56dd5d0865c2420d289daa77a8dcf771f08dd66ee7926456c00a7ef6ba22"
+        "accepted": false,
+        "goal": 9,
+        "n_wp": 0,
+        "reason": "goal_disconnected",
+        "start": 6
       },
       {
         "accepted": true,
@@ -156,11 +157,11 @@
     "build": {
       "avatar_radius_m": 0.25,
       "cell_world_m": 0.0755,
-      "largest_region_share": 0.81,
+      "largest_region_share": 0.793,
       "observed_free_m2": 34.5,
       "obstacle_m2": 0.3,
-      "regions": 12,
-      "walkable_center_m2": 12.9
+      "regions": 11,
+      "walkable_center_m2": 13.2
     },
     "config": {
       "range_m": 5.0,
@@ -185,7 +186,8 @@
     ],
     "replay": {
       "n_kf": 11,
-      "n_refresh": 2
+      "n_refresh": 2,
+      "trail_skipped": 0
     },
     "resolution_m": 0.1,
     "sensors": {
@@ -207,50 +209,46 @@
   },
   "20261001_044153": {
     "R1.5": {
-      "free_pct": 85.35,
-      "known_obstacle_pct": 7.794
+      "free_pct": 85.598,
+      "known_obstacle_pct": 7.638
     },
     "R2.5": {
-      "free_pct": 80.133,
-      "known_obstacle_pct": 7.784
+      "free_pct": 80.353,
+      "known_obstacle_pct": 7.661
     },
     "R3.0": {
-      "free_pct": 77.367,
-      "known_obstacle_pct": 7.252
+      "free_pct": 77.568,
+      "known_obstacle_pct": 7.128
     },
     "astar_probes": [
       {
         "accepted": true,
         "corridor_half_width_m": 0.6033,
         "goal": 60,
-        "len_m": 7.712,
+        "len_m": 7.693,
         "n_wp": 3,
         "reason": "ok",
         "start": 0,
         "start_snapped_m": 0.0,
-        "wp_sha": "47e53e1a495b408a8cee34d89e19b5db83e3c4dbf5caff74369033f495abec66"
+        "wp_sha": "a75c79a107d901512bef1827f0737e4c6ab907a9f4cbdc36394e19c8b8cd8628"
+      },
+      {
+        "accepted": false,
+        "goal": 172,
+        "n_wp": 0,
+        "reason": "goal_disconnected",
+        "start": 112
       },
       {
         "accepted": true,
-        "corridor_half_width_m": 0.7692,
-        "goal": 396,
-        "len_m": 4.686,
-        "n_wp": 2,
+        "corridor_half_width_m": 0.3171,
+        "goal": 284,
+        "len_m": 19.05,
+        "n_wp": 9,
         "reason": "ok",
-        "start": 336,
+        "start": 224,
         "start_snapped_m": 0.0,
-        "wp_sha": "383f1fb47ab1ce105dd9561471180f49e2f9e24aefa94756fdd3eb9b425bc726"
-      },
-      {
-        "accepted": true,
-        "corridor_half_width_m": 0.7692,
-        "goal": 396,
-        "len_m": 4.686,
-        "n_wp": 2,
-        "reason": "ok",
-        "start": 336,
-        "start_snapped_m": 0.0,
-        "wp_sha": "383f1fb47ab1ce105dd9561471180f49e2f9e24aefa94756fdd3eb9b425bc726"
+        "wp_sha": "cf2c61721c6cf8af00e91bf3d42333817a4be73f1cf6364a5e7f0b9bb2790f42"
       },
       {
         "accepted": true,
@@ -267,11 +265,11 @@
     "build": {
       "avatar_radius_m": 0.25,
       "cell_world_m": 0.0755,
-      "largest_region_share": 0.979,
-      "observed_free_m2": 351.5,
-      "obstacle_m2": 23.5,
-      "regions": 52,
-      "walkable_center_m2": 234.3
+      "largest_region_share": 0.983,
+      "observed_free_m2": 352.2,
+      "obstacle_m2": 23.1,
+      "regions": 26,
+      "walkable_center_m2": 235.0
     },
     "config": {
       "range_m": 5.0,
@@ -279,15 +277,15 @@
       "recorded_not_in_dataclass": [],
       "started": "2026-10-01 04:41"
     },
-    "corridor_blockers": 1120,
-    "free_cells": 61660,
-    "grid_sha256": "6317b070b61ffb1b49f244799029be329080c3503d7a1022aa4b6784e8d2757d",
-    "occ_cells": 4122,
+    "corridor_blockers": 1077,
+    "free_cells": 61787,
+    "grid_sha256": "236d066dcd149513ce92f2c51df0248dba73d10bc32f6285d4a3c0a0df00b178",
+    "occ_cells": 4057,
     "occ_shape": {
-      "boundary_frac_pct": 50.17,
-      "cells": 4122,
-      "components": 117,
-      "in_blocks": 3743,
+      "boundary_frac_pct": 50.27,
+      "cells": 4057,
+      "components": 118,
+      "in_blocks": 3658,
       "thickness_p50_m": 0.2
     },
     "origin_xy_m": [
@@ -296,7 +294,8 @@
     ],
     "replay": {
       "n_kf": 391,
-      "n_refresh": 6
+      "n_refresh": 6,
+      "trail_skipped": 0
     },
     "resolution_m": 0.1,
     "sensors": {
@@ -313,7 +312,7 @@
       428,
       382
     ],
-    "unk_cells": 97714,
+    "unk_cells": 97652,
     "world_scale": 0.755
   }
 }
