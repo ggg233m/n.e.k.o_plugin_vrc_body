@@ -399,20 +399,27 @@ def stereo_disparity(left_gray: np.ndarray, right_gray: np.ndarray, matcher: Any
 
 def stereo_points(left_gray: np.ndarray, right_gray: np.ndarray, *, fx: float, cx: float,
                   cy: float, baseline_m: float, max_range_m: float = 3.5,
-                  step: int = 2, matcher: Any = None, disp: np.ndarray | None = None) -> np.ndarray:
+                  min_range_m: float = 0.0, step: int = 2, matcher: Any = None,
+                  disp: np.ndarray | None = None) -> np.ndarray:
     """校正好的双目 → base 系点（N×3，追踪米）。光学系 z 前 x 右 y 下 → base x 前 y 左 z 上。
     ``disp`` 给了就不再算一遍视差（回环检测要同一张视差图）。"""
+    if not (math.isfinite(fx) and math.isfinite(cx) and math.isfinite(cy)
+            and math.isfinite(baseline_m) and math.isfinite(max_range_m)
+            and fx > 0.0 and baseline_m > 0.0 and max_range_m >= 0.0):
+        return np.empty((0, 3), dtype=np.float32)
     if disp is None:
         disp = stereo_disparity(left_gray, right_gray, matcher)
     d = disp[::step, ::step]
     v, u = np.mgrid[0:disp.shape[0]:step, 0:disp.shape[1]:step]
-    ok = d > 1.0
+    ok = np.isfinite(d) & (d > 1.0)
     z = fx * baseline_m / d[ok]
-    keep = z <= max_range_m
+    keep = np.isfinite(z) & (z > 0.0) & (z > min_range_m) & (z <= max_range_m)
     z = z[keep]
     x = (u[ok][keep] - cx) * z / fx
     y = (v[ok][keep] - cy) * z / fx
-    return np.column_stack([z, -x, -y]).astype(np.float32)
+    pts = np.column_stack([z, -x, -y]).astype(np.float32)
+    valid = np.all(np.isfinite(pts), axis=1) & (pts[:, 0] > 0.0)
+    return pts if bool(np.all(valid)) else pts[valid]
 
 
 # ``_kf_base`` 返回元组的下标 → 累加器属性名。``_sync_acc``（写入）与 ``_grow_acc``（搬迁）都按

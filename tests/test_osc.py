@@ -294,6 +294,25 @@ class OscMotionFeedbackTests(unittest.TestCase):
         self.bridge._handle_message("/avatar/change", ("avtr_b",))
         self.assertEqual(self.bridge.param_history()[-1]["name"], "avatar_change")
         self.assertNotIn("ScaleFactor", self.bridge.avatar_scale_snapshot())
+        self.assertNotIn("/avatar/eyeheight", self.bridge.avatar_scale_snapshot())
+
+    def test_avatar_change_clears_avatar_values(self) -> None:
+        # ST-6：切换不同 avatar_id 时必须清空 _avatar_values，避免复用旧眼高；同 id 保留。
+        self.bridge._handle_message("/avatar/change", ("avtr_a",))
+        self.bridge._handle_message("/avatar/eyeheight", (1.42,))
+        self.assertEqual(self.bridge.avatar_scale_snapshot()["/avatar/eyeheight"], 1.42)
+        self.assertIn("/avatar/eyeheight", self.bridge._avatar_values)
+
+        self.bridge._handle_message("/avatar/change", ("avtr_a",))
+        self.assertEqual(self.bridge.avatar_scale_snapshot()["/avatar/eyeheight"], 1.42)
+
+        self.bridge._handle_message("/avatar/change", ("avtr_b",))
+        self.assertEqual(self.bridge._avatar_values, {})
+        snap = self.bridge.avatar_scale_snapshot()
+        self.assertEqual(snap["avatar_id"], "avtr_b")
+        self.assertNotIn("/avatar/eyeheight", snap)
+        with mock.patch.object(osc_module, "vrchat_oscquery_port", return_value=None):
+            self.assertNotIn("/avatar/eyeheight", self.bridge.avatar_scale_snapshot(query=True))
 
     def test_scale_snapshot_falls_back_to_oscquery(self) -> None:
         # 缩放没改过 ⇒ 缓存里没眼高；query=True 时现问 OSCQuery，问到就补上并标来源。

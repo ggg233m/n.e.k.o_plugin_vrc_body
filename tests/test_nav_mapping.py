@@ -812,6 +812,66 @@ class StereoPointsTests(unittest.TestCase):
         # 光学 x 右 → base −y：像素右半边的点 y 为负。
         self.assertLess(float(np.median(pts[pts[:, 1] < 0, 1])), 0)
 
+    def test_filters_nonfinite_disparity_and_min_range(self) -> None:
+        # ST-7：过滤 d=+inf/-inf/NaN/<=1.0 与 z<=0（含极大视差下溢），并支持 min_range_m。
+        dummy = np.zeros((2, 5), dtype=np.uint8)
+        disp32 = np.array(
+            [[np.inf, -np.inf, np.nan, 0.0, 1.0],
+             [-3.0, 2.0, 4.0, 10.0, 20.0]],
+            dtype=np.float32,
+        )
+        # fx * baseline_m = 10.0 -> d=2->5.0(>3.5), d=4->2.5, d=10->1.0, d=20->0.5
+        pts = stereo_points(dummy, dummy, fx=100.0, cx=0.0, cy=0.0, baseline_m=0.1,
+                            max_range_m=3.5, step=1, disp=disp32)
+        self.assertEqual(pts.dtype, np.float32)
+        self.assertEqual(pts.shape[1], 3)
+        self.assertTrue(np.all(np.isfinite(pts)))
+        self.assertEqual(sorted(round(float(v), 4) for v in pts[:, 0]), [0.5, 1.0, 2.5])
+
+        pts_min = stereo_points(dummy, dummy, fx=100.0, cx=0.0, cy=0.0, baseline_m=0.1,
+                                max_range_m=3.5, min_range_m=1.0, step=1, disp=disp32)
+        self.assertEqual(sorted(round(float(v), 4) for v in pts_min[:, 0]), [2.5])
+
+        # max_range_m == 0 或 min_range_m >= max_range_m / NaN 均返回空 (0, 3) float32
+        for kw in ({"max_range_m": 0.0}, {"min_range_m": 3.5}, {"min_range_m": float("nan")}):
+            empty = stereo_points(dummy, dummy, fx=100.0, cx=0.0, cy=0.0, baseline_m=0.1,
+                                  step=1, disp=disp32, **kw)
+            self.assertEqual(empty.shape, (0, 3))
+            self.assertEqual(empty.dtype, np.float32)
+
+        # float64/float32 下溢到 z == 0.0 同样过滤（即使 min_range_m 为负也不放行 z <= 0）
+        disp64 = np.array([[1e308, np.inf, 5.0]], dtype=np.float64)
+        pts_uf = stereo_points(dummy, dummy, fx=100.0, cx=0.0, cy=0.0, baseline_m=0.1,
+                               max_range_m=5.0, min_range_m=-1.0, step=1, disp=disp64)
+        self.assertEqual(pts_uf.shape, (1, 3))
+        self.assertAlmostEqual(float(pts_uf[0, 0]), 2.0, places=5)
+        pts_uf64 = stereo_points(dummy, dummy, fx=1e-20, cx=0.0, cy=0.0, baseline_m=1e-20,
+                                 max_range_m=5.0, min_range_m=-1.0, step=1,
+                                 disp=np.array([[1e308]], dtype=np.float64))
+        self.assertEqual(pts_uf64.shape, (0, 3))
+        self.assertEqual(pts_uf64.dtype, np.float32)
+
+    def test_invalid_intrinsics_return_empty_float32(self) -> None:
+        # ST-7：非法内参直接返回空 (0, 3) float32，且不触发视差计算。
+        class _FailMatcher:
+            def compute(self, *_a: object) -> np.ndarray:
+                raise AssertionError("matcher should not be called for invalid intrinsics")
+
+        dummy = np.zeros((4, 4), dtype=np.uint8)
+        base = {"fx": 100.0, "cx": 2.0, "cy": 2.0, "baseline_m": 0.1, "max_range_m": 3.5}
+        bad_cases = (
+            {"fx": 0.0}, {"fx": -100.0}, {"fx": float("nan")}, {"fx": float("inf")}, {"fx": float("-inf")},
+            {"baseline_m": 0.0}, {"baseline_m": -0.1}, {"baseline_m": float("nan")}, {"baseline_m": float("inf")},
+            {"max_range_m": -0.1}, {"max_range_m": float("nan")}, {"max_range_m": float("inf")},
+            {"cx": float("nan")}, {"cx": float("inf")},
+            {"cy": float("nan")}, {"cy": float("-inf")},
+        )
+        for bad in bad_cases:
+            kw = {**base, **bad}
+            out = stereo_points(dummy, dummy, matcher=_FailMatcher(), **kw)
+            self.assertEqual(out.shape, (0, 3), msg=f"bad={bad}")
+            self.assertEqual(out.dtype, np.float32, msg=f"bad={bad}")
+
 
 class DisparityRangeTests(unittest.TestCase):
     """视差范围按 fx 缩放：默认 720×405 逐位不变，高分辨率近场不被裁。"""

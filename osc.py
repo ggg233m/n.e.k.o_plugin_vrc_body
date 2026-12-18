@@ -856,6 +856,7 @@ class VrchatOscBridge:
             with self._lock:
                 if avatar_id != self._avatar_id:
                     self._parameters.clear()
+                    self._avatar_values.clear()
                     self._motion_history.clear()
                     self._vertical_history.clear()
                 self._avatar_id = avatar_id
