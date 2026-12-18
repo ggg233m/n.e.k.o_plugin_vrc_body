@@ -370,6 +370,8 @@ NAVMESH_SEMANTIC_KEYS: dict[str, tuple[type, float, float]] = {
     "max_revisits_per_min": (float, 0.0, 10.0),
     "stamp_hazards": (bool, 0, 1),
     "hazard_min_kfs": (int, 1, 10),
+    "hazard_hard_block": (bool, 0, 1),
+    "hazard_hard_drop_m": (float, 0.0, 5.0),
     "enable_carve": (bool, 0, 1),
     "auto_save": (bool, 0, 1),
     "save_interval_s": (float, 5.0, 600.0),

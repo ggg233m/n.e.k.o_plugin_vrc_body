@@ -33,9 +33,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import threading
 import time
-from typing import Any
+from typing import Iterable, Any
 
 import cv2
 import numpy as np
@@ -57,6 +58,9 @@ from .nav_obb import (
     is_overhead_label,
     merge_map_obbs,
 )
+
+
+_PIT_LABEL_RE = re.compile(r"\b(?:pool|water|cliff|void|pit|lava)\b", re.IGNORECASE)
 
 
 def _pose_yaw_pitch_deg(T: np.ndarray) -> tuple[float, float]:
@@ -159,7 +163,9 @@ class SemanticConfig:
     img_height: int = 405
     vlm_timeout_s: float = 75.0
     stamp_hazards: bool = True
-    hazard_min_kfs: int = 2   # 至少被 N 个独立关键帧观测到的硬危险区才刷入 NavGrid，防单帧误判封路
+    hazard_min_kfs: int = 2   # 至少被 N 个独立关键帧观测到的危险区才参与刷写，防单帧误判
+    hazard_hard_block: bool = False  # 默认 False：VLM 文本无权直接写硬墙 OCC，只写软代价 WATER
+    hazard_hard_drop_m: float = 0.35 # 即使开启 hazard_hard_block，也须实测低于地面 >= 此值才写 OCC
     overhead_min_height_m: float = 1.50
     enable_carve: bool = True
     auto_save: bool = True
@@ -374,6 +380,7 @@ class IncrementalSemanticMap:
         self._prev_obs_to_eid: dict[str, str] = {}
         self._prev_eid_size: dict[str, int] = {}
         self._merged_into: dict[str, str] = {}
+        self._walked_cleared_obs: set[str] = set()
         self._next_eid: int = 1
         self._revision: int = 0
 
@@ -418,6 +425,7 @@ class IncrementalSemanticMap:
             self._prev_obs_to_eid.clear()
             self._prev_eid_size.clear()
             self._merged_into.clear()
+            self._walked_cleared_obs.clear()
             self._next_eid = 1
             self._revision += 1
 
@@ -563,10 +571,10 @@ class IncrementalSemanticMap:
             if refresh:
                 self._inc_skip("refresh")
                 return None
-            if abs(pitch_deg) > c.max_abs_pitch_deg:
+            if not (abs(float(pitch_deg)) <= c.max_abs_pitch_deg):
                 self._inc_skip("pitch")
                 return None
-            if abs(float(yaw_rate_dps)) > c.max_yaw_rate_dps:
+            if not (abs(float(yaw_rate_dps)) <= c.max_yaw_rate_dps):
                 self._inc_skip("fast_turn")
                 return None
             pts = np.asarray(pts_cam_track, dtype=np.float32)
@@ -933,15 +941,18 @@ class IncrementalSemanticMap:
                 is_ov = h_min >= max(1.85, ov_thr + 0.35)
             else:
                 is_ov = (h_min >= ov_thr) or (h_min >= 1.05 and is_overhead_label(lbl_str))
-            nav_flag = False if is_ov else bool(m["navigable"])
+            walked_ok = bool(self._walked_cleared_obs and any(oid in self._walked_cleared_obs for oid in oids))
+            haz_lvl = "soft" if walked_ok else str(m["hazard_level"])
+            blk_flag = False if walked_ok else bool(m["blocks_nav"])
+            nav_flag = False if is_ov else (True if walked_ok else bool(m["navigable"]))
 
             ent = SemanticEntity(
                 entity_id=chosen_eid,
                 label=lbl_str,
                 canonical_family=str(m["canonical_family"]),
                 category=str(m["category"]),
-                hazard_level=str(m["hazard_level"]),
-                blocks_nav=bool(m["blocks_nav"]),
+                hazard_level=haz_lvl,
+                blocks_nav=blk_flag,
                 navigable=nav_flag,
                 fit_mode=fm_str,
                 best_kf_id=int(m["best_kf_id"]),
@@ -1206,32 +1217,90 @@ class IncrementalSemanticMap:
                 self._attach_neighbors_locked(out)
             return out
 
-    def stamp_hard_hazards(self, grid: NavGrid, *, into_grid: bool = True, min_kfs: int | None = None) -> int:
-        """将经多帧确认的 ``blocks_nav=True`` 硬危险区刷入 ``NavGrid`` 禁行层（请在 ``grid.build`` 前调用）。"""
+    def stamp_hard_hazards(
+        self,
+        grid: NavGrid,
+        *, 
+        into_grid: bool | None = None,
+        min_kfs: int | None = None,
+        walked: Iterable[np.ndarray] = (),
+        walked_half_m: float = 0.20,
+    ) -> int:
+        """将经多帧确认的危险区刷入 ``NavGrid``（请在 ``grid.build`` 前调用）。
+
+        三条鲁棒性护栏（避免 2D VLM 把发光地台/玻璃地板误封成死墙）：
+        1. 身体踩过一票否决：``walked`` 轨迹（含出生点）只要落入该区域，立即永久撤销 ``blocks_nav`` 并不再刷写；
+        2. 默认只写软代价 ``TerrainClass.WATER``（4× 有限代价，A* 优先绕行但永不锁死）；
+        3. 仅当显式开启 ``hazard_hard_block``（或 ``into_grid=True``）**且**实测 3D 高度低于地面
+           ``>= hazard_hard_drop_m``（默认 0.35 m）时，才写入硬墙 ``OCC`` / ``PIT``。
+        """
         req_kfs = max(1, int(self.cfg.hazard_min_kfs if min_kfs is None else min_kfs))
+        hard_occ = bool(self.cfg.hazard_hard_block if into_grid is None else into_grid)
+        drop_thr = max(0.0, float(self.cfg.hazard_hard_drop_m))
+        raw_half = float(walked_half_m)
+        half_m = max(0.0, raw_half) if math.isfinite(raw_half) else 0.20
         with self._lock:
             hazards = [e for e in self._entities.values() if e.blocks_nav and not e.is_overhead and len(e.kf_ids) >= req_kfs]
         if not hazards:
             return 0
         h, w = grid.grid.shape
+        wm: np.ndarray | None = None
+        w_list = [np.asarray(p, dtype=np.float64) for p in walked]
+        if w_list:
+            wm = grid.walked_mask(w_list, half_m=half_m)
+            rad_px = 0 if half_m == 0.0 else max(1, int(round(half_m / max(1e-6, grid.meta.cell_world_m))))
+            for poly_w in w_list:
+                if len(poly_w) == 1:
+                    rc = grid.to_cell(poly_w[0])
+                    if grid.inside(rc):
+                        cv2.circle(wm.view(np.uint8), (rc[1], rc[0]), rad_px, 1, -1)
         stamped = 0
+        cleared_eids: list[SemanticEntity] = []
         for e in hazards:
             pts_rc = [grid.to_cell((x, y)) for x, y in e.footprint_map_world]
             poly = np.array([[c, r] for r, c in pts_rc], dtype=np.int32)
             mask = np.zeros((h, w), dtype=np.uint8)
             cv2.fillConvexPoly(mask, poly, 255)
-            cnt = int(np.count_nonzero(mask))
+            m_bool = mask > 0
+            cnt = int(np.count_nonzero(m_bool))
             if cnt == 0:
                 continue
-            if into_grid:
-                grid.grid[mask > 0] = OCC
-            if grid.terrain_class is not None:
-                is_pit = any(k in e.label for k in ("pool", "water", "cliff", "void", "pit", "lava"))
-                tval = int(TerrainClass.PIT if is_pit else TerrainClass.OBSTACLE)
-                grid.terrain_class[mask > 0] = tval
-                if grid.terrain_conf is not None:
-                    grid.terrain_conf[mask > 0] = max(0.85, float(e.confidence))
-            stamped += cnt
+            if wm is not None and bool(np.any(m_bool & wm)):
+                cleared_eids.append(e)
+                continue
+            has_drop = float(e.min_height_m) <= -drop_thr
+            if hard_occ and has_drop:
+                grid.grid[m_bool] = OCC
+                if grid.terrain_class is not None:
+                    is_pit = bool(_PIT_LABEL_RE.search(e.label))
+                    tval = int(TerrainClass.PIT if is_pit else TerrainClass.OBSTACLE)
+                    grid.terrain_class[m_bool] = tval
+                    if grid.terrain_conf is not None:
+                        grid.terrain_conf[m_bool] = max(0.85, float(e.confidence))
+                stamped += cnt
+            else:
+                if grid.terrain_class is None:
+                    grid.attach_terrain(
+                        np.full((h, w), int(TerrainClass.FLAT), dtype=np.uint8),
+                        np.ones((h, w), dtype=np.float32),
+                    )
+                assert grid.terrain_class is not None
+                soft_m = m_bool & (grid.terrain_class >= int(TerrainClass.FLAT)) & (grid.terrain_class < int(TerrainClass.WATER))
+                if np.any(soft_m):
+                    grid.terrain_class[soft_m] = int(TerrainClass.WATER)
+                    if grid.terrain_conf is not None:
+                        grid.terrain_conf[soft_m] = max(0.85, float(e.confidence))
+                    stamped += int(np.count_nonzero(soft_m))
+        if cleared_eids:
+            with self._lock:
+                for e in cleared_eids:
+                    self._walked_cleared_obs.update(e.obs_ids)
+                    live = self._entities.get(e.entity_id)
+                    if live is not None:
+                        live.blocks_nav = False
+                        live.hazard_level = "soft"
+                        live.navigable = not live.is_overhead
+                self._revision += 1
         return stamped
 
     def status(self) -> dict[str, Any]:
@@ -1247,7 +1316,10 @@ class IncrementalSemanticMap:
                 "entities_ground": sum(1 for e in self._entities.values() if not e.is_overhead),
                 "entities_overhead": sum(1 for e in self._entities.values() if e.is_overhead),
                 "multi_view_fused": sum(1 for e in self._entities.values() if len(e.kf_ids) >= 2),
-                "hard_hazards": sum(1 for e in self._entities.values() if e.blocks_nav),
+                "hard_hazards": sum(
+                    1 for e in self._entities.values()
+                    if e.blocks_nav and not e.is_overhead and len(e.kf_ids) >= self.cfg.hazard_min_kfs
+                ),
                 "observations": len(self._observations),
                 "poses": len(self._poses),
                 "tickets_total": len(self._tickets),
@@ -1291,6 +1363,7 @@ class IncrementalSemanticMap:
                 "applied_manh_conf": self._applied_manh_conf,
                 "manh_samples": {str(k): list(v) for k, v in self._manh_samples.items()},
                 "merged_into": dict(self._merged_into),
+                "walked_cleared_obs": sorted(self._walked_cleared_obs),
                 "prev_obs_to_eid": dict(self._prev_obs_to_eid),
                 "prev_eid_size": dict(self._prev_eid_size),
                 "completed_tickets": [
@@ -1341,6 +1414,7 @@ class IncrementalSemanticMap:
         )
         sm._manh_samples = {int(k): (float(v[0]), float(v[1])) for k, v in (data.get("manh_samples") or {}).items()}
         sm._merged_into = {str(k): str(v) for k, v in (data.get("merged_into") or {}).items()}
+        sm._walked_cleared_obs = {str(x) for x in (data.get("walked_cleared_obs") or [])}
         sm._prev_obs_to_eid = {str(k): str(v) for k, v in (data.get("prev_obs_to_eid") or {}).items()}
         sm._prev_eid_size = {str(k): int(v) for k, v in (data.get("prev_eid_size") or {}).items()}
         sm._poses = {int(k): np.asarray(v, dtype=np.float64) for k, v in (data.get("poses") or {}).items()}

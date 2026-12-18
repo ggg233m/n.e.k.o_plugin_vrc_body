@@ -1608,8 +1608,12 @@ class NavSession:
         # 临时障碍：[(x_world, y_world, expires_at), ...]，导航系世界米。
         # 只在「扫描也用完了还是卡」时才写，且带 TTL —— 不留永久疤痕。
         self._blocks: list[tuple[float, float, float]] = []
+        self._block_meta: list[tuple[int, tuple[float, float, float]]] = []
+        self._next_block_id = 1
         self._blocks_painted = 0      # 上一轮涂了几格（诊断用）
         self._block_marked_for: tuple[str, str] | None = None
+        self._stuck_xy: tuple[float, float] | None = None
+        self._stuck_fwd: tuple[float, float] | None = None
         self._last_xy: tuple[float, float] | None = None
         self._last_fwd: tuple[float, float] | None = None
         # 跨会话世界先验（P0.3b）：callable 返回已投影到本会话帧的 ``nav_prior.PriorOverlay``，
@@ -1651,10 +1655,22 @@ class NavSession:
     def _anchor_of(self, xy_world: tuple[float, float]) -> tuple[int, tuple[float, float]] | None:
         return self.mapper.anchor((xy_world[0] / self._s, xy_world[1] / self._s))
 
+    def _reset_stall(self, *, reset_budget: bool = True) -> None:
+        self._stuck_since = None
+        self._stuck_key = None
+        self._stuck_fwd = None
+        self._scan_turn_since = None
+        if reset_budget:
+            self._scan_budget = self.STALL_SCAN_TURNS
+            self._block_marked_for = None
+            self._stuck_xy = None
+
     def _intent(self, mode: str, anchor: Any = None, goal_req: tuple[float, float] | None = None) -> None:
         self.mode, self._anchor, self._goal_req, self.follower = mode, anchor, goal_req, None
         self._gen += 1
         self._awaiting = mode in ("goto", "explore")
+        self._reset_stall(reset_budget=True)
+        self._set_blocks([])
 
     def goto(self, xy_world: tuple[float, float]) -> None:
         self._intent("goto", goal_req=(float(xy_world[0]), float(xy_world[1])))
@@ -1667,7 +1683,15 @@ class NavSession:
 
     def snapshot(self) -> dict[str, Any]:
         """``compute`` 需要的会话意图。调用方在锁里取，``compute`` 在锁外跑。"""
-        return {"gen": self._gen, "mode": self.mode, "anchor": self._anchor, "goal_req": self._goal_req}
+        self._sync_block_ids()
+        return {
+            "gen": self._gen,
+            "mode": self.mode,
+            "anchor": self._anchor,
+            "goal_req": self._goal_req,
+            "blocks": [b for _, b in self._block_meta],
+            "block_ids": [bid for bid, _ in self._block_meta],
+        }
 
     def compute(self, est: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]:
         """重的那半：栅格化 + build + frontier/规划。不改会话字段（mapper 缓存除外），
@@ -1697,12 +1721,11 @@ class NavSession:
         _t0 = time.perf_counter()
         ng = self.mapper.rasterize(extra)
         _t("rasterize", _t0)
-        # 临时障碍必须在 build() 之前叠：可走区/中心区都是从三态图算的。
-        saved = self._stamp_blocks(ng)
-        self._blocks_painted = len(saved)
         walked = self.mapper.walked()
         # 脚下 ~1.6 m 双目看不到，身体走过的走廊（OSC 门控）是当前位置可走的唯一证据。
         # 先验必须在 build 之前叠：可走区/中心区都从三态图算，晚一步等于没叠。
+        # 叠层顺序固定为 ovl.apply_into → hazard_stamper → _stamp_blocks → ng.build，
+        # 避免临时障碍抢占 live==UNK 导致撤块后在先验层留 UNK 洞，也不抹掉先验/危险区 OCC。
         _t0 = time.perf_counter()
         prior_info = None if ovl is None else ovl.apply_into(ng, walked)
         _t("prior", _t0)
@@ -1714,13 +1737,26 @@ class NavSession:
             except Exception:  # noqa: BLE001 - 语义危险区刷写失败不拖垮建图
                 haz_n = 0
             _t("semantic_hazards", _t0)
+        # 临时障碍在锁外仅操作 snap 副本，不直接改写 self._blocks；删块由 apply() 在锁内按 gen+ID 合并。
+        # 若当前位姿已走进某个临时障碍（或膨胀圈），说明该块已被身体证伪，标记待删避免自锁。
+        snap_blocks: list[tuple[float, float, float]] = list(snap.get("blocks") or ())
+        snap_ids: list[int] = list(snap.get("block_ids") or ())
+        has_ids = len(snap_ids) == len(snap_blocks)
+        removed_idx: list[int] = []
+        saved = self._stamp_blocks(ng, here=here, blocks=snap_blocks, removed_indices=removed_idx)
+        removed_ids: set[int] = {snap_ids[i] for i in removed_idx} if has_ids else set()
         _t0 = time.perf_counter()
         stats = ng.build(radius_m=self.radius_m, walked=walked)
         _t("build", _t0)
-        res: dict[str, Any] = {"gen": snap["gen"], "ng": ng, "mode": mode, "anchor": anchor,
-                               "contract": None, "follower": None}
+        res: dict[str, Any] = {
+            "gen": snap["gen"], "ng": ng, "mode": mode, "anchor": anchor,
+            "contract": None, "follower": None,
+            "blocks_removed": frozenset(removed_ids),
+            "blocks_painted": len(saved),
+            "blocks_retracted": False,
+        }
         info: dict[str, Any] = {"mode": mode, "grid": stats,
-                                "blocks": len(self.blocks_status())}
+                                "blocks": len(snap_blocks) - len(removed_idx)}
         if prior_info is not None:
             info["prior"] = prior_info
         if haz_n > 0:
@@ -1731,8 +1767,28 @@ class NavSession:
             return res
         if mode == "goto" and anchor is None and snap["goal_req"] is not None:
             anchor = res["anchor"] = self._anchor_of(snap["goal_req"])
+        def _retract_blocks() -> None:
+            nonlocal saved, stats
+            for rr, cc, old_v in saved:
+                ng.grid[rr, cc] = old_v
+            saved = []
+            # 整批清掉本次快照中的块：同一轮标的多半是同一个死结；
+            # 实际删除延迟到 apply() 锁内按 gen+ID 合并，保留并发期间新追加的块。
+            if has_ids:
+                removed_ids.update(snap_ids)
+            res["blocks_removed"] = frozenset(removed_ids)
+            res["blocks_painted"] = 0
+            res["blocks_retracted"] = True
+            stats = ng.build(radius_m=self.radius_m, walked=walked)
+            info["grid"] = stats
+            info["blocks"] = 0
+            info["blocks_retracted"] = True
+
         if mode == "explore":
             fs = frontiers(ng, here)
+            if not fs and saved:
+                _retract_blocks()
+                fs = frontiers(ng, here)
             info["frontiers"] = len(fs)
             if not fs:
                 res["mode"], res["anchor"] = "done", None
@@ -1753,19 +1809,13 @@ class NavSession:
         _t0 = time.perf_counter()
         c = ng.plan(here, goal)
         _t("plan", _t0)
-        # 临时障碍把目标切断了 ⇒ 撤销它重试一次。
-        # 为什么必须撤：卡住时标的块可能正好封住唯一通道，那就从「卡住」变成「彻底走不到」。
-        # 撤销后重试一次即可 —— 再失败就说明是真的不通，不该无限重试。
-        if (not c.accepted) and saved and c.reason in ("goal_disconnected", "no_path", "start_obstacle", "goal_obstacle"):
-            for rr, cc, old_v in saved:
-                ng.grid[rr, cc] = old_v
-            saved = []
-            self._blocks_painted = 0
-            self._blocks_dropped = int(getattr(self, "_blocks_dropped", 0)) + 1
-            self._blocks = []          # 整批清掉：同一轮标的多半是同一个死结
-            stats = ng.build(radius_m=self.radius_m, walked=walked)
-            info["grid"] = stats
-            info["blocks_retracted"] = True
+        # 临时障碍把起点/终点/通道切断（含 too_narrow 膨胀圈覆盖）⇒ 撤销它重试一次。
+        if (not c.accepted) and saved and c.reason in (
+            "goal_disconnected", "no_path",
+            "start_obstacle", "start_too_narrow", "start_unknown",
+            "goal_obstacle", "goal_too_narrow",
+        ):
+            _retract_blocks()
             c = ng.plan(here, goal)
         res["contract"] = c
         info.update(c.to_dict())
@@ -1782,6 +1832,16 @@ class NavSession:
             info = {**info, "reason": "superseded"}
             self.last = info
             return info
+        removed = res.get("blocks_removed")
+        if removed:
+            self._sync_block_ids()
+            kept = [e for e in self._block_meta if e[0] not in removed]
+            if len(kept) != len(self._block_meta):
+                self._set_blocks(kept)
+        if "blocks_painted" in res:
+            self._blocks_painted = int(res["blocks_painted"])
+        if res.get("blocks_retracted"):
+            self._blocks_dropped = int(getattr(self, "_blocks_dropped", 0)) + 1
         self.mode, self._anchor, self.follower = res["mode"], res["anchor"], res["follower"]
         if res["anchor"] is not None:
             self._goal_req = None
@@ -1802,10 +1862,32 @@ class NavSession:
             self.request_update()
 
     # ---- 临时障碍（卡住自救的第二半）----
+    def _alloc_block_id(self) -> int:
+        bid = self._next_block_id
+        self._next_block_id += 1
+        return bid
+
+    def _set_blocks(self, entries: list[tuple[int, tuple[float, float, float]]]) -> None:
+        self._block_meta = entries
+        self._blocks = [b for _, b in entries]
+
+    def _sync_block_ids(self) -> None:
+        """对齐平行块 ID，同时保持 ``self._blocks`` 对外为 3 元组列表（兼容直接改写）。"""
+        cur, old = self._blocks, self._block_meta
+        if len(cur) == len(old) and all(b == v for b, (_, v) in zip(cur, old)):
+            return
+        self._block_meta = [
+            old[i] if (i < len(old) and old[i][1] == b) else (self._alloc_block_id(), b)
+            for i, b in enumerate(cur)
+        ]
+
     def _prune_blocks(self, now: float) -> None:
         """丢掉过期的临时障碍。过期就自动消失 —— 不留永久疤痕。"""
         if self._blocks:
-            self._blocks = [b for b in self._blocks if b[2] > now]
+            self._sync_block_ids()
+            kept = [e for e in self._block_meta if e[1][2] > now]
+            if len(kept) != len(self._block_meta):
+                self._set_blocks(kept)
 
     def _mark_blocked(self, here: tuple[float, float],
                       forward_xy: tuple[float, float] | None = None) -> None:
@@ -1817,6 +1899,7 @@ class NavSession:
         """
         now = self._clock()
         self._prune_blocks(now)
+        self._sync_block_ids()
         fx, fy = forward_xy if forward_xy is not None else (0.0, 0.0)
         n = math.hypot(fx, fy)
         if n > 1e-6:
@@ -1827,24 +1910,57 @@ class NavSession:
         # 必须标在【自己身体之外】：标在脚下会把起点盖成障碍，规划直接 start_obstacle，
         # 于是从「卡住」变成「连起点都不可走」。offset = 块半径 + 身体半径 + 0.15 余量。
         off = r + self.radius_m + 0.15
-        self._blocks.append((here[0] + fx * off, here[1] + fy * off, now + self.BLOCK_TTL_S))
-        if len(self._blocks) > 16:      # 有界：最老的最先丢
-            self._blocks = self._blocks[-16:]
+        entries = list(self._block_meta)
+        entries.append((self._alloc_block_id(), (here[0] + fx * off, here[1] + fy * off, now + self.BLOCK_TTL_S)))
+        if len(entries) > 16:           # 有界：最老的最先丢
+            entries = entries[-16:]
+        self._set_blocks(entries)
 
-    def _stamp_blocks(self, ng: NavGrid) -> list[tuple[int, int, int]]:
-        """把未过期的临时障碍画进三态图（OCC）。返回 [(row, col, 原值), ...] 以便撤销。
+    def _stamp_blocks(
+        self,
+        ng: NavGrid,
+        here: tuple[float, float] | None = None,
+        *,
+        blocks: list[tuple[float, float, float]] | None = None,
+        removed_indices: list[int] | None = None,
+    ) -> list[tuple[int, int, int]]:
+        """把未过期的临时障碍以欧氏圆盘画进三态图（OCC）。返回 [(row, col, 原值), ...] 以便撤销。
 
-        **必须在 build() 之前调**：可走区/中心区都是从三态图算的，晚一步等于没叠
-        （与 nav_prior.apply_into 同一条理由）。
+        **必须在 build() 之前、先验/危险区之后调**：可走区/中心区都是从三态图算的，
+        且仅记录原非 ``OCC`` 格，撤块时不会抹掉先验或危险区 ``OCC``。
+        若传入 ``here`` 且当前位姿与块心的欧氏距离 ``<= clear_r``，判定该块已被身体证伪并移除。
+        传入 ``blocks`` 时仅读取该副本（不改写 ``self._blocks``，也不修改调用方列表），
+        被过滤项的下标追加到 ``removed_indices``；未传时直接更新 ``self._blocks``。
         """
-        self._prune_blocks(self._clock())
-        if not self._blocks:
+        now = self._clock()
+        if blocks is None:
+            self._sync_block_ids()
+            src = self._blocks
+        else:
+            src = blocks
+        hx = float(here[0]) if here is not None else 0.0
+        hy = float(here[1]) if here is not None else 0.0
+        clear_r = self.BLOCK_R_M + self.radius_m + 0.05
+        kept_idx: list[int] = []
+        for i, b in enumerate(src):
+            if b[2] <= now or (here is not None and math.hypot(b[0] - hx, b[1] - hy) <= clear_r):
+                if removed_indices is not None:
+                    removed_indices.append(i)
+            else:
+                kept_idx.append(i)
+        if blocks is None:
+            if len(kept_idx) != len(src):
+                self._set_blocks([self._block_meta[i] for i in kept_idx])
+            active = self._blocks
+        else:
+            active = [src[i] for i in kept_idx]
+        if not active:
             return []
         r = self.BLOCK_R_M
         cw = ng.meta.cell_world_m
         k = max(1, int(math.ceil(r / cw)))
         saved: list[tuple[int, int, int]] = []
-        for x, y, _exp in self._blocks:
+        for x, y, _exp in active:
             rc = ng.to_cell((x, y))
             if not ng.inside(rc):
                 continue        # 图还没长到那儿：不扩图
@@ -1853,7 +1969,10 @@ class NavSession:
             c1 = min(ng.grid.shape[1], rc[1] + k + 1)
             for rr in range(r0, r1):
                 for cc in range(c0, c1):
-                    if ng.grid[rr, cc] != OCC:
+                    if ng.grid[rr, cc] == OCC:
+                        continue
+                    wx, wy = ng.to_world((rr, cc))
+                    if math.hypot(wx - x, wy - y) <= r:
                         saved.append((rr, cc, int(ng.grid[rr, cc])))
                         ng.grid[rr, cc] = OCC
         return saved
@@ -1881,8 +2000,11 @@ class NavSession:
         key = (state, reason)
         now = self._clock()
         if self._stuck_key != key:
-            # 换了停住的原因 ⇒ 重新计时（换了一种卡法，值得再等一次）
+            # 换了停住的原因 ⇒ 重新计时，并记下刚开始被挡住时的初始朝向（避免扫完 3 轮拍在空地上）
             self._stuck_key, self._stuck_since = key, now
+            self._stuck_fwd = self._last_fwd
+            if self._stuck_xy is None:
+                self._stuck_xy = self._last_xy
             self._scan_turn_since = None
             return None
         if self._stuck_since is None:
@@ -1891,13 +2013,14 @@ class NavSession:
         if now - self._stuck_since < self.STALL_S:
             return None
         if self._scan_budget <= 0:
-            # 扫也扫过了还是卡 ⇒ 换【选项】而不是【观测】：在当前位置前方标一块临时障碍，
-            # 让下一轮 A* 绕路。同一个卡法只标一次，避免每 tick 都标。
-            if self._block_marked_for != key:
+            # 仅在确实因物理近距障碍（stopped/local_obstacle）卡死时才标临时障碍，
+            # 不在 wait_map / goal_unreachable 时往空地上拍假黑块。
+            if state == "stopped" and self._block_marked_for != key:
                 here = self._last_xy
                 if here is not None:
-                    self._mark_blocked(here, self._last_fwd)
+                    self._mark_blocked(here, self._stuck_fwd or self._last_fwd)
                     self._block_marked_for = key
+                    self._stuck_xy = here
                     self._need_update(est)
             return None
         if self._scan_turn_since is None:
@@ -1950,6 +2073,15 @@ class NavSession:
             if scanned is not None:
                 return scanned
             return out
+        if out["state"] == "following":
+            # 只有真正前进移动 >=0.20 m 才清卡住计时；原地 turning 或 1 拍抖动不清计时，
+            # 防止 stopped ↔ turning 原地拉锯导致 _stall_scan 永远凑不满 STALL_S。
+            dist_stuck = (
+                math.inf if (self._stuck_xy is None or self._last_xy is None)
+                else math.hypot(self._last_xy[0] - self._stuck_xy[0], self._last_xy[1] - self._stuck_xy[1])
+            )
+            if dist_stuck >= 0.20 and (self._stuck_key is not None or (dist_stuck >= 0.5 and self._scan_budget < self.STALL_SCAN_TURNS)):
+                self._reset_stall(reset_budget=bool(dist_stuck >= 0.5))
         if out["state"] == "arrived":
             if self.mode == "explore":
                 self._intent("explore")     # 到了就当看过，下一次更新选新的 frontier

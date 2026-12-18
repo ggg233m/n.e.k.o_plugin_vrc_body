@@ -579,6 +579,209 @@ class SessionTests(unittest.TestCase):
         after = sess.contract.waypoints_xy_m
         self.assertNotEqual(before, after)             # 路径真的变了
         self.assertFalse(info.get("blocks_retracted"))
+
+    def test_block_disc_mask_and_hypot_self_clear_all_headings(self) -> None:
+        # GM-1：_mark_blocked 与 _stamp_blocks 统一欧氏圆盘口径（r=0.25 与生产 r=0.32）。
+        from neko_anyadance_body.backend.nav_grid import GridMeta, NavGrid
+
+        here = (3.0, 3.0)
+        for radius_m in (0.25, 0.32):
+            clear_r = NavSession.BLOCK_R_M + radius_m + 0.05
+            for deg in (0, 30, 45, 60):
+                now = [0.0]
+                m = KeyframeGridMapper(MapperConfig(res_m=0.10, world_scale=1.0))
+                sess = NavSession(m, radius_m=radius_m, clock=lambda: now[0])
+                rad = math.radians(deg)
+                sess._mark_blocked(here, (math.cos(rad), math.sin(rad)))
+                self.assertEqual(len(sess._blocks), 1)
+                bx, by, _exp = sess._blocks[0]
+
+                ng = NavGrid(
+                    np.full((80, 80), FREE, dtype=np.uint8),
+                    GridMeta(resolution_m=0.10, origin_xy_m=(0.0, 0.0), world_scale=1.0),
+                )
+                saved = sess._stamp_blocks(ng, here=here)
+                # 首轮零位移不得自删（旧 L∞ 门在 45° 下会把新建块当场删掉）
+                self.assertEqual(len(sess._blocks), 1, f"radius={radius_m} deg={deg}")
+                self.assertTrue(saved, f"radius={radius_m} deg={deg}")
+
+                # 涂绘掩码严格等于以 (bx, by) 为心、BLOCK_R_M 为半径的格心欧氏圆盘（四角不涂）
+                r = NavSession.BLOCK_R_M
+                rc = ng.to_cell((bx, by))
+                k = max(1, int(math.ceil(r / ng.meta.cell_world_m)))
+                for rr in range(rc[0] - k, rc[0] + k + 1):
+                    for cc in range(rc[1] - k, rc[1] + k + 1):
+                        wx, wy = ng.to_world((rr, cc))
+                        want = OCC if math.hypot(wx - bx, wy - by) <= r else FREE
+                        self.assertEqual(int(ng.grid[rr, cc]), want, f"radius={radius_m} deg={deg} rc={(rr, cc)}")
+                for dr in (-k, k):
+                    for dc in (-k, k):
+                        cr, cc = rc[0] + dr, rc[1] + dc
+                        wx, wy = ng.to_world((cr, cc))
+                        self.assertGreater(math.hypot(wx - bx, wy - by), r)
+                        self.assertEqual(int(ng.grid[cr, cc]), FREE)
+
+            # 对角方向 L∞ <= clear_r 但欧氏距离 > clear_r 不自删；<= clear_r 正常自删
+            now = [0.0]
+            m = KeyframeGridMapper(MapperConfig(res_m=0.10, world_scale=1.0))
+            sess = NavSession(m, radius_m=radius_m, clock=lambda: now[0])
+            ng = NavGrid(
+                np.full((80, 80), FREE, dtype=np.uint8),
+                GridMeta(resolution_m=0.10, origin_xy_m=(0.0, 0.0), world_scale=1.0),
+            )
+            d_keep = (clear_r + 0.02) / math.sqrt(2.0)
+            self.assertLessEqual(d_keep, clear_r)
+            sess._blocks = [(here[0] + d_keep, here[1] + d_keep, 30.0)]
+            sess._stamp_blocks(ng, here=here)
+            self.assertEqual(len(sess._blocks), 1)
+            d_drop = (clear_r - 1e-4) / math.sqrt(2.0)
+            sess._blocks = [(here[0] + d_drop, here[1] + d_drop, 30.0)]
+            sess._stamp_blocks(ng, here=here)
+            self.assertEqual(sess._blocks, [])
+
+    def test_compute_does_not_mutate_blocks_and_apply_merges_concurrent_updates(self) -> None:
+        # GM-5：compute 锁外不改 self._blocks；apply 仅删除快照内失效块，保留并发新块；gen 变化时丢弃旧删块。
+        now = [0.0]
+        sess = self._sess(lambda: now[0])
+        here_xy = (0.5 * self.s, 0.0)
+        b_near = (here_xy[0] + 0.10, here_xy[1], 30.0)     # 会被自删
+        b_exp = (here_xy[0] + 4.0, here_xy[1], 5.0)        # 会过期
+        b_keep = (here_xy[0] + 5.0, here_xy[1], 60.0)      # 保留
+        sess._blocks = [b_near, b_exp, b_keep]
+        snap = sess.snapshot()
+        before = list(sess._blocks)
+
+        now[0] = 10.0                                       # 使 b_exp 过期
+        res = sess.compute(self.est(0.5, 0.0), snap)
+        # compute 期间不得改写 self._blocks 或诊断计数
+        self.assertEqual(sess._blocks, before)
+        self.assertEqual(res["info"]["blocks"], 1)
+
+        # 模拟 compute 期间 step() 并发追加新块（含冻结时钟下同坐标也不得误删）
+        sess._mark_blocked((here_xy[0] + 6.0, here_xy[1]), (1.0, 0.0))
+        b_new = sess._blocks[-1]
+        sess.apply(res)
+        self.assertEqual(sess._blocks, [b_keep, b_new])
+
+        # 冻结时钟下旧块被自删期间又在同一位置新建同值 3 元组，按 ID 仅删旧块（且不触发撤块）
+        dup_origin = (here_xy[0] - 0.5, here_xy[1])
+        sess._mark_blocked(dup_origin, (1.0, 0.0))          # 落在 here_xy + 0.35 <= clear_r
+        b_dup = sess._blocks[-1]
+        snap_dup = sess.snapshot()
+        res_dup = sess.compute(self.est(0.5, 0.0), snap_dup)
+        self.assertFalse(res_dup["info"].get("blocks_retracted"))
+        sess._mark_blocked(dup_origin, (1.0, 0.0))
+        self.assertEqual(sess._blocks.count(b_dup), 2)
+        sess.apply(res_dup)
+        self.assertEqual(sess._blocks, [b_keep, b_new, b_dup])
+
+        # 并发 goto/cancel 递增 gen 后，旧 res 的 apply 不得误删新意图下的块或改写计数
+        snap_old = sess.snapshot()
+        now[0] = 100.0                                      # 使 snap_old 中块全部过期
+        res_old = sess.compute(self.est(0.5, 0.0), snap_old)
+        self.assertEqual(sess._blocks, [b_keep, b_new, b_dup])
+        sess.cancel()
+        b_fresh = (here_xy[0] + 8.0, here_xy[1], 200.0)
+        sess._blocks = [b_fresh]
+        painted_before = sess._blocks_painted
+        dropped_before = int(getattr(sess, "_blocks_dropped", 0))
+        info = sess.apply(res_old)
+        self.assertEqual(info["reason"], "superseded")
+        self.assertEqual(sess._blocks, [b_fresh])
+        self.assertEqual(sess._blocks_painted, painted_before)
+        self.assertEqual(int(getattr(sess, "_blocks_dropped", 0)), dropped_before)
+
+    def test_compute_layer_order_and_retract_preserves_prior_and_concurrent_block(self) -> None:
+        # GM-5：叠层顺序 prior → hazard → _stamp_blocks → build；
+        # 撤块后先验 OCC/FREE 与危险区 OCC 均不被还原成 UNK，且不吞掉 compute 期间并发新增的块。
+        from neko_anyadance_body.backend.nav_prior import L_FREE, L_OCC, PriorOverlay
+
+        m = KeyframeGridMapper(MapperConfig(res_m=0.10, world_scale=1.0))
+        m.add_keyframe(0, observe(self.scene, pose(0.0, 0.0)), pose(0.0, 0.0))
+
+        # 覆盖 live==UNK 的右侧区域 (x∈[2.3, 4.4], y∈[-1.0, 1.0])，其中 (3.65, 0.05) 为先验 OCC
+        prior_occ_xy = (3.65, 0.05)
+        prior_free_xy = (3.35, 0.25)
+        hazard_occ_xy = (3.55, -0.25)
+        xs = np.round(np.arange(2.35, 4.40, 0.10), 2)
+        ys = np.round(np.arange(-0.95, 1.00, 0.10), 2)
+        gx, gy = np.meshgrid(xs, ys)
+        xy = np.column_stack([gx.ravel(), gy.ravel()])
+        labels = np.full(len(xy), L_FREE, np.uint8)
+        labels[(np.isclose(xy[:, 0], prior_occ_xy[0])) & (np.isclose(xy[:, 1], prior_occ_xy[1]))] = L_OCC
+        corners = np.array([[2.3, -1.0], [4.4, -1.0], [4.4, 1.0], [2.3, 1.0]], np.float64)
+        ovl = PriorOverlay(labels=labels, xy_session=xy, corners=corners, stat={})
+
+        order: list[str] = []
+        live_before_prior: list[int] = []
+        real_apply_into = ovl.apply_into
+
+        def wrapped_apply_into(ng, walked=()):
+            order.append("prior")
+            live_before_prior.append(int(ng.grid[ng.to_cell(prior_occ_xy)]))
+            return real_apply_into(ng, walked)
+
+        ovl.apply_into = wrapped_apply_into  # type: ignore[method-assign]
+
+        hazard_calls = 0
+
+        def hazard_stamper(ng) -> int:
+            nonlocal hazard_calls
+            hazard_calls += 1
+            order.append("hazard")
+            rc = ng.to_cell(hazard_occ_xy)
+            ng.grid[rc] = OCC
+            return 1
+
+        now = [0.0]
+        sess = NavSession(m, radius_m=0.25, prior=lambda: ovl, clock=lambda: now[0])
+        sess.hazard_stamper = hazard_stamper
+        sess.goto((3.5, 0.0))
+        # 临时块居中盖住目标 (3.5, 0.0)（超出 goal_snap_m=0.5 无法吸附）并覆盖 prior_occ/prior_free/hazard_occ
+        sess._blocks = [(3.5, 0.0, 30.0)]
+        snap = sess.snapshot()
+
+        real_stamp = sess._stamp_blocks
+        real_rasterize = m.rasterize
+
+        def wrapped_stamp(ng, *a, **kw):
+            order.append("stamp")
+            return real_stamp(ng, *a, **kw)
+
+        def wrapped_rasterize(extra=None):
+            ng = real_rasterize(extra)
+            real_build = ng.build
+
+            def wrapped_build(*a, **kw):
+                order.append("build")
+                return real_build(*a, **kw)
+
+            ng.build = wrapped_build  # type: ignore[method-assign]
+            return ng
+
+        with mock.patch.object(sess, "_stamp_blocks", wrapped_stamp), \
+                mock.patch.object(m, "rasterize", wrapped_rasterize):
+            res = sess.compute({"state": "localized", "xy": (1.0, 0.0), "theta": 0.0, "sigma_m": 0.2}, snap)
+
+        self.assertEqual(live_before_prior, [UNK])
+        self.assertEqual(order[:4], ["prior", "hazard", "stamp", "build"])
+        self.assertEqual(hazard_calls, 1)
+        self.assertTrue(res["info"].get("blocks_retracted"), res["info"])
+        self.assertGreaterEqual(res["info"]["prior"]["applied_occ"], 1)
+
+        ng = res["ng"]
+        self.assertEqual(int(ng.grid[ng.to_cell(prior_occ_xy)]), OCC)
+        self.assertEqual(int(ng.grid[ng.to_cell(prior_free_xy)]), FREE)
+        self.assertEqual(int(ng.grid[ng.to_cell(hazard_occ_xy)]), OCC)
+
+        # compute 撤块未提前清空 self._blocks；apply 仅清旧块，保留并发新块
+        self.assertEqual(sess._blocks, [(3.5, 0.0, 30.0)])
+        sess._mark_blocked((1.0, 0.0), (-1.0, 0.0))
+        concurrent = sess._blocks[-1]
+        sess.apply(res)
+        self.assertEqual(sess._blocks, [concurrent])
+        self.assertEqual(sess._blocks_painted, 0)
+        self.assertEqual(int(getattr(sess, "_blocks_dropped", 0)), 1)
     def test_changing_stall_reason_resets_the_timer(self) -> None:
         now = [0.0]
         sess = self._sess(lambda: now[0])

@@ -349,6 +349,11 @@ class LoopCloser:
     def __contains__(self, k: object) -> bool:
         return k in self._nodes
 
+    def has_features(self, k: int) -> bool:
+        node = self._nodes.get(int(k))
+        return (node is not None and node.feat is not None
+                and len(node.feat.des) > 0 and len(node.feat.des3d) > 0)
+
     # ---- 查询 ----
     def pose(self, k: int) -> np.ndarray:
         n = self._nodes[k]

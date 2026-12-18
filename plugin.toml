@@ -210,8 +210,8 @@ loop_closure = true
 # `research/tools/xsession_align.py --world <世界目录> --world-tree`；代价是会话末后台线程里逐桥一次弹性优化。
 xsession_world_tree = true
 # A* 贴墙余量与最小急停距离（实机测得 VRChat 跑速可达 3.8–4.2 m/s，留足余量防漂移蹭墙）
-radius_m = 0.40
-stop_ahead_m = 0.90
+radius_m = 0.32
+stop_ahead_m = 0.70
 local_avoid = true
 
 [navmesh.mapper]
