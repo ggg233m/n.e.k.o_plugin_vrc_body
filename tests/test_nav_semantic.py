@@ -4470,3 +4470,314 @@ def test_osc_isolated_receiver_preserves_timestamps_under_parent_delay(monkeypat
         gate.set()
         bridge.stop()
     assert bridge._receive_proc is None
+
+
+def test_xsession_async_worker_does_not_block_mapping_and_drains_prior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """跨会话 on_keyframe 卸载到后台线程后，慢盘读/验证不阻塞建图线程，确认约束回流 prior，stop 前排空再 write_back。"""
+    import threading
+    import time
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend import nav_xsession
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    # 1) constraints.jsonl 追加不再调 os.fsync（避免机械硬盘全盘写屏障拖慢建图）
+    fsync_calls: list[int] = []
+    monkeypatch.setattr(nav_xsession.os, "fsync", lambda fd: fsync_calls.append(fd))
+    tr = nav_xsession.XSessionTracker.__new__(nav_xsession.XSessionTracker)
+    tr.cfg = nav_xsession.XSessionConfig(yaw_consensus=False)
+    tr.world_dir = tmp_path
+    tr.sid = "NEW"
+    tr._lock = threading.Lock()
+    tr._n_confirmed = 0
+    tr._recent = __import__("collections").deque(maxlen=4)
+    tr._rejects = {}
+    tr._yaw_pool = {}
+    tr._index = SimpleNamespace(doc=lambda _i: ("OLD", 7, np.zeros(2), np.eye(3)))
+    monkeypatch.setattr(
+        nav_xsession, "relative_pose",
+        lambda *_a, **_kw: ({"R_ab": np.eye(3), "t_ab": np.array([0.1, 0.0, 0.0]),
+                             "inliers": 80, "coverage": 0.4, "reproj_px": 0.8}, ""),
+    )
+    feat = SimpleNamespace(K=np.eye(3, dtype=np.float32), size=(640, 360), eye_y=0.0)
+    rec = tr._verify_one(0, 0.7, feat, np.eye(3), 1.0, 3, _kf=(np.zeros((60, 3), np.float32), np.zeros((60, 32), np.uint8)))
+    assert rec is not None and fsync_calls == []
+    assert (tmp_path / "xsession" / "constraints.jsonl").read_text(encoding="utf-8").strip()
+
+    # 2) 慢速 on_keyframe 不阻塞 _mapping_loop，且确认约束能被回流到 _prior；_end_xsession 先排空再 write_back
+    _nav_kw = dict(motion_history=lambda: [], send_move=lambda _f, _ms: None,
+                   send_turn=lambda _r: None, stop_motion=lambda: None, drive_block_reason=lambda: None)
+    nav = OnlineNavigator(cfg=OnlineNavConfig(loop_closure=False, decoupled=True, map_min_interval_s=0.01), **_nav_kw)
+    started = threading.Event()
+    release = threading.Event()
+    first_flush = threading.Event()
+    order: list[str] = []
+    prior_got: list[dict] = []
+
+    class _SlowXs:
+        world_dir = tmp_path
+        def on_keyframe(self, k, feat, dist, R, refresh):
+            order.append(f"xs_start:{k}")
+            started.set()
+            release.wait(timeout=2.0)
+            order.append(f"xs_done:{k}")
+            return [{"new_kf": k, "old_sid": "OLD", "old_kf": 1}]
+        def write_back(self, table):
+            order.append("write_back")
+            return {"written": False}
+        def status(self):
+            return {"active": True}
+
+    xs = _SlowXs()
+    nav._xs = xs  # type: ignore[assignment]
+    nav._prior = SimpleNamespace(add_constraints=prior_got.extend, status=lambda: {"state": "idle"})  # type: ignore[assignment]
+    nav._start_xs_worker(xs)  # type: ignore[arg-type]
+    nav._mem_flushed_at = nav._clock()
+    nav._pending.append(("kf", (0, np.zeros((1, 3), np.float32), np.eye(4), 0.0, object(), 1.0, False, None, None)))
+
+    class _Rec:
+        images = False
+        img_max_w = 0
+        def keyframe(self, *a, **kw): pass
+        def line(self, *a, **kw): pass
+        def flush(self):
+            first_flush.set()
+
+    nav.recorder = _Rec()  # type: ignore[assignment]
+    t0 = time.perf_counter()
+    map_th = threading.Thread(target=nav._mapping_loop, daemon=True)
+    map_th.start()
+    assert first_flush.wait(timeout=0.35)  # 没等 release（2 s），建图线程立刻完成入队与 flush
+    assert (time.perf_counter() - t0) < 0.35
+    assert started.wait(timeout=1.0)
+    # 放行 worker，验证 confirmed 在运行期回流到 _prior，且 _end_xsession 顺序在 write_back 之前
+    release.set()
+    deadline = time.perf_counter() + 2.0
+    while time.perf_counter() < deadline and not prior_got:
+        time.sleep(0.01)
+    nav._stop.set()
+    nav._map_event.set()
+    map_th.join(timeout=2.0)
+    assert prior_got == [{"new_kf": 0, "old_sid": "OLD", "old_kf": 1}]
+    nav._end_xsession("S1")
+    assert order == ["xs_start:0", "xs_done:0", "write_back"]
+
+    # 3) _stop_xs_worker 在 worker 仍卡死超时时跳过 write_back 并留痕错误（不并发碰 _words）
+    nav2 = OnlineNavigator(cfg=OnlineNavConfig(loop_closure=False), **_nav_kw)
+    stuck_gate = threading.Event()
+    stuck_started = threading.Event()
+    wb_called: list[bool] = []
+
+    class _StuckXs:
+        def on_keyframe(self, *a, **kw):
+            stuck_started.set()
+            stuck_gate.wait(timeout=3.0)
+            return [{"new_kf": 0}]
+        def write_back(self, table):
+            wb_called.append(True)
+            return {"written": True}
+
+    sxs = _StuckXs()
+    nav2._xs = sxs  # type: ignore[assignment]
+    nav2._prior = SimpleNamespace(add_constraints=prior_got.extend)  # type: ignore[assignment]
+    nav2._start_xs_worker(sxs)  # type: ignore[arg-type]
+    nav2._xs_q.put((0, None, 0.0, np.eye(3), False))  # type: ignore[union-attr]
+    assert stuck_started.wait(timeout=1.0)
+    monkeypatch.setattr(nav2, "_stop_xs_worker", lambda timeout_s=5.0: OnlineNavigator._stop_xs_worker(nav2, timeout_s=0.05))
+    try:
+        nav2._end_xsession("S2")
+    finally:
+        stuck_gate.set()
+    assert wb_called == []
+    assert any("xsession_end" in str(e) for e in nav2._errors)
+
+
+def test_schedule_semantic_save_and_kf_slow_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """周期语义保存异步非重叠且 _end_semantic 前会 join；单帧入图 >= 250 ms 时记录 kf_slow 分段。"""
+    import threading
+    import time
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    _nav_kw = dict(motion_history=lambda: [], send_move=lambda _f, _ms: None,
+                   send_turn=lambda _r: None, stop_motion=lambda: None, drive_block_reason=lambda: None)
+    nav = OnlineNavigator(cfg=OnlineNavConfig(loop_closure=False), **_nav_kw)
+    save_started = threading.Event()
+    save_release = threading.Event()
+    calls: list[int] = []
+
+    class _Sm:
+        cfg = SimpleNamespace(auto_save=True)
+        revision = 2
+        _session_id = "s1"
+        def save(self, path):
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                save_started.set()
+                save_release.wait(timeout=2.0)
+            return 2
+        def close_session(self):
+            self._session_id = "s1__closed"
+        def status(self):
+            return {"entities": 0, "revision": 2}
+
+    sm = _Sm()
+    nav._semantic = sm  # type: ignore[assignment]
+    nav._mem = SimpleNamespace(dir=tmp_path, session_id="s1")  # type: ignore[assignment]
+    t0 = time.perf_counter()
+    nav._schedule_semantic_save(sm)  # type: ignore[arg-type]
+    nav._schedule_semantic_save(sm)  # type: ignore[arg-type]  # 去重：不并发开第二条线程
+    assert (time.perf_counter() - t0) < 0.2
+    assert save_started.wait(timeout=1.0)
+    assert len(calls) == 1
+    end_done = threading.Event()
+    def _do_end():
+        nav._end_semantic()
+        end_done.set()
+    th = threading.Thread(target=_do_end, daemon=True)
+    th.start()
+    time.sleep(0.05)
+    assert not end_done.is_set()
+    save_release.set()
+    assert end_done.wait(timeout=2.0)
+    assert len(calls) == 2  # 后台周期保存 + _end_semantic 强制保存
+
+    # kf_slow 事件分段校验（模拟 xs 耗时 ~280 ms）
+    nav2 = OnlineNavigator(cfg=OnlineNavConfig(loop_closure=False), **_nav_kw)
+    events: list[dict] = []
+    class _Rec:
+        images = False
+        img_max_w = 0
+        def keyframe(self, *a, **kw): pass
+        def line(self, name, obj):
+            if name == "events":
+                events.append(obj)
+        def flush(self):
+            nav2._stop.set()
+    nav2.recorder = _Rec()  # type: ignore[assignment]
+    nav2._mem_flushed_at = nav2._clock()
+    nav2._xs = SimpleNamespace(on_keyframe=lambda *a, **kw: (time.sleep(0.28), [])[1])  # type: ignore[assignment]
+    nav2._pending.append(("kf", (4, np.zeros((1, 3), np.float32), np.eye(4), 0.0, object(), 5.0, False, None, None)))
+    nav2._mapping_loop()
+    slow = [e for e in events if e.get("kind") == "kf_slow"]
+    assert len(slow) == 1 and slow[0]["k"] == 4 and slow[0]["ms"] >= 250.0
+    assert set(slow[0]["seg"].keys()) == {"loop", "mapper", "mem", "xs", "rec", "sem"}
+    assert slow[0]["seg"]["xs"] >= 200.0
+
+
+def test_blind_spot_exit_wait_map_and_dsh_ctl_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """脱盲缓行结束后等待含脱盲帧的新 map_updates 才解除 wait_map；dsh_nav_ctl 在脱盲后 12 s 宽限期内不误取消。"""
+    import importlib.util
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    moves: list[tuple[float, int]] = []
+    nav = OnlineNavigator(
+        motion_history=lambda: [],
+        send_move=lambda f, ms: moves.append((f, ms)),
+        send_turn=lambda _r: None,
+        stop_motion=lambda: None,
+        drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False, control_hz=10.0, cold_start_exit=True),
+    )
+    pos = [0.0, 0.0]
+    nav._est = lambda: {"state": "localized", "xy": (pos[0], pos[1]), "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav.session.mode = "explore"
+    nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
+        {"state": "blocked", "reason": "start_unknown", "forward": 0.0, "turn_rate": 0.0}
+    )
+    nav._clearance = (2.5, 1.5, 1.5)
+    nav._floor_safe = (True, 500, 0, False)
+    nav._near = False
+    nav._map_updates = 10
+    nav._map_published_kf = 58
+    nav._kf_next_id = 64  # 最新提交帧为 63
+
+    nav._stereo_at = 1.0
+    nav._control_tick(1.0)
+    assert nav._last_step["state"] == "blind_spot_exit"
+    pos[0] = 1.7
+    nav._stereo_at = 3.0
+    nav._control_tick(3.0)
+    assert nav._blind_exit_used is True
+    assert nav._last_step["state"] == "wait_map" and nav._last_step["reason"] == "blind_exit_wait_map"
+
+    # 旧帧（59 < 63）推高 map_updates 仍继续等待
+    nav._map_updates = 11
+    nav._map_published_kf = 59
+    nav._stereo_at = 5.0
+    nav._control_tick(5.0)
+    assert nav._last_step["state"] == "wait_map"
+
+    # 含 63 帧的新图发布后退出等待（若 session 仍报 start_unknown 则如实露出 blocked）
+    nav._map_published_kf = 63
+    nav._stereo_at = 5.5
+    nav._control_tick(5.5)
+    assert nav._last_step["state"] == "blocked" and nav._last_step["reason"] == "start_unknown"
+
+    # 超时 6.0 s 也必退出等待（不永久挂起）
+    nav._blind_exit_used = False
+    nav._reset_avoid()
+    pos[0] = 0.0
+    nav._map_published_kf = 60
+    nav._stereo_at = 20.0
+    nav._control_tick(20.0)
+    pos[0] = 1.8
+    nav._stereo_at = 21.0
+    nav._control_tick(21.0)
+    assert nav._last_step["state"] == "wait_map"
+    nav._stereo_at = 27.5
+    nav._control_tick(27.5)
+    assert nav._last_step["state"] == "blocked"
+
+    # dsh_nav_ctl._wait_loop 宽限窗校验
+    spec = importlib.util.spec_from_file_location("dsh_nav_ctl_grace_test", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def _run_wait(seq: list[tuple[float, dict]]):
+        idx = {"i": 0}
+        cancelled = {"n": 0}
+        class _Cli:
+            def get(self, _path):
+                i = min(idx["i"], len(seq) - 1)
+                idx["i"] += 1
+                return seq[i][1]
+            def post(self, _path, _body):
+                cancelled["n"] += 1
+                return {"ok": True}
+        monkeypatch.setattr(mod.time, "monotonic", lambda: seq[min(max(idx["i"] - 1, 0), len(seq) - 1)][0])
+        monkeypatch.setattr(mod.time, "sleep", lambda _dt: None)
+        res = mod._wait_loop(_Cli(), timeout_s=40.0, poll_s=0.25, stall_s=30.0, blocked_s=4.0, auto_cancel=True)
+        return res, cancelled["n"]
+
+    def _st(mode, state, reason, x=0.0):
+        return {"running": True, "mode": mode, "pose": {"xy_m": [x, 0.0], "theta_rad": 0.0},
+                "last_step": {"state": state, "reason": reason}, "last_plan": {}, "semantic": {}}
+
+    # 脱盲缓行后 6 s 都在 start_unknown，第 7 s 恢复 following 并完成 -> 不应被 4 s blocked_s 误取消
+    res_ok, n_c = _run_wait([
+        (0.0, _st("explore", "blind_spot_exit", "start_unknown", 0.0)),
+        (1.0, _st("explore", "blind_spot_exit", "start_unknown", 1.7)),
+        (2.0, _st("explore", "blocked", "start_unknown", 1.7)),
+        (7.0, _st("explore", "blocked", "start_unknown", 1.7)),
+        (8.0, _st("explore", "following", "ok", 2.0)),
+        (9.0, _st("done", "done", "no_frontier", 3.0)),
+    ])
+    assert res_ok["ok"] is True and n_c == 0
+
+    # 超过 12 s 宽限 + 4 s blocked_s 仍 blocked -> 正常取消
+    res_fail, n_c2 = _run_wait([
+        (0.0, _st("explore", "blind_spot_exit", "start_unknown", 1.7)),
+        (10.0, _st("explore", "blocked", "start_unknown", 1.7)),
+        (12.5, _st("explore", "blocked", "start_unknown", 1.7)),
+        (17.0, _st("explore", "blocked", "start_unknown", 1.7)),
+    ])
+    assert res_fail["ok"] is False and res_fail["done_reason"] == "blocked:start_unknown" and n_c2 == 1
+
+    # 仅原地 start_unknown_scan 未真正走出去 -> 不给 12 s 宽限，按正常 4 s 取消
+    res_scan, n_c3 = _run_wait([
+        (0.0, _st("explore", "stalled_scan", "start_unknown_scan", 0.0)),
+        (1.0, _st("explore", "blocked", "start_unknown", 0.0)),
+        (5.5, _st("explore", "blocked", "start_unknown", 0.0)),
+    ])
+    assert res_scan["ok"] is False and res_scan["done_reason"] == "blocked:start_unknown" and n_c3 == 1

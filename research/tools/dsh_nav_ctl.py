@@ -258,6 +258,7 @@ def _wait_loop(
     ref_th: float | None = None
     blocked_streak = 0
     plan_blocked_since: float | None = None
+    blind_exit_moved_at: float | None = None
     seen_active = False
     last_st: dict[str, Any] = {}
 
@@ -364,6 +365,13 @@ def _wait_loop(
                 out_end["cancelled"] = _maybe_cancel(cli, auto_cancel)
             return out_end
 
+        if step_state == "blind_spot_exit":
+            blind_exit_moved_at = now
+        elif step_reason == "blind_exit_wait_map" and blind_exit_moved_at is None:
+            blind_exit_moved_at = now
+        elif step_state in ("following", "turning"):
+            blind_exit_moved_at = None
+
         fatal_reason = (
             step_reason if (step_state == "blocked" and step_reason in _FATAL_BLOCKED_REASONS)
             else (
@@ -372,7 +380,12 @@ def _wait_loop(
                 else ""
             )
         )
-        if blocked_s > 0 and fatal_reason:
+        in_blind_grace = (
+            fatal_reason == "start_unknown"
+            and blind_exit_moved_at is not None
+            and (now - blind_exit_moved_at) < 12.0
+        )
+        if blocked_s > 0 and fatal_reason and not in_blind_grace:
             if plan_blocked_since is None:
                 plan_blocked_since = now
             elif (now - plan_blocked_since) >= float(blocked_s):

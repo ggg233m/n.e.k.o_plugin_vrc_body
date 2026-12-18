@@ -82,6 +82,28 @@ def hmd_to_base_rotation(r_hmd: np.ndarray) -> np.ndarray:
     return C_BASE.T @ np.asarray(r_hmd, float).reshape(3, 3) @ C_BASE
 
 
+_SCIPY_PREWARM_LOCK = threading.Lock()
+_SCIPY_PREWARM_STARTED = False
+
+
+def _prewarm_scipy_sparse_async() -> None:
+    """进程内仅触发一次后台导入 scipy.sparse/csgraph，消除首次 n>1 frontiers/大图 A* 的 ~0.6 s 抖动。"""
+    global _SCIPY_PREWARM_STARTED
+    with _SCIPY_PREWARM_LOCK:
+        if _SCIPY_PREWARM_STARTED:
+            return
+        _SCIPY_PREWARM_STARTED = True
+
+    def _load() -> None:
+        try:
+            from scipy.sparse import csr_matrix  # noqa: F401
+            from scipy.sparse.csgraph import dijkstra  # noqa: F401
+        except Exception:  # noqa: BLE001 - 无 scipy 时各调用点自有 heapq 回退
+            pass
+
+    threading.Thread(target=_load, name="navmesh-scipy-prewarm", daemon=True).start()
+
+
 @dataclass
 class OnlineNavConfig:
     # 世界米 = 追踪米 × world_scale（随 avatar 变）。唯一真值源：__post_init__ 把它推给 mapper / loop，
@@ -1808,6 +1830,9 @@ class OnlineNavigator:
         self._blind_exit_since = -math.inf
         self._blind_exit_scan_since = -math.inf
         self._blind_exit_used = False
+        self._blind_exit_done_at = -math.inf
+        self._blind_exit_done_updates = -1
+        self._blind_exit_done_kf = -1
         self._avoid_stopped = False
         self._avoid_pivot_sign = 1.0
         self._avoid_pivot_locked = False
@@ -1883,6 +1908,7 @@ class OnlineNavigator:
         self._last_mapped_kf: tuple[int, np.ndarray] | None = None
         self._kf_policy: KeyframePolicy | None = None
         self._map_updates = 0
+        self._map_published_kf = -1
         # 2026-10-29：节流**自适应**的两个观测（只在建图线程写）。
         # 记住上一轮醒来时队列里还剩多少帧没吃；>0 = 建图跟不上采集。
         # 见 _mapping_loop 里 wait 的算法：有积压时不再死等 map_min_interval_s。
@@ -1927,9 +1953,16 @@ class OnlineNavigator:
         # 高度分带/表面层快照（mapping 线程在 _nav_lock 内随 session.apply 原子发布，HTTP 线程只读引用）。
         self._band_snap: dict[str, Any] | None = None
         self._layer_snap: dict[str, Any] | None = None
-        # 跨会话地点检索（P0）：tracker 在 start() 里创建，mapping 线程喂数据。
+        # 跨会话地点检索（P0）：tracker 在 start() 里创建，后台查询线程消费，不阻塞建图线程。
         self._xs: XSessionTracker | None = None
         self._xs_reason = "not_started"
+        self._xs_q: queue.Queue[Any] | None = None
+        self._xs_eof: threading.Event | None = None
+        self._xs_stop: threading.Event | None = None
+        self._xs_thread: threading.Thread | None = None
+        self._xs_worker_target: XSessionTracker | None = None
+        self._xs_confirmed: list[dict[str, Any]] = []
+        self._xs_dropped = 0
         # 世界先验消费（P0.3b）：constraints 喂给 consumer，由它在线估 gauge 后注入。
         self._prior: PriorConsumer | None = None
         # 会话末自动采纳（P0.3b）：write_back 成功后后台线程跑 align_into_auto。
@@ -1948,6 +1981,8 @@ class OnlineNavigator:
             self._semantic_last_status: dict[str, Any] | None = None
             self._semantic_reproj_busy = False
             self._semantic_reproj_thread: threading.Thread | None = None
+            self._semantic_save_busy = False
+            self._semantic_save_thread: threading.Thread | None = None
         self._semantic_dark_skipped = 0
         self._active_landmark: dict[str, Any] | None = None
         self._landmark_fallback_tried = False
@@ -2059,6 +2094,7 @@ class OnlineNavigator:
             self._threads = threads
         for t in threads:
             t.start()
+        _prewarm_scipy_sparse_async()
         return self.status()
 
     def _apply_avatar_scale(self, avatar: dict[str, Any]) -> None:
@@ -2365,8 +2401,16 @@ class OnlineNavigator:
 
     # ---- 跨会话地点检索（P0）----
     def _begin_xsession(self) -> None:
-        """世界索引装载在 tracker 的后台线程里做，start() 不阻塞。依赖记忆会话（world_key + 目录）。"""
+        """世界索引装载在 tracker 的后台线程里做，查询/验证交由独立 ``navmesh-xsession-query`` 线程执行，
+        避免在慢速硬盘上同步读历史 ``kf/*.npz`` 阻塞建图线程。依赖记忆会话（world_key + 目录）。"""
         self._xs = None
+        self._xs_q = None
+        self._xs_eof = None
+        self._xs_stop = None
+        self._xs_thread = None
+        self._xs_worker_target = None
+        self._xs_confirmed = []
+        self._xs_dropped = 0
         mem = self._mem
         if mem is None:
             self._xs_reason = self._mem_reason or "memory_not_configured"
@@ -2376,9 +2420,11 @@ class OnlineNavigator:
             return
         try:
             wdir = mem.dir.parent.parent          # <root>/<world>/sessions/<sid> → <root>/<world>
-            self._xs = XSessionTracker(self.cfg.xsession, wdir, mem.session_id, session_dir=mem.dir,
-                                       world_scale=self.cfg.world_scale)
+            xs = XSessionTracker(self.cfg.xsession, wdir, mem.session_id, session_dir=mem.dir,
+                                 world_scale=self.cfg.world_scale)
+            self._xs = xs
             self._xs_reason = ""
+            self._start_xs_worker(xs)
         except Exception as exc:                  # noqa: BLE001 - 检索坏了导航照常
             self._xs, self._xs_reason = None, f"init_error:{type(exc).__name__}"
             self._fail("xsession", exc)
@@ -2395,6 +2441,93 @@ class OnlineNavigator:
         except Exception as exc:                  # noqa: BLE001 - 先验坏了导航照常
             self._prior = None
             self._fail("prior", exc)
+
+    def _start_xs_worker(self, xs: XSessionTracker) -> None:
+        """为 ``xs`` 启动单写者后台查询线程，把 ``on_keyframe`` 的磁盘读与验证移出建图线程。"""
+        with self._state_lock:
+            gen = self._gen
+            stop_ev = self._stop
+        xs_q: queue.Queue[Any] = queue.Queue(maxsize=256)
+        xs_eof = threading.Event()
+        xs_stop = threading.Event()
+        th = threading.Thread(
+            target=self._xs_worker_loop,
+            args=(xs, xs_q, xs_eof, xs_stop, gen, stop_ev),
+            name="navmesh-xsession-query",
+            daemon=True,
+        )
+        with self._state_lock:
+            self._xs_q = xs_q
+            self._xs_eof = xs_eof
+            self._xs_stop = xs_stop
+            self._xs_thread = th
+            self._xs_worker_target = xs
+            self._xs_confirmed = []
+            self._xs_dropped = 0
+        th.start()
+
+    def _xs_worker_loop(
+        self,
+        xs: XSessionTracker,
+        xs_q: queue.Queue[Any],
+        xs_eof: threading.Event,
+        xs_stop: threading.Event,
+        gen: int,
+        stop_ev: threading.Event,
+    ) -> None:
+        while not xs_stop.is_set():
+            try:
+                item = xs_q.get(timeout=0.05 if (xs_eof.is_set() or stop_ev.is_set()) else 0.2)
+            except queue.Empty:
+                if xs_eof.is_set() or stop_ev.is_set():
+                    break
+                continue
+            if item is None or xs_stop.is_set():
+                break
+            k, feat, dist_m, R_map, refresh = item
+            try:
+                confirmed = xs.on_keyframe(k, feat, dist_m, R_map, refresh)
+            except Exception as exc:  # noqa: BLE001 - 检索出错禁用自身，不杀建图线程
+                with self._state_lock:
+                    if not self._is_stale(gen, stop_ev) and self._xs is xs:
+                        self._fail_locked("xsession", exc)
+                        self._xs = None
+                return
+            if confirmed:
+                with self._state_lock:
+                    if not self._is_stale(gen, stop_ev) and self._xs is xs and self._prior is not None:
+                        self._xs_confirmed.extend(confirmed)
+
+    def _stop_xs_worker(self, timeout_s: float = 5.0) -> bool:
+        """在 ``write_back`` 前排空并等待跨会话查询线程退出；超时则置停止旗并返回 False 防止并发写 ``_words``。"""
+        with self._state_lock:
+            xs_q = self._xs_q
+            xs_eof = self._xs_eof
+            xs_stop = self._xs_stop
+            xs_th = self._xs_thread
+            self._xs_q = None
+            self._xs_eof = None
+            self._xs_stop = None
+            self._xs_thread = None
+            self._xs_worker_target = None
+            self._xs_confirmed.clear()
+        if xs_eof is not None:
+            xs_eof.set()
+        if xs_q is not None:
+            try:
+                xs_q.put_nowait(None)
+            except queue.Full:
+                pass
+        if xs_th is None or xs_th is threading.current_thread():
+            return True
+        budget = max(0.0, float(timeout_s))
+        drain_s = min(2.5, budget)
+        xs_th.join(timeout=drain_s)
+        if xs_th.is_alive():
+            if xs_stop is not None:
+                xs_stop.set()
+            xs_th.join(timeout=max(0.0, budget - drain_s))
+        return not xs_th.is_alive()
 
     # ---- 在线增量 3D 语义 OBB 建图 ----
     def _semantic_target_path(self) -> Path | None:
@@ -2540,6 +2673,7 @@ class OnlineNavigator:
             gen = self._gen
             self._semantic = None
             self._semantic_reproj_busy = False
+            self._semantic_save_busy = False
             self._semantic_vlm = None
             self._semantic_save_path_str = None
             self._semantic_saved_rev = -1
@@ -2644,7 +2778,13 @@ class OnlineNavigator:
             self._refresh_landmark_goal(sm=target, gen=gen)
         self._sync_semantic_hazards(target, force_if_any=False, gen=gen, sid=sid, stop_ev=stop_ev)
 
-    def _save_semantic(self, *, sm: IncrementalSemanticMap | None = None, force: bool = False) -> None:
+    def _save_semantic(
+        self,
+        *,
+        sm: IncrementalSemanticMap | None = None,
+        force: bool = False,
+        path: Path | None = None,
+    ) -> None:
         with self._state_lock:
             target = self._semantic if sm is None else sm
             last_rev = self._semantic_saved_rev
@@ -2652,11 +2792,11 @@ class OnlineNavigator:
             return
         if not force and int(getattr(target, "revision", 0)) <= last_rev:
             return
-        path = self._semantic_target_path()
-        if path is None:
+        dst = self._semantic_target_path() if path is None else Path(path)
+        if dst is None:
             return
         try:
-            saved_rev_raw = target.save(path)
+            saved_rev_raw = target.save(dst)
             saved_rev = int(getattr(target, "revision", 0)) if saved_rev_raw is None else int(saved_rev_raw)
             now = self._clock()
             with self._state_lock:
@@ -2665,9 +2805,50 @@ class OnlineNavigator:
                     self._semantic_saved_at = max(self._semantic_saved_at, now)
                     if saved_rev > self._semantic_saved_rev:
                         self._semantic_saved_rev = saved_rev
-                    self._semantic_save_path_str = str(path)
+                    self._semantic_save_path_str = str(dst)
         except Exception as exc:  # noqa: BLE001
             self._fail("semantic_save", exc)
+
+    def _schedule_semantic_save(self, sm: IncrementalSemanticMap) -> None:
+        """周期语义快照在非重叠后台线程落盘，避免 ``_write_atomic`` 的 ``os.fsync`` 阻塞建图线程。"""
+        with self._state_lock:
+            if self._semantic is not sm or self._semantic_save_busy:
+                return
+            last_rev = self._semantic_saved_rev
+            gen = self._gen
+            stop_ev = self._stop
+        if not sm.cfg.auto_save or int(getattr(sm, "revision", 0)) <= last_rev:
+            return
+        dst = self._semantic_target_path()
+        if dst is None:
+            return
+        sid = getattr(sm, "_session_id", None)
+        with self._state_lock:
+            if self._semantic is not sm or self._semantic_save_busy or self._is_stale(gen, stop_ev):
+                return
+            self._semantic_save_busy = True
+
+        def _run() -> None:
+            try:
+                if self._is_semantic_current(sm, gen=gen, sid=sid, stop_ev=stop_ev):
+                    self._save_semantic(sm=sm, force=False, path=dst)
+            finally:
+                with self._state_lock:
+                    if self._semantic is sm:
+                        self._semantic_save_busy = False
+
+        th = threading.Thread(target=_run, name="navmesh-sem-save", daemon=True)
+        with self._state_lock:
+            self._semantic_save_thread = th
+        try:
+            th.start()
+        except Exception:
+            with self._state_lock:
+                if self._semantic is sm:
+                    self._semantic_save_busy = False
+                if self._semantic_save_thread is th:
+                    self._semantic_save_thread = None
+            raise
 
     def _end_semantic(self) -> None:
         with self._state_lock:
@@ -2675,6 +2856,8 @@ class OnlineNavigator:
             worker = self._semantic_vlm
             reproj_th = self._semantic_reproj_thread
             self._semantic_reproj_thread = None
+            save_th = self._semantic_save_thread
+            self._semantic_save_thread = None
         if worker is not None:
             try:
                 worker.shutdown(wait=False)
@@ -2691,6 +2874,8 @@ class OnlineNavigator:
                 self._fail("semantic_close", exc)
         if reproj_th is not None and reproj_th.is_alive() and reproj_th is not threading.current_thread():
             reproj_th.join(timeout=2.0)
+        if save_th is not None and save_th.is_alive() and save_th is not threading.current_thread():
+            save_th.join(timeout=2.0)
         cleared_cur = sm is None
         if sm is not None:
             if self.loops is not None:
@@ -2963,6 +3148,10 @@ class OnlineNavigator:
         """
         xs = self._xs
         if xs is None:
+            self._stop_xs_worker(timeout_s=1.0)
+            return
+        if not self._stop_xs_worker(timeout_s=5.0):
+            self._fail("xsession_end", RuntimeError("xsession query worker still alive"))
             return
         try:
             wb = xs.write_back(self._mem_table())
@@ -3992,6 +4181,9 @@ class OnlineNavigator:
         self._blind_exit_origin = None
         self._blind_exit_since = -math.inf
         self._blind_exit_scan_since = -math.inf
+        self._blind_exit_done_at = -math.inf
+        self._blind_exit_done_updates = -1
+        self._blind_exit_done_kf = -1
 
     def _update_fall_state(self, tick: float, T_dr: np.ndarray) -> None:
         """检测持续自由落体（掉出地图）与落地/重生事件，避免污染既有地图并触发重定位。
@@ -4420,6 +4612,7 @@ class OnlineNavigator:
                                 self._pending[:0] = pending[i:]
                         return
                     if kind == "kf":
+                        _tkf0 = time.perf_counter()
                         k, pts, T, dist, feat, t_kf, refresh, thumb, imgs = item[:9]
                         sem_payload = item[9] if len(item) > 9 else None
                         fast_turn = bool(item[10]) if len(item) > 10 else False
@@ -4503,10 +4696,13 @@ class OnlineNavigator:
                             continue
                         dirty = True
                         found = []
+                        _tkf_l0 = time.perf_counter()
                         if self.loops is None:
                             if jumped:
                                 self._last_applied_jump_seq = kf_jump_seq
+                            _tkf_l1 = _tkf_l0
                             self.mapper.add_keyframe(k, pts, T, osc_dist_m=dist, t_s=t_kf)
+                            _tkf_m1 = time.perf_counter()
                         else:
                             # refresh 为原地补帧、fast_turn 为快转帧（frame_timing 阈值 _FT_FAST_TURN_DPS，hmd 维持 kf_defer_dps）：
                             # fast_turn 一律屏蔽 feat（含下方 _xs / mem），避免快转残留偏角帧污染词袋；
@@ -4526,8 +4722,10 @@ class OnlineNavigator:
                                     break_fn()
                                 self._last_applied_jump_seq = kf_jump_seq
                             found = self.loops.add_keyframe(k, T, dist, loop_feat)
+                            _tkf_l1 = time.perf_counter()
                             # 关键帧按修正后的位姿入图；回环后所有关键帧整体换位姿。
                             self.mapper.add_keyframe(k, pts, self.loops.pose(k), osc_dist_m=dist, t_s=t_kf)
+                            _tkf_m1 = time.perf_counter()
                         batch_kf += 1
                         if refresh:
                             # 原地补帧：上一帧的点云让给这帧；它的位姿、轨迹、回环节点都留着。
@@ -4539,22 +4737,34 @@ class OnlineNavigator:
                         if self._kf_last_xy is None or not np.allclose(xy2, self._kf_last_xy, atol=1e-6):
                             self._kf_unique += 1
                             self._kf_last_xy = xy2
+                        _tkf_mem0 = time.perf_counter()
                         mem = self._mem
                         if mem is not None:
                             self._mem_rows[k] = (T.copy(), float(dist), t_kf - (self._started_at or t_kf))
                             mem.keyframe(k, None if fast_turn else feat, thumb, refresh)
-                        if self._xs is not None:
-                            try:
-                                # 跨会话查询+验证；T 的旋转来自 HMD（yaw 门的外部真值）。
-                                # 返回值 = 本帧确认的约束 —— 先验消费拿它当 gauge 的原料。
-                                confirmed = self._xs.on_keyframe(k, None if fast_turn else feat, float(dist), T[:3, :3], refresh)
-                                if confirmed and self._prior is not None:
-                                    self._prior.add_constraints(confirmed)
-                            except Exception as exc:  # noqa: BLE001 - 检索出错禁用自身，不杀建图线程
-                                with self._state_lock:
-                                    if not self._is_stale(gen, stop_ev):
-                                        self._fail_locked("xsession", exc)
-                                        self._xs = None
+                        _tkf_xs0 = time.perf_counter()
+                        xs = self._xs
+                        if xs is not None:
+                            xs_feat = None if fast_turn else feat
+                            xs_q = self._xs_q
+                            if xs_q is not None and self._xs_worker_target is xs:
+                                try:
+                                    xs_q.put_nowait((k, xs_feat, float(dist), T[:3, :3].copy(), refresh))
+                                except queue.Full:
+                                    self._xs_dropped += 1
+                            else:
+                                try:
+                                    # 跨会话查询+验证；T 的旋转来自 HMD（yaw 门的外部真值）。
+                                    # 返回值 = 本帧确认的约束 —— 先验消费拿它当 gauge 的原料。
+                                    confirmed = xs.on_keyframe(k, xs_feat, float(dist), T[:3, :3], refresh)
+                                    if confirmed and self._prior is not None:
+                                        self._prior.add_constraints(confirmed)
+                                except Exception as exc:  # noqa: BLE001 - 检索出错禁用自身，不杀建图线程
+                                    with self._state_lock:
+                                        if not self._is_stale(gen, stop_ev):
+                                            self._fail_locked("xsession", exc)
+                                            self._xs = None
+                        _tkf_rec0 = time.perf_counter()
                         if rec is not None:
                             rec.keyframe(k, pts, T, T if self.loops is None else self.loops.pose(k), dist, feat,
                                          images=imgs, copy_images=False)
@@ -4585,6 +4795,7 @@ class OnlineNavigator:
                                 self._prior.note_map_moved()
                             if self._semantic is not None:
                                 self._schedule_semantic_pose_update(moved * c.world_scale)
+                        _tkf_sem0 = time.perf_counter()
                         with self._state_lock:
                             sm = self._semantic if not self._is_stale(gen, stop_ev) else None
                         if sm is not None:
@@ -4653,6 +4864,24 @@ class OnlineNavigator:
                                         )
                             except Exception as exc:  # noqa: BLE001 - 语义入帧失败不拖垮建图
                                 self._fail_if_current("semantic_kf", exc, gen, stop_ev)
+                        _tkf_end = time.perf_counter()
+                        _kf_ms = (_tkf_end - _tkf0) * 1000.0
+                        if rec is not None and math.isfinite(_kf_ms) and _kf_ms >= 250.0:
+                            try:
+                                rec.line("events", {
+                                    "kind": "kf_slow", "k": int(k), "t": t_kf,
+                                    "ms": round(_kf_ms, 1), "refresh": bool(refresh),
+                                    "seg": {
+                                        "loop": round((_tkf_l1 - _tkf_l0) * 1000.0, 1),
+                                        "mapper": round((_tkf_m1 - _tkf_l1) * 1000.0, 1),
+                                        "mem": round((_tkf_xs0 - _tkf_mem0) * 1000.0, 1),
+                                        "xs": round((_tkf_rec0 - _tkf_xs0) * 1000.0, 1),
+                                        "rec": round((_tkf_sem0 - _tkf_rec0) * 1000.0, 1),
+                                        "sem": round((_tkf_end - _tkf_sem0) * 1000.0, 1),
+                                    },
+                                })
+                            except Exception:  # noqa: BLE001 - 诊断日志不得拖垮建图线程
+                                pass
                         if self.loops is not None:
                             loop_status = self.loops.status()
                             new_off = np.asarray(self.loops.offset(), dtype=float).copy()
@@ -4700,7 +4929,7 @@ class OnlineNavigator:
                     self._schedule_semantic_pose_update(0.0)
                 if (sm_tick is not None and sm_tick.cfg.auto_save
                         and self._clock() - last_saved_at >= sm_tick.cfg.save_interval_s):
-                    self._save_semantic()
+                    self._schedule_semantic_save(sm_tick)
                 if self._is_stale(gen, stop_ev):
                     return
                 mem = self._mem
@@ -4717,6 +4946,14 @@ class OnlineNavigator:
                         if table is not None and not self._is_stale(gen, stop_ev):
                             mem.poses(table)
                             self._mem_flushed_at = self._clock()
+                if self._prior is not None:
+                    xs_batch: list[dict[str, Any]] = []
+                    with self._state_lock:
+                        if self._xs_confirmed and not self._is_stale(gen, stop_ev):
+                            xs_batch, self._xs_confirmed = self._xs_confirmed, []
+                    if xs_batch:
+                        self._prior.add_constraints(xs_batch)
+                        dirty = True
                 if dirty and len(self.mapper) and not self._is_stale(gen, stop_ev):
                     # 🔴 2026-10-29 节流自适应：**有积压就不等**。
                     #
@@ -4834,6 +5071,8 @@ class OnlineNavigator:
                         batch_kf = 0
                         dirty = False
                         self._map_updates += 1
+                        if self._last_mapped_kf is not None:
+                            self._map_published_kf = int(self._last_mapped_kf[0])
                         # 2026-10-29 修：判据原来是「因 map_max_kf_per_batch 上限被截断的 kf 数」，
                         # 而 20261029_060258 实测每批平均只有 3.23 帧 < 上限 4 ⇒ **永不触发**，
                         # map_throttle_skips 全程 0。真实积压信号是「这一轮处理完后队列里还有」。
@@ -5143,6 +5382,11 @@ class OnlineNavigator:
                     blind_active = True
                 else:
                     self._blind_exit_used = True
+                    self._blind_exit_done_at = tick
+                    self._blind_exit_done_updates = int(self._map_updates)
+                    with self._state_lock:
+                        self._blind_exit_done_kf = int(self._kf_next_id) - 1
+                    self._request_map_update()
             else:
                 if (tick - self._blind_exit_scan_since) <= 12.0:
                     scan_r = math.radians(30.0)
@@ -5162,8 +5406,37 @@ class OnlineNavigator:
             self._blind_exit_origin = None
             self._blind_exit_since = -math.inf
             self._blind_exit_scan_since = -math.inf
+            self._blind_exit_done_at = -math.inf
+            self._blind_exit_done_updates = -1
+            self._blind_exit_done_kf = -1
             if out.get("state") in ("following", "turning"):
                 self._blind_exit_used = False
+        if (not blind_active and mode == "explore"
+                and out.get("state") in ("blocked", "stalled_scan")
+                and out.get("reason") in ("start_unknown", "stall_start_unknown")
+                and self._blind_exit_done_at > -math.inf):
+            wait_age = tick - self._blind_exit_done_at
+            waiting_map = (
+                int(self._map_updates) <= self._blind_exit_done_updates
+                or int(self._map_published_kf) < self._blind_exit_done_kf
+            )
+            # 脱盲缓行刚停下时新关键帧可能仍在建图队列里；在拿到包含该帧的新一次 map_updates 前
+            # （最多等 6.0 s）先报 wait_map/blind_exit_wait_map，避免上层立刻误判 blocked。
+            if 0.0 <= wait_age <= 6.0 and waiting_map:
+                forward = 0.0
+                turn_rate = 0.0
+                step_info = {
+                    "state": "wait_map",
+                    "reason": "blind_exit_wait_map",
+                    "forward": 0.0,
+                    "turn_rate": 0.0,
+                    "wait_s": round(wait_age, 2),
+                }
+                blind_active = True
+            else:
+                self._blind_exit_done_at = -math.inf
+                self._blind_exit_done_updates = -1
+                self._blind_exit_done_kf = -1
         if blind_active:
             with self._nav_lock:
                 if self._avoid_reset_gen == step_avoid_gen:
@@ -5756,7 +6029,7 @@ class OnlineNavigator:
             "uptime_s": None if self._started_at is None else round(now - self._started_at, 1),
             "recording": None if self.recorder is None else self.recorder.status(),
             "memory": self._mem.status() if self._mem is not None else {"active": False, "reason": self._mem_reason},
-            "xsession": self._xs.status() if self._xs is not None else {"active": False, "reason": self._xs_reason},
+            "xsession": (xs_ref.status() if (xs_ref := self._xs) is not None else {"active": False, "reason": self._xs_reason}),
             # 世界先验消费（P0.3b）：state = ok / gauge_*（质量闸）/ no_prior / ...；applied = 最近一次
             # 叠进栅格的格数（in_crop / applied_free / applied_occ / blocked_walked）。
             "prior": (self._prior.status() if self._prior is not None else

@@ -1817,13 +1817,13 @@ class XSessionTracker:
                "new_dist_m": round(dist_m, 2),
                "t_ab": [round(float(v), 4) for v in t_ab],
                "R_ab": [[round(float(v), 5) for v in row] for row in rel["R_ab"]]}
-        try:                                          # 约束落盘：append-only，坏不了先验
+        try:                                          # 约束落盘：append-only，坏不了先验（读侧 _read_constraints 会跳过截断尾行；
+                                                      # 不调 os.fsync，避免在机械硬盘上每帧触发全盘写屏障拖慢建图与录制线程）
             xdir = self.world_dir / "xsession"
             xdir.mkdir(parents=True, exist_ok=True)
             with open(xdir / "constraints.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 f.flush()
-                os.fsync(f.fileno())
         except OSError:
             pass                                      # 写盘失败只丢留痕，不影响内存态
         with self._lock:
