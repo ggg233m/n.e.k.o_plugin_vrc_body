@@ -2339,19 +2339,30 @@ class NavSession:
     BLOCK_R_M = 0.45            # 标记半径（世界米）；比 radius_m 0.25 宽，留出贴边通过余量
     MIN_EXPLORE_DIST_M = 0.65   # 探索前沿最小路径距离（世界米），避免选到 0.18 m 贴脸点触发 arrived->replan 活锁
     PREF_EXPLORE_DIST_M = 1.40  # 优先选 >= 1.4 m 的远处/宽阔前沿（无远前沿时再回退到 MIN_EXPLORE_DIST_M），减少原地补小缝
+    FRONTIER_BLACKLIST_R_M = 1.6      # 已到访/无进展/不可达前沿的局部冷却半径（世界米）
+    FRONTIER_BLACKLIST_TTL_S = 90.0   # 前沿冷却时长（秒）；到期自动恢复，避免永久漏图
+    FRONTIER_NEAR_VISITED_M = 1.05    # 接近当前目标该距离内若目标消失/缩至贴脸，记为已看过并冷却
+    FRONTIER_STALE_S = 12.0           # 持续追同一前沿超过该时长且既未逼近也未增图，拉黑换目标
+    FRONTIER_STALE_GAIN_M2 = 2.0      # 判定“正在增图”的最小 observed_free_m2 增量
+    FRONTIER_STALE_CLOSE_M = 0.8      # 判定“正在逼近”的最小距离缩短量
+    FRONTIER_LOCK_RATIO = 0.25        # 目标粘性：当前目标得分 >= 0.25 * best 时不中途换目标（新目标需 >=4× 更优）
     LOCAL_TURN_ALIGN_RAD = math.radians(20.0)   # local_stop 下仍允许原地转向目标，直到落入前向近距锥（~20°）
     LOCAL_TURN_MAX_S = 4.0                      # 单次 local_stop 原地转向兜底上限（防冻结朝向桩无限转）
     BLOCKED_HEADING_RAD = math.radians(35.0)    # 刚被近距障碍堵死的方向扇区半角；扫开后禁止原地 turning 立刻折返
 
     def __init__(self, mapper: KeyframeGridMapper, *, radius_m: float = 0.25,
-                 keep_m: float = 1.0, follow_cfg: Any = None,
+                 keep_m: float = 1.8, follow_cfg: Any = None,
                  request_update: Callable[[], Any] | None = None,
                  prior: Callable[[], Any] | None = None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 explore_speed_scale: float = 1.0,
+                 explore_pause_s: float = 0.0) -> None:
         self.mapper = mapper
         self.radius_m = radius_m
         self.keep_m = keep_m
         self.follow_cfg = follow_cfg
+        self.explore_speed_scale = float(explore_speed_scale)
+        self.explore_pause_s = max(0.0, float(explore_pause_s))
         # 卡住检测用的时钟。注入是为了让测试不用真等 2.5 s。
         self._clock = clock
         self._stuck_since: float | None = None
@@ -2382,6 +2393,13 @@ class NavSession:
         self.hazard_stamper: Callable[[NavGrid], int] | None = None
         # 跌落/悬崖记录：[(x_world, y_world, radius_m), ...]，本会话内持久刷为 OCC 且不随临时块撤回，防再次掉同一处。
         self._fall_hazards: list[tuple[float, float, float]] = []
+        # 已到访/无进展/不可达前沿冷却表（explore_lite 风格黑名单）：[(anchor_or_None, fallback_xy, expires_at), ...]。
+        # 挂关键帧锚点以便随回环平移，且跨连续 explore() 调用保留，防止在封不死的角落反复画圈。
+        self._frontier_bl: list[tuple[Any, tuple[float, float], float]] = []
+        self._exp_target_since: float | None = None
+        self._exp_target_free_m2: float | None = None
+        self._exp_target_dist_m: float | None = None
+        self._pause_until: float = -math.inf
         # 给了就异步：跟随器要重规划 / 到达 frontier 时只发请求，由建图线程去算；
         # 不给（离线回放、测试）就当场 on_map_update。
         self.request_update = request_update
@@ -2438,6 +2456,10 @@ class NavSession:
         self._awaiting = mode in ("goto", "explore")
         self._reset_stall(reset_budget=True)
         self._set_blocks([])
+        self._exp_target_since = None
+        self._exp_target_free_m2 = None
+        self._exp_target_dist_m = None
+        self._pause_until = -math.inf
 
     def goto(self, xy_world: tuple[float, float]) -> None:
         self._intent("goto", goal_req=(float(xy_world[0]), float(xy_world[1])))
@@ -2447,6 +2469,71 @@ class NavSession:
 
     def cancel(self) -> None:
         self._intent("idle")
+
+    def clear_frontier_blacklist(self) -> None:
+        """清空探索前沿冷却表（如手动重扫或切新区域时调用）。"""
+        self._frontier_bl.clear()
+
+    def _prune_frontier_bl(self, now: float) -> None:
+        if self._frontier_bl:
+            self._frontier_bl = [e for e in self._frontier_bl if e[2] > now]
+
+    def _blacklist_frontier(self, xy: tuple[float, float], now: float, *,
+                            ttl_s: float | None = None, anchor: Any = None) -> None:
+        x, y = float(xy[0]), float(xy[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return
+        self._prune_frontier_bl(now)
+        exp = float(now) + (float(self.FRONTIER_BLACKLIST_TTL_S) if ttl_s is None else float(ttl_s))
+        for i, (anc, fb, old_exp) in enumerate(self._frontier_bl):
+            px, py = (self._resolve(anc) or fb) if anc is not None else fb
+            if math.hypot(px - x, py - y) <= 0.6:
+                self._frontier_bl[i] = (anc, (x, y), max(old_exp, exp))
+                return
+        anc_new = anchor if anchor is not None else self._anchor_of((x, y))
+        self._frontier_bl.append((anc_new, (x, y), exp))
+        if len(self._frontier_bl) > 64:
+            self._frontier_bl = self._frontier_bl[-64:]
+
+    def _resolved_frontier_bl(self, now: float) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        for anc, fb, exp in self._frontier_bl:
+            if exp <= now:
+                continue
+            p = self._resolve(anc) if anc is not None else None
+            out.append(fb if p is None else p)
+        return out
+
+    @staticmethod
+    def _frontier_metrics(ng: NavGrid, fs: Sequence[Frontier]) -> list[tuple[float, float, float]]:
+        """批量计算每个前沿邻域（±1.6 m 窗口）的 (local_unk_m2, local_edge_m, clearance_m)。
+
+        只做两次整图 cv2.boxFilter（< 1 ms），避免受 1.5 m chunk 切片边界和整图外围同一块 UNK 连通域干扰。
+        """
+        if not fs:
+            return []
+        g = ng.grid
+        cw = max(float(ng.meta.cell_world_m), 1e-6)
+        kr = max(1, min(64, int(round(1.6 / cw))))
+        ksize = (2 * kr + 1, 2 * kr + 1)
+        unk_u8 = (g == UNK).astype(np.uint8)
+        edge_u8 = ((g == FREE) & (cv2.dilate(unk_u8, np.ones((3, 3), np.uint8)) > 0)).astype(np.uint8)
+        unk_sum = cv2.boxFilter(unk_u8, cv2.CV_32F, ksize, normalize=False, borderType=cv2.BORDER_CONSTANT)
+        edge_sum = cv2.boxFilter(edge_u8, cv2.CV_32F, ksize, normalize=False, borderType=cv2.BORDER_CONSTANT)
+        clr_arr = getattr(ng, "clearance", None)
+        cw2 = cw * cw
+        out: list[tuple[float, float, float]] = []
+        for f in fs:
+            rc = ng.to_cell(f.goal_xy_m)
+            if not ng.inside(rc):
+                out.append((0.0, 0.0, 0.0))
+                continue
+            r, c = int(rc[0]), int(rc[1])
+            lu = float(unk_sum[r, c]) * cw2
+            le = float(edge_sum[r, c]) * cw
+            cl = float(clr_arr[r, c]) if (clr_arr is not None and math.isfinite(float(clr_arr[r, c]))) else 0.0
+            out.append((lu, le, cl))
+        return out
 
     def add_fall_hazard(self, x_world: float, y_world: float, radius_m: float = 0.55) -> None:
         """记录跌落前的悬崖/边缘圆盘（世界米），后续规划不再走回同一落点（上限 16 个）。"""
@@ -2492,6 +2579,7 @@ class NavSession:
     def snapshot(self) -> dict[str, Any]:
         """``compute`` 需要的会话意图。调用方在锁里取，``compute`` 在锁外跑。"""
         self._sync_block_ids()
+        now = float(self._clock())
         return {
             "gen": self._gen,
             "mode": self.mode,
@@ -2500,6 +2588,11 @@ class NavSession:
             "blocks": [b for _, b in self._block_meta],
             "block_ids": [bid for bid, _ in self._block_meta],
             "fall_hazards": list(self._fall_hazards),
+            "frontier_blacklist": self._resolved_frontier_bl(now),
+            "exp_now": now,
+            "exp_target_since": self._exp_target_since,
+            "exp_target_free_m2": self._exp_target_free_m2,
+            "exp_target_dist_m": self._exp_target_dist_m,
         }
 
     def compute(self, est: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]:
@@ -2510,7 +2603,8 @@ class NavSession:
         测试/诊断代码整体替换（``mock.patch.object(NavSession, "compute", ...)``），
         签名一改那些替换就 TypeError。状态挂在实例上最省事。
         """
-        from .nav_follow import PathFollower
+        from dataclasses import replace as _dc_replace
+        from .nav_follow import FollowConfig, PathFollower
 
         _timing: dict[str, float] = {}
         self.last_timing = _timing
@@ -2596,9 +2690,10 @@ class NavSession:
             info["blocks"] = 0
             info["blocks_retracted"] = True
 
+        bl_add: list[tuple[float, float]] = []
         if mode == "explore":
             _t0 = time.perf_counter()
-            fs = frontiers(ng, here, limit=20)
+            fs = frontiers(ng, here, limit=200)
             _t("frontiers", _t0)
 
             def _is_unk_island() -> tuple[Any, bool]:
@@ -2624,7 +2719,7 @@ class NavSession:
                 _retract_blocks()
                 _t("build", _t0)
                 _t0 = time.perf_counter()
-                fs = frontiers(ng, here, limit=20)
+                fs = frontiers(ng, here, limit=200)
                 _t("frontiers", _t0)
                 sn, in_unk_island = _is_unk_island()
             if sn is None or in_unk_island:
@@ -2641,22 +2736,77 @@ class NavSession:
                 res["mode"], res["anchor"] = "done", None
                 info["reason"] = "no_frontier"
                 return res
+            exp_now = float(snap.get("exp_now", self._clock()))
+            bl_pts = list(snap.get("frontier_blacklist") or ())
+            bl_r = float(self.FRONTIER_BLACKLIST_R_M)
+            cur = self._resolve(anchor)
+            cur_free_m2 = float((stats or {}).get("observed_free_m2") or 0.0)
+            t_since = snap.get("exp_target_since")
+            t_free = snap.get("exp_target_free_m2")
+            t_dist = snap.get("exp_target_dist_m")
+            if cur is not None:
+                cur_d = math.hypot(cur[0] - float(here[0]), cur[1] - float(here[1]))
+                if t_since is not None and (exp_now - float(t_since)) >= float(self.FRONTIER_STALE_S):
+                    gained_m2 = cur_free_m2 - float(t_free or 0.0)
+                    closed_m = (float(t_dist) - cur_d) if t_dist is not None else 0.0
+                    if (gained_m2 < float(self.FRONTIER_STALE_GAIN_M2)
+                            and closed_m < float(self.FRONTIER_STALE_CLOSE_M)):
+                        bl_pts.append(cur)
+                        bl_add.append(cur)
+                        cur = None
+                        info["frontier_stale_blacklisted"] = True
+
+            def _is_bl(f: Frontier) -> bool:
+                fx, fy = float(f.goal_xy_m[0]), float(f.goal_xy_m[1])
+                return any(math.hypot(fx - bx, fy - by) <= bl_r for bx, by in bl_pts)
+
+            unbl_all = [f for f in fs if not _is_bl(f)]
+            info["frontiers_blacklisted"] = len(fs) - len(unbl_all)
             min_d = float(self.MIN_EXPLORE_DIST_M)
-            far = [f for f in fs if float(f.path_dist_m) >= min_d]
+            pref_d = float(self.PREF_EXPLORE_DIST_M)
+            cur_kept_close: Frontier | None = None
+            if cur is not None:
+                near_any = [
+                    f for f in unbl_all
+                    if math.hypot(f.goal_xy_m[0] - cur[0], f.goal_xy_m[1] - cur[1]) <= self.keep_m
+                ]
+                has_near_far = any(float(f.path_dist_m) >= min_d for f in near_any)
+                if near_any and not has_near_far:
+                    # 逼近当前目标至 (goal_tol, min_d) 时继续走完触发 arrived，避免提前放弃在角落折返。
+                    close_ok = [f for f in near_any if float(f.path_dist_m) > 0.35]
+                    if close_ok:
+                        cur_kept_close = min(close_ok, key=lambda f: f.path_dist_m)
+                if not has_near_far and cur_kept_close is None:
+                    if math.hypot(cur[0] - float(here[0]), cur[1] - float(here[1])) <= float(self.FRONTIER_NEAR_VISITED_M):
+                        bl_pts.append(cur)
+                        bl_add.append(cur)
+                        unbl_all = [f for f in unbl_all if not _is_bl(f)]
+                        info["frontiers_blacklisted"] = len(fs) - len(unbl_all)
+                    cur = None
+            far = [f for f in unbl_all if float(f.path_dist_m) >= min_d]
+            if cur_kept_close is not None and not _is_bl(cur_kept_close) and cur_kept_close not in far:
+                far.append(cur_kept_close)
             if not far:
+                if bl_add:
+                    res["frontier_blacklist_add"] = bl_add
+                if info["frontiers_blacklisted"] > 0 and not unbl_all:
+                    res["mode"], res["anchor"] = "done", None
+                    info["reason"] = "no_frontier"
+                    info["all_frontiers_blacklisted"] = True
+                    return res
                 # 所有前沿都在贴脸到点容差附近：不发极短瞬到路径（避免 arrived -> replan 零速活锁），
                 # 交由 step() 中的 _stall_scan 原地转头换视角。
                 res["anchor"] = None
                 info["accepted"] = False
                 info["reason"] = "frontier_too_close"
                 return res
-            pref_d = float(self.PREF_EXPLORE_DIST_M)
-            pool = [f for f in far if float(f.path_dist_m) >= pref_d] or far
+            metrics = self._frontier_metrics(ng, far)
             th_raw = est.get("theta")
             cur_th = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
-
-            def _f_score(f: Frontier) -> float:
+            scores: dict[int, float] = {}
+            for f, (lu, le, cl) in zip(far, metrics):
                 sz = max(0.2, min(float(f.size_m), 4.0))
+                eff_sz = max(sz, min(le * 0.65, 5.0))
                 dm = max(min_d, float(f.path_dist_m))
                 turn_pen = 1.0
                 if cur_th is not None:
@@ -2664,18 +2814,33 @@ class NavSession:
                     dy = float(f.goal_xy_m[1]) - float(here[1])
                     if dx * dx + dy * dy > 1e-6:
                         ang = abs(self._wrap_rad(math.atan2(dy, dx) - cur_th))
-                        turn_pen = 1.0 + 1.2 * (ang / math.pi)
-                return (sz ** 1.15) / ((dm + 1.5) * turn_pen)
-
-            scored = sorted(pool, key=_f_score, reverse=True)
-            pick = scored[0]
-            best_score = _f_score(pick)
-            cur = self._resolve(anchor)
+                        turn_pen = 1.0 + 0.5 * (ang / math.pi)
+                # 合成全 FREE 单测中 lu=0，退化为纯 size/dist/turn；实图里大块 UNK 门口显著优于角落小缝。
+                unk_gain = 1.0 if lu <= 1e-6 else (0.5 + min(lu, 10.0)) ** 0.55
+                clr_gain = 1.0 if cl <= 0.0 else (0.7 + 0.3 * min(cl / 0.8, 1.5))
+                scores[id(f)] = (eff_sz ** 1.15) * unk_gain * clr_gain / ((dm + 5.0) * turn_pen)
+            pool = [f for f in far if float(f.path_dist_m) >= pref_d] or far
+            pick = max(pool, key=lambda f: scores[id(f)])
+            best_score = scores[id(pick)]
             if cur is not None:
-                near = [f for f in scored if math.hypot(f.goal_xy_m[0] - cur[0], f.goal_xy_m[1] - cur[1]) <= self.keep_m]
-                if near and _f_score(near[0]) >= 0.45 * best_score:
-                    pick = near[0]
-            anchor = res["anchor"] = self._anchor_of(pick.goal_xy_m)
+                # 在全量 far（含 0.65..1.4 m 与 cur_kept_close）里找原目标，防止走到 1.35 m 时被 pool 踢掉而中途折返。
+                near = [f for f in far if math.hypot(f.goal_xy_m[0] - cur[0], f.goal_xy_m[1] - cur[1]) <= self.keep_m]
+                if near:
+                    best_near = max(near, key=lambda f: scores[id(f)])
+                    if scores[id(best_near)] >= float(self.FRONTIER_LOCK_RATIO) * best_score:
+                        pick = best_near
+            pick_xy = (float(pick.goal_xy_m[0]), float(pick.goal_xy_m[1]))
+            switched = (cur is None) or (math.hypot(pick_xy[0] - cur[0], pick_xy[1] - cur[1]) > self.keep_m)
+            pick_dist = math.hypot(pick_xy[0] - float(here[0]), pick_xy[1] - float(here[1]))
+            progressed = False
+            if not switched and t_since is not None:
+                if ((cur_free_m2 - float(t_free or 0.0)) >= float(self.FRONTIER_STALE_GAIN_M2)
+                        or (t_dist is not None and (float(t_dist) - pick_dist) >= float(self.FRONTIER_STALE_CLOSE_M))):
+                    progressed = True
+            res["exp_target_reset"] = bool(switched or progressed or t_since is None)
+            res["exp_free_m2"] = cur_free_m2
+            res["exp_dist_m"] = pick_dist
+            anchor = res["anchor"] = self._anchor_of(pick_xy)
         goal = self._resolve(anchor)
         if goal is None:
             res["mode"] = "idle"
@@ -2698,8 +2863,16 @@ class NavSession:
             _t("plan", _t0)
         res["contract"] = c
         info.update(c.to_dict())
+        if (not c.accepted) and mode == "explore" and goal is not None and not str(c.reason).startswith("start_"):
+            bl_add.append(goal)
+            res["anchor"] = None
+        if bl_add:
+            res["frontier_blacklist_add"] = bl_add
         if c.accepted:
-            res["follower"] = PathFollower(c.waypoints_xy_m, self.follow_cfg)
+            fcfg = self.follow_cfg
+            if mode == "explore" and abs(self.explore_speed_scale - 1.0) > 1e-6:
+                fcfg = _dc_replace(fcfg or FollowConfig(), speed_scale=self.explore_speed_scale)
+            res["follower"] = PathFollower(c.waypoints_xy_m, fcfg)
         return res
 
     def apply(self, res: dict[str, Any]) -> dict[str, Any]:
@@ -2721,7 +2894,21 @@ class NavSession:
             self._blocks_painted = int(res["blocks_painted"])
         if res.get("blocks_retracted"):
             self._blocks_dropped = int(getattr(self, "_blocks_dropped", 0)) + 1
+        bl_add = res.get("frontier_blacklist_add")
+        if bl_add:
+            now_bl = float(self._clock())
+            for pt in bl_add:
+                self._blacklist_frontier(pt, now_bl)
         self.mode, self._anchor, self.follower = res["mode"], res["anchor"], res["follower"]
+        if res["mode"] == "explore" and res["anchor"] is not None:
+            if res.get("exp_target_reset"):
+                self._exp_target_since = max(float(self._clock()), self._pause_until)
+                self._exp_target_free_m2 = float(res.get("exp_free_m2") or 0.0)
+                self._exp_target_dist_m = float(res.get("exp_dist_m") or 0.0)
+        else:
+            self._exp_target_since = None
+            self._exp_target_free_m2 = None
+            self._exp_target_dist_m = None
         if res["anchor"] is not None:
             self._goal_req = None
         if res["contract"] is not None:
@@ -2946,6 +3133,11 @@ class NavSession:
                 here = self._last_xy
                 if here is not None:
                     self._record_local_block(here, self._stuck_fwd, key, now)
+                    if self.mode == "explore" and self._anchor is not None:
+                        g_xy = self.goal_xy()
+                        if g_xy is not None:
+                            self._blacklist_frontier(g_xy, now, anchor=self._anchor)
+                        self._anchor = None
                     self._need_update(est)
             return None
         if self._scan_turn_since is None:
@@ -2977,6 +3169,11 @@ class NavSession:
             return {"state": "idle", "reason": "no_goal", **idle}
         if self.mode == "done":
             return {"state": "explore_done", "reason": "no_frontier", **idle}
+        if self.mode == "explore":
+            now_p = float(self._clock())
+            if now_p < self._pause_until:
+                return {"state": "wait_map", "reason": "frontier_pause",
+                        "pause_left_s": round(self._pause_until - now_p, 2), **idle}
         if self.follower is None:
             if self._awaiting and self.ng is not None:
                 return self._stall_scan(est, "wait_map", "replanning", idle) or {
@@ -3075,7 +3272,13 @@ class NavSession:
                 self._reset_stall(reset_budget=bool(dist_stuck >= 0.5))
         if out["state"] == "arrived":
             if self.mode == "explore":
+                reached_xy = self.goal_xy()
+                reached_anc = self._anchor
                 self._intent("explore")     # 到了就当看过，下一次更新选新的 frontier
+                if reached_xy is not None:
+                    self._blacklist_frontier(reached_xy, now, anchor=reached_anc)
+                if self.explore_pause_s > 0.0:
+                    self._pause_until = now + float(self.explore_pause_s)
                 self._need_update(est)
                 return {**out, "state": "frontier_reached"}
             self._intent("idle")

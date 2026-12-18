@@ -4942,3 +4942,134 @@ def test_loop_closer_early_stop_cooldown_and_reproj_busy_skip(monkeypatch: pytes
     nav.recorder = _StopRec()  # type: ignore[assignment]
     nav._mapping_loop()
     assert reserved == []
+
+
+def test_explore_frontier_blacklist_lock_and_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """explore 前沿黑名单（到达/贴近消失/超时无进展/全拉黑）、逼近锁目标（不被 PREF_EXPLORE_DIST_M 踢掉）、UNK 打分与节奏停顿。"""
+    import neko_anyadance_body.backend.nav_mapping as nm
+    from neko_anyadance_body.backend.nav_grid import FREE, UNK, GridMeta, NavGrid
+    from neko_anyadance_body.backend.nav_mapping import Frontier, KeyframeGridMapper, MapperConfig, NavSession
+
+    g = np.full((200, 200), FREE, dtype=np.uint8)
+    meta = GridMeta(resolution_m=0.1, origin_xy_m=(-10.0, -10.0), world_scale=1.0)
+    mapper = KeyframeGridMapper(MapperConfig(world_scale=1.0))
+    mapper.add_keyframe(0, np.zeros((1, 3), np.float32), np.eye(4, dtype=float))
+    mapper.rasterize = lambda extra=None: NavGrid(g.copy(), meta)  # type: ignore[method-assign]
+
+    now = [100.0]
+    sess = NavSession(
+        mapper, radius_m=0.25, clock=lambda: now[0],
+        explore_speed_scale=0.6, explore_pause_s=1.0,
+    )
+    est0 = {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1}
+
+    # 1) 逼近原目标至 1.0 m（< PREF_EXPLORE_DIST_M=1.4 m）时，仍应锁定原目标而非切去对面新前沿
+    monkeypatch.setattr(nm, "frontiers", lambda *_a, **_kw: [Frontier((2.0, 0.0), 2.0, 1.0)])
+    sess.explore()
+    sess.on_map_update(est0)
+    assert sess.goal_xy() == pytest.approx((2.0, 0.0), abs=1e-3)
+    out_walk = sess.step(est0)
+    assert out_walk["state"] == "following" and out_walk["forward"] <= 0.61
+
+    est_near = {"state": "localized", "xy": (1.0, 0.0), "theta": 0.0, "sigma_m": 0.1}
+    monkeypatch.setattr(
+        nm, "frontiers",
+        lambda *_a, **_kw: [
+            Frontier((2.0, 0.0), 1.0, 1.0),
+            Frontier((-2.0, 0.0), 3.0, 1.2),
+        ],
+    )
+    sess.on_map_update(est_near)
+    assert sess.goal_xy() == pytest.approx((2.0, 0.0), abs=1e-3)
+
+    # 2) 到达 (2.0, 0.0) 后拉黑该前沿并进入 1.0 s frontier_pause（即使后台已算好下一个目标）
+    out_arr = sess.step({"state": "localized", "xy": (1.95, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert out_arr["state"] == "frontier_reached"
+    info2 = sess.on_map_update({"state": "localized", "xy": (1.95, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert info2["frontiers_blacklisted"] == 1
+    assert sess.goal_xy() == pytest.approx((-2.0, 0.0), abs=1e-3)
+    out_pause = sess.step({"state": "localized", "xy": (1.95, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert out_pause["state"] == "wait_map" and out_pause["reason"] == "frontier_pause"
+    now[0] += 1.05
+    out_go = sess.step({"state": "localized", "xy": (1.95, 0.0), "theta": math.pi, "sigma_m": 0.1})
+    assert out_go["state"] == "following" and out_go["forward"] > 0.0
+
+    # 3) 超时无进展（>= FRONTIER_STALE_S 且既未逼近也未增图）-> 拉黑 (-2.0, 0.0)；全部拉黑 -> done/no_frontier
+    #    注意：先从 (1.95, 0) 朝 (-2.0, 0) 走近 1.0 m 刷新计时器，再停滞 12.5 s 触发拉黑
+    now[0] += 8.0
+    sess.on_map_update({"state": "localized", "xy": (0.95, 0.0), "theta": math.pi, "sigma_m": 0.1})
+    assert sess.goal_xy() == pytest.approx((-2.0, 0.0), abs=1e-3)
+    now[0] += sess.FRONTIER_STALE_S + 0.5
+    info_done = sess.on_map_update({"state": "localized", "xy": (0.95, 0.0), "theta": math.pi, "sigma_m": 0.1})
+    assert info_done.get("frontier_stale_blacklisted") is True
+    assert info_done.get("all_frontiers_blacklisted") is True
+    assert sess.mode == "done" and info_done["reason"] == "no_frontier"
+
+    # 4) TTL 到期后恢复可选；goto 模式下速度不受 explore_speed_scale 缩放
+    now[0] += sess.FRONTIER_BLACKLIST_TTL_S + 1.0
+    sess.explore()
+    info_exp = sess.on_map_update(est0)
+    assert info_exp["frontiers_blacklisted"] == 0 and sess.goal_xy() is not None
+    sess.goto((5.0, 0.0))
+    sess.on_map_update(est0)
+    assert sess.step(est0)["forward"] > 0.95
+
+    # 4b) 接近当前目标 <= FRONTIER_NEAR_VISITED_M 且目标消失/缩至贴脸 -> 拉黑原目标，防止 2 s 后折返
+    sess.clear_frontier_blacklist()
+    monkeypatch.setattr(nm, "frontiers", lambda *_a, **_kw: [Frontier((2.0, 0.0), 2.0, 1.0)])
+    sess.explore()
+    sess.on_map_update(est0)
+    assert sess.goal_xy() == pytest.approx((2.0, 0.0), abs=1e-3)
+    monkeypatch.setattr(nm, "frontiers", lambda *_a, **_kw: [Frontier((-4.0, 0.0), 5.2, 1.2)])
+    sess.on_map_update({"state": "localized", "xy": (1.2, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert sess.goal_xy() == pytest.approx((-4.0, 0.0), abs=1e-3)
+    monkeypatch.setattr(
+        nm, "frontiers",
+        lambda *_a, **_kw: [Frontier((2.0, 0.0), 2.0, 1.0), Frontier((-4.0, 0.0), 4.0, 1.2)],
+    )
+    info_nv = sess.on_map_update(est0)
+    assert info_nv["frontiers_blacklisted"] == 1
+    assert sess.goal_xy() == pytest.approx((-4.0, 0.0), abs=1e-3)
+
+    # 5) 实图 UNK 面积打分：远处大块未探门口（高 clearance + 大 local_unk）压过近处小缝
+    g2 = np.full((200, 200), FREE, dtype=np.uint8)
+    g2[99:102, 118:120] = UNK          # 近处 (1.8, 0.0) 极小 UNK 缝（0.06 m²）
+    g2[60:140, 0:40] = UNK             # 远处 (-6.0, 0.0) 大片 UNK 房间
+    mapper.rasterize = lambda extra=None: NavGrid(g2.copy(), meta)  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        nm, "frontiers",
+        lambda *_a, **_kw: [
+            Frontier((1.5, 0.0), 1.5, 0.7),
+            Frontier((-5.5, 0.0), 5.5, 2.0),
+        ],
+    )
+    sess.clear_frontier_blacklist()
+    sess.explore()
+    sess.on_map_update(est0)
+    assert sess.goal_xy() == pytest.approx((-5.5, 0.0), abs=1e-3)
+
+
+def test_path_follower_query_progress_and_speed_scale() -> None:
+    """新 PathFollower 在 step() 前查询 local_goal/path_ahead 应前向投影且只读，避免换路首拍回跳；speed_scale 生效。"""
+    from backend.nav_follow import FollowConfig, PathFollower
+
+    pts = [[i * 0.5, 0.0] for i in range(21)]  # 0..10 m，每段 0.5 m
+    fol = PathFollower(pts, FollowConfig(speed_scale=0.5))
+    assert fol._progress == 0.0
+
+    # 角色已沿路径冲到 x=4.0 m（尚未调用 step），local_goal 与 path_ahead[0] 仍应前指且逐位一致
+    lg = fol.local_goal((4.0, 0.0), 0.0, 0.8)
+    pa = fol.path_ahead((4.0, 0.0), 0.0, steps=3, step_m=0.8)
+    assert lg == pytest.approx(pa[0], abs=1e-9)
+    assert lg[1] == pytest.approx(0.8, abs=1e-6)
+    assert [p[1] for p in pa] == pytest.approx([0.8, 1.6, 2.4], abs=1e-6)
+    assert fol._progress == 0.0  # 只读投影不修改 _progress
+
+    # 明显偏离路径（lateral=5.0 m）时回退使用 self._progress=0.0
+    pa_off = fol.path_ahead((2.0, 5.0), 0.0, steps=1, step_m=0.8)
+    assert pa_off[0][1] == pytest.approx(0.8 - 2.0, abs=1e-6)
+
+    # speed_scale=0.5 且首拍前向投影窗 6.0 m（不误报 off_path）
+    out = fol.step({"state": "localized", "xy": (4.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert out["state"] == "following"
+    assert out["forward"] == pytest.approx(0.5, abs=1e-3)

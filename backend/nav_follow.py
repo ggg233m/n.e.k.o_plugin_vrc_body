@@ -137,6 +137,7 @@ class FollowConfig:
     lookahead_m: float = 0.8
     max_speed: float = 1.0          # OSC 前进量上限（0..1）
     slow_speed: float = 0.4
+    speed_scale: float = 1.0        # 全局速度倍率（explore 慢逛可设 < 1.0，goto 默认 1.0）
     max_turn_rate: float = math.radians(90.0)   # rad/s
     turn_in_place_rad: float = math.radians(50.0)
     goal_tol_m: float = 0.3
@@ -165,11 +166,11 @@ class PathFollower:
     def length_m(self) -> float:
         return float(self._cum[-1])
 
-    def _project(self, p: np.ndarray) -> tuple[float, float]:
+    def _project(self, p: np.ndarray, *, window_fwd: float = 3.0) -> tuple[float, float]:
         """返回 (弧长, 横向距离)，只在当前进度前后一段里找，避免折返路段串线。"""
         best = (self._progress, math.inf)
         for i, L in enumerate(self._seg_len):
-            if self._cum[i + 1] < self._progress - 1.0 or self._cum[i] > self._progress + 3.0:
+            if self._cum[i + 1] < self._progress - 1.0 or self._cum[i] > self._progress + window_fwd:
                 continue
             a = self.path[i]
             t = 0.0 if L <= 0 else float(np.clip(np.dot(p - a, self.path[i + 1] - a) / (L * L), 0, 1))
@@ -190,15 +191,28 @@ class PathFollower:
         t = 0.0 if L <= 0 else (s - self._cum[i]) / L
         return self.path[i] + t * (self.path[i + 1] - self.path[i])
 
+    def _query_progress(self, p: np.ndarray) -> float:
+        """只读前向投影弧长：避免新 PathFollower 刚换入（_progress 仍为 0）或 step() 间隙里
+        local_goal / path_ahead 回跳到过期路径起点，且不修改 self._progress。"""
+        if not len(self._seg_len):
+            return self._progress
+        win = 6.0 if self._progress == 0.0 else 3.0
+        s, lateral = self._project(p, window_fwd=win)
+        if lateral <= max(self.cfg.off_path_m, 1.5):
+            return max(self._progress, s)
+        return self._progress
+
     def local_goal(self, xy: Sequence[float], theta: float,
                    lookahead_m: float | None = None) -> tuple[float, float]:
         """当前进度前视点，转到机体系 ``(dx 右, dz 前)`` 米。
 
         与训练侧 ``build_policy_dataset.waypoint_body`` 同口径：目标取在弧长
-        ``progress + lookahead`` 处，再减去当前位置投影到「右/前」两轴。
+        ``progress + lookahead`` 处，再减去当前位置投影到「右/前」两轴；当 ``xy``
+        位于路径上且领先 ``_progress`` 时先做只读前向投影，避免换路首拍回跳。
         """
         la = self.cfg.lookahead_m if lookahead_m is None else float(lookahead_m)
-        d = self._point_at(self._progress + la) - np.asarray(xy, float)
+        p = np.asarray(xy, float)
+        d = self._point_at(self._query_progress(p) + la) - p
         fx, fy = math.cos(theta), math.sin(theta)
         return float(d[0] * fy - d[1] * fx), float(d[0] * fx + d[1] * fy)
 
@@ -215,10 +229,11 @@ class PathFollower:
         路径比 k*step_m 短时，后面的点钳到终点（不重复填充错误方向）。
         """
         p = np.asarray(xy, float)
+        prog = self._query_progress(p)
         fx, fy = math.cos(theta), math.sin(theta)
         out: list[tuple[float, float]] = []
         for k in range(1, int(steps) + 1):
-            d = self._point_at(self._progress + k * float(step_m)) - p
+            d = self._point_at(prog + k * float(step_m)) - p
             out.append((float(d[0] * fy - d[1] * fx), float(d[0] * fx + d[1] * fy)))
         return out
 
@@ -236,7 +251,7 @@ class PathFollower:
         if sigma > cfg.stop_sigma_m:
             return {"state": "wait_localization", "forward": 0.0, "turn_rate": cfg.scan_turn_rate,
                     "reason": "localization_uncertain", "sigma_m": sigma}
-        s, lateral = self._project(p)
+        s, lateral = self._project(p, window_fwd=6.0 if self._progress == 0.0 else 3.0)
         self._progress = max(self._progress, s)
         if lateral > cfg.off_path_m:
             return {"state": "replan", "forward": 0.0, "turn_rate": 0.0, "reason": "off_path",
@@ -253,6 +268,8 @@ class PathFollower:
         speed *= max(0.3, math.cos(err))
         remain = self.length_m - self._progress
         speed = min(speed, max(0.25, remain / 1.0))
+        scale = float(np.clip(cfg.speed_scale, 0.1, 1.5)) if math.isfinite(cfg.speed_scale) else 1.0
+        speed = min(1.0, speed * scale)
         return {"state": "following", "forward": float(speed), "turn_rate": turn,
                 "reason": "ok", "sigma_m": sigma, "lateral_m": lateral,
                 "progress_m": self._progress}

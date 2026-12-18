@@ -220,6 +220,8 @@ class OnlineNavConfig:
     # 基于单帧双目深度（1–4 cm 精度，无全局漂移）的动态速度衰减 + 轻柔侧向避障
     local_avoid: bool = True
     cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
+    explore_speed_scale: float = 0.7 # 探索闲逛时的速度倍率（goto 仍 1.0），更贴近玩家自然移动节奏
+    explore_pause_s: float = 1.0     # 到达前沿后短暂停顿张望（秒；同时后台规划下一前沿并补帧）
     radius_m: float = 0.25
     yaw_jump_dps: float = 400.0      # 调度器转向上限 360°/s，留点余量
     yaw_jump_min_deg: float = 10.0
@@ -1801,7 +1803,10 @@ class OnlineNavigator:
         self._rescaling = False
         c = self.cfg
         self.mapper = KeyframeGridMapper(c.mapper)
-        self.session = NavSession(self.mapper, radius_m=c.radius_m, request_update=self._request_map_update)
+        self.session = NavSession(
+            self.mapper, radius_m=c.radius_m, request_update=self._request_map_update,
+            explore_speed_scale=c.explore_speed_scale, explore_pause_s=c.explore_pause_s,
+        )
         self.heading_track = HeadingTrack()
         # 2026-10-28：enable_vertical 时把竖向积分接进 DR（见 DeadReckoner 的文档串）。
         self.dr = DeadReckoner(c.world_scale, c.osc_lag_s,
