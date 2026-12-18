@@ -11,9 +11,10 @@
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -38,8 +39,84 @@ _PRICE_CACHED_PER_M = 0.04
 _PRICE_OUT_PER_M = 2.0
 
 _HARD_MAX_CONCURRENCY = 10
+_DEFAULT_TIMEOUT_S = 25.0
+_MAX_ATTEMPT_TIMEOUT_S = 25.0
+_MAX_ATTEMPTS = 3
+_MAX_RETRY_AFTER_S = 15.0
+_FAST_FAIL_HTTP_CODES = frozenset({401, 403, 404})
+_HTTP_CODE_RE = re.compile(r"\bhttp_(\d{3})\b")
+_DEFAULT_BREAKER_THRESHOLD = 3
+_DEFAULT_BREAKER_BASE_S = 5.0
+_DEFAULT_BREAKER_MAX_S = 120.0
 
 VlmCallable = Callable[..., tuple[str, list[dict[str, Any]], dict[str, Any]]]
+
+
+class VlmAbortedError(RuntimeError):
+    """VLM 请求因 ``should_abort``、关闭或会话切换被主动中止。"""
+
+
+class _VlmHttpError(RuntimeError):
+    """携带 HTTP 状态码与可选 ``Retry-After`` 的内部请求异常。"""
+
+    def __init__(self, status_code: int, message: str, *, retry_after_s: float | None = None) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.retry_after_s = retry_after_s
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After")
+        if raw is None:
+            return None
+        val = float(str(raw).strip())
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def _extract_http_error(exc: BaseException) -> tuple[int | None, float | None]:
+    if isinstance(exc, _VlmHttpError):
+        return exc.status_code, exc.retry_after_s
+    if isinstance(exc, urllib.error.HTTPError):
+        return int(exc.code), _parse_retry_after(getattr(exc, "headers", None))
+    m = _HTTP_CODE_RE.search(str(exc))
+    if m:
+        return int(m.group(1)), None
+    return None, None
+
+
+def _check_abort(should_abort: Callable[[], bool] | None) -> bool:
+    return bool(should_abort is not None and should_abort())
+
+
+def _abortable_sleep(
+    delay_s: float,
+    should_abort: Callable[[], bool] | None,
+    *,
+    slice_s: float = 0.05,
+) -> bool:
+    """可中断等待；若期间触发 ``should_abort`` 返回 ``True``。"""
+    rem = float(delay_s)
+    if rem <= 0.0:
+        return _check_abort(should_abort)
+    if should_abort is None:
+        time.sleep(rem)
+        return False
+    while rem > 1e-6:
+        if should_abort():
+            return True
+        step = rem if rem < slice_s else slice_s
+        t0 = time.monotonic()
+        time.sleep(step)
+        elapsed = time.monotonic() - t0
+        rem -= elapsed if elapsed > step else step
+    return bool(should_abort())
 
 
 def load_dotenv_file(path: str | Path | None = None) -> dict[str, str]:
@@ -112,8 +189,8 @@ def is_dark_frame(rgb: np.ndarray, *, min_mean_luma: float = 10.0) -> bool:
 def build_semantic_system_prompt(max_landmarks: int = 15, *, dimmed_far: bool = True) -> str:
     """构造字节级恒定的 v3 语义建图系统提示词（最大化 OpenAI/兼容端前缀缓存命中）。"""
     dim_rule = (
-        "6. Distant pixels beyond ~4.8m are softly darkened in the image. Focus on objects inside the BRIGHT "
-        "near/mid-range region (~0.6 to 4.8m) and avoid spending quota on the darkened distant background.\n"
+        "6. Distant pixels beyond ~3.8m are softly darkened in the image. Focus on objects inside the BRIGHT "
+        "near/mid-range region (~0.6 to 3.8m) and avoid spending quota on the darkened distant background.\n"
         if dimmed_far
         else ""
     )
@@ -132,8 +209,8 @@ def build_semantic_system_prompt(max_landmarks: int = 15, *, dimmed_far: bool = 
         "Only label ground-level or eye-level landmarks that a walking player interacts with or walks around.\n"
         "2. Do NOT detect reflections inside mirrors as real objects (label the mirror panel itself as "
         '"avatar mirror" or "mirror").\n'
-        "3. Prioritize objects within ~0.6 to 4.8 meters (close/medium distance). Do NOT detect very far "
-        "background objects (> 5.5m) unless they are major portals/hazards.\n"
+        "3. Prioritize objects within ~0.6 to 3.8 meters (close/medium distance). Do NOT detect very far "
+        "background objects (> 3.8m) unless they are major portals/hazards.\n"
         '4. Use short, consistent lowercase English canonical labels (e.g. "wooden worktable", '
         '"wooden stool", "chair", "wooden easel", "grandfather clock", "metal shelving", '
         '"wooden sideboard", "dark cabinet", "large window", "dark doorway", "framed painting", '
@@ -169,7 +246,7 @@ def apply_near_depth_dimming(
     intrinsics: PinholeIntrinsics,
     *,
     world_scale: float = 0.755,
-    max_range_world_m: float = 5.0,
+    max_range_world_m: float = 3.775,
     far_gain: float = 0.50,
 ) -> np.ndarray:
     """将双目有效测距（``<= max_range_world_m``）之外的远景像素柔和压暗（输入/输出均为 RGB uint8）。"""
@@ -234,7 +311,16 @@ def _sanitize_error(exc: BaseException, api_key: str) -> str:
     return msg[:240]
 
 
-def _post_json(url: str, body: dict[str, Any], api_key: str, *, timeout_s: float = 75.0) -> dict[str, Any]:
+def _post_json(
+    url: str,
+    body: dict[str, Any],
+    api_key: str,
+    *,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
+    should_abort: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    if _check_abort(should_abort):
+        raise VlmAbortedError("vlm_aborted")
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -242,16 +328,27 @@ def _post_json(url: str, body: dict[str, Any], api_key: str, *, timeout_s: float
         req.add_header("Authorization", "Bearer " + api_key)
     try:
         with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            if _check_abort(should_abort):
+                raise VlmAbortedError("vlm_aborted")
+            payload = resp.read()
+        if _check_abort(should_abort):
+            raise VlmAbortedError("vlm_aborted")
+        return json.loads(payload.decode("utf-8", errors="replace"))
+    except VlmAbortedError:
+        raise
     except urllib.error.HTTPError as exc:
         raw = ""
         try:
             raw = exc.read().decode("utf-8", errors="replace")[:300]
         except Exception:  # noqa: BLE001
             pass
-        raise RuntimeError(f"http_{exc.code}: {raw}") from None
+        retry_after = _parse_retry_after(getattr(exc, "headers", None))
+        raise _VlmHttpError(int(exc.code), f"http_{exc.code}: {raw}", retry_after_s=retry_after) from None
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise RuntimeError(f"net_{type(exc).__name__}: {exc}") from None
+
+
+_REAL_POST_JSON = _post_json
 
 
 def query_cloud_vlm_landmarks(
@@ -264,12 +361,17 @@ def query_cloud_vlm_landmarks(
     max_landmarks: int = 15,
     dimmed_far: bool = True,
     reasoning_effort: str = "low",
-    timeout_s: float = 75.0,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
+    should_abort: Callable[[], bool] | None = None,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """调用 OpenAI 兼容云端 VLM 标出单帧显著静态语义地标与 ``bbox_2d``（0..1000）。"""
+    if _check_abort(should_abort):
+        raise VlmAbortedError("vlm_aborted")
+    total_budget_s = max(0.05, float(timeout_s))
+    deadline = time.monotonic() + total_budget_s
     data_url = encode_rgb_jpeg_data_url(rgb, size_wh=img_size, quality=88)
     sys_prompt = build_semantic_system_prompt(max_landmarks=max_landmarks, dimmed_far=dimmed_far)
-    range_hint = " in the bright near/mid-range area (~0.6-4.8m)" if dimmed_far else " within ~0.6-4.8m"
+    range_hint = " in the bright near/mid-range area (~0.6-3.8m)" if dimmed_far else " within ~0.6-3.8m"
     user_content = [
         {"type": "image_url", "image_url": {"url": data_url}},
         {
@@ -300,26 +402,59 @@ def query_cloud_vlm_landmarks(
 
     resp: dict[str, Any] | None = None
     last_exc: Exception | None = None
-    for attempt in range(3):
-        try:
-            resp = _post_json(url, body, api_key, timeout_s=timeout_s)
+    for attempt in range(_MAX_ATTEMPTS):
+        if _check_abort(should_abort):
+            raise VlmAbortedError("vlm_aborted")
+        rem = deadline - time.monotonic()
+        if attempt > 0 and rem <= 0.05:
             break
+        req_timeout = max(0.05, min(rem, _MAX_ATTEMPT_TIMEOUT_S))
+        try:
+            if should_abort is not None and _post_json is _REAL_POST_JSON:
+                resp = _post_json(url, body, api_key, timeout_s=req_timeout, should_abort=should_abort)
+            else:
+                resp = _post_json(url, body, api_key, timeout_s=req_timeout)
+            if _check_abort(should_abort):
+                raise VlmAbortedError("vlm_aborted")
+            break
+        except VlmAbortedError:
+            raise
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            msg = str(exc)
-            if "http_400" in msg:
-                if "response_format" in body and "response_format" in msg.lower():
+            if _check_abort(should_abort):
+                raise VlmAbortedError("vlm_aborted") from None
+            status_code, retry_after = _extract_http_error(exc)
+            if status_code in _FAST_FAIL_HTTP_CODES:
+                break
+            if status_code == 400:
+                low_msg = str(exc).lower()
+                if "response_format" in body and "response_format" in low_msg:
                     body.pop("response_format", None)
                     continue
-                if "reasoning_effort" in body and "reasoning" in msg.lower():
+                if "reasoning_effort" in body and "reasoning" in low_msg:
                     body.pop("reasoning_effort", None)
                     continue
                 if "response_format" in body:
                     body.pop("response_format", None)
                     continue
+                if "reasoning_effort" in body:
+                    body.pop("reasoning_effort", None)
+                    continue
                 break
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
+            if attempt >= _MAX_ATTEMPTS - 1:
+                break
+            if status_code == 429:
+                raw_delay = retry_after if retry_after is not None else (2.0 * (2**attempt))
+                delay = min(_MAX_RETRY_AFTER_S, max(0.0, float(raw_delay)))
+            else:
+                delay = 1.5 * (attempt + 1)
+            rem = deadline - time.monotonic()
+            if rem <= delay + 0.05:
+                break
+            if _abortable_sleep(delay, should_abort):
+                raise VlmAbortedError("vlm_aborted") from None
+    if _check_abort(should_abort):
+        raise VlmAbortedError("vlm_aborted")
     if resp is None:
         raise RuntimeError(_sanitize_error(last_exc or RuntimeError("empty_response"), api_key))
 
@@ -377,7 +512,7 @@ def _estimate_cost_rmb(usage: dict[str, Any]) -> tuple[int, int, int, float]:
 
 
 class SemanticVlmWorker:
-    """有界并发（硬上限 ``<= 10``）的异步云端 VLM 派发器，不阻塞采集/双目/建图线程。"""
+    """有界并发（硬上限 ``<= 10``）的异步云端 VLM 派发器（守护线程 + 连续失败熔断），不阻塞采集/双目/建图线程。"""
 
     def __init__(
         self,
@@ -390,8 +525,11 @@ class SemanticVlmWorker:
         max_landmarks: int = 15,
         dim_far: bool = True,
         img_size: tuple[int, int] = (720, 405),
-        timeout_s: float = 75.0,
+        timeout_s: float = _DEFAULT_TIMEOUT_S,
         vlm_fn: VlmCallable | None = None,
+        breaker_threshold: int = _DEFAULT_BREAKER_THRESHOLD,
+        breaker_base_s: float = _DEFAULT_BREAKER_BASE_S,
+        breaker_max_s: float = _DEFAULT_BREAKER_MAX_S,
     ) -> None:
         self._base_url = str(base_url or "")
         self._api_key = str(api_key or "")
@@ -401,15 +539,36 @@ class SemanticVlmWorker:
         self._max_landmarks = int(max_landmarks)
         self._dim_far = bool(dim_far)
         self._img_size = (int(img_size[0]), int(img_size[1]))
-        self._timeout_s = float(timeout_s)
+        self._timeout_s = max(0.05, float(timeout_s))
         self._vlm_fn = vlm_fn
+        self._breaker_threshold = max(1, int(breaker_threshold))
+        self._breaker_base_s = max(0.01, float(breaker_base_s))
+        self._breaker_max_s = max(self._breaker_base_s, float(breaker_max_s))
 
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._closed = False
-        self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="navmesh-sem-vlm")
+        self._queue: deque[
+            tuple[
+                CoverageTicket,
+                np.ndarray,
+                np.ndarray,
+                PinholeIntrinsics,
+                IncrementalSemanticMap,
+                Callable[[dict[str, Any]], None] | None,
+                Callable[[], bool] | None,
+            ]
+        ] = deque()
+        self._threads: list[threading.Thread] = []
+        self._idle_workers = 0
         self._in_flight = 0
         self._calls_ok = 0
         self._calls_err = 0
+        self._calls_aborted = 0
+        self._calls_rejected_breaker = 0
+        self._consecutive_failures = 0
+        self._breaker_open_until = 0.0
+        self._breaker_trips = 0
         self._prompt_tokens = 0
         self._cached_tokens = 0
         self._completion_tokens = 0
@@ -418,6 +577,25 @@ class SemanticVlmWorker:
         self._last_error: str | None = None
         self._last_summary: str = ""
         self._last_kf_id: int | None = None
+
+    def _breaker_remaining_locked(self, now: float) -> float:
+        rem = self._breaker_open_until - now
+        return rem if rem > 0.0 else 0.0
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and not self._closed:
+                    self._idle_workers += 1
+                    try:
+                        self._cond.wait()
+                    finally:
+                        self._idle_workers -= 1
+                if self._closed:
+                    # 队列剩余任务已由 shutdown() 取出并统一递减 _in_flight 与 release_ticket
+                    return
+                task = self._queue.popleft()
+            self._run_one(*task)
 
     def submit(
         self,
@@ -428,26 +606,36 @@ class SemanticVlmWorker:
         semantic_map: IncrementalSemanticMap,
         *,
         on_committed: Callable[[dict[str, Any]], None] | None = None,
+        should_abort: Callable[[], bool] | None = None,
     ) -> bool:
-        with self._lock:
+        with self._cond:
             if self._closed or self._in_flight >= self._max_workers:
                 return False
+            if self._breaker_remaining_locked(time.monotonic()) > 0.0:
+                self._calls_rejected_breaker += 1
+                return False
             self._in_flight += 1
-        try:
-            self._pool.submit(
-                self._run_one,
-                ticket,
-                rgb_snapshot,
-                pts_snapshot,
-                intrinsics,
-                semantic_map,
-                on_committed,
+            self._queue.append(
+                (
+                    ticket,
+                    rgb_snapshot,
+                    pts_snapshot,
+                    intrinsics,
+                    semantic_map,
+                    on_committed,
+                    should_abort,
+                )
             )
+            if self._idle_workers == 0 and len(self._threads) < self._max_workers:
+                th = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"navmesh-sem-vlm-{len(self._threads)}",
+                    daemon=True,
+                )
+                self._threads.append(th)
+                th.start()
+            self._cond.notify()
             return True
-        except RuntimeError:
-            with self._lock:
-                self._in_flight = max(0, self._in_flight - 1)
-            return False
 
     def _run_one(
         self,
@@ -457,9 +645,38 @@ class SemanticVlmWorker:
         intrinsics: PinholeIntrinsics,
         semantic_map: IncrementalSemanticMap,
         on_committed: Callable[[dict[str, Any]], None] | None,
+        should_abort: Callable[[], bool] | None,
     ) -> None:
         t0 = time.perf_counter()
+
+        def _is_aborted() -> bool:
+            if self._closed:
+                return True
+            t_sid = getattr(ticket, "session_id", None)
+            m_sid = getattr(semantic_map, "_session_id", None)
+            if t_sid is not None and m_sid is not None and t_sid != m_sid:
+                return True
+            return bool(should_abort is not None and should_abort())
+
+        def _safe_release() -> None:
+            try:
+                semantic_map.release_ticket(ticket)
+            except Exception:  # noqa: BLE001
+                pass
+
         try:
+            if _is_aborted():
+                raise VlmAbortedError("vlm_aborted")
+            with self._lock:
+                if self._breaker_remaining_locked(time.monotonic()) > 0.0:
+                    self._calls_rejected_breaker += 1
+                    _safe_release_needed = True
+                else:
+                    _safe_release_needed = False
+            if _safe_release_needed:
+                _safe_release()
+                return
+
             img_in = rgb_snapshot
             if self._dim_far:
                 img_in = apply_near_depth_dimming(
@@ -470,6 +687,8 @@ class SemanticVlmWorker:
                     max_range_world_m=semantic_map.cfg.max_range_world_m,
                     far_gain=0.50,
                 )
+            if _is_aborted():
+                raise VlmAbortedError("vlm_aborted")
             if self._vlm_fn is not None:
                 summary, lms, usage = self._vlm_fn(
                     img_in,
@@ -487,12 +706,17 @@ class SemanticVlmWorker:
                     dimmed_far=self._dim_far,
                     reasoning_effort=self._reasoning_effort,
                     timeout_s=self._timeout_s,
+                    should_abort=_is_aborted,
                 )
+            if _is_aborted():
+                raise VlmAbortedError("vlm_aborted")
             dt = time.perf_counter() - t0
             p_tok, cached, c_tok, cost = _estimate_cost_rmb(usage or {})
             res = semantic_map.commit_vlm_result(ticket, lms, pts_snapshot, intrinsics)
             with self._lock:
                 self._calls_ok += 1
+                self._consecutive_failures = 0
+                self._breaker_open_until = 0.0
                 self._prompt_tokens += p_tok
                 self._cached_tokens += cached
                 self._completion_tokens += c_tok
@@ -501,16 +725,27 @@ class SemanticVlmWorker:
                 self._last_summary = str(summary or "")[:180]
                 self._last_kf_id = int(ticket.kf_id)
                 self._last_error = None
-            if on_committed is not None and res.get("accepted"):
+            if on_committed is not None and res.get("accepted") and not _is_aborted():
                 try:
                     on_committed(res)
                 except Exception:  # noqa: BLE001
                     pass
+        except VlmAbortedError:
+            _safe_release()
+            with self._lock:
+                self._calls_aborted += 1
         except Exception as exc:  # noqa: BLE001 - VLM 失败绝不拖垮导航线程
-            semantic_map.release_ticket(ticket)
+            _safe_release()
             err = _sanitize_error(exc, self._api_key)
+            now = time.monotonic()
             with self._lock:
                 self._calls_err += 1
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= self._breaker_threshold:
+                    exp = self._consecutive_failures - self._breaker_threshold
+                    backoff = min(self._breaker_max_s, self._breaker_base_s * (2.0 ** min(exp, 20)))
+                    self._breaker_open_until = max(self._breaker_open_until, now + backoff)
+                    self._breaker_trips += 1
                 self._last_latency_s = round(time.perf_counter() - t0, 2)
                 self._last_error = err
         finally:
@@ -518,23 +753,44 @@ class SemanticVlmWorker:
                 self._in_flight = max(0, self._in_flight - 1)
 
     def shutdown(self, *, wait: bool = False) -> None:
-        with self._lock:
-            if self._closed:
-                return
+        with self._cond:
             self._closed = True
-        try:
-            self._pool.shutdown(wait=wait, cancel_futures=True)
-        except TypeError:
-            self._pool.shutdown(wait=wait)
+            cancelled = list(self._queue)
+            self._queue.clear()
+            if cancelled:
+                self._in_flight = max(0, self._in_flight - len(cancelled))
+                self._calls_aborted += len(cancelled)
+            self._cond.notify_all()
+            threads = list(self._threads)
+        # 在锁外释放被取消队列任务的票据，避免与 semantic_map._lock 交叉加锁
+        for task in cancelled:
+            ticket, _, _, _, semantic_map, _, _ = task
+            try:
+                semantic_map.release_ticket(ticket)
+            except Exception:  # noqa: BLE001
+                pass
+        if wait:
+            cur = threading.current_thread()
+            for th in threads:
+                if th is not cur and th.is_alive():
+                    th.join()
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            breaker_rem = self._breaker_remaining_locked(time.monotonic())
             return {
                 "model": self._model,
                 "max_workers": self._max_workers,
                 "in_flight": self._in_flight,
+                "closed": self._closed,
                 "calls_ok": self._calls_ok,
                 "calls_err": self._calls_err,
+                "calls_aborted": self._calls_aborted,
+                "calls_rejected_breaker": self._calls_rejected_breaker,
+                "consecutive_failures": self._consecutive_failures,
+                "breaker_open": breaker_rem > 0.0,
+                "breaker_retry_in_s": round(breaker_rem, 2),
+                "breaker_trips": self._breaker_trips,
                 "prompt_tokens": self._prompt_tokens,
                 "cached_tokens": self._cached_tokens,
                 "completion_tokens": self._completion_tokens,

@@ -673,11 +673,18 @@ def test_obb_v3_prop_no_floor_snap_hazard_levels_manhattan_and_merge_dedup() -> 
             "_pts_map": np.asarray(c8, dtype=np.float32),
         }
 
-    # 跨圈 Δkf=250 漂移 1.2m 的同一张凳子 → 合并为 1 个，且长度保持 0.40m（不拉胖成 1.6m）
-    m1 = merge_map_obbs([_mk(0, "wooden stool", 0.0, 0.0, q=1.2), _mk(250, "wooden stool", 1.2, 0.0, q=0.8)])
+    # SM-4：默认固定 drift_thr_m=0.65m 下，跨圈 Δkf=250 漂移 1.2m 不再误并；
+    # 在 0.65m 内或显式放宽 drift_thr_m=1.3 时合并为 1 个，且长度保持 0.40m（不拉胖成 1.6m）
+    pair_far = [_mk(0, "wooden stool", 0.0, 0.0, q=1.2), _mk(250, "wooden stool", 1.2, 0.0, q=0.8)]
+    assert len(merge_map_obbs(pair_far)) == 2
+    m1 = merge_map_obbs([_mk(0, "wooden stool", 0.0, 0.0, q=1.2), _mk(250, "wooden stool", 0.55, 0.0, q=0.8)])
     assert len(m1) == 1
     assert m1[0]["kf_ids"] == [0, 250]
     assert m1[0]["size_lwh"][0] == pytest.approx(0.40, abs=0.02)
+    m1_wide = merge_map_obbs(pair_far, drift_thr_m=1.3)
+    assert len(m1_wide) == 1
+    assert m1_wide[0]["kf_ids"] == [0, 250]
+    assert m1_wide[0]["size_lwh"][0] == pytest.approx(0.40, abs=0.02)
 
     # 同帧相距 1.1m 的两张独立凳子 → 保持 2 个
     m2 = merge_map_obbs([_mk(16, "wooden stool", 0.0, 0.0), _mk(16, "wooden stool", 1.1, 0.0)])

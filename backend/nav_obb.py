@@ -61,27 +61,43 @@ def depitch_points(
     pts_cam: np.ndarray,
     pitch_up_deg: float = 0.0,
     roll_ccw_deg: float = 0.0,
+    *,
+    inverse: bool = False,
 ) -> np.ndarray:
-    """将相机局部 base 系点云 ``(N, 3)`` [x前, y左, z上] 旋回水平车体系。"""
+    """将相机局部 base 系点云 ``(N, 3)`` [x前, y左, z上] 旋回水平车体系；``inverse=True`` 执行精确逆旋转。"""
     if len(pts_cam) == 0:
         return np.asarray(pts_cam, dtype=np.float32)
     pts = np.asarray(pts_cam, dtype=np.float32)
     if abs(pitch_up_deg) < 1e-4 and abs(roll_ccw_deg) < 1e-4:
         return pts
-    out = pts.copy()
-    if abs(roll_ccw_deg) >= 1e-4:
-        r = math.radians(roll_ccw_deg)
+    out = pts.astype(np.float64, copy=True)
+
+    def _apply_roll(deg: float) -> None:
+        if abs(deg) < 1e-4:
+            return
+        r = math.radians(deg)
         cr, sr = math.cos(r), math.sin(r)
         y, z = out[:, 1].copy(), out[:, 2].copy()
         out[:, 1] = y * cr - z * sr
         out[:, 2] = y * sr + z * cr
-    if abs(pitch_up_deg) >= 1e-4:
-        p = math.radians(pitch_up_deg)
+
+    def _apply_pitch(deg: float) -> None:
+        if abs(deg) < 1e-4:
+            return
+        p = math.radians(deg)
         cp, sp = math.cos(p), math.sin(p)
         x, z = out[:, 0].copy(), out[:, 2].copy()
         out[:, 0] = x * cp - z * sp
         out[:, 2] = x * sp + z * cp
-    return out
+
+    if inverse:
+        # 正向为 Ry(-pitch) @ Rx(roll)，逆向严格为 Rx(-roll) @ Ry(+pitch)
+        _apply_pitch(-pitch_up_deg)
+        _apply_roll(-roll_ccw_deg)
+    else:
+        _apply_roll(roll_ccw_deg)
+        _apply_pitch(pitch_up_deg)
+    return out.astype(np.float32, copy=False)
 
 
 def estimate_floor_z_world(
@@ -123,8 +139,58 @@ _FLAT_WALL_RE = re.compile(
 )
 _OPENING_WALL_RE = re.compile(r"\b(window|mirror|door|doorway|portal)\b")
 _HARD_HAZARD_RE = re.compile(
-    r"\b(pool|water|pond|cliff|lava|void|pit|ravine|chasm|glass barrier|rock barrier|rocky terrain|barrier|abyss|drop)\b"
+    r"\b(pool|water|pond|cliff|lava|void|pit|ravine|chasm|glass barrier|rock barrier|rocky terrain|barrier|abyss|drop[- ]?off|drop)\b"
 )
+_HARD_HAZARD_EXCLUDE_RE = re.compile(
+    r"(?:"
+    r"\bwater[- ]?(?:bottles?|glass(?:es)?|dispensers?|coolers?|cups?|mugs?|jugs?|pitchers?|carafes?|"
+    r"kettles?|flasks?|canteens?|tumblers?|bowls?|buckets?|pails?|cans?|pots?|vases?|jars?|barrels?|"
+    r"drums?|hoses?|taps?|faucets?|spigots?|pipes?|valves?|heaters?|filters?|meters?|pumps?|sprayers?|"
+    r"guns?|pistols?|blasters?|balloons?|droplets?|drops?|sprays?|mists?|lil(?:y|ies)|melons?|wheels?|"
+    r"beds?|towers?|marks?|colou?rs?|proof|sheds?|stains?|dish(?:es)?|trays?|tins?|thermos(?:es)?|"
+    r"goblets?|chalices?|ing\s+cans?)\b"
+    r"|\b(?:bottles?|glass(?:es)?|cups?|mugs?|jugs?|pitchers?|carafes?|kettles?|flasks?|canteens?|"
+    r"tumblers?|bowls?|buckets?|pails?|cans?|pots?|vases?|jars?|barrels?|dish(?:es)?|trays?|droplets?|"
+    r"drops?|splash(?:es)?|sips?|tanks?|packs?|box(?:es)?)\s+of\s+"
+    r"(?:(?:cold|hot|warm|drinking|sparkling|fresh|bottled|clean|dirty|ice|iced)\s+)*water\b"
+    r"|\b(?:bottled|drinking|sparkling|mineral|distilled|tap|coconut|rose|micellar|holy|tonic|soda|"
+    r"seltzer|ice|iced|flavored|infused)\s+water\b"
+    r"|\bpool[- ]?(?:tables?|cues?|balls?|sticks?|racks?|chalk|triangles?|pockets?|cloths?|felt|"
+    r"halls?|noodles?|float(?:ie)?s?|rings?|toys?|chairs?|loungers?|umbrellas?|towels?|mats?|"
+    r"filters?|pumps?|nets?|skimmers?|brush(?:es)?|hoses?|covers?|lamps?|lights?|side\s+(?:chairs?|tables?))\b"
+    r"|\b(?:billiard|snooker)\s+pools?\b|\bpool\s+of\s+light\b"
+    r"|\blava[- ]?(?:lamps?|lights?|candles?|cakes?|mugs?|cups?|beads?|bracelets?|necklaces?|"
+    r"diffusers?|toys?|slime|rocks?\s+lamps?)\b"
+    r"|\bpond[- ]?(?:lil(?:y|ies)|weeds?|plants?|skimmers?|filters?|pumps?|liners?|nets?|toys?|"
+    r"decor(?:ations?)?)\b"
+    r"|\bbarrier[- ]?(?:tape|ribbons?|creams?|lotions?|balms?|films?|sheets?|sprays?|mats?|bags?|"
+    r"pouch(?:es)?|cones?|strips?|cloths?)\b"
+    r"|\b(?:tape|ribbon|skin|moisture|vapou?r|thermal|sound|noise|acoustic|dra(?:ft|ught)|bug|insect|weed)\s+barriers?\b"
+    r"|\bdrop[- ]?(?:cloths?|sheets?|tarps?|lea(?:f|ves)|box(?:es)?|ceilings?|lights?|lamps?|fixtures?|"
+    r"pendants?|chandeliers?|earrings?|beads?|tables?|desks?|slots?|chutes?|ins?|downs?|caps?|shots?|"
+    r"kicks?|trays?|pans?|legs?|seats?|bars?|handles?|fronts?|pins?|lids?|doors?|curtains?|screens?)\b"
+    r"|\b(?:rain|water|eye|ear|nose|cough|lemon|gum|dew|tear|honey|sugar|chocolate|mint|throat|candy|"
+    r"ink|paint|oil|blood|sweat|wax|glue|resin|back|air|name|price|beat|mic|jaw|pin|snow|sun|moon|star|"
+    r"silver|gold|pearl|crystal|glass|eaves|fruit|berry)[- ]?drops?\b"
+    r"|\bpit[- ]?(?:bulls?|stops?|boss(?:es)?|crews?|lanes?|vipers?|hats?|stains?|pads?|liners?|toys?|"
+    r"tools?|tongs|rakes?)\b"
+    r"|\b(?:arm|peach|cherr(?:y|ies)|olive|avocado|plum|apricot|mango|date|fruit|nectarine|cock|"
+    r"barbecue|bbq|smoke|orchestra|mosh|ball|gravel|conversation)\s+pits?\b"
+    r"|\bcliff[- ]?(?:bars?|hangers?|notes?)\b"
+    r"|\b(?:tax|receipt|stamp|che(?:ck|que)|ticket|card|sticker|label|warranty)\s+void\b"
+    r"|\bvoid\s+(?:stamps?|stickers?|labels?|che(?:ck|que)s?|tickets?|cards?|receipts?)\b"
+    r"|\bglass[- ]?(?:bottles?|cups?|tables?|bowls?|vases?|jars?|mugs?|pitchers?|lamps?|shelves?)\b"
+    r"|\b(?:rocking\s+chairs?|fountain\s+pens?|backdrops?)\b"
+    r")"
+)
+_HARD_HAZARD_DEPICTION_RE = re.compile(
+    r"\b(?:paintings?|posters?|photos?|photographs?|pictures?|prints?|murals?|artworks?|art|"
+    r"canvas(?:es)?|drawings?|sketch(?:es)?|illustrations?|wallpapers?|tapestr(?:y|ies)|calendars?|"
+    r"postcards?|stickers?|decals?|signs?|signboards?|banners?|framed|picture\s+frames?|"
+    r"photo\s+frames?|sculptures?|figurines?|statues?|plaques?|logos?|icons?|monitors?|"
+    r"televisions?|books?|magazines?|albums?|maps?)\b"
+)
+_NON_HAZARD_CATEGORIES = frozenset({"prop", "decoration", "decor", "wall_art"})
 _SOFT_HAZARD_RE = re.compile(r"\b(grass|moss|overgrown|garden|rug|carpet|mat|flowerbed|foliage|patch|shadow|inlay)\b")
 _OVERHEAD_LABEL_RE = re.compile(
     r"\b(ceiling|overhead|string light|string lights|fairy light|fairy lights|icicle|icicles|"
@@ -144,9 +210,14 @@ def classify_hazard_level(label: str, category: str) -> tuple[str, bool]:
     - ``("soft", False)``：装饰草坪/地毯/苔藓等软地面（视觉淡绿，不封死 ``NavGrid``）；
     - ``("none", False)``：普通家具/道具/装饰。
     """
-    low = label.lower()
-    cat = category.lower()
-    if _HARD_HAZARD_RE.search(low):
+    low = str(label or "").lower().strip()
+    cat = str(category or "").lower().strip()
+    if (
+        cat not in _NON_HAZARD_CATEGORIES
+        and _HARD_HAZARD_RE.search(low)
+        and not _HARD_HAZARD_EXCLUDE_RE.search(low)
+        and not _HARD_HAZARD_DEPICTION_RE.search(low)
+    ):
         return "hard", True
     if _SOFT_HAZARD_RE.search(low):
         return "soft", False
@@ -644,20 +715,60 @@ def _find_foreground_seed_r(r_xy: np.ndarray) -> float:
     return 0.5 * (float(edges[pk]) + float(edges[pk + 1]))
 
 
+_BOX_EDGES: tuple[tuple[int, int], ...] = (
+    (0, 1), (1, 2), (2, 3), (3, 0),
+    (4, 5), (5, 6), (6, 7), (7, 4),
+    (0, 4), (1, 5), (2, 6), (3, 7),
+)
+_NEAR_PLANE_X_M = 0.05
+
+
+def _clip_box_near_plane(corners_cam: np.ndarray, *, min_x: float = _NEAR_PLANE_X_M) -> np.ndarray:
+    """将相机系 8 角点 3D 框的 12 条棱裁剪到近平面 ``x >= min_x``，防止跨近平面角点投影爆炸。"""
+    c = np.asarray(corners_cam, dtype=np.float64).reshape(-1, 3)
+    if len(c) == 0:
+        return np.empty((0, 3), dtype=np.float32)
+    if len(c) != 8:
+        ok = np.isfinite(c).all(axis=1) & (c[:, 0] > min_x)
+        return c[ok].astype(np.float32)
+    pts: list[np.ndarray] = []
+    for i in range(8):
+        if np.isfinite(c[i]).all() and c[i, 0] > min_x:
+            pts.append(c[i])
+    for ia, ib in _BOX_EDGES:
+        pa, pb = c[ia], c[ib]
+        if not (np.isfinite(pa).all() and np.isfinite(pb).all()):
+            continue
+        da, db = float(pa[0] - min_x), float(pb[0] - min_x)
+        if (da > 0.0 and db <= 0.0) or (db > 0.0 and da <= 0.0):
+            denom = float(pb[0] - pa[0])
+            if abs(denom) > 1e-9:
+                t = (min_x - float(pa[0])) / denom
+                pts.append(pa + t * (pb - pa))
+    if not pts:
+        return np.empty((0, 3), dtype=np.float32)
+    return np.vstack(pts).astype(np.float32)
+
+
 def _project_lvl_points_to_image(
     pts_lvl_world: np.ndarray,
     intrinsics: CameraIntrinsics,
     pitch_up_deg: float = 0.0,
     roll_ccw_deg: float = 0.0,
+    *,
+    min_x: float = _NEAR_PLANE_X_M,
 ) -> tuple[np.ndarray, np.ndarray]:
     """将水平车体系 3D 点（世界米）转回相机局部系并投影到像素 ``(u, v)``。"""
     pts_cam = depitch_points(
-        pts_lvl_world.astype(np.float32),
-        pitch_up_deg=-pitch_up_deg,
-        roll_ccw_deg=-roll_ccw_deg,
+        np.asarray(pts_lvl_world, dtype=np.float32),
+        pitch_up_deg,
+        roll_ccw_deg,
+        inverse=True,
     )
+    if len(pts_cam) == 0:
+        return np.empty((0, 2), dtype=np.float64), np.zeros(0, dtype=bool)
     x = pts_cam[:, 0]
-    valid = x > 0.15
+    valid = np.isfinite(pts_cam).all(axis=1) & (x > float(min_x))
     u = np.full(len(pts_cam), -9999.0, dtype=np.float64)
     v = np.full(len(pts_cam), -9999.0, dtype=np.float64)
     u[valid] = intrinsics.fx * (-pts_cam[valid, 1] / x[valid]) + intrinsics.cx
@@ -677,7 +788,7 @@ def extract_obb_3d_for_frame(
     pitch_up_deg: float = 0.0,
     roll_ccw_deg: float = 0.0,
     default_eye_height_m: float = 1.26,
-    max_range_world_m: float = 5.0,
+    max_range_world_m: float = 3.775,
     min_coverage_ratio: float = 0.10,
     manhattan_yaw_rad: float | None = None,
     manhattan_conf: float = 0.0,
@@ -763,36 +874,91 @@ def extract_obb_3d_for_frame(
     # -------------------------------------------------------------- 分支 A：wall_plane（真 3D 平面 RANSAC + 精确内接矩形）
     if mode == "wall_plane":
         is_opening = bool(_OPENING_WALL_RE.search(f"{label} {category}".lower()))
+        rim_pts: np.ndarray | None = None
+        rim_ref_pts: np.ndarray | None = None
+        used_rim_only = False
+        fitted: tuple[np.ndarray, float, np.ndarray] | None = None
         if is_opening:
-            # 门/窗/镜：外框 8% 到内缩 15% 环带 + 框内已有非穿透点，交给 RANSAC 找唯一主墙平面
-            pad_x, pad_y = box_w_px * 0.08, box_h_px * 0.08
-            in_x, in_y = box_w_px * 0.16, box_h_px * 0.16
+            # 门/窗/镜：优先仅用贴近框边的环带 rim_mask（外扩 10% 到内缩 8%）拟合真实门窗框墙面，
+            # 防止敞开门洞后墙或镜中虚像点云主导 RANSAC；仅在 rim_mask 点不足时回退 in_box。
+            pad_x, pad_y = box_w_px * 0.10, box_h_px * 0.10
+            in_x, in_y = box_w_px * 0.08, box_h_px * 0.08
             outer = unclaimed & (u >= px1 - pad_x) & (u <= px2 + pad_x) & (v >= py1 - pad_y) & (v <= py2 + pad_y)
             inner = (u >= px1 + in_x) & (u <= px2 - in_x) & (v >= py1 + in_y) & (v <= py2 - in_y)
             rim_mask = outer & (~inner)
-            # 门框/实心门内也有清晰点，与外沿合并让 RANSAC 自己挑最大平面
-            cand_mask = rim_mask | in_box
-            cand_pts = pv_lvl[cand_mask]
+            rim_all = pv_lvl[rim_mask]
+            rim_nf = rim_all[(rim_all[:, 2] - floor_z) >= 0.16]
+            rim_pts = rim_nf if len(rim_nf) >= 25 else rim_all
+            rim_ref_pts = rim_pts
+            if len(rim_pts) >= 25:
+                # 若环带本身同时混入前景门框与穿透后墙（双峰深度），优先取前景峰簇拟合
+                rim_r = np.hypot(rim_pts[:, 0], rim_pts[:, 1])
+                r_seed_rim = _find_foreground_seed_r(rim_r)
+                if float(np.median(rim_r)) - r_seed_rim > 0.55:
+                    rim_fg = rim_pts[rim_r <= r_seed_rim + 0.65]
+                    if len(rim_fg) >= 25:
+                        fitted = _fit_vertical_plane_ransac(
+                            rim_fg[:, :2],
+                            inlier_thresh_m=0.08,
+                            n_iters=260,
+                            manhattan_yaw_rad=manhattan_yaw_rad,
+                            manhattan_conf=manhattan_conf,
+                        )
+                        if fitted is not None:
+                            cand_pts = rim_fg
+                            rim_ref_pts = rim_fg
+                            used_rim_only = True
+                if fitted is None:
+                    cand_pts = rim_pts
+                    fitted = _fit_vertical_plane_ransac(
+                        cand_pts[:, :2],
+                        inlier_thresh_m=0.08,
+                        n_iters=260,
+                        manhattan_yaw_rad=manhattan_yaw_rad,
+                        manhattan_conf=manhattan_conf,
+                    )
+                    if fitted is not None:
+                        used_rim_only = True
+            if fitted is None:
+                cand_pts = pv_lvl[rim_mask | in_box]
+                cand_nf = cand_pts[(cand_pts[:, 2] - floor_z) >= 0.16]
+                if len(cand_nf) >= 25:
+                    cand_pts = cand_nf
+                fitted = _fit_vertical_plane_ransac(
+                    cand_pts[:, :2],
+                    inlier_thresh_m=0.08,
+                    n_iters=260,
+                    manhattan_yaw_rad=manhattan_yaw_rad,
+                    manhattan_conf=manhattan_conf,
+                )
         else:
             # 挂画/海报墙/招牌：不透明表面，直接用框内未被前景遮挡的实测点
             cand_pts = pts_in_lvl
+            cand_nf = cand_pts[(cand_pts[:, 2] - floor_z) >= 0.16]
+            if len(cand_nf) >= 25:
+                cand_pts = cand_nf
+            fitted = _fit_vertical_plane_ransac(
+                cand_pts[:, :2],
+                inlier_thresh_m=0.08,
+                n_iters=260,
+                manhattan_yaw_rad=manhattan_yaw_rad,
+                manhattan_conf=manhattan_conf,
+            )
 
-        cand_nf = cand_pts[(cand_pts[:, 2] - floor_z) >= 0.16]
-        if len(cand_nf) >= 25:
-            cand_pts = cand_nf
-
-        # 避免极近干扰点污染远墙：若距离跨度 > 1.8m，先保留占主体的大簇（不过滤掉斜墙本身的深度梯度）
-        fitted = _fit_vertical_plane_ransac(
-            cand_pts[:, :2],
-            inlier_thresh_m=0.08,
-            n_iters=260,
-            manhattan_yaw_rad=manhattan_yaw_rad,
-            manhattan_conf=manhattan_conf,
-        )
         if fitted is None:
             return None, None, "wall_plane_ransac_failed"
         nv, dv, inl_mask = fitted
         inliers = cand_pts[inl_mask]
+
+        if is_opening:
+            if dv > max_range_world_m + 0.25:
+                return None, None, f"opening_plane_too_far(dv={dv:.2f})"
+            if rim_ref_pts is not None and len(rim_ref_pts) >= 10:
+                rim_proj = rim_ref_pts[:, :2].astype(np.float64) @ nv
+                rim_d_med = float(np.median(rim_proj))
+                rim_tol = 0.65 if used_rim_only else 0.55
+                if rim_d_med > 0.25 and abs(dv - rim_d_med) > rim_tol:
+                    return None, None, f"opening_plane_depth_mismatch(dv={dv:.2f} vs rim={rim_d_med:.2f})"
 
         # 检查平面内点是否真的覆盖了 2D 框的相当比例（而非只由框外边缘蹭出假平面）
         inl_uv, inl_ok = _project_lvl_points_to_image(inliers, intrinsics, pitch_up_deg, roll_ccw_deg)
@@ -816,6 +982,12 @@ def extract_obb_3d_for_frame(
         if float(nv @ rl_mid_xy) < 0.22:
             return None, None, "wall_plane_too_grazing"
 
+        inl_r_p98 = float(np.percentile(np.hypot(inliers[:, 0], inliers[:, 1]), 98.0))
+        if is_opening:
+            ray_t_max = min(max_range_world_m + 0.8, dv * 1.8 + 0.6, inl_r_p98 + 1.2)
+        else:
+            ray_t_max = min(max_range_world_m + 0.8, dv * 2.2 + 0.8)
+
         # 精确射线-平面求交（水平系）：r_lvl = depitch([1, -(u-cx)/fx, -(v-cy)/fy])，t = d / (n · r_lvl_xy)
         def intersect_ray_plane(u_px: float, v_px: float) -> np.ndarray | None:
             rc = np.array(
@@ -827,7 +999,7 @@ def extract_obb_3d_for_frame(
             if denom <= 0.14:
                 return None
             t = dv / denom
-            if t < 0.35 or t > max_range_world_m + 1.8:
+            if t < 0.35 or t > ray_t_max:
                 return None
             return rl * t
 
@@ -867,10 +1039,15 @@ def extract_obb_3d_for_frame(
                 if p_mt is not None and p_mb is not None:
                     z_lo = float(p_mb[2])
                     z_hi = float(p_mt[2])
-            # 对非透明实墙（如贴满海报的斜墙），用实际内点范围限幅防止广角掠射角拉出墙外
+            # 用实际内点范围限幅防止广角掠射角拉出墙外（开口类放宽以容忍门窗中心空洞）
             if not is_opening:
                 s_lo = max(s_lo, s_inl_lo - 0.15)
                 s_hi = min(s_hi, s_inl_hi + 0.15)
+            else:
+                s_lo = max(s_lo, s_inl_lo - 0.55)
+                s_hi = min(s_hi, s_inl_hi + 0.55)
+                z_lo = max(z_lo, z_inl_lo - 0.75)
+                z_hi = min(z_hi, z_inl_hi + 0.75)
         else:
             # 宽视角极端掠射角（例如 121° 画面最右边的斜墙）：直接用实际 RANSAC 墙面内点包络
             if s_inl_hi - s_inl_lo < 0.20 or z_inl_hi - z_inl_lo < 0.20:
@@ -888,10 +1065,16 @@ def extract_obb_3d_for_frame(
         h_pin = (box_h_px / max(1.0, intrinsics.fy)) * d_mid
         w_fit = s_hi - s_lo
         h_fit = z_hi - z_lo
-        if not is_opening and w_fit > max(1.5, 2.8 * w_pin):
-            return None, None, f"wall_grazing_stretch(w={w_fit:.2f}>2.8*{w_pin:.2f})"
-        if not is_opening and (h_fit > max(0.95, 1.95 * h_pin) or h_fit < 0.30 * h_pin):
-            return None, None, f"wall_scale_mismatch(h={h_fit:.2f} vs {h_pin:.2f})"
+        if not is_opening:
+            if w_fit > max(1.5, 2.8 * w_pin):
+                return None, None, f"wall_grazing_stretch(w={w_fit:.2f}>2.8*{w_pin:.2f})"
+            if h_fit > max(0.95, 1.95 * h_pin) or h_fit < 0.30 * h_pin:
+                return None, None, f"wall_scale_mismatch(h={h_fit:.2f} vs {h_pin:.2f})"
+        else:
+            if w_fit > max(2.2, 3.6 * w_pin):
+                return None, None, f"opening_grazing_stretch(w={w_fit:.2f}>3.6*{w_pin:.2f})"
+            if h_fit > max(1.6, 2.6 * h_pin) or h_fit < 0.25 * h_pin:
+                return None, None, f"opening_scale_mismatch(h={h_fit:.2f} vs {h_pin:.2f})"
 
         z_lo = max(floor_z, z_lo)
         z_hi = max(z_lo + 0.15, z_hi)
@@ -1226,8 +1409,12 @@ def merge_map_obbs(
     *,
     map_manh_rad: float | None = None,
     map_manh_conf: float = 0.0,
+    drift_thr_m: float = 0.65,
+    co_exclude: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """跨关键帧 + 同帧重叠加权凝聚去重（防一个物体标多个，且防跨圈漂移把小凳子拉胖成 1.6m 长条）。"""
+    drift_thr = max(0.0, float(drift_thr_m))
+    solid_gap_thr = min(0.55, drift_thr)
     clusters: list[dict[str, Any]] = []
     for uid, item in enumerate(map_obbs):
         c8 = item["corners_8_map_world"]
@@ -1237,6 +1424,9 @@ def merge_map_obbs(
         haz, blk = classify_hazard_level(item["label"], item["category"])
         q = float(item.get("quality_score") or max(0.05, float(item.get("coverage", 0.2))))
         fp = item["footprint_map_world"]
+        raw_oid = item.get("obs_id")
+        oid_str = "" if raw_oid is None else str(raw_oid)
+        enriched = {**item, "_z_rng": z_rng, "_q": q, "_family": fam, "_haz": haz, "_blk": blk, "_oid": oid_str}
         clusters.append(
             {
                 "uid": uid,
@@ -1247,9 +1437,10 @@ def merge_map_obbs(
                 "hazard_level": haz,
                 "blocks_nav": blk,
                 "navigable": bool(item.get("navigable", not blk)),
-                "items": [{**item, "_z_rng": z_rng, "_q": q, "_family": fam}],
+                "items": [enriched],
                 "kf_set": {int(item["kf_id"])},
-                "best": {**item, "_z_rng": z_rng, "_q": q, "_family": fam},
+                "obs_set": {oid_str} if oid_str else set(),
+                "best": enriched,
                 "fp": fp,
                 "poly": _build_poly_cache(fp),
                 "ldir": _fp_long_dir(fp) if item["fit_mode"] == "wall_plane" else None,
@@ -1261,6 +1452,20 @@ def merge_map_obbs(
         )
 
     _cos25 = math.cos(math.radians(25.0))
+
+    def _is_co_excluded(a: dict[str, Any], b: dict[str, Any]) -> bool:
+        if not co_exclude:
+            return False
+        sa = a["obs_set"]
+        sb = b["obs_set"]
+        if not sa or not sb:
+            return False
+        for oa in sa:
+            for ob in sb:
+                pair = (oa, ob) if oa <= ob else (ob, oa)
+                if pair in co_exclude:
+                    return True
+        return False
 
     def _pair_score(a: dict[str, Any], b: dict[str, Any]) -> float:
         """返回合并匹配分（越小越优先；>= 1e6 表示不可合并）。"""
@@ -1285,7 +1490,7 @@ def merge_map_obbs(
             la = 0.1
         if lb < 0.1:
             lb = 0.1
-        max_reach = 0.5 * (la + lb) + 2.25
+        max_reach = 0.5 * (la + lb) + max(1.25, drift_thr)
         dx_c = ca[0] - cb[0]
         if dx_c > max_reach or dx_c < -max_reach:
             return 1e9
@@ -1319,7 +1524,10 @@ def merge_map_obbs(
                 return 1e9
             mg = 0.55
         else:
-            mg = 0.55
+            mg = solid_gap_thr
+
+        if co_exclude and _is_co_excluded(a, b):
+            return 1e9
 
         dz = abs(ca[2] - cb[2])
         iou_xy, ios_xy, gap_xy, gap_z, iou_3d, ios_3d = _obb_pair_3d_metrics(
@@ -1342,7 +1550,6 @@ def merge_map_obbs(
             return 1e9
 
         # 3) 跨帧同族：按几何类别用精准判据
-        min_dkf = min(abs(ka - kb) for ka in a["kf_set"] for kb in b["kf_set"])
         if a["fit_mode"] == "wall_plane":
             va, vb = _fp_long_dir(a["fp"]), _fp_long_dir(b["fp"])
             if abs(float(va @ vb)) < math.cos(math.radians(25.0)):
@@ -1364,11 +1571,16 @@ def merge_map_obbs(
             return 1e9
         if iou_xy >= 0.12 or ios_xy >= 0.40:
             return 0.05 + (1.0 - max(iou_xy, ios_xy)) * 0.4
-        if gap_xy <= 0.55:
+        if gap_xy <= solid_gap_thr:
             return 0.20 + gap_xy
-        # 允许随帧距增长的 SLAM 漂移容差（仅当高度与尺寸兼容时合并，防合并两个不同物体）
-        drift_thr = min(2.05, 0.85 + 0.008 * min_dkf)
-        if cdist <= drift_thr and size_ratio <= 2.1 and dz <= 0.38:
+        # 固定中等 SLAM 漂移容差（不再随 min_dkf 线性放到 2.05m；兼容回环残差 0.34–1.14m）
+        if (
+            fm_a == fm_b
+            and a["category"] == b["category"]
+            and cdist <= drift_thr
+            and size_ratio <= 1.75
+            and dz <= 0.30
+        ):
             return 0.80 + cdist * 0.5
         return 1e9
 
@@ -1381,8 +1593,9 @@ def merge_map_obbs(
             best = max(items, key=lambda it: it["_q"])
         cl["best"] = best
         cl["kf_set"] = {int(it["kf_id"]) for it in items}
-        cl["blocks_nav"] = any(classify_hazard_level(it["label"], it["category"])[1] for it in items)
-        cl["hazard_level"] = "hard" if cl["blocks_nav"] else ("soft" if any(classify_hazard_level(it["label"], it["category"])[0] == "soft" for it in items) else "none")
+        cl["obs_set"] = {it["_oid"] for it in items if it.get("_oid")}
+        cl["blocks_nav"] = any(it["_blk"] for it in items)
+        cl["hazard_level"] = "hard" if cl["blocks_nav"] else ("soft" if any(it["_haz"] == "soft" for it in items) else "none")
 
         dkf_span = max(cl["kf_set"]) - min(cl["kf_set"])
         best_area = max(0.02, float(best["size_lwh"][0]) * float(best["size_lwh"][1]))
@@ -1486,6 +1699,8 @@ def merge_map_obbs(
         for it in items:
             lbl_counts[it["label"]] = lbl_counts.get(it["label"], 0) + 1
         disp_label = max(lbl_counts.keys(), key=lambda s: (lbl_counts[s], s == best["label"]))
+        hard_kf_ids = sorted({int(it["kf_id"]) for it in items if it["_blk"]})
+        hard_obs_count = sum(1 for it in items if it["_blk"])
         merged.append(
             {
                 "entity_id": len(merged) + 1,
@@ -1494,6 +1709,8 @@ def merge_map_obbs(
                 "category": best["category"],
                 "hazard_level": cl["hazard_level"],
                 "blocks_nav": cl["blocks_nav"],
+                "hard_hazard_kf_ids": hard_kf_ids,
+                "hard_hazard_obs_count": hard_obs_count,
                 "navigable": (not cl["blocks_nav"]),
                 "fit_mode": cl["fit_mode"],
                 "best_kf_id": int(best["kf_id"]),
@@ -1521,7 +1738,7 @@ def extract_frame_obbs(
     pitch_up_deg: float = 0.0,
     roll_ccw_deg: float = 0.0,
     default_eye_height_m: float = 1.26,
-    max_range_world_m: float = 5.0,
+    max_range_world_m: float = 3.775,
     fused_lvl_world: np.ndarray | None = None,
     neighbor_floor_z: float | None = None,
     global_manhattan_yaw_rad: float | None = None,
@@ -1583,6 +1800,9 @@ def extract_frame_obbs(
     order_items.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
 
     claimed_depth = np.zeros((intrinsics.height, intrinsics.width), dtype=np.float32)
+    claimed_owner = np.full((intrinsics.height, intrinsics.width), -1, dtype=np.int16)
+    claimed_parents: list[tuple[int, tuple[float, float, float, float], str, float, float]] = []
+    stamp_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     accepted: list[tuple[dict[str, Any], OBB3D, np.ndarray]] = []
     rejected: list[dict[str, Any]] = []
 
@@ -1590,7 +1810,56 @@ def extract_frame_obbs(
         box = tuple(float(v) for v in lm["bbox_2d"])
         lbl = str(lm["label"])
         cat = str(lm.get("category") or "prop")
+        cat_low = cat.lower().strip()
         nav = bool(lm.get("navigable", True))
+
+        # 豁免落在已认领家具表面之上的子 prop 框（避免大桌子/货架把桌上/架上道具抹掉）
+        eff_claimed: np.ndarray | None = claimed_depth
+        if cat_low == "prop" and claimed_parents:
+            bx1n, by1n, bx2n, by2n = box
+            b_area = max(1.0, (bx2n - bx1n) * (by2n - by1n))
+            exempt_ids: list[int] = []
+            cand_z_stats: tuple[float, float] | None = None
+            for oid, pbox, pcat, pz_lo, pz_hi in claimed_parents:
+                if pcat == "prop":
+                    continue
+                px1n, py1n, px2n, py2n = pbox
+                p_area = max(1.0, (px2n - px1n) * (py2n - py1n))
+                if b_area >= 0.85 * p_area:
+                    continue
+                ix = max(0.0, min(bx2n, px2n) - max(bx1n, px1n))
+                iy = max(0.0, min(by2n, py2n) - max(by1n, py1n))
+                inter_frac = (ix * iy) / b_area
+                if inter_frac < 0.25:
+                    continue
+                if cand_z_stats is None:
+                    cpx1, cpy1 = intrinsics.norm_to_pixel(bx1n, by1n)
+                    cpx2, cpy2 = intrinsics.norm_to_pixel(bx2n, by2n)
+                    in_c = (u_all >= cpx1) & (u_all <= cpx2) & (v_all >= cpy1) & (v_all <= cpy2)
+                    in_c_nf = in_c & ((pv_lvl[:, 2] - floor_z) >= 0.13)
+                    sel_c = in_c_nf if int(np.count_nonzero(in_c_nf)) >= 8 else in_c
+                    if int(np.count_nonzero(sel_c)) >= 8:
+                        cz = pv_lvl[sel_c, 2]
+                        cand_z_stats = (float(np.percentile(cz, 50.0)), float(np.percentile(cz, 85.0)))
+                    else:
+                        cand_z_stats = (-1e9, -1e9)
+                pz_mid = 0.5 * (pz_lo + pz_hi)
+                above_surface = cand_z_stats[1] >= pz_hi - 0.25 and cand_z_stats[0] >= pz_mid
+                contained_in_furniture = (
+                    pcat == "furniture"
+                    and inter_frac >= 0.65
+                    and b_area < 0.50 * p_area
+                    and cand_z_stats[0] >= pz_lo - 0.05
+                    and cand_z_stats[1] <= pz_hi + 0.15
+                )
+                if above_surface or contained_in_furniture:
+                    exempt_ids.append(oid)
+            if exempt_ids:
+                if len(exempt_ids) == 1:
+                    eff_claimed = np.where(claimed_owner == exempt_ids[0], np.float32(0.0), claimed_depth)
+                else:
+                    eff_claimed = np.where(np.isin(claimed_owner, exempt_ids), np.float32(0.0), claimed_depth)
+
         obb, cl_pts, reason = extract_obb_3d_for_frame(
             box,
             lbl,
@@ -1605,38 +1874,80 @@ def extract_frame_obbs(
             max_range_world_m=max_range_world_m,
             manhattan_yaw_rad=manh_yaw,
             manhattan_conf=manh_conf,
-            claimed_depth_map=claimed_depth,
+            claimed_depth_map=eff_claimed,
             fused_lvl_world=fused_lvl_world,
             floor_z_override=floor_z,
         )
         if obb is None or cl_pts is None:
             rejected.append({"label": lbl, "reason": reason})
             continue
+        owner_id = len(accepted)
         accepted.append((lm, obb, cl_pts))
 
-        # 近景实心物体成功后，将其 3D OBB 投影凸包与 2D 框交并集写入前景深度掩码（仅挡 <= d_far 的前景点，不挡真后景）
-        if obb.fit_mode == "solid_obb":
+        # 近景实心物体成功后，仅用实际命中的 3D 内点（含 5% 框边同体素邻居）写入逐像素窄带深度，
+        # 不再以 3D 凸包 ∪ 2D 框整块覆盖 d_far + 0.25m（避免抹杀桌上/桌下/腿间子物体）。
+        if obb.fit_mode == "solid_obb" and len(cl_pts) > 0:
             c8_lvl = np.asarray(obb.corners_8, dtype=np.float32)
-            c8_cam = depitch_points(c8_lvl, pitch_up_deg=-pitch_up_deg, roll_ccw_deg=-roll_ccw_deg)
-            c8_uv, c8_ok = _project_lvl_points_to_image(c8_lvl, intrinsics, pitch_up_deg, roll_ccw_deg)
-            if int(np.count_nonzero(c8_ok)) >= 3:
-                obj_mask = np.zeros((intrinsics.height, intrinsics.width), dtype=np.uint8)
-                vis_uv = np.round(c8_uv[c8_ok]).astype(np.int32)
-                vis_uv[:, 0] = np.clip(vis_uv[:, 0], 0, intrinsics.width - 1)
-                vis_uv[:, 1] = np.clip(vis_uv[:, 1], 0, intrinsics.height - 1)
-                hull = cv2.convexHull(vis_uv)
-                cv2.fillConvexPoly(obj_mask, hull, 255)
+            c8_cam = depitch_points(c8_lvl, pitch_up_deg, roll_ccw_deg, inverse=True)
+            clipped_c8 = _clip_box_near_plane(c8_cam, min_x=_NEAR_PLANE_X_M)
+            if len(clipped_c8) >= 3:
+                stamp_lvl = np.asarray(cl_pts, dtype=np.float32).reshape(-1, 3)
+                # 补齐 core_m 5% 外沿内与内点相邻 1 个 0.10m 3D 体素（无体素边界漏缝）的实测点，
+                # 防止遮挡物边缘漏点被后景借位，同时不跨越腿间/桌下大空隙。
                 bx1, by1 = intrinsics.norm_to_pixel(box[0], box[1])
                 bx2, by2 = intrinsics.norm_to_pixel(box[2], box[3])
-                cv2.rectangle(
-                    obj_mask,
-                    (int(max(0, round(bx1))), int(max(0, round(by1)))),
-                    (int(min(intrinsics.width - 1, round(bx2))), int(min(intrinsics.height - 1, round(by2)))),
-                    255,
-                    -1,
-                )
-                d_far = float(np.max(c8_cam[c8_ok, 0])) + 0.25
-                claimed_depth = np.where(obj_mask > 0, np.maximum(claimed_depth, d_far), claimed_depth)
+                in_b_all = (u_all >= bx1) & (u_all <= bx2) & (v_all >= by1) & (v_all <= by2)
+                if int(np.count_nonzero(in_b_all)) > len(stamp_lvl):
+                    vox_s = 0.10
+                    q_cl = np.floor(stamp_lvl / vox_s).astype(np.int32)
+                    q_lo = q_cl.min(axis=0) - 1
+                    q_hi = q_cl.max(axis=0) + 1
+                    dims = (q_hi - q_lo + 1).tolist()
+                    if 0 < dims[0] <= 120 and 0 < dims[1] <= 120 and 0 < dims[2] <= 120:
+                        occ = np.zeros(dims, dtype=bool)
+                        occ[q_cl[:, 0] - q_lo[0], q_cl[:, 1] - q_lo[1], q_cl[:, 2] - q_lo[2]] = True
+                        occ_x = occ.copy()
+                        occ_x[1:, :, :] |= occ[:-1, :, :]
+                        occ_x[:-1, :, :] |= occ[1:, :, :]
+                        occ_y = occ_x.copy()
+                        occ_y[:, 1:, :] |= occ_x[:, :-1, :]
+                        occ_y[:, :-1, :] |= occ_x[:, 1:, :]
+                        occ = occ_y.copy()
+                        occ[:, :, 1:] |= occ_y[:, :, :-1]
+                        occ[:, :, :-1] |= occ_y[:, :, 1:]
+                        cand_b_lvl = pv_lvl[in_b_all]
+                        q_b = np.floor(cand_b_lvl / vox_s).astype(np.int32) - q_lo
+                        in_g = (
+                            (q_b[:, 0] >= 0) & (q_b[:, 0] < dims[0])
+                            & (q_b[:, 1] >= 0) & (q_b[:, 1] < dims[1])
+                            & (q_b[:, 2] >= 0) & (q_b[:, 2] < dims[2])
+                        )
+                        if np.any(in_g):
+                            qg = q_b[in_g]
+                            hit = occ[qg[:, 0], qg[:, 1], qg[:, 2]]
+                            if np.any(hit):
+                                stamp_lvl = np.vstack([stamp_lvl, cand_b_lvl[in_g][hit]])
+
+                stamp_cam = depitch_points(stamp_lvl, pitch_up_deg, roll_ccw_deg, inverse=True)
+                ok_pt = np.isfinite(stamp_cam).all(axis=1) & (stamp_cam[:, 0] > _NEAR_PLANE_X_M)
+                if np.any(ok_pt):
+                    sc = stamp_cam[ok_pt]
+                    inv_sx = 1.0 / sc[:, 0]
+                    su = intrinsics.fx * (-sc[:, 1] * inv_sx) + intrinsics.cx
+                    sv = intrinsics.fy * (-sc[:, 2] * inv_sx) + intrinsics.cy
+                    ui = np.round(su).astype(np.int32)
+                    vi = np.round(sv).astype(np.int32)
+                    in_img = (ui >= 0) & (ui < intrinsics.width) & (vi >= 0) & (vi < intrinsics.height)
+                    if np.any(in_img):
+                        obj_depth = np.zeros((intrinsics.height, intrinsics.width), dtype=np.float32)
+                        np.maximum.at(obj_depth, (vi[in_img], ui[in_img]), (sc[in_img, 0] + 0.08).astype(np.float32))
+                        obj_depth = cv2.dilate(obj_depth, stamp_kernel)
+                        upd = obj_depth > claimed_depth
+                        claimed_depth = np.where(upd, obj_depth, claimed_depth)
+                        claimed_owner = np.where(upd, np.int16(owner_id), claimed_owner)
+                        pz_lo = float(min(p[2] for p in obb.corners_8))
+                        pz_hi = float(max(p[2] for p in obb.corners_8))
+                        claimed_parents.append((owner_id, box, cat_low, pz_lo, pz_hi))
 
     # 同帧 3D 体积 NMS：剔除同一物体在单帧内被 VLM 重叠双标的冗余框（如重叠画布/两半边同一货架）
     nms_kept: list[tuple[dict[str, Any], OBB3D, np.ndarray]] = []
@@ -1677,9 +1988,18 @@ def _lvl_to_map_points(
     T_map: np.ndarray,
     world_scale: float,
     pitch_up_deg: float,
+    roll_ccw_deg: float = 0.0,
 ) -> np.ndarray:
     """水平车体系（世界米）→ 相机局部系（追踪米）→ 地图系（世界米）。"""
-    pts_cam_tr = depitch_points(pts_lvl_world.astype(np.float32), pitch_up_deg=-pitch_up_deg) / float(world_scale)
+    pts_cam_tr = (
+        depitch_points(
+            np.asarray(pts_lvl_world, dtype=np.float32),
+            pitch_up_deg,
+            roll_ccw_deg,
+            inverse=True,
+        )
+        / float(world_scale)
+    )
     R = T_map[:3, :3]
     t = T_map[:3, 3]
     pts_map_tr = (pts_cam_tr.astype(np.float64) @ R.T) + t[None, :]
