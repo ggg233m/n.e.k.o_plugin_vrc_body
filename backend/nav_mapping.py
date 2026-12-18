@@ -2505,6 +2505,25 @@ class NavSession:
         return out
 
     @staticmethod
+    def _frontier_score(f: Frontier, lu: float, le: float, cl: float,
+                        here: tuple[float, float], cur_th: float | None, min_d: float) -> float:
+        """统一的前沿价值打分（explore 选点与 major_frontiers 共享）。"""
+        sz = max(0.2, min(float(f.size_m), 4.0))
+        eff_sz = max(sz, min(le * 0.65, 5.0))
+        dm = max(min_d, float(f.path_dist_m))
+        turn_pen = 1.0
+        if cur_th is not None:
+            dx = float(f.goal_xy_m[0]) - float(here[0])
+            dy = float(f.goal_xy_m[1]) - float(here[1])
+            if dx * dx + dy * dy > 1e-6:
+                ang = abs(NavSession._wrap_rad(math.atan2(dy, dx) - cur_th))
+                turn_pen = 1.0 + 0.5 * (ang / math.pi)
+        # 合成全 FREE 单测中 lu=0，退化为纯 size/dist/turn；实图里大块 UNK 门口显著优于角落小缝。
+        unk_gain = 1.0 if lu <= 1e-6 else (0.5 + min(lu, 10.0)) ** 0.55
+        clr_gain = 1.0 if cl <= 0.0 else (0.7 + 0.3 * min(cl / 0.8, 1.5))
+        return (eff_sz ** 1.15) * unk_gain * clr_gain / ((dm + 5.0) * turn_pen)
+
+    @staticmethod
     def _frontier_metrics(ng: NavGrid, fs: Sequence[Frontier]) -> list[tuple[float, float, float]]:
         """批量计算每个前沿邻域（±1.6 m 窗口）的 (local_unk_m2, local_edge_m, clearance_m)。
 
@@ -2803,22 +2822,11 @@ class NavSession:
             metrics = self._frontier_metrics(ng, far)
             th_raw = est.get("theta")
             cur_th = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
-            scores: dict[int, float] = {}
-            for f, (lu, le, cl) in zip(far, metrics):
-                sz = max(0.2, min(float(f.size_m), 4.0))
-                eff_sz = max(sz, min(le * 0.65, 5.0))
-                dm = max(min_d, float(f.path_dist_m))
-                turn_pen = 1.0
-                if cur_th is not None:
-                    dx = float(f.goal_xy_m[0]) - float(here[0])
-                    dy = float(f.goal_xy_m[1]) - float(here[1])
-                    if dx * dx + dy * dy > 1e-6:
-                        ang = abs(self._wrap_rad(math.atan2(dy, dx) - cur_th))
-                        turn_pen = 1.0 + 0.5 * (ang / math.pi)
-                # 合成全 FREE 单测中 lu=0，退化为纯 size/dist/turn；实图里大块 UNK 门口显著优于角落小缝。
-                unk_gain = 1.0 if lu <= 1e-6 else (0.5 + min(lu, 10.0)) ** 0.55
-                clr_gain = 1.0 if cl <= 0.0 else (0.7 + 0.3 * min(cl / 0.8, 1.5))
-                scores[id(f)] = (eff_sz ** 1.15) * unk_gain * clr_gain / ((dm + 5.0) * turn_pen)
+            here_xy = (float(here[0]), float(here[1]))
+            scores: dict[int, float] = {
+                id(f): self._frontier_score(f, lu, le, cl, here_xy, cur_th, min_d)
+                for f, (lu, le, cl) in zip(far, metrics)
+            }
             pool = [f for f in far if float(f.path_dist_m) >= pref_d] or far
             pick = max(pool, key=lambda f: scores[id(f)])
             best_score = scores[id(pick)]
@@ -3283,3 +3291,59 @@ class NavSession:
                 return {**out, "state": "frontier_reached"}
             self._intent("idle")
         return out
+
+
+def major_frontiers(
+    ng: NavGrid,
+    start_xy: tuple[float, float],
+    *,
+    theta: float | None = None,
+    blacklist: Sequence[tuple[float, float]] = (),
+    blacklist_r_m: float = NavSession.FRONTIER_BLACKLIST_R_M,
+    limit: int = 8,
+    min_sep_m: float = 2.8,
+    min_dist_m: float = NavSession.MIN_EXPLORE_DIST_M,
+) -> tuple[list[tuple[Frontier, float, float, float, float]], int, int]:
+    """返回全局去重、避开冷却黑名单的 Top ``limit`` 代表性大前沿。
+
+    与 ``NavSession.compute`` 共用 ``_frontier_metrics`` 与 ``_frontier_score``，按空间 NMS
+    （``min_sep_m``）去重，供多模态标注俯视图与高层 LLM 做 ``F1..Fk`` 单选题。
+    返回 ``([(Frontier, local_unk_m2, local_edge_m, clearance_m, score), ...], total_raw, blacklisted)``。
+    """
+    lim = max(1, int(limit))
+    fs = frontiers(ng, start_xy, limit=200)
+    total_raw = len(fs)
+    if not fs:
+        return [], 0, 0
+    bl = [(float(bx), float(by)) for bx, by in blacklist if math.isfinite(float(bx)) and math.isfinite(float(by))]
+    bl_r = float(blacklist_r_m)
+    unbl = [
+        f for f in fs
+        if not any(math.hypot(float(f.goal_xy_m[0]) - bx, float(f.goal_xy_m[1]) - by) <= bl_r for bx, by in bl)
+    ]
+    blacklisted = total_raw - len(unbl)
+    if not unbl:
+        return [], total_raw, blacklisted
+    far = [f for f in unbl if float(f.path_dist_m) >= float(min_dist_m)]
+    cands = far if far else unbl
+    metrics = NavSession._frontier_metrics(ng, cands)
+    cur_th = float(theta) if (theta is not None and math.isfinite(float(theta))) else None
+    here = (float(start_xy[0]), float(start_xy[1]))
+    ranked = sorted(
+        (
+            (f, lu, le, cl, NavSession._frontier_score(f, lu, le, cl, here, cur_th, float(min_dist_m)))
+            for f, (lu, le, cl) in zip(cands, metrics)
+        ),
+        key=lambda item: item[4],
+        reverse=True,
+    )
+    sep = max(0.0, float(min_sep_m))
+    picked: list[tuple[Frontier, float, float, float, float]] = []
+    for item in ranked:
+        gx, gy = float(item[0].goal_xy_m[0]), float(item[0].goal_xy_m[1])
+        if sep > 0.0 and any(math.hypot(gx - float(p[0].goal_xy_m[0]), gy - float(p[0].goal_xy_m[1])) < sep for p in picked):
+            continue
+        picked.append(item)
+        if len(picked) >= lim:
+            break
+    return picked, total_raw, blacklisted

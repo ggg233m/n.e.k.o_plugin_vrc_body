@@ -116,6 +116,21 @@ class NavClient:
     def post(self, path: str, body: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> dict[str, Any]:
         return self._req("POST", path, {} if body is None else body, timeout_s=timeout_s)
 
+    def get_bytes(self, path: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> bytes | None:
+        if params:
+            q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+            if q:
+                path = f"{path}?{q}"
+        headers = {"Accept": "*/*"}
+        if self._token:
+            headers["X-Neko-Backend-Token"] = self._token
+        req = urllib.request.Request(f"{self.base_url}{path}", headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s if timeout_s is None else float(timeout_s)) as resp:
+                return resp.read() or None
+        except Exception:
+            return None
+
 
 def _compact_status(st: dict[str, Any]) -> dict[str, Any]:
     if st.get("ok") is False and "running" not in st:
@@ -466,6 +481,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("coverage", help="Get coverage summary")
 
+    sp = sub.add_parser("frontiers", help="List deduplicated numbered major frontiers (F1..Fk)")
+    sp.add_argument("--limit", type=int, default=8)
+
     sp = sub.add_parser("start", help="Start online navmesh session")
     sp.add_argument("--record", action="store_true", help="Record session to navmesh_recordings/")
     sp.add_argument("--no-images", action="store_true", help="Skip saving lossless kf_img PNGs when recording")
@@ -493,6 +511,10 @@ def _build_parser() -> argparse.ArgumentParser:
     g_lm = sp.add_mutually_exclusive_group(required=True)
     g_lm.add_argument("--id", dest="entity_id", help="Exact entity_id (recommended)")
     g_lm.add_argument("-q", "--query", help="English query string")
+    _add_wait_args(sp, 90.0, 12.0)
+
+    sp = sub.add_parser("goto-frontier", help="Navigate to a numbered major frontier (e.g. F1)")
+    sp.add_argument("frontier_id", help="Frontier id returned by frontiers/overview (e.g. F1 or 1)")
     _add_wait_args(sp, 90.0, 12.0)
 
     sp = sub.add_parser("goto", help="Navigate to world-meter (x, y) coordinate")
@@ -533,6 +555,12 @@ def _build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("grid", help="Save latest 2D NavGrid PNG")
     sp.add_argument("--out", default=".tmp/dsh_grid.png")
     sp.add_argument("--layer", default="tristate")
+    sp.add_argument("--annotate", action="store_true", help="Overlay 2m grid, heading arrow, walked trail, landmarks, and F1..Fk frontiers")
+
+    sp = sub.add_parser("overview", help="Save annotated global map PNG and list matching F1..Fk frontiers (optional thumbnails)")
+    sp.add_argument("--out", default=".tmp/dsh_overview.png")
+    sp.add_argument("--layer", default="tristate")
+    sp.add_argument("--thumbs-dir", default=None, help="Optional directory to save each frontier's nearest facing keyframe JPEG")
 
     sp = sub.add_parser("chat", help="Send text to VRChat chatbox")
     sp.add_argument("text")
@@ -581,6 +609,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "coverage":
         return _emit(cli.get("/worldmodel/navmesh/coverage"))
+
+    if cmd == "frontiers":
+        return _emit(cli.get("/worldmodel/navmesh/frontiers", {"limit": max(1, min(16, int(args.limit)))}))
 
     if cmd == "start":
         body: dict[str, Any] = {
@@ -631,6 +662,16 @@ def main(argv: list[str] | None = None) -> int:
         if res.get("goal_snapped_m") is not None:
             out["goal_snapped_m"] = res.get("goal_snapped_m")
         return _emit(out)
+
+    if cmd == "goto-frontier":
+        res = cli.post("/worldmodel/navmesh/goto_frontier", {"id": str(args.frontier_id)})
+        if not res.get("ok") or not args.wait:
+            return _emit(res)
+        w = _wait_loop(
+            cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
+            blocked_s=args.blocked_s, auto_cancel=not args.keep_goal,
+        )
+        return _emit({**w, "frontier": res.get("frontier"), "goal_xy_m": res.get("goal_xy_m")})
 
     if cmd == "goto":
         res = cli.post("/worldmodel/navmesh/goto", {"x": _clamp(args.x, -500.0, 500.0), "y": _clamp(args.y, -500.0, 500.0)})
@@ -705,7 +746,10 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(res)
 
     if cmd == "grid":
-        res = cli.get("/worldmodel/navmesh", {"grid": "1", "layer": str(args.layer)})
+        params = {"grid": "1", "layer": str(args.layer)}
+        if args.annotate:
+            params["annotate"] = "1"
+        res = cli.get("/worldmodel/navmesh", params)
         b64 = res.get("grid_png_base64")
         if not isinstance(b64, str) or not b64:
             return _emit({"ok": False, "error": "no_grid_available", "running": res.get("running")})
@@ -714,6 +758,45 @@ def main(argv: list[str] | None = None) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_bytes(raw)
         return _emit({"ok": True, "path": str(out_p), "bytes": len(raw), "grid_meta": res.get("grid_meta")})
+
+    if cmd == "overview":
+        res = cli.get("/worldmodel/navmesh", {"grid": "1", "layer": str(args.layer), "annotate": "1"})
+        b64 = res.get("grid_png_base64")
+        if not isinstance(b64, str) or not b64:
+            return _emit({"ok": False, "error": "no_grid_available", "running": res.get("running")})
+        raw = base64.b64decode(b64)
+        out_p = Path(args.out).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(raw)
+        gm = res.get("grid_meta") or {}
+        flist = list(gm.get("frontiers") or ())
+        mem = res.get("memory") or {}
+        world_k, sess_id = mem.get("world_key"), mem.get("session_id")
+        thumbs: dict[str, str] = {}
+        if args.thumbs_dir and world_k and sess_id:
+            tdir = Path(args.thumbs_dir).resolve()
+            tdir.mkdir(parents=True, exist_ok=True)
+            for fr in flist:
+                tkf = fr.get("thumb_kf")
+                if tkf is None:
+                    continue
+                jpg = cli.get_bytes("/worldmodel/navmesh/memory/thumb", {"world": world_k, "session": sess_id, "k": int(tkf)})
+                if jpg:
+                    tp = tdir / f"{fr['id']}_kf{int(tkf)}.jpg"
+                    tp.write_bytes(jpg)
+                    thumbs[str(fr["id"])] = str(tp)
+        lp_grid = (res.get("last_plan") or {}).get("grid") or {}
+        return _emit({
+            "ok": True,
+            "path": str(out_p),
+            "bytes": len(raw),
+            "pose": res.get("pose"),
+            "observed_free_m2": lp_grid.get("observed_free_m2"),
+            "frontier_revision": gm.get("frontier_revision"),
+            "frontiers": flist,
+            "thumbs": thumbs,
+            "image_size": gm.get("image_size"),
+        })
 
     if cmd == "chat":
         return _emit(cli.post("/osc/chatbox", {"text": str(args.text), "immediate": True}))

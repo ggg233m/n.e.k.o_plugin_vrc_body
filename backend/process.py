@@ -388,8 +388,13 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             layer = str(q.get("layer", ["tristate"])[0])
             if layer not in _GRID_LAYERS:
                 layer = "tristate"
+            annotate = str(q.get("annotate", ["0"])[0]).lower() in {"1", "true", "yes"}
             self._json(200, self.server.service.navmesh_status(
-                include_grid=str(grid).lower() in {"1", "true", "yes"}, layer=layer))
+                include_grid=str(grid).lower() in {"1", "true", "yes"}, layer=layer, annotate=annotate))
+            return
+        if path == "/worldmodel/navmesh/frontiers":
+            q = parse_qs(urlsplit(self.path).query)
+            self._json(200, self.server.service.navmesh_frontiers(limit=q.get("limit", ["8"])[0]))
             return
         if path == "/worldmodel/navmesh/coverage":
             self._json(200, self.server.service.navmesh_coverage())
@@ -623,6 +628,10 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.service.navmesh_semantic_goto(
                     entity_id=value.get("entity_id"),
                     query=value.get("query") or value.get("q"),
+                )
+            elif self.path == "/worldmodel/navmesh/goto_frontier":
+                result = self.server.service.navmesh_goto_frontier(
+                    value.get("id") if value.get("id") is not None else value.get("frontier_id"),
                 )
             elif self.path == "/worldmodel/navmesh/explore":
                 result = self.server.service.navmesh_explore()

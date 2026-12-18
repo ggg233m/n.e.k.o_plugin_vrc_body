@@ -637,10 +637,10 @@ class BackendService:
         return None
 
     def navmesh_status(self, include_grid: bool = False,
-                       layer: str = "tristate") -> dict[str, Any]:
+                       layer: str = "tristate", annotate: bool = False) -> dict[str, Any]:
         status = self.navmesh.status()
         if include_grid:
-            view = self.navmesh.grid_view(layer)
+            view = self.navmesh.grid_view(layer, annotate=True) if annotate else self.navmesh.grid_view(layer)
             status["grid_png_base64"] = None if view is None else view.pop("png_base64")
             status["grid_meta"] = view
         return status
@@ -670,6 +670,18 @@ class BackendService:
             entity_id=None if entity_id is None else str(entity_id),
             query=None if query is None else str(query),
         )
+
+    def navmesh_frontiers(self, limit: Any = 8) -> dict[str, Any]:
+        try:
+            lim = max(1, min(16, int(limit)))
+        except (TypeError, ValueError):
+            lim = 8
+        return self.navmesh.list_frontiers(limit=lim)
+
+    def navmesh_goto_frontier(self, frontier_id: Any) -> dict[str, Any]:
+        if frontier_id is None or not str(frontier_id).strip():
+            return {"ok": False, "reason": "frontier_id_required"}
+        return self.navmesh.goto_frontier(str(frontier_id))
 
     def navmesh_stop(self) -> dict[str, Any]:
         return {"ok": True, **self.navmesh.stop()}

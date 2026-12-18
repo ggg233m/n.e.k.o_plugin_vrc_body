@@ -5073,3 +5073,103 @@ def test_path_follower_query_progress_and_speed_scale() -> None:
     out = fol.step({"state": "localized", "xy": (4.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
     assert out["state"] == "following"
     assert out["forward"] == pytest.approx(0.5, abs=1e-3)
+
+
+def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """major_frontiers 去重/避黑名单、list_frontiers/goto_frontier（含回环锚点平移）、annotate=True 俯视图与 dsh_nav_ctl overview。"""
+    import base64, importlib.util, json
+    from types import SimpleNamespace
+    import cv2
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from backend.nav_mapping import major_frontiers
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    g = np.full((240, 300), UNK, dtype=np.uint8)
+    g[70:170, 80:220] = FREE
+    g[110:130, 175:185] = OCC
+    meta = GridMeta(resolution_m=0.1, origin_xy_m=(-15.0, -12.0), world_scale=1.0)
+    ng = NavGrid(g, meta)
+    ng.build(radius_m=0.25)
+
+    # 1) major_frontiers 空间 NMS 去重（min_sep_m=2.8）且避开黑名单
+    picked, total_raw, bl_cnt = major_frontiers(ng, (0.0, 0.0), theta=0.0, limit=6, min_sep_m=2.8)
+    assert total_raw >= len(picked) >= 3 and bl_cnt == 0
+    for i in range(len(picked)):
+        for j in range(i + 1, len(picked)):
+            assert math.hypot(
+                picked[i][0].goal_xy_m[0] - picked[j][0].goal_xy_m[0],
+                picked[i][0].goal_xy_m[1] - picked[j][0].goal_xy_m[1],
+            ) >= 2.8 - 1e-6
+    first_xy = picked[0][0].goal_xy_m
+    picked2, _, bl_cnt2 = major_frontiers(ng, (0.0, 0.0), theta=0.0, blacklist=[first_xy], limit=6, min_sep_m=2.8)
+    assert bl_cnt2 >= 1
+    assert all(math.hypot(x[0].goal_xy_m[0] - first_xy[0], x[0].goal_xy_m[1] - first_xy[1]) > 1.6 for x in picked2)
+
+    # 2) OnlineNavigator list_frontiers / grid_view(annotate=True) / goto_frontier（含回环后关键帧位移跟随）
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None,
+        send_turn=lambda _r: None, stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(loop_closure=False),
+    )
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+    nav.session.ng = ng
+    nav._est = lambda *a, **kw: {"state": "localized", "xy": (0.0, 0.0), "theta": math.pi / 4, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav._walked_snap = (np.array([[-3.0, 0.0], [0.0, 0.0]], dtype=float),)
+    nav._kf_poses_snap = {10: (0.0, 0.0, 0.0), 11: (4.0, 0.0, 0.0), 12: (-4.0, 0.0, math.pi)}
+    nav._thumb_kfs_snap = frozenset({10, 11})
+    nav._semantic = SimpleNamespace(  # type: ignore[assignment]
+        list_landmarks=lambda **kw: [
+            {"entity_id": "e1", "label": "snowman", "kf_ids": [10, 11],
+             "center_map_world": [2.0, 1.0, 0.5],
+             "footprint_map_world": [[1.5, 0.5], [2.5, 0.5], [2.5, 1.5], [1.5, 1.5]]},
+        ],
+    )
+    lf = nav.list_frontiers(limit=6)
+    assert lf["available"] is True and len(lf["frontiers"]) >= 3 and lf["frontiers"][0]["id"] == "F1"
+    base_v = nav.grid_view("tristate")
+    ann_v = nav.grid_view("tristate", annotate=True)
+    assert base_v is not None and ann_v is not None
+    assert "annotated" not in base_v
+    assert ann_v["annotated"] is True and ann_v["scale"] >= 2
+    assert len(ann_v["frontiers"]) >= 3 and ann_v["frontiers"][0]["id"] == "F1"
+    dec = cv2.imdecode(np.frombuffer(base64.b64decode(ann_v["png_base64"]), np.uint8), cv2.IMREAD_COLOR)
+    assert dec is not None and dec.shape[1] == ann_v["image_size"][0] and dec.shape[0] == ann_v["image_size"][1]
+    assert dec.shape[1] >= 720 or dec.shape[0] >= 720
+
+    # 回环平移所有关键帧 +1.5 m -> goto_frontier("1") 应跟随锚点到新坐标
+    f1_orig = ann_v["frontiers"][0]["goal_xy_m"]
+    nav._kf_poses_snap = {k: (x + 1.5, y - 0.5, yaw) for k, (x, y, yaw) in nav._kf_poses_snap.items()}
+    got_calls: list[tuple[float, float]] = []
+    nav.goto = lambda gx, gy: (got_calls.append((gx, gy)), {"ok": True, "goal_xy_m": [gx, gy]})[1]  # type: ignore[method-assign]
+    r_bad = nav.goto_frontier("F99")
+    assert r_bad["ok"] is False and r_bad["reason"] == "frontier_not_found"
+    r_ok = nav.goto_frontier("1")
+    assert r_ok["ok"] is True and r_ok["mode"] == "goto_frontier" and len(got_calls) == 1
+    assert got_calls[0][0] == pytest.approx(f1_orig[0] + 1.5, abs=0.02)
+    assert got_calls[0][1] == pytest.approx(f1_orig[1] - 0.5, abs=0.02)
+
+    # 3) dsh_nav_ctl overview + goto-frontier CLI 透传
+    spec = importlib.util.spec_from_file_location("dsh_ctl_mm", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    png_b64 = ann_v.pop("png_base64")
+    monkeypatch.setattr(ctl.NavClient, "get", lambda self, path, params=None, **kw: {
+        "running": True, "pose": {"xy_m": [0.0, 0.0], "theta_rad": 0.0},
+        "last_plan": {"grid": {"observed_free_m2": 100.0}},
+        "memory": {"world_key": "wrld_t", "session_id": "s1"},
+        "grid_png_base64": png_b64, "grid_meta": ann_v,
+    })
+    monkeypatch.setattr(ctl.NavClient, "get_bytes", lambda self, path, params=None, **kw: b"\xff\xd8\xfffake")
+    out_png = tmp_path / "ov.png"
+    tdir = tmp_path / "thumbs"
+    rc = ctl.main(["overview", "--out", str(out_png), "--thumbs-dir", str(tdir)])
+    assert rc == 0 and out_png.exists() and out_png.stat().st_size > 1000
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and len(payload["frontiers"]) == len(ann_v["frontiers"])
+    assert any(Path(p).exists() for p in payload["thumbs"].values())
+    monkeypatch.setattr(ctl.NavClient, "post", lambda self, path, body=None, **kw: {
+        "ok": True, "mode": "goto_frontier", "frontier": {"id": body["id"]}, "goal_xy_m": [1.0, 2.0],
+    })
+    assert ctl.main(["goto-frontier", "F2"]) == 0
+    assert json.loads(capsys.readouterr().out)["frontier"]["id"] == "F2"

@@ -68,7 +68,7 @@ from .nav_prior import L_FREE, L_OCC, PriorConfig, PriorConsumer
 from .nav_semantic import IncrementalSemanticMap, SemanticConfig
 from .nav_semantic_vlm import SemanticVlmWorker, VlmCallable, is_dark_frame, resolve_vlm_config
 from .nav_xsession import XSessionConfig, XSessionTracker, align_into_auto, align_world_tree
-from .nav_mapping import KeyframeGridMapper, MapperConfig, NavSession, frontiers, stereo_points
+from .nav_mapping import KeyframeGridMapper, MapperConfig, NavSession, frontiers, major_frontiers, stereo_points
 from .pacing import Gate, Pacer, sleep_until
 from .stereo_backend import (StereoBusy, StereoWorkerError, close_las2, las2_prewarm,
                              las2_prewarm_status, las2_worker_status, make_stereo_backend,
@@ -1959,6 +1959,14 @@ class OnlineNavigator:
         # 高度分带/表面层快照（mapping 线程在 _nav_lock 内随 session.apply 原子发布，HTTP 线程只读引用）。
         self._band_snap: dict[str, Any] | None = None
         self._layer_snap: dict[str, Any] | None = None
+        # 多模态标注俯视图与编号大前沿快照（mapping 线程发布，HTTP 线程只读引用，绝不碰活 mapper）。
+        self._walked_snap: tuple[np.ndarray, ...] = ()
+        self._kf_poses_snap: dict[int, tuple[float, float, float]] = {}
+        self._thumb_kfs: set[int] = set()
+        self._thumb_kfs_snap: frozenset[int] = frozenset()
+        self._frontier_bl_snap: tuple[tuple[float, float], ...] = ()
+        self._frontier_choices: dict[str, dict[str, Any]] = {}
+        self._frontier_rev: int = 0
         # 跨会话地点检索（P0）：tracker 在 start() 里创建，后台查询线程消费，不阻塞建图线程。
         self._xs: XSessionTracker | None = None
         self._xs_reason = "not_started"
@@ -4760,6 +4768,8 @@ class OnlineNavigator:
                         if mem is not None:
                             self._mem_rows[k] = (T.copy(), float(dist), t_kf - (self._started_at or t_kf))
                             mem.keyframe(k, None if fast_turn else feat, thumb, refresh)
+                            if thumb is not None and not refresh:
+                                self._thumb_kfs.add(int(k))
                         _tkf_xs0 = time.perf_counter()
                         xs = self._xs
                         if xs is not None:
@@ -5022,6 +5032,21 @@ class OnlineNavigator:
                         except Exception as exc:  # noqa: BLE001 - 旁路显示快照不得阻断主图发布
                             self._fail_if_current("height_layers", exc, gen, stop_ev)
                             band_snap, layer_snap = None, None
+                        try:
+                            walked_snap = tuple(np.asarray(p, np.float64).copy() for p in self.mapper.walked())
+                            ws_snap = float(self.mapper.cfg.world_scale)
+                            kf_poses_snap = {
+                                int(k_id): (
+                                    float(T_k[0, 3]) * ws_snap,
+                                    float(T_k[1, 3]) * ws_snap,
+                                    math.atan2(float(T_k[1, 0]), float(T_k[0, 0])),
+                                )
+                                for k_id, T_k in self.mapper._pose.items()
+                                if k_id not in self.mapper._outlier_keys and self.mapper._pose_usable(k_id)
+                            }
+                            thumb_kfs_snap = frozenset(self._thumb_kfs)
+                        except Exception:  # noqa: BLE001 - 标注快照失败不阻断主图发布
+                            walked_snap, kf_poses_snap, thumb_kfs_snap = (), {}, frozenset()
                         if self._is_stale(gen, stop_ev):
                             return
                         lm_need_fallback = False
@@ -5031,6 +5056,12 @@ class OnlineNavigator:
                             self.session.apply(res)
                             self._band_snap = band_snap
                             self._layer_snap = layer_snap
+                            self._walked_snap = walked_snap
+                            self._kf_poses_snap = kf_poses_snap
+                            self._thumb_kfs_snap = thumb_kfs_snap
+                            self._frontier_bl_snap = tuple(
+                                self.session._resolved_frontier_bl(float(self.session._clock()))
+                            )
                             if pending_offset is not None:
                                 # 严格遵守锁序 _nav_lock -> _state_lock，与新 ng/follower 原子发布 _offset。
                                 with self._state_lock:
@@ -5729,6 +5760,171 @@ class OnlineNavigator:
             resp["goal_snapped_m"] = round(snap_d, 3)
         return resp
 
+    @staticmethod
+    def _bearing_label(here: tuple[float, float], theta: float | None,
+                       target: tuple[float, float]) -> tuple[str | None, int | None]:
+        """将目标点相对当前位姿朝向转为 8 方位标签（左手顺时针为负、逆时针左转为正）与整数度。"""
+        if theta is None or not math.isfinite(float(theta)):
+            return None, None
+        dx = float(target[0]) - float(here[0])
+        dy = float(target[1]) - float(here[1])
+        if dx * dx + dy * dy <= 1e-9:
+            return "front", 0
+        rel = (math.atan2(dy, dx) - float(theta) + math.pi) % (2.0 * math.pi) - math.pi
+        deg = int(round(math.degrees(rel)))
+        sectors = ("front", "front-left", "left", "back-left", "back", "back-right", "right", "front-right")
+        idx = int(math.floor((math.degrees(rel) + 22.5) / 45.0)) % 8
+        return sectors[idx], deg
+
+    @staticmethod
+    def _pick_frontier_thumb_kf(gx: float, gy: float,
+                                kf_poses: dict[int, tuple[float, float, float]],
+                                thumb_kfs: frozenset[int]) -> int | None:
+        """选一张离前沿 0.8–8.0 m 且朝向该前沿的已存缩略图关键帧（无朝向匹配时回退最近缩略图帧）。"""
+        if not kf_poses:
+            return None
+        pool = [(k, p) for k, p in kf_poses.items() if k in thumb_kfs] if thumb_kfs else list(kf_poses.items())
+        if not pool:
+            return None
+        best_k: int | None = None
+        best_s = -1.0
+        near_k: int | None = None
+        near_d = 8.0
+        for k, (kx, ky, kyaw) in pool:
+            dx, dy = gx - kx, gy - ky
+            d = math.hypot(dx, dy)
+            if d < near_d:
+                near_d = d
+                near_k = k
+            if 0.6 <= d <= 8.0:
+                ca = (dx * math.cos(kyaw) + dy * math.sin(kyaw)) / d
+                if ca > 0.35:
+                    s = ca / (abs(d - 2.5) + 1.0)
+                    if s > best_s:
+                        best_s = s
+                        best_k = k
+        return best_k if best_k is not None else near_k
+
+    def _build_frontier_list(
+        self, ng: Any, here: tuple[float, float], theta: float | None, *,
+        limit: int = 8,
+    ) -> tuple[list[dict[str, Any]], int, int, int]:
+        """在已发布快照上构建全局去重、避开冷却黑名单的编号大前沿 ``F1..Fk`` 并更新选择缓存。"""
+        with self._nav_lock:
+            bl_snap = self._frontier_bl_snap
+            kf_poses = self._kf_poses_snap
+            thumb_kfs = self._thumb_kfs_snap
+        picked, total_raw, blacklisted = major_frontiers(
+            ng, here, theta=theta, blacklist=bl_snap, limit=max(1, min(16, int(limit))),
+        )
+        sm = self._semantic
+        ents: list[dict[str, Any]] = []
+        if sm is not None:
+            try:
+                ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
+            except Exception:  # noqa: BLE001
+                ents = []
+        items: list[dict[str, Any]] = []
+        choices: dict[str, dict[str, Any]] = {}
+        for idx, (fr, lu, _le, cl, _sc) in enumerate(picked, 1):
+            fid = f"F{idx}"
+            gx, gy = float(fr.goal_xy_m[0]), float(fr.goal_xy_m[1])
+            near_lbl: str | None = None
+            near_d = 5.0
+            for e in ents:
+                cw = e.get("center_map_world")
+                if not cw or len(cw) < 2:
+                    continue
+                d = math.hypot(float(cw[0]) - gx, float(cw[1]) - gy)
+                if d < near_d:
+                    near_d = d
+                    near_lbl = f"{e.get('label', '?')} ({d:.1f}m)"
+            d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
+            tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs)
+            # 挂靠最近关键帧（水平系偏移），使 goto_frontier 在回环挪动后仍能落到新坐标。
+            anc_kf: int | None = None
+            anc_local: tuple[float, float] | None = None
+            if kf_poses:
+                anc_kf = min(kf_poses, key=lambda k: math.hypot(kf_poses[k][0] - gx, kf_poses[k][1] - gy))
+                kx, ky, kyaw = kf_poses[anc_kf]
+                ddx, ddy = gx - kx, gy - ky
+                ck, sk = math.cos(kyaw), math.sin(kyaw)
+                anc_local = (ck * ddx + sk * ddy, -sk * ddx + ck * ddy)
+            rec = {
+                "id": fid,
+                "goal_xy_m": [round(gx, 2), round(gy, 2)],
+                "dist_m": round(float(fr.path_dist_m), 2),
+                "dir": d_lbl,
+                "bearing_deg": b_deg,
+                "size_m": round(float(fr.size_m), 2),
+                "unk_m2": round(float(lu), 1),
+                "clearance_m": round(float(cl), 2),
+                "near": near_lbl,
+                "thumb_kf": tkf,
+            }
+            items.append(rec)
+            choices[fid] = {**rec, "anchor_kf": anc_kf, "anchor_local": anc_local}
+        with self._nav_lock:
+            self._frontier_rev += 1
+            rev = self._frontier_rev
+            self._frontier_choices = choices
+        return items, total_raw, blacklisted, rev
+
+    def list_frontiers(self, limit: int = 8) -> dict[str, Any]:
+        """返回全局去重、避开冷却黑名单的 ``F1..Fk`` 代表性大前沿（不依赖语义 VLM）。"""
+        with self._nav_lock:
+            ng = self.session.ng
+        est = self._est()
+        mem = self._mem
+        mem_st = mem.status() if mem is not None else {}
+        if ng is None or est.get("state") != "localized" or est.get("xy") is None:
+            return {
+                "available": False,
+                "reason": "no_map_yet" if ng is None else str(est.get("reason") or "not_localized"),
+                "revision": self._frontier_rev,
+                "frontiers": [],
+            }
+        here = (float(est["xy"][0]), float(est["xy"][1]))
+        th_raw = est.get("theta")
+        theta = float(th_raw) if th_raw is not None and math.isfinite(float(th_raw)) else None
+        items, total_raw, blacklisted, rev = self._build_frontier_list(ng, here, theta, limit=limit)
+        return {
+            "available": True,
+            "revision": rev,
+            "pose": {"xy_m": [round(here[0], 2), round(here[1], 2)],
+                     "theta_rad": None if theta is None else round(theta, 3)},
+            "world": mem_st.get("world_key"),
+            "session": mem_st.get("session_id"),
+            "total_raw": total_raw,
+            "blacklisted": blacklisted,
+            "frontiers": items,
+        }
+
+    def goto_frontier(self, frontier_id: str) -> dict[str, Any]:
+        """按 ``list_frontiers`` / 标注俯视图发布的编号（如 ``F1`` 或 ``1``）导航到对应大前沿。"""
+        if not self.running:
+            return {"ok": False, "reason": "navmesh_not_running"}
+        fid = str(frontier_id or "").strip().upper()
+        if fid.isdigit():
+            fid = f"F{fid}"
+        with self._nav_lock:
+            entry = self._frontier_choices.get(fid)
+            kf_poses = self._kf_poses_snap
+            avail = sorted(self._frontier_choices.keys())
+        if entry is None:
+            return {"ok": False, "reason": "frontier_not_found", "id": fid, "available_ids": avail}
+        gx, gy = float(entry["goal_xy_m"][0]), float(entry["goal_xy_m"][1])
+        anc_kf = entry.get("anchor_kf")
+        anc_local = entry.get("anchor_local")
+        if anc_kf is not None and anc_local is not None and int(anc_kf) in kf_poses:
+            kx, ky, kyaw = kf_poses[int(anc_kf)]
+            lx, ly = float(anc_local[0]), float(anc_local[1])
+            ck, sk = math.cos(kyaw), math.sin(kyaw)
+            gx, gy = kx + ck * lx - sk * ly, ky + sk * lx + ck * ly
+        res = self.goto(gx, gy)
+        summary = {k: v for k, v in entry.items() if k not in ("anchor_kf", "anchor_local")}
+        return {**res, "mode": "goto_frontier", "frontier": summary}
+
     # ---- 外部控制头（VLA 头 A）的输入口 ----
     def policy_frame(self) -> tuple[np.ndarray, float] | None:
         """最近一帧左目 RGB 及采集时刻（perf_counter 域）；需要 ``policy_frames``。"""
@@ -6270,7 +6466,145 @@ class OnlineNavigator:
             out["grid"]["png_base64"] = self._cov_png[1]
         return out
 
-    def grid_view(self, layer: str = "tristate") -> dict[str, Any] | None:
+    def _render_annotated_grid(
+        self,
+        base_bgr: np.ndarray,
+        ng: Any,
+        est: dict[str, Any],
+        contract: Any,
+        goal: tuple[float, float] | None,
+        walked_snap: tuple[np.ndarray, ...],
+        frontiers_list: list[dict[str, Any]],
+        rev: int,
+    ) -> tuple[np.ndarray, int]:
+        """在 2D 栅格底图上放大并叠加多模态 LLM 可读标注（2 m 格网、朝向箭头、轨迹、地标、F1..Fk 前沿）。"""
+        H, W = base_bgr.shape[:2]
+        scale = max(2, min(4, int(math.ceil(720.0 / max(H, W, 1)))))
+        up = cv2.resize(base_bgr, (W * scale, H * scale), interpolation=cv2.INTER_NEAREST)
+        pad_t, pad_b, pad_l, pad_r = 24, 26, 44, 16
+        canvas = np.full((H * scale + pad_t + pad_b, W * scale + pad_l + pad_r, 3), (36, 36, 40), np.uint8)
+        canvas[pad_t:pad_t + H * scale, pad_l:pad_l + W * scale] = up
+        cH, cW = canvas.shape[:2]
+
+        m = ng.meta
+        cw = max(float(m.cell_world_m), 1e-6)
+        ox_w = float(m.origin_xy_m[0]) * float(m.world_scale)
+        oy_w = float(m.origin_xy_m[1]) * float(m.world_scale)
+
+        def w2px(wx: float, wy: float) -> tuple[int, int]:
+            cf = (wx - ox_w) / cw
+            rf = H - (wy - oy_w) / cw
+            return pad_l + int(round(cf * scale)), pad_t + int(round(rf * scale))
+
+        # 2 m 世界米格网线（半透明）+ 边缘刻度
+        overlay = canvas.copy()
+        x_lo, x_hi = ox_w, ox_w + W * cw
+        y_lo, y_hi = oy_w, oy_w + H * cw
+        step_m = 2.0
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        gx0 = math.ceil(x_lo / step_m) * step_m
+        gx = gx0
+        while gx <= x_hi + 1e-6:
+            px, _ = w2px(gx, y_lo)
+            if pad_l <= px <= pad_l + W * scale:
+                cv2.line(overlay, (px, pad_t), (px, pad_t + H * scale), (125, 130, 140), 1)
+                if int(round(gx)) % 4 == 0 or (x_hi - x_lo) <= 16.0:
+                    cv2.putText(canvas, f"{int(round(gx))}", (max(2, px - 10), pad_t - 6),
+                                font, 0.36, (210, 210, 215), 1, cv2.LINE_AA)
+            gx += step_m
+        gy = math.ceil(y_lo / step_m) * step_m
+        while gy <= y_hi + 1e-6:
+            _, py = w2px(x_lo, gy)
+            if pad_t <= py <= pad_t + H * scale:
+                cv2.line(overlay, (pad_l, py), (pad_l + W * scale, py), (125, 130, 140), 1)
+                if int(round(gy)) % 4 == 0 or (y_hi - y_lo) <= 16.0:
+                    cv2.putText(canvas, f"{int(round(gy))}", (4, min(cH - pad_b, py + 4)),
+                                font, 0.36, (210, 210, 215), 1, cv2.LINE_AA)
+            gy += step_m
+        cv2.addWeighted(overlay, 0.30, canvas, 0.70, 0.0, canvas)
+        cv2.rectangle(canvas, (pad_l, pad_t), (pad_l + W * scale - 1, pad_t + H * scale - 1), (110, 110, 120), 1)
+
+        # 走过轨迹（青色）与当前 A* 路径（亮蓝橙）
+        for poly in walked_snap:
+            if poly.ndim == 2 and len(poly) >= 2:
+                pts = np.array([w2px(float(p[0]), float(p[1])) for p in poly], np.int32)
+                cv2.polylines(canvas, [pts.reshape(-1, 1, 2)], False, (220, 175, 60), 2, cv2.LINE_AA)
+        if contract is not None and contract.accepted and len(contract.waypoints_xy_m) >= 2:
+            pts = np.array([w2px(float(p[0]), float(p[1])) for p in contract.waypoints_xy_m], np.int32)
+            cv2.polylines(canvas, [pts.reshape(-1, 1, 2)], False, (255, 130, 0), 2, cv2.LINE_AA)
+
+        placed: list[tuple[int, int, int, int]] = []
+
+        def _overlaps(box: tuple[int, int, int, int]) -> bool:
+            x0, y0, x1, y1 = box
+            return any(not (x1 < bx0 or x0 > bx1 or y1 < by0 or y0 > by1) for bx0, by0, bx1, by1 in placed)
+
+        def _draw_pill(cx: int, cy: int, text: str, bg: tuple[int, int, int],
+                       fg: tuple[int, int, int] = (255, 255, 255), fscale: float = 0.42,
+                       thick: int = 1, force: bool = False) -> None:
+            (tw, th), _ = cv2.getTextSize(text, font, fscale, thick)
+            bx0 = max(pad_l + 1, min(cW - pad_r - tw - 7, cx - tw // 2 - 3))
+            by0 = max(pad_t + 1, min(cH - pad_b - th - 7, cy - th // 2 - 3))
+            box = (bx0, by0, bx0 + tw + 6, by0 + th + 6)
+            if not force and _overlaps(box):
+                return
+            cv2.rectangle(canvas, (box[0], box[1]), (box[2], box[3]), bg, -1)
+            cv2.rectangle(canvas, (box[0], box[1]), (box[2], box[3]), (245, 245, 245), 1)
+            cv2.putText(canvas, text, (bx0 + 3, by0 + th + 2), font, fscale, fg, thick, cv2.LINE_AA)
+            placed.append(box)
+
+        # 编号大前沿 F1..Fk（最高优先级，强制绘制避免被地标遮挡）
+        for fr in frontiers_list:
+            px, py = w2px(float(fr["goal_xy_m"][0]), float(fr["goal_xy_m"][1]))
+            cv2.circle(canvas, (px, py), 7, (0, 120, 255), -1, cv2.LINE_AA)
+            cv2.circle(canvas, (px, py), 7, (255, 255, 255), 1, cv2.LINE_AA)
+            _draw_pill(px, py - 16, str(fr["id"]), (0, 95, 220), (255, 255, 255), fscale=0.50, thick=1, force=True)
+
+        # Top 16 地面语义地标（带标签避重）
+        sm = self._semantic
+        if sm is not None:
+            try:
+                ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
+                ents.sort(key=lambda e: (-len(e.get("kf_ids") or ()), str(e.get("entity_id") or "")))
+                for e in ents[:16]:
+                    fp = e.get("footprint_map_world")
+                    if isinstance(fp, (list, tuple)) and len(fp) >= 3:
+                        fpts = np.array([w2px(float(p[0]), float(p[1])) for p in fp], np.int32)
+                        cv2.polylines(canvas, [fpts.reshape(-1, 1, 2)], True, (70, 165, 230), 1, cv2.LINE_AA)
+                    cw_pt = e.get("center_map_world")
+                    if not cw_pt or len(cw_pt) < 2:
+                        continue
+                    lx, ly = w2px(float(cw_pt[0]), float(cw_pt[1]))
+                    raw_lbl = str(e.get("label") or "")
+                    lbl = "".join(ch for ch in raw_lbl if 32 <= ord(ch) < 127).strip()[:15]
+                    if lbl:
+                        _draw_pill(lx, ly, lbl, (55, 70, 85), (235, 240, 245), fscale=0.40, thick=1, force=False)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 当前目标（绿点）与机器人位姿 + 朝向箭头（红点 + 黄箭头）
+        if goal is not None:
+            px, py = w2px(float(goal[0]), float(goal[1]))
+            cv2.circle(canvas, (px, py), 6, (0, 210, 0), -1, cv2.LINE_AA)
+            cv2.circle(canvas, (px, py), 6, (255, 255, 255), 1, cv2.LINE_AA)
+        if est.get("state") == "localized" and est.get("xy") is not None:
+            rx, ry = w2px(float(est["xy"][0]), float(est["xy"][1]))
+            th_raw = est.get("theta")
+            if th_raw is not None and math.isfinite(float(th_raw)):
+                th = float(th_raw)
+                ax = rx + int(round(math.cos(th) * 26.0))
+                ay = ry - int(round(math.sin(th) * 26.0))
+                cv2.arrowedLine(canvas, (rx, ry), (ax, ay), (20, 20, 20), 4, cv2.LINE_AA, tipLength=0.35)
+                cv2.arrowedLine(canvas, (rx, ry), (ax, ay), (0, 210, 255), 2, cv2.LINE_AA, tipLength=0.35)
+            cv2.circle(canvas, (rx, ry), 7, (0, 0, 235), -1, cv2.LINE_AA)
+            cv2.circle(canvas, (rx, ry), 7, (255, 255, 255), 2, cv2.LINE_AA)
+
+        # 底部图例（含方向与单位说明，避免与顶部 x 刻度重叠）
+        legend = f"Red+Arrow=You  Green=Goal  F1..Fk=Frontiers(rev {rev})  Cyan=Walked  Grid=2m  |  N(+y) E(+x) unit:m"
+        cv2.putText(canvas, legend, (8, cH - 8), font, 0.39, (225, 230, 235), 1, cv2.LINE_AA)
+        return canvas, scale
+
+    def grid_view(self, layer: str = "tristate", annotate: bool = False) -> dict[str, Any] | None:
         """当前栅格的 base64 PNG（一格一像素，第 0 行 = 北/+y 最大）+ 像素↔导航系世界米的换算。
 
         ``layer`` 选画什么底图（``_GRID_LAYERS``）：
@@ -6311,27 +6645,55 @@ class OnlineNavigator:
                 raise ValueError(f"layer 只能是 {_GRID_LAYERS}，收到 {layer!r}")
             contract = self.session.contract
             goal = self.session.goal_xy()
-        if contract is not None and contract.accepted and len(contract.waypoints_xy_m) >= 2:
-            pts = np.array([ng.to_cell(p)[::-1] for p in contract.waypoints_xy_m], np.int32)
-            cv2.polylines(img, [pts.reshape(-1, 1, 2)], False, (255, 120, 0), 1)
-        if goal is not None:
-            r, cc = ng.to_cell(goal)
-            cv2.circle(img, (cc, r), 2, (0, 200, 0), -1)
+            walked_snap = self._walked_snap if annotate else ()
         est = self._est()
-        if est.get("state") == "localized":
-            r, cc = ng.to_cell(est["xy"])
-            cv2.circle(img, (cc, r), 2, (0, 0, 255), -1)
+        frontiers_list: list[dict[str, Any]] | None = None
+        f_rev: int | None = None
+        ann_scale: int | None = None
+        if annotate:
+            if est.get("state") == "localized" and est.get("xy") is not None:
+                here_xy = (float(est["xy"][0]), float(est["xy"][1]))
+                th_r = est.get("theta")
+                th_v = float(th_r) if th_r is not None and math.isfinite(float(th_r)) else None
+                try:
+                    frontiers_list, _, _, f_rev = self._build_frontier_list(ng, here_xy, th_v, limit=8)
+                except Exception:  # noqa: BLE001
+                    frontiers_list, f_rev = [], self._frontier_rev
+            else:
+                frontiers_list, f_rev = [], self._frontier_rev
+            img, ann_scale = self._render_annotated_grid(
+                img, ng, est, contract, goal, walked_snap, frontiers_list, f_rev,
+            )
+        else:
+            if contract is not None and contract.accepted and len(contract.waypoints_xy_m) >= 2:
+                pts = np.array([ng.to_cell(p)[::-1] for p in contract.waypoints_xy_m], np.int32)
+                cv2.polylines(img, [pts.reshape(-1, 1, 2)], False, (255, 120, 0), 1)
+            if goal is not None:
+                r, cc = ng.to_cell(goal)
+                cv2.circle(img, (cc, r), 2, (0, 200, 0), -1)
+            if est.get("state") == "localized":
+                r, cc = ng.to_cell(est["xy"])
+                cv2.circle(img, (cc, r), 2, (0, 0, 255), -1)
         ok, buf = cv2.imencode(".png", img)
         if not ok:
             return None
         m = ng.meta
-        return {"png_base64": base64.b64encode(buf.tobytes()).decode("ascii"),
-                "rows": int(g.shape[0]), "cols": int(g.shape[1]),
-                "layer": layer, "ramp": ramp,
-                # 列 c、行 r 的格中心：x = (ox + (c+0.5)·res)·s，y = (oy + (rows−1−r+0.5)·res)·s
-                "origin_xy_track_m": [float(m.origin_xy_m[0]), float(m.origin_xy_m[1])],
-                "resolution_track_m": float(m.resolution_m), "world_scale": float(m.world_scale),
-                "frame": "nav_map_xy_world_m"}
+        out_view: dict[str, Any] = {
+            "png_base64": base64.b64encode(buf.tobytes()).decode("ascii"),
+            "rows": int(g.shape[0]), "cols": int(g.shape[1]),
+            "layer": layer, "ramp": ramp,
+            # 列 c、行 r 的格中心：x = (ox + (c+0.5)·res)·s，y = (oy + (rows−1−r+0.5)·res)·s
+            "origin_xy_track_m": [float(m.origin_xy_m[0]), float(m.origin_xy_m[1])],
+            "resolution_track_m": float(m.resolution_m), "world_scale": float(m.world_scale),
+            "frame": "nav_map_xy_world_m",
+        }
+        if annotate:
+            out_view["annotated"] = True
+            out_view["scale"] = ann_scale
+            out_view["image_size"] = [int(img.shape[1]), int(img.shape[0])]
+            out_view["frontiers"] = frontiers_list
+            out_view["frontier_revision"] = f_rev
+        return out_view
 
     # ---- 深度/高度相关图层（只读旁路，不参与任何判定）----
     def _prior_layer(self, ng, g) -> tuple[np.ndarray, dict[str, Any]]:
