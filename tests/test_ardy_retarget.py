@@ -84,11 +84,12 @@ def test_rest_tpose_anatomical_positions_and_index_hand_basis():
     rots, roots, headings = _rest_pose(frames=2)
     frames = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="off")
     f0 = frames[0]
-    # Anatomical rest heights at 1.50 m (matching vmd_bake.py: HMD=1.50, hip~0.79, ankles~0.05, hands symmetric & zero Z bias)
+    # HMD=1.50, FBT trackers (hip, feet) align identically to neutral_frame() T-pose so VRChat
+    # FBT calibration never sinks into the floor; controllers stay free of fake mount offsets.
+    nf = neutral_frame()
     assert abs(f0.devices["hmd"].position[1] - 1.50) < 0.01
-    assert 0.75 <= f0.devices["hip"].position[1] <= 0.85
-    assert 0.03 <= f0.devices["left_foot"].position[1] <= 0.08
-    assert 0.03 <= f0.devices["right_foot"].position[1] <= 0.08
+    for fbt_dev in ("hip", "left_foot", "right_foot"):
+        assert np.allclose(f0.devices[fbt_dev].position, nf.devices[fbt_dev].position, atol=1e-4), fbt_dev
     assert abs(f0.devices["left_controller"].position[0] + f0.devices["right_controller"].position[0]) < 1e-6
     assert f0.devices["right_controller"].position[0] > 0.75
     assert 1.12 <= f0.devices["right_controller"].position[1] <= 1.22  # level with anime avatar shoulders (~1.16 m)

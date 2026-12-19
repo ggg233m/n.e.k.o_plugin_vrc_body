@@ -31,6 +31,7 @@ from ..model import (
     FrameState,
     Quat,
     Vec3,
+    neutral_frame,
     normalized_quat,
 )
 from ..motion import euler_rotation, quat_multiply, quat_slerp, smoothstep, vec_lerp
@@ -139,17 +140,24 @@ _DEVICE_JOINT_INDEX: dict[str, int] = {
     "right_foot": _IDX_RIGHT_FOOT,
 }
 
-# Anatomical retarget parameters calibrated against live VRChat anime avatars (HMD=1.50 m,
-# OSC Upright≈0.945 -> VRChat UserRealEyeHeight≈1.59 m):
-# - No fake rotated mount offsets on hands/hips/feet (keeps feet flat on floor at ~0.05 m).
-# - Hand reach extended 1.50x from shoulder + 0.055 m anime eye-to-shoulder drop so relaxed
-#   hanging hands reach y≈0.47-0.50 m (straight relaxed arms, zero chicken-wing elbow flare)
-#   while horizontal arms stay level with anime shoulders (~1.16 m).
-# - Only HMD receives the +0.10 m anatomical head-origin -> headset mount lift.
+# Retarget parameters calibrated against live VRChat FBT + anime avatars:
+# - HMD & controllers are direct-tracked in SteamVR (NOT FBT offset-calibrated):
+#   * HMD receives the +0.10 m head-origin -> headset mount lift (rest HMD = 1.50 m).
+#   * Controllers use anatomical 1.50x shoulder->palm reach + 0.055 m anime shoulder drop
+#     with ZERO rotated mount offsets, giving straight relaxed idle arms (y≈0.43-0.50 m)
+#     and horizontal arms aligned with anime shoulders (~1.16 m).
+# - FBT trackers (hip, left_foot, right_foot) ARE offset-calibrated by VRChat against
+#   neutral_frame() T-pose (hip y=1.07 m, feet y=0.26 m). They MUST carry rigid rotated
+#   mount offsets (same as vmc_idle.py) so ARDY takeover causes zero floor sinking or knee bend.
 _CANONICAL_HEIGHT_M = 1.50
 _DEFAULT_HAND_REACH_SCALE = 1.50
 _DEFAULT_HAND_SHOULDER_DROP_M = 0.055
 _DEFAULT_HEAD_MOUNT_UP_M = 0.10
+_FBT_TRACKER_IDS: tuple[str, ...] = ("hip", "left_foot", "right_foot")
+_CANONICAL_FBT_POSITIONS: dict[str, np.ndarray] = {
+    name: np.asarray(neutral_frame().devices[name].position, dtype=np.float64)
+    for name in _FBT_TRACKER_IDS
+}
 
 # Proper 180-deg rotation around +Y: maps ARDY (+X left, +Y up, +Z fwd) -> AnyaDance (+X right, +Y up, -Z fwd).
 _R_180_Y: np.ndarray = np.diag((-1.0, 1.0, -1.0))
@@ -253,8 +261,8 @@ def assess_chunk_health(
     if len(frames) < 2:
         return True, None, {}
     dt = 1.0 / max(1.0, float(fps))
-    scale = (profile.height_m if profile else _CANONICAL_HEIGHT_M) / _SOURCE_HEIGHT_M
-    rest_hip_y = (-_REST_FLOOR_Y) * scale
+    profile_scale = (profile.height_m if profile else _CANONICAL_HEIGHT_M) / _CANONICAL_HEIGHT_M
+    rest_hip_y = float(_CANONICAL_FBT_POSITIONS["hip"][1]) * profile_scale
 
     hand_speeds: list[float] = []
     hand_rot_dps: list[float] = []
@@ -504,6 +512,17 @@ class ArdyRetargeter:
         self._hand_drop_y: float = self.hand_shoulder_drop_m * profile_scale
         self._hmd_ref: np.ndarray = np.asarray((0.0, self.profile.height_m, 0.0), dtype=np.float64)
 
+        # Rigid FBT tracker mount offsets from ARDY rest skeleton to neutral_frame() T-pose,
+        # rotated per frame with r_delta (matches vmc_idle.py so VRChat FBT calibration never sinks).
+        rest_joints = CORE27_NEUTRAL_JOINTS.copy()
+        rest_joints[:, 1] -= _REST_FLOOR_Y
+        rest_anchors = self._extract_device_anchors_single(rest_joints)
+        self._fbt_mount_offsets: dict[str, np.ndarray] = {}
+        for dev in _FBT_TRACKER_IDS:
+            rest_pos = (_R_180_Y @ rest_anchors[dev]) * self._scale
+            canonical_pos = _CANONICAL_FBT_POSITIONS[dev] * profile_scale
+            self._fbt_mount_offsets[dev] = canonical_pos - rest_pos
+
     def _extract_device_anchors_single(self, joints_27: np.ndarray) -> dict[str, np.ndarray]:
         """Extract the 6 anatomical anchor points in ARDY space using vmd_bake reach geometry."""
         # Palm center from wrist + 0.21*(wrist - forearm) extended along shoulder->palm by hand_reach_scale
@@ -642,6 +661,8 @@ class ArdyRetargeter:
                 else:
                     if dev in CONTROLLER_IDS and self._hand_drop_y != 0.0:
                         pos = pos - np.asarray((0.0, self._hand_drop_y, 0.0), dtype=np.float64)
+                    elif dev in self._fbt_mount_offsets:
+                        pos = pos + (r_delta @ self._fbt_mount_offsets[dev])
                     q_delta = rotmat_to_quat_xyzw(r_delta)
                     if dev == "left_controller":
                         quat = quat_multiply(q_delta, INDEX_TPOSE_LEFT_QUAT)
