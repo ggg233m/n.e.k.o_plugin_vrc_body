@@ -181,20 +181,102 @@ HMD_STABILIZE_MODES: dict[str, HmdStabilizeEnvelope] = {
         vertical_gain=0.30,
     ),
     "idle": HmdStabilizeEnvelope(
+        max_yaw_deg=25.0,
+        max_pitch_deg=15.0,
+        max_roll_deg=5.0,
+        max_horiz_m=0.14,
+        vertical_gain=0.65,
+    ),
+    "expressive": HmdStabilizeEnvelope(
         max_yaw_deg=35.0,
         max_pitch_deg=20.0,
-        max_roll_deg=10.0,
+        max_roll_deg=6.0,
         max_horiz_m=0.18,
         vertical_gain=0.75,
     ),
-    "expressive": HmdStabilizeEnvelope(
-        max_yaw_deg=45.0,
-        max_pitch_deg=25.0,
-        max_roll_deg=12.0,
-        max_horiz_m=0.22,
-        vertical_gain=0.85,
-    ),
 }
+
+_RELAXED_FINGER_BENDS: dict[str, float] = {
+    "thumb": 0.12,
+    "index": 0.18,
+    "middle": 0.24,
+    "ring": 0.28,
+    "pinky": 0.32,
+}
+_OPEN_FINGER_BENDS: dict[str, float] = {
+    "thumb": 0.0,
+    "index": 0.0,
+    "middle": 0.0,
+    "ring": 0.0,
+    "pinky": 0.0,
+}
+
+
+def _quat_angle_deg(a: Quat, b: Quat) -> float:
+    dot = abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3])
+    return math.degrees(2.0 * math.acos(min(1.0, max(0.0, dot))))
+
+
+def assess_chunk_health(
+    frames: Sequence[FrameState],
+    *,
+    fps: float = 20.0,
+    mode: str = "idle",
+    profile: BodyProfile | None = None,
+) -> tuple[bool, str | None, dict[str, float]]:
+    """Detect autoregressive rollout drift, crouching collapse, or high-frequency twitching.
+
+    Returns ``(healthy, reject_reason, metrics)``.
+    """
+    if len(frames) < 2:
+        return True, None, {}
+    dt = 1.0 / max(1.0, float(fps))
+    height_scale = (profile.height_m if profile else _CANONICAL_HEIGHT_M) / _CANONICAL_HEIGHT_M
+    rest_hip_y = float(_CANONICAL_DEVICE_POSITIONS["hip"][1]) * height_scale
+
+    hand_speeds: list[float] = []
+    hand_rot_dps: list[float] = []
+    hip_ys = [float(frames[0].devices["hip"].position[1])]
+
+    for prev, curr in zip(frames, frames[1:]):
+        hip_ys.append(float(curr.devices["hip"].position[1]))
+        for dev in CONTROLLER_IDS:
+            pa = prev.devices[dev].position
+            pb = curr.devices[dev].position
+            dist = math.sqrt((pb[0] - pa[0]) ** 2 + (pb[1] - pa[1]) ** 2 + (pb[2] - pa[2]) ** 2)
+            hand_speeds.append(dist / dt)
+            ang = _quat_angle_deg(prev.devices[dev].rotation, curr.devices[dev].rotation)
+            hand_rot_dps.append(ang / dt)
+
+    hand_speeds.sort()
+    hand_rot_dps.sort()
+    n = len(hand_speeds)
+    med_speed = hand_speeds[n // 2]
+    p90_speed = hand_speeds[min(n - 1, int(n * 0.90))]
+    max_speed = hand_speeds[-1]
+    med_rot = hand_rot_dps[n // 2]
+    max_rot = hand_rot_dps[-1]
+    min_hip_ratio = min(hip_ys) / max(0.2, rest_hip_y)
+
+    metrics = {
+        "median_hand_speed_mps": round(med_speed, 3),
+        "p90_hand_speed_mps": round(p90_speed, 3),
+        "max_hand_speed_mps": round(max_speed, 3),
+        "median_hand_rot_dps": round(med_rot, 1),
+        "max_hand_rot_dps": round(max_rot, 1),
+        "min_hip_y_ratio": round(min_hip_ratio, 3),
+    }
+
+    if med_rot > 320.0 or max_rot > 900.0:
+        return False, f"hand_rot_jitter(med={med_rot:.0f}dps,max={max_rot:.0f}dps)", metrics
+    if p90_speed > 3.0 or max_speed > 5.0:
+        return False, f"hand_pos_jitter(p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
+    if mode == "idle":
+        if min_hip_ratio < 0.80:
+            return False, f"idle_crouch_drift(hip_ratio={min_hip_ratio:.2f})", metrics
+        if med_rot > 180.0 or med_speed > 0.85:
+            return False, f"idle_oscillation(med_rot={med_rot:.0f}dps,med_v={med_speed:.2f}mps)", metrics
+    return True, None, metrics
 
 
 def fk_core27(
@@ -337,10 +419,16 @@ def interpolate_frame_linear(a: FrameState, b: FrameState, alpha: float) -> Fram
             valid=da.valid and db.valid,
             connected=da.connected and db.connected,
         )
-    return FrameState(
-        devices=devices,
-        controllers={name: ControllerState() for name in CONTROLLER_IDS},
-    )
+    controllers: dict[str, ControllerState] = {}
+    for name in CONTROLLER_IDS:
+        ca = a.controllers[name]
+        cb = b.controllers[name]
+        bends = {
+            k: ca.finger_bends.get(k, 0.0) + (cb.finger_bends.get(k, 0.0) - ca.finger_bends.get(k, 0.0)) * t
+            for k in ca.finger_bends
+        }
+        controllers[name] = ControllerState(finger_bends=bends)
+    return FrameState(devices=devices, controllers=controllers)
 
 
 def crossfade_frames(prev: FrameState, curr: FrameState, progress: float) -> FrameState:
@@ -449,6 +537,7 @@ class ArdyRetargeter:
         root_heading: np.ndarray | None = None,
         *,
         stabilize_mode: str = "idle",
+        open_hands: bool = False,
     ) -> list[FrameState]:
         """Convert ARDY Core27 numpy arrays into a list of Root-Locked FrameStates."""
         global_rots, posed_joints = fk_core27(local_rot_mats, root_positions)
@@ -458,6 +547,7 @@ class ArdyRetargeter:
             headings = np.asarray(root_heading, dtype=np.float64).reshape(-1)
             if headings.shape[0] != t_len:
                 raise ValueError(f"root_heading length {headings.shape[0]} != frames {t_len}")
+        bends_template = _OPEN_FINGER_BENDS if open_hands else _RELAXED_FINGER_BENDS
 
         frames: list[FrameState] = []
         for t in range(t_len):
@@ -494,7 +584,10 @@ class ArdyRetargeter:
             frames.append(
                 FrameState(
                     devices=devices,
-                    controllers={name: ControllerState() for name in CONTROLLER_IDS},
+                    controllers={
+                        name: ControllerState(finger_bends=dict(bends_template))
+                        for name in CONTROLLER_IDS
+                    },
                 )
             )
         return frames
@@ -504,6 +597,7 @@ class ArdyRetargeter:
         pose: Mapping[str, Any],
         *,
         stabilize_mode: str = "idle",
+        open_hands: bool = False,
     ) -> list[FrameState]:
         """Convert a ``/pcvr/step`` JSON ``pose`` dictionary into FrameStates."""
         local_rots = np.asarray(pose["local_rot_mats"], dtype=np.float64)
@@ -515,4 +609,5 @@ class ArdyRetargeter:
             root_pos,
             headings,
             stabilize_mode=stabilize_mode,
+            open_hands=open_hands,
         )

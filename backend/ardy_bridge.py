@@ -27,12 +27,19 @@ from ..config import BodyProfile, SafetyConfig
 from ..model import FrameState
 from .ardy_retarget import (
     ArdyRetargeter,
+    assess_chunk_health,
     crossfade_frames,
     sample_chunk_at,
 )
 
 
 DEFAULT_ARDY_PROMPT = "A person stands calmly with relaxed arms."
+_OPEN_HAND_KEYWORDS = ("wave", "waving", "clap", "clapping", "high five", "salute", "open hand", "palm")
+
+
+def _prompt_wants_open_hands(prompt: str) -> bool:
+    low = (prompt or "").lower()
+    return any(kw in low for kw in _OPEN_HAND_KEYWORDS)
 
 
 @dataclass(frozen=True)
@@ -44,6 +51,9 @@ class ArdyRuntimeSettings:
     timeout_s: float = 3.0
     hmd_stabilize: bool = True
     crossfade_ms: int = 300
+    reanchor_crossfade_ms: int = 450
+    max_idle_chain: int = 5
+    max_moving_chain: int = 12
     prefetch_lead_s: float = 0.90
     stale_after_s: float = 1.50
     default_prompt: str = DEFAULT_ARDY_PROMPT
@@ -69,6 +79,7 @@ class _MotionChunk:
     started_at: float | None = None
     regime: str = "idle"
     explicit: bool = False
+    reanchored: bool = False
 
     @property
     def duration_s(self) -> float:
@@ -193,6 +204,7 @@ class ArdyMotionBridge:
         self._last_sampled_frame: FrameState | None = None
         self._blend_from: FrameState | None = None
         self._blend_started_at: float | None = None
+        self._blend_duration_s: float = max(0.0, settings.crossfade_ms / 1000.0)
 
         self._explicit_prompt: str | None = None
         self._explicit_expires_at: float | None = None
@@ -200,6 +212,10 @@ class ArdyMotionBridge:
         self._urgent_cutover = False
         self._pending_reset = False
 
+        self._chain_len = 0
+        self._reanchor_count = 0
+        self._rejected_chunks = 0
+        self._last_reject_reason: str | None = None
         self._chunks_generated = 0
         self._last_generation_ms: float | None = None
         self._last_chunk_at: float | None = None
@@ -291,6 +307,7 @@ class ArdyMotionBridge:
             self._explicit_expires_at = None
             self._pending_reset = True
             self._urgent_cutover = False
+            self._chain_len = 0
             self._session_id = uuid.uuid4().hex
         self._wakeup.set()
         return {"accepted": True, "ardy": self.snapshot()}
@@ -315,12 +332,19 @@ class ArdyMotionBridge:
         return self._explicit_prompt
 
     def _activate_chunk_locked(self, chunk: _MotionChunk, now: float) -> None:
-        if self._last_sampled_frame is not None and self.settings.crossfade_ms > 0:
+        blend_ms = (
+            max(self.settings.crossfade_ms, self.settings.reanchor_crossfade_ms)
+            if chunk.reanchored
+            else self.settings.crossfade_ms
+        )
+        if self._last_sampled_frame is not None and blend_ms > 0:
             self._blend_from = self._last_sampled_frame.clone()
             self._blend_started_at = now
+            self._blend_duration_s = blend_ms / 1000.0
         else:
             self._blend_from = None
             self._blend_started_at = None
+            self._blend_duration_s = 0.0
         chunk.started_at = now
         self._current_chunk = chunk
         self._state = "active"
@@ -359,7 +383,7 @@ class ArdyMotionBridge:
 
             frame = sample_chunk_at(chunk.frames, max(0.0, elapsed), fps=chunk.fps)
             if self._blend_from is not None and self._blend_started_at is not None:
-                blend_dur = self.settings.crossfade_ms / 1000.0
+                blend_dur = self._blend_duration_s
                 if blend_dur > 0.0:
                     progress = (now - self._blend_started_at) / blend_dur
                     if progress < 1.0:
@@ -394,6 +418,10 @@ class ArdyMotionBridge:
                 "active_prompt": self._last_prompt if self._enabled else None,
                 "explicit_prompt": explicit,
                 "chunks_generated": self._chunks_generated,
+                "chain_len": self._chain_len,
+                "reanchor_count": self._reanchor_count,
+                "rejected_chunks": self._rejected_chunks,
+                "last_reject_reason": self._last_reject_reason,
                 "last_generation_ms": self._last_generation_ms,
                 "buffer_remaining_s": round(remaining, 3),
                 "last_error": self._last_error,
@@ -471,13 +499,26 @@ class ArdyMotionBridge:
         if not need_chunk:
             return False
 
+        # 周期性洁净重锚：限制自回归链条长度（待机默认 5 段 ≈ 10s，移动 12 段 ≈ 24s），
+        # 彻底防止长时自回归累积漂移导致弯腰与高频抽搐；切回洁净先验时走 450ms 平滑淡入淡出。
+        with self._lock:
+            chain_len = self._chain_len
+        chain_limit = self.settings.max_idle_chain if regime == "idle" else self.settings.max_moving_chain
+        periodic_reanchor = (
+            not pending_reset
+            and explicit is None
+            and chain_limit > 0
+            and chain_len >= chain_limit
+        )
+        do_reset = bool(pending_reset or periodic_reanchor)
+
         payload: dict[str, Any] = {
             "session_id": session_id,
             "prompt": prompt,
             "v_fwd_mps": round(float(ctx.v_fwd_mps), 4),
             "v_right_mps": round(float(ctx.v_right_mps), 4),
             "yaw_rate_rps": round(float(ctx.yaw_rate_rps), 4),
-            "reset_history": bool(pending_reset),
+            "reset_history": do_reset,
         }
         try:
             resp = self.client.step(payload, timeout_s=self.settings.timeout_s)
@@ -499,7 +540,26 @@ class ArdyMotionBridge:
             return False
 
         fps = float(resp.get("fps") or 20.0)
-        frames = self.retargeter.retarget_pose_dict(resp["pose"], stabilize_mode=stab_mode)
+        frames = self.retargeter.retarget_pose_dict(
+            resp["pose"],
+            stabilize_mode=stab_mode,
+            open_hands=_prompt_wants_open_hands(prompt),
+        )
+        healthy, reject_reason, _health_metrics = assess_chunk_health(
+            frames,
+            fps=fps,
+            mode=stab_mode,
+            profile=self.retargeter.profile,
+        )
+        if not healthy:
+            with self._lock:
+                self._rejected_chunks += 1
+                self._last_reject_reason = reject_reason
+                self._pending_reset = True
+                self._chain_len = 0
+                self._next_chunk = None
+            return True
+
         chunk = _MotionChunk(
             seq=int(resp.get("seq") or 0),
             prompt=prompt,
@@ -508,6 +568,7 @@ class ArdyMotionBridge:
             frames=frames,
             regime=regime,
             explicit=bool(explicit),
+            reanchored=do_reset,
         )
         gen_ms = resp.get("generation_ms")
         now_done = self._clock()
@@ -518,6 +579,12 @@ class ArdyMotionBridge:
             self._consecutive_failures = 0
             self._last_error = None
             self._chunks_generated += 1
+            if do_reset:
+                self._chain_len = 1
+                if periodic_reanchor:
+                    self._reanchor_count += 1
+            else:
+                self._chain_len += 1
             self._last_chunk_at = now_done
             if isinstance(gen_ms, (int, float)):
                 self._last_generation_ms = round(float(gen_ms), 2)

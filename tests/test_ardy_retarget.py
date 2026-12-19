@@ -11,6 +11,7 @@ from neko_anyadance_body.backend.ardy_retarget import (
     ArdyRetargeter,
     CORE27_NEUTRAL_JOINTS,
     HMD_STABILIZE_MODES,
+    assess_chunk_health,
     crossfade_frames,
     fk_core27,
     rotmat_to_quat_xyzw,
@@ -184,3 +185,32 @@ def test_fk_core27_rest_and_single_joint_rotation():
     _, posed2 = fk_core27(rots, roots)
     # RightArm -> RightHand vector in rest is (-0.528, 0, 0); Ry(+90) maps (-1, 0, 0) -> (0, 0, +1)
     assert posed2[0, 10, 2] > posed[0, 10, 2] + 0.45
+
+
+def test_assess_chunk_health_accepts_calm_and_rejects_twitch_or_crouch():
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig())
+    # Calm idle chunk -> healthy & relaxed fingers curled
+    rots, roots, headings = _rest_pose(frames=10)
+    calm = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="idle", open_hands=False)
+    assert calm[0].controllers["right_controller"].finger_bends["middle"] > 0.15
+    ok, reason, _ = assess_chunk_health(calm, fps=20.0, mode="idle", profile=retargeter.profile)
+    assert ok is True and reason is None
+
+    # Open hands mode -> fingers 0.0
+    wave = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="expressive", open_hands=True)
+    assert wave[0].controllers["right_controller"].finger_bends["middle"] == 0.0
+
+    # High-frequency wrist twitch (alternating +60/-60 deg every 50ms = 2400 dps) -> rejected
+    rots_j, roots_j, headings_j = _rest_pose(frames=10)
+    for t in range(10):
+        rots_j[t, 10] = _rx(60.0 if (t % 2 == 0) else -60.0)
+    jitter = retargeter.retarget_arrays(rots_j, roots_j, headings_j, stabilize_mode="idle")
+    ok_j, reason_j, _ = assess_chunk_health(jitter, fps=20.0, mode="idle", profile=retargeter.profile)
+    assert ok_j is False and reason_j is not None and "jitter" in reason_j
+
+    # Idle crouch collapse (hips dropped 35 cm) -> rejected
+    rots_c, roots_c, headings_c = _rest_pose(frames=10)
+    roots_c[:, 1] -= 0.35
+    crouch = retargeter.retarget_arrays(rots_c, roots_c, headings_c, stabilize_mode="idle")
+    ok_c, reason_c, _ = assess_chunk_health(crouch, fps=20.0, mode="idle", profile=retargeter.profile)
+    assert ok_c is False and reason_c is not None and "crouch" in reason_c

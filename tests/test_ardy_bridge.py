@@ -320,3 +320,69 @@ def test_end_to_end_loopback_http_feeds_body_scheduler(tmp_path: Path):
         svc.stop()
         srv.shutdown()
         srv.server_close()
+
+
+def test_periodic_reanchor_and_jitter_watchdog_self_heal():
+    now = [100.0]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(
+            enabled=True,
+            max_idle_chain=2,
+            crossfade_ms=200,
+            reanchor_crossfade_ms=450,
+            prefetch_lead_s=1.0,
+        ),
+        BodyProfile(),
+        SafetyConfig(),
+        client=client,
+        clock=lambda: now[0],
+    )
+
+    # Chunk 1 (initial) -> chain_len=1
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    assert bridge.snapshot()["chain_len"] == 1
+    assert client.calls[-1]["reset_history"] is False
+
+    # Advance near end -> Chunk 2 prefetched -> chain_len=2
+    now[0] += 1.2
+    assert bridge.step_once_for_test() is True
+    assert bridge.snapshot()["chain_len"] == 2
+    assert client.calls[-1]["reset_history"] is False
+
+    # Promote chunk 2, advance near end -> Chunk 3 hits max_idle_chain=2 -> periodic reanchor!
+    now[0] += 0.9
+    assert bridge.latest_frame() is not None
+    now[0] += 1.2
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["reset_history"] is True
+    assert bridge.snapshot()["chain_len"] == 1
+    assert bridge.snapshot()["reanchor_count"] == 1
+
+    # Now inject a twitching chunk -> watchdog rejects it and forces reset_history on next step!
+    orig_step = client.step
+    bad_once = [True]
+
+    def _jitter_step(payload, *, timeout_s=None):
+        resp = orig_step(payload, timeout_s=timeout_s)
+        if bad_once[0]:
+            bad_once[0] = False
+            # Violent 80-deg alternating hand twist every 50ms
+            for t in range(40):
+                ang = 80.0 if (t % 2 == 0) else -80.0
+                resp["pose"]["local_rot_mats"][t][10] = _ry(ang)
+        return resp
+
+    client.step = _jitter_step  # type: ignore[method-assign]
+    now[0] += 0.9
+    assert bridge.latest_frame() is not None
+    now[0] += 1.2
+    assert bridge.step_once_for_test() is True  # rejected bad chunk, armed _pending_reset
+    assert bridge.snapshot()["rejected_chunks"] == 1
+    assert "jitter" in (bridge.snapshot()["last_reject_reason"] or "")
+
+    # Next tick immediately sends reset_history=True and recovers cleanly!
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["reset_history"] is True
+    assert bridge.snapshot()["chain_len"] == 1
