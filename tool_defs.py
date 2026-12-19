@@ -139,7 +139,7 @@ BODY_EXPRESS = {
             "side": {"type": "string", "enum": ["auto", "left", "right", "both"], "default": "auto"},
             "intensity": {"type": "number", "minimum": 0, "maximum": 1, "description": "省略时使用该意图的自然默认强度"},
             "duration_ms": {"type": "integer", "minimum": 500, "maximum": 5000, "description": "省略时使用该意图的自然默认时长"},
-            "motion_prompt": {"type": "string", "maxLength": 320, "description": "可选：英文全身动作描述（如 'A person waves cheerfully with their right hand.'），ARDY 在线时优先触发自然生成动作，离线时自动回退到 intent"},
+            "motion_prompt": {"type": "string", "maxLength": 320, "description": "可选：简短直接的英文全身动作描述（如 'A person waves both hands happily in the air.' / 'A person is dancing.' / 'A person kicks their right leg forward.'，避免冗长修饰或 'in place' 导致幅度变小），ARDY 在线时优先触发自然生成动作，离线时自动回退到 intent"},
         },
         "required": ["intent"],
     },

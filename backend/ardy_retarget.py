@@ -139,12 +139,16 @@ _DEVICE_JOINT_INDEX: dict[str, int] = {
     "right_foot": _IDX_RIGHT_FOOT,
 }
 
-# Anatomical retarget parameters matching vmd_bake.py (proven on VRChat anime avatars):
-# - No fake rotated mount offsets on hands/hips/feet (which flared elbows outward and lifted ankles).
-# - Hand reach extended 1.20x from shoulder so scaled mocap arms (0.47m) match 1.50m avatar arms (~0.56-0.58m).
+# Anatomical retarget parameters calibrated against live VRChat anime avatars (HMD=1.50 m,
+# OSC Upright≈0.945 -> VRChat UserRealEyeHeight≈1.59 m):
+# - No fake rotated mount offsets on hands/hips/feet (keeps feet flat on floor at ~0.05 m).
+# - Hand reach extended 1.50x from shoulder + 0.055 m anime eye-to-shoulder drop so relaxed
+#   hanging hands reach y≈0.47-0.50 m (straight relaxed arms, zero chicken-wing elbow flare)
+#   while horizontal arms stay level with anime shoulders (~1.16 m).
 # - Only HMD receives the +0.10 m anatomical head-origin -> headset mount lift.
 _CANONICAL_HEIGHT_M = 1.50
-_DEFAULT_HAND_REACH_SCALE = 1.20
+_DEFAULT_HAND_REACH_SCALE = 1.50
+_DEFAULT_HAND_SHOULDER_DROP_M = 0.055
 _DEFAULT_HEAD_MOUNT_UP_M = 0.10
 
 # Proper 180-deg rotation around +Y: maps ARDY (+X left, +Y up, +Z fwd) -> AnyaDance (+X right, +Y up, -Z fwd).
@@ -285,15 +289,21 @@ def assess_chunk_health(
         "min_hip_y_ratio": round(min_hip_ratio, 3),
     }
 
-    if med_rot > 320.0 or max_rot > 900.0:
-        return False, f"hand_rot_jitter(med={med_rot:.0f}dps,max={max_rot:.0f}dps)", metrics
-    if p90_speed > 3.0 or max_speed > 5.0:
-        return False, f"hand_pos_jitter(p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
     if mode == "idle":
         if min_hip_ratio < 0.80:
             return False, f"idle_crouch_drift(hip_ratio={min_hip_ratio:.2f})", metrics
-        if med_rot > 180.0 or med_speed > 0.85:
-            return False, f"idle_oscillation(med_rot={med_rot:.0f}dps,med_v={med_speed:.2f}mps)", metrics
+        if med_rot > 180.0 or max_rot > 750.0:
+            return False, f"hand_rot_jitter(med={med_rot:.0f}dps,max={max_rot:.0f}dps)", metrics
+        if med_speed > 0.90 or p90_speed > 3.2 or max_speed > 5.5:
+            return False, f"hand_pos_jitter(med={med_speed:.2f}mps,p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
+        return True, None, metrics
+
+    # Expressive / locomotion chunks legitimately reach ~3.5-5 m/s and ~400 dps during
+    # rapid waving, dancing, or boxing; only reject genuine violent diffusion divergence.
+    if med_rot > 720.0 or max_rot > 2500.0:
+        return False, f"hand_rot_jitter(med={med_rot:.0f}dps,max={max_rot:.0f}dps)", metrics
+    if p90_speed > 6.5 or max_speed > 10.5:
+        return False, f"hand_pos_jitter(p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
     return True, None, metrics
 
 
@@ -478,17 +488,20 @@ class ArdyRetargeter:
         *,
         hmd_stabilize: bool = True,
         hand_reach_scale: float = _DEFAULT_HAND_REACH_SCALE,
+        hand_shoulder_drop_m: float = _DEFAULT_HAND_SHOULDER_DROP_M,
         head_mount_up_m: float = _DEFAULT_HEAD_MOUNT_UP_M,
     ) -> None:
         self.profile = profile or BodyProfile()
         self.safety = safety or SafetyConfig()
         self.hmd_stabilize = bool(hmd_stabilize)
         self.hand_reach_scale = float(hand_reach_scale)
+        self.hand_shoulder_drop_m = float(hand_shoulder_drop_m)
         self.head_mount_up_m = float(head_mount_up_m)
 
         self._scale: float = self.profile.height_m / _SOURCE_HEIGHT_M
         profile_scale = self.profile.height_m / _CANONICAL_HEIGHT_M
         self._head_lift_y: float = self.head_mount_up_m * profile_scale
+        self._hand_drop_y: float = self.hand_shoulder_drop_m * profile_scale
         self._hmd_ref: np.ndarray = np.asarray((0.0, self.profile.height_m, 0.0), dtype=np.float64)
 
     def _extract_device_anchors_single(self, joints_27: np.ndarray) -> dict[str, np.ndarray]:
@@ -627,6 +640,8 @@ class ArdyRetargeter:
                         preserve_relative_yaw=preserve_relative_yaw,
                     )
                 else:
+                    if dev in CONTROLLER_IDS and self._hand_drop_y != 0.0:
+                        pos = pos - np.asarray((0.0, self._hand_drop_y, 0.0), dtype=np.float64)
                     q_delta = rotmat_to_quat_xyzw(r_delta)
                     if dev == "left_controller":
                         quat = quat_multiply(q_delta, INDEX_TPOSE_LEFT_QUAT)

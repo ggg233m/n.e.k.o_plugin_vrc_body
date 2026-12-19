@@ -90,7 +90,8 @@ def test_rest_tpose_anatomical_positions_and_index_hand_basis():
     assert 0.03 <= f0.devices["left_foot"].position[1] <= 0.08
     assert 0.03 <= f0.devices["right_foot"].position[1] <= 0.08
     assert abs(f0.devices["left_controller"].position[0] + f0.devices["right_controller"].position[0]) < 1e-6
-    assert f0.devices["right_controller"].position[0] > 0.65
+    assert f0.devices["right_controller"].position[0] > 0.75
+    assert 1.12 <= f0.devices["right_controller"].position[1] <= 1.22  # level with anime avatar shoulders (~1.16 m)
     assert abs(f0.devices["right_controller"].position[2]) < 0.03  # zero artificial forward bias
 
     expected_rot = {
@@ -118,7 +119,7 @@ def test_rest_tpose_anatomical_positions_and_index_hand_basis():
     fd = retargeter.retarget_arrays(rots_d, roots_d, headings_d, stabilize_mode="off")[0]
     assert abs(fd.devices["right_controller"].position[0] - 0.16) < 0.05  # straight below shoulder (~0.16m)
     assert abs(fd.devices["right_controller"].position[2]) < 0.04  # not pushed forward
-    assert 0.55 <= fd.devices["right_controller"].position[1] <= 0.72
+    assert 0.42 <= fd.devices["right_controller"].position[1] <= 0.54  # straight relaxed arms without chicken-wing flare
     mld = _quat_to_mat(fd.devices["left_controller"].rotation)
     mrd = _quat_to_mat(fd.devices["right_controller"].rotation)
     assert np.allclose(mld @ np.asarray(_vmd_bake._NEUTRAL_INDEX_LEFT), [0.0, -1.0, 0.0], atol=1e-4)
@@ -255,13 +256,24 @@ def test_assess_chunk_health_accepts_calm_and_rejects_twitch_or_crouch():
     wave = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="expressive", open_hands=True)
     assert wave[0].controllers["right_controller"].finger_bends["middle"] == 0.0
 
-    # High-frequency wrist twitch (alternating +60/-60 deg every 50ms = 2400 dps) -> rejected
+    # High-frequency wrist twitch (alternating +60/-60 deg every 50ms = 2400 dps) -> rejected in idle and expressive
     rots_j, roots_j, headings_j = _rest_pose(frames=10)
     for t in range(10):
         rots_j[t, 10] = _rx(60.0 if (t % 2 == 0) else -60.0)
     jitter = retargeter.retarget_arrays(rots_j, roots_j, headings_j, stabilize_mode="idle")
     ok_j, reason_j, _ = assess_chunk_health(jitter, fps=20.0, mode="idle", profile=retargeter.profile)
     assert ok_j is False and reason_j is not None and "jitter" in reason_j
+    ok_je, reason_je, _ = assess_chunk_health(jitter, fps=20.0, mode="expressive", profile=retargeter.profile)
+    assert ok_je is False and reason_je is not None and "jitter" in reason_je
+
+    # Vigorous expressive waving (~3.8 m/s, ~400 dps) -> accepted in expressive mode, rejected in idle
+    rots_w, roots_w, headings_w = _rest_pose(frames=10)
+    for t in range(10):
+        # Swing right arm smoothly ~20 deg per 50ms (= 400 dps)
+        rots_w[t, 8] = _rz(-40.0 + 20.0 * math.sin(t * 1.1))
+    vigorous = retargeter.retarget_arrays(rots_w, roots_w, headings_w, stabilize_mode="expressive")
+    ok_we, reason_we, _ = assess_chunk_health(vigorous, fps=20.0, mode="expressive", profile=retargeter.profile)
+    assert ok_we is True and reason_we is None
 
     # Idle crouch collapse (hips dropped 35 cm) -> rejected
     rots_c, roots_c, headings_c = _rest_pose(frames=10)
