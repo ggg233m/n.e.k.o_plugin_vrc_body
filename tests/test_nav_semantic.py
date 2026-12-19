@@ -5770,3 +5770,110 @@ def test_spatial_context_digest_cache_split_and_query_rag(tmp_path: Path, capsys
     assert ctl.main(["context", "-q", "sofa", "--text"]) == 0
     assert "HI_CTX" in capsys.readouterr().out
     assert got_q[0][0] == "/worldmodel/navmesh/context" and got_q[0][1]["q"] == "sofa"
+
+
+def test_s11_isolated_pocket_context_and_legend_fit() -> None:
+    """回归 s11：极小孤岛死角不误报 no_frontier 且总览保留主图 F#/Z#、context 剥离距离括号稳 rev、竖图图例不裁切。"""
+    import base64
+    from unittest import mock
+    import cv2
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession, frontiers, major_frontiers, open_zones
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    # 1) 大厅 72.25 m² + 被 OCC 围死的 0.81 m² center-FREE 极小死角（>= 0.25 m² 不触发 _is_unk_island）
+    meta = GridMeta(0.1, (0.0, 0.0), 1.0)
+    g = np.full((120, 120), UNK, np.uint8)
+    g[10:95, 10:95] = FREE
+    g[100:119, 100:119] = OCC
+    g[102:117, 102:117] = FREE
+    ng = NavGrid(g.copy(), meta)
+    ng.build(radius_m=0.25)
+    pocket_xy = ng.to_world((109, 109))
+    sn = ng.snap_to_center(pocket_xy, 0.5)
+    assert sn is not None
+    lbl_p = int(ng.labels[sn[0]])
+    cw2 = float(ng.meta.cell_world_m) ** 2
+    comp_m2 = int(((ng.labels == lbl_p) & (ng.grid == FREE)).sum()) * cw2
+    tot_m2 = int((ng.grid == FREE).sum()) * cw2
+    assert 0.25 <= comp_m2 < 1.5 and tot_m2 >= 15.0 and comp_m2 < 0.02 * tot_m2
+    assert frontiers(ng, pocket_xy, limit=50) == []  # 底层 frontiers() 保持严格不跨分量
+
+    m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    m.rasterize = lambda extra=None: NavGrid(g.copy(), meta)  # type: ignore[method-assign]
+    sess = NavSession(m, radius_m=0.25)
+    sess.explore()
+    est_p = {"state": "localized", "xy": pocket_xy, "theta": 0.0, "sigma_m": 0.1}
+    info = sess.on_map_update(est_p)
+    assert sess.mode == "explore" and info["accepted"] is False and info["reason"] == "start_isolated_pocket"
+    picked, _, _ = major_frontiers(ng, pocket_xy, limit=6)
+    zones = open_zones(ng, pocket_xy, limit=4)
+    assert len(picked) >= 1 and all(f.goal_xy_m[0] < 9.8 and f.goal_xy_m[1] > 2.2 for f, *_ in picked)
+    assert len(zones) >= 1 and all(xy[0] < 9.8 and xy[1] > 2.2 for xy, _ in zones)
+
+    # 1b) 死角内全前沿被拉黑（复现 s11 R4 4/4）：同样保持 explore + start_isolated_pocket
+    g2 = g.copy()
+    g2[102:117, 117:119] = UNK
+    ng2 = NavGrid(g2.copy(), meta)
+    ng2.build(radius_m=0.25)
+    fs_p = frontiers(ng2, pocket_xy, limit=50)
+    assert len(fs_p) >= 1
+    m2 = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    m2.rasterize = lambda extra=None: NavGrid(g2.copy(), meta)  # type: ignore[method-assign]
+    sess2 = NavSession(m2, radius_m=0.25)
+    sess2.explore()
+    now_t = sess2._clock()
+    for fr in fs_p:
+        sess2._blacklist_frontier(fr.goal_xy_m, now_t)
+    info2 = sess2.on_map_update(est_p)
+    assert sess2.mode == "explore" and info2["accepted"] is False
+    assert info2["reason"] == "start_isolated_pocket" and info2.get("all_frontiers_blacklisted") is True
+
+    # 2) context static_text 剥离尾部 (X.Xm) 距离，不截断括号且 2.3m -> 2.4m 不抖动 static_rev
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0),
+    )
+    nav._reset()
+    nav.session.ng = ng
+    nav.session.last = {"grid": {"observed_free_m2": 72.0}}
+    nav._est = lambda offset=None: {"state": "localized", "xy": [5.0, 5.0], "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav._frontier_choices = {}
+    nav._zone_choices = {
+        "origin": {"id": "origin", "kind": "origin", "goal_xy_m": [5.0, 5.0], "near": "glowing blue pool (2.3m)"},
+        "Z1": {"id": "Z1", "kind": "open_space", "goal_xy_m": [6.0, 5.0], "near": "(1.2m)"},
+    }
+    ctx1 = nav.spatial_context(refresh_lists=False)
+    assert "ORG(glowing blue pool)" in ctx1["static_text"]
+    assert "Z1(open)" in ctx1["static_text"]
+    assert "(2.3" not in ctx1["static_text"]
+    assert ctx1["static_text"].count("(") == ctx1["static_text"].count(")")
+    nav._zone_choices["origin"]["near"] = "glowing blue pool (2.4m)"
+    ctx2 = nav.spatial_context(refresh_lists=False)
+    assert ctx2["static_rev"] == ctx1["static_rev"]
+
+    # 3) 窄竖图与极窄图底部图例自动缩字号/切换紧凑文案，不超出 cW - 16
+    for cols in (140, 70):
+        gp = np.full((200, cols), FREE, np.uint8)
+        ngp = NavGrid(gp, meta)
+        ngp.build(radius_m=0.25)
+        nav.session.ng = ngp
+        drawn: list[tuple[str, int, float]] = []
+        real_put = cv2.putText
+
+        def _spy_put(img: np.ndarray, text: str, org: tuple[int, int], font_face: int, fscale: float, *a: object, **kw: object) -> np.ndarray:
+            if str(text).startswith("Red"):
+                drawn.append((str(text), int(font_face), float(fscale)))
+            return real_put(img, text, org, font_face, fscale, *a, **kw)  # type: ignore[misc]
+
+        with mock.patch.object(cv2, "putText", side_effect=_spy_put):
+            gv = nav.grid_view(layer="tristate", annotate=True)
+        assert gv is not None and len(drawn) == 1
+        arr = np.frombuffer(base64.b64decode(gv["png_base64"]), np.uint8)
+        dec = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        assert dec is not None
+        cw_px = int(dec.shape[1])
+        txt, fface, fsc = drawn[0]
+        assert 0.24 <= fsc < 0.39
+        assert cv2.getTextSize(txt, fface, fsc, 1)[0][0] <= cw_px - 16

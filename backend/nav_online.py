@@ -36,6 +36,7 @@ import json
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -6607,7 +6608,9 @@ class OnlineNavigator:
         z_static_parts: list[str] = []
         for z in z_ordered:
             zid = "ORG" if z.get("kind") == "origin" else str(z.get("id") or "?")
-            near_s = _clean_lbl(z.get("near"), 22) if z.get("near") else ("start" if zid == "ORG" else "open")
+            near_raw = z.get("near")
+            near_base = re.sub(r"\s*\(\d+(?:\.\d+)?m\)\s*$", "", str(near_raw)).strip() if near_raw else ""
+            near_s = (_clean_lbl(near_base, 24) if near_base else "") or ("start" if zid == "ORG" else "open")
             z_static_parts.append(f"{zid}({near_s})")
         past_clean = sorted({lb for lb in (_clean_lbl(x, 24).lower() for x in past_labels) if lb})[:16]
         static_lines = [
@@ -7493,9 +7496,24 @@ class OnlineNavigator:
             cv2.circle(canvas, (rx, ry), 7, (0, 0, 235), -1, cv2.LINE_AA)
             cv2.circle(canvas, (rx, ry), 7, (255, 255, 255), 2, cv2.LINE_AA)
 
-        # 底部图例（含方向与单位说明，避免与顶部 x 刻度重叠）
+        # 底部图例（含方向与单位说明，避免与顶部 x 刻度重叠；窄竖图按画布宽缩字号并按实测字宽微调防裁切）
         legend = f"Red+Arrow=You  Green=Goal  F1..Fk=Frontiers(rev {rev})  ORG/Z1..Zk=Zones  Cyan=Walked  Grid=2m  |  N(+y) E(+x) unit:m"
-        cv2.putText(canvas, legend, (8, cH - 8), font, 0.39, (225, 230, 235), 1, cv2.LINE_AA)
+        avail_w = max(40, cW - 16)
+
+        def _fit_legend(txt: str) -> tuple[float, int]:
+            (w0, _), _ = cv2.getTextSize(txt, font, 0.39, 1)
+            sc = 0.39 if w0 <= avail_w else max(0.24, 0.39 * avail_w / max(w0, 1))
+            wt = cv2.getTextSize(txt, font, sc, 1)[0][0]
+            while sc > 0.24 and wt > avail_w:
+                sc = max(0.24, round(sc - 0.01, 3))
+                wt = cv2.getTextSize(txt, font, sc, 1)[0][0]
+            return sc, wt
+
+        lscale, ltw = _fit_legend(legend)
+        if ltw > avail_w:
+            legend = f"Red=You Green=Goal F#=Frontier(r{rev}) ORG/Z#=Zone Grid=2m N(+y) E(+x) m"
+            lscale, _ = _fit_legend(legend)
+        cv2.putText(canvas, legend, (8, cH - 8), font, lscale, (225, 230, 235), 1, cv2.LINE_AA)
         return canvas, scale
 
     def grid_view(self, layer: str = "tristate", annotate: bool = False) -> dict[str, Any] | None:

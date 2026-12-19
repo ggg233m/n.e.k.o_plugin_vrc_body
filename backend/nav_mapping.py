@@ -2765,6 +2765,11 @@ class NavSession:
                 return res
             info["frontiers"] = len(fs)
             if not fs:
+                if _is_isolated_pocket(ng, int(ng.labels[sn[0]])):
+                    res["anchor"] = None
+                    info["accepted"] = False
+                    info["reason"] = "start_isolated_pocket"
+                    return res
                 res["mode"], res["anchor"] = "done", None
                 info["reason"] = "no_frontier"
                 return res
@@ -2822,6 +2827,12 @@ class NavSession:
                 if bl_add:
                     res["frontier_blacklist_add"] = bl_add
                 if info["frontiers_blacklisted"] > 0 and not unbl_all:
+                    if _is_isolated_pocket(ng, int(ng.labels[sn[0]])):
+                        res["anchor"] = None
+                        info["accepted"] = False
+                        info["reason"] = "start_isolated_pocket"
+                        info["all_frontiers_blacklisted"] = True
+                        return res
                     res["mode"], res["anchor"] = "done", None
                     info["reason"] = "no_frontier"
                     info["all_frontiers_blacklisted"] = True
@@ -3349,6 +3360,68 @@ class NavSession:
         return out
 
 
+def _is_isolated_pocket(ng: NavGrid, lbl: int) -> bool:
+    """判断 ``lbl`` 是否是被 1–2 格窄颈临时掐断的极小可走死角（而非真正探完的全图）。"""
+    if lbl <= 0 or ng.labels is None:
+        return True
+    cw2 = float(ng.meta.cell_world_m) ** 2
+    free_mask = ng.grid == FREE
+    tot_free = int(free_mask.sum())
+    if tot_free * cw2 < 15.0:
+        return False
+    comp_free = int(((ng.labels == lbl) & free_mask).sum())
+    return (comp_free * cw2 < 1.5) and (comp_free < 0.02 * tot_free)
+
+
+def _overview_component_anchor(
+    ng: NavGrid,
+    start_xy: tuple[float, float],
+    start_snap_m: float = 0.5,
+) -> tuple[int, tuple[float, float]] | None:
+    """为总览类查询（``major_frontiers`` / ``open_zones``）选定连通分量与参考锚点。
+
+    若起点落入被窄颈临时掐断的极小死角（或已在 ``>= 15 m²`` 大图中短暂落出 ``center``），
+    回退到最大 ``FREE`` 连通分量内距起点最近的 ``center`` 格，避免俯视图隐藏全图 ``F#`` / ``Z#``。
+    底层 ``frontiers()`` 与路径规划不调用此回退。
+    """
+    if ng.labels is None or ng.center is None:
+        return None
+    s_xy = (float(start_xy[0]), float(start_xy[1]))
+    snapped = ng.snap_to_center(start_xy, start_snap_m)
+    fallback_res: tuple[int, tuple[float, float]] | None = None
+    if snapped is not None:
+        lbl = int(ng.labels[snapped[0]])
+        if lbl > 0 and not _is_isolated_pocket(ng, lbl):
+            return lbl, s_xy
+        if lbl > 0:
+            fallback_res = (lbl, s_xy)
+    else:
+        cw2 = float(ng.meta.cell_world_m) ** 2
+        if int((ng.grid == FREE).sum()) * cw2 < 15.0:
+            return None
+    free_lbls = ng.labels[ng.grid == FREE]
+    if free_lbls.size == 0:
+        return fallback_res
+    counts = np.bincount(free_lbls)
+    if counts.size <= 1:
+        return fallback_res
+    counts[0] = 0
+    main_lbl = int(np.argmax(counts))
+    if main_lbl <= 0 or int(counts[main_lbl]) <= 0:
+        return fallback_res
+    mr, mc = np.nonzero(ng.labels == main_lbl)
+    if mr.size == 0:
+        return fallback_res
+    m = ng.meta
+    cw = max(float(m.cell_world_m), 1e-6)
+    ws = float(m.world_scale)
+    sf_c = (s_xy[0] - float(m.origin_xy_m[0]) * ws) / cw - 0.5
+    sf_r = float(ng.grid.shape[0]) - (s_xy[1] - float(m.origin_xy_m[1]) * ws) / cw - 0.5
+    best = int(np.argmin((mr.astype(np.float64) - sf_r) ** 2 + (mc.astype(np.float64) - sf_c) ** 2))
+    rw = ng.to_world((int(mr[best]), int(mc[best])))
+    return main_lbl, (float(rw[0]), float(rw[1]))
+
+
 def major_frontiers(
     ng: NavGrid,
     start_xy: tuple[float, float],
@@ -3367,7 +3440,9 @@ def major_frontiers(
     返回 ``([(Frontier, local_unk_m2, local_edge_m, clearance_m, score), ...], total_raw, blacklisted)``。
     """
     lim = max(1, int(limit))
-    fs = frontiers(ng, start_xy, limit=500)
+    anc = _overview_component_anchor(ng, start_xy)
+    ref_xy = anc[1] if anc is not None else start_xy
+    fs = frontiers(ng, ref_xy, limit=500)
     total_raw = len(fs)
     if not fs:
         return [], 0, 0
@@ -3421,13 +3496,12 @@ def open_zones(
     （如出生点与 ``F1..Fk`` 前沿），供无地标房间/大厅的场景导航与标注俯视图使用。
     """
     lim = max(1, int(limit))
-    snapped = ng.snap_to_center(start_xy, start_snap_m)
-    if snapped is None or ng.clearance is None or ng.center is None:
+    if ng.clearance is None or ng.center is None:
         return []
-    s_rc, _ = snapped
-    lbl_s = int(ng.labels[s_rc])
-    if lbl_s <= 0:
+    anc = _overview_component_anchor(ng, start_xy, start_snap_m=start_snap_m)
+    if anc is None:
         return []
+    lbl_s = anc[0]
     cw = max(float(ng.meta.cell_world_m), 1e-6)
     reach = ng.center & (ng.labels == lbl_s) & (ng.grid == FREE)
     if not bool(reach.any()):
