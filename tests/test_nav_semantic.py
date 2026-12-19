@@ -7676,3 +7676,30 @@ def test_backend_vrchat_log_watcher_solo_gate_both_images_and_thin_shell(tmp_pat
     assert reqs[-1][0] == "GET" and "with_image=som" in reqs[-1][1] and reqs[-1][3] is True
     assert bc.navmesh.act({"action": "follow", "player": "Alice", "wait_s": 5.0})["ok"] is True
     assert reqs[-1][0] == "POST" and reqs[-1][1] == "/worldmodel/navmesh/act" and reqs[-1][3] is True
+
+    # 6) apply_near_depth_dimming 保留近墙封闭镜面空洞亮度 + VLM 无边框镜面提示 + brief.with_image 回显
+    from neko_anyadance_body.backend.nav_obb import PinholeIntrinsics
+    from neko_anyadance_body.backend.nav_semantic_vlm import apply_near_depth_dimming, build_semantic_system_prompt
+
+    assert br_both["with_image"] == "both"
+    prompt_txt = build_semantic_system_prompt()
+    assert "FRAMELESS wall mirrors" in prompt_txt and 'category="mirror"' in prompt_txt
+
+    # 构造 200x200 图像：四周边界有远景留空，中间有一圈 2.0 m 近墙围住一个 6.0 m 镜面空洞
+    intr_d = PinholeIntrinsics(fx=100.0, fy=100.0, cx=100.0, cy=100.0, width=200, height=200)
+    rgb_d = np.full((200, 200, 3), 200, dtype=np.uint8)
+    wall_pts: list[list[float]] = []
+    # 近墙环带：u∈[40..160], v∈[40..160] 去掉中心镜洞 u∈[78..122], v∈[78..122]
+    for vv in range(40, 161, 4):
+        for uu in range(40, 161, 4):
+            if 78 <= uu <= 122 and 78 <= vv <= 122:
+                continue
+            y_c = -(uu - 100.0) / 100.0 * 2.0
+            z_c = -(vv - 100.0) / 100.0 * 2.0
+            wall_pts.append([2.0, y_c, z_c])
+    dimmed = apply_near_depth_dimming(
+        rgb_d, np.asarray(wall_pts, dtype=np.float32), intr_d, world_scale=1.0, max_range_world_m=3.775,
+    )
+    # 封闭镜面中心（100, 100）不被压暗，图像外角远景（5, 5）正常柔和压暗
+    assert int(dimmed[100, 100, 0]) >= 195
+    assert int(dimmed[5, 5, 0]) <= 140

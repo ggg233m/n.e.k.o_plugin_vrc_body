@@ -212,8 +212,11 @@ def build_semantic_system_prompt(max_landmarks: int = 15, *, dimmed_far: bool = 
         "or OVERHEAD/CEILING decorations (string lights, fairy lights, hanging icicles, ceiling beams, "
         "overhead trusses, ceiling light fixtures, palm fronds/tree canopies, hanging banners). "
         "Only label ground-level or eye-level STATIC landmarks that a walking player interacts with or walks around.\n"
-        "2. Do NOT detect reflections inside mirrors as real objects (label the mirror panel itself as "
-        '"avatar mirror" or "mirror").\n'
+        "2. VRChat worlds often have FRAMELESS wall mirrors (flush on brick/plaster walls, frequently next to "
+        "a wall clock or mirror toggle UI such as 'Mirror'/'ミラー', showing a sharp-edged rectangular reflection "
+        "of the SAME room's windows, curtains, furniture, or your avatar). Always label such reflective panels "
+        'as "avatar mirror" (category="mirror", affordances=["mirror"]) — NEVER mistake a frameless wall mirror '
+        'for a "dark doorway" or "window", and do NOT detect reflected objects inside the mirror as real objects.\n'
         "3. Prioritize objects within ~0.6 to 3.8 meters (close/medium distance). Do NOT detect very far "
         "background objects (> 3.8m) unless they are major portals/hazards.\n"
         '4. Use short, consistent lowercase English canonical labels (e.g. "wooden worktable", '
@@ -262,9 +265,13 @@ def apply_near_depth_dimming(
     *,
     world_scale: float = 0.755,
     max_range_world_m: float = 3.775,
-    far_gain: float = 0.50,
+    far_gain: float = 0.65,
 ) -> np.ndarray:
-    """将双目有效测距（``<= max_range_world_m``）之外的远景像素柔和压暗（输入/输出均为 RGB uint8）。"""
+    """将双目有效测距（``<= max_range_world_m``）之外的远景像素柔和压暗（输入/输出均为 RGB uint8）。
+
+    被近景墙面/地板包围的封闭内部空洞（如近墙无边框镜面内部因反射距离 > 3.8 m 落出近景掩码）
+    会自动填充保留全亮，避免把镜子压成黑框让单目 VLM 误判成 ``dark doorway``。
+    """
     if len(pts_cam_track) == 0 or rgb.size == 0:
         return rgb
     h, w = rgb.shape[:2]
@@ -283,6 +290,19 @@ def apply_near_depth_dimming(
     mask[v[in_img], u[in_img]] = 255
     k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29))
     mask = cv2.dilate(mask, k_dil)
+    # 封闭内部空洞（不接触图像四边的远距洞）保留全亮，防止近墙镜面被压暗伪装成暗门洞
+    bg = (mask == 0).astype(np.uint8)
+    n_cc, cc_labels = cv2.connectedComponents(bg, connectivity=4)
+    if n_cc > 1:
+        border_lbls = {
+            int(x) for x in np.unique(np.concatenate([
+                cc_labels[0, :], cc_labels[-1, :], cc_labels[:, 0], cc_labels[:, -1],
+            ]))
+        }
+        border_lbls.discard(0)
+        for lbl_id in range(1, n_cc):
+            if lbl_id not in border_lbls:
+                mask[cc_labels == lbl_id] = 255
     alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (41, 41), 0)
     gain = float(far_gain) + (1.0 - float(far_gain)) * alpha
     if rgb.ndim == 2:

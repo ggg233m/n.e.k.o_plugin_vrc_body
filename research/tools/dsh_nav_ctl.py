@@ -701,6 +701,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
     args = _build_parser().parse_args(argv)
     try:
         base_url, token = _resolve_endpoint(args.url, args.token, args.token_file, args.allow_remote)

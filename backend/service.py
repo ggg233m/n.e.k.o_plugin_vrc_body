@@ -1213,6 +1213,7 @@ class BackendService:
             "available": bool(ctx.get("available")),
             "running": bool(ctx.get("running")),
             "mode": ctx.get("mode"),
+            "with_image": img_mode,
             "world": ctx.get("world"),
             "session": ctx.get("session"),
             "static_rev": rev,
