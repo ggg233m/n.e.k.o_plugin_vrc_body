@@ -400,6 +400,16 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             q = parse_qs(urlsplit(self.path).query)
             self._json(200, self.server.service.navmesh_zones(limit=q.get("limit", ["6"])[0]))
             return
+        if path == "/worldmodel/navmesh/context":
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            self._json(200, self.server.service.navmesh_context(
+                query=q.get("q") or q.get("query"),
+                include_history=str(q.get("history", "1")).lower() not in {"0", "false", "no"},
+                refresh=str(q.get("refresh", "0")).lower() in {"1", "true", "yes"},
+                near_m=q.get("near_m", "8.0"),
+                near_limit=q.get("near_limit", "8"),
+            ))
+            return
         if path == "/worldmodel/navmesh/recall_kf":
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             self._json(200, self.server.service.navmesh_recall_keyframes(

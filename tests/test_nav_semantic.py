@@ -5673,3 +5673,100 @@ def test_no_landmark_zones_goto_relative_and_clamp(tmp_path: Path, capsys: pytes
     assert calls[2] == ("POST", "/worldmodel/navmesh/goto_relative", {"dist_m": 4.5, "direction": "left"})
     assert calls[3] == ("POST", "/worldmodel/navmesh/goto", {"x": 10.0, "y": 20.0, "clamp": True})
     assert calls[4][1] == "/worldmodel/navmesh/recall_kf" and calls[4][2]["zone"] == "Z1"
+
+
+def test_spatial_context_digest_cache_split_and_query_rag(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """通用 L0 空间上下文：static/dynamic 分层保 KV cache、不重复跑前沿、历史标签缓存、query RAG 与 CLI。"""
+    import importlib.util, json
+    from types import SimpleNamespace
+    from unittest import mock
+    import backend.nav_memory as nm_mod
+    from backend.nav_grid import FREE, UNK, GridMeta, NavGrid
+    from backend.nav_memory import NavMemoryStore, world_dir_name
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from neko_anyadance_body.backend.service import BackendService
+
+    store = NavMemoryStore(tmp_path / "mem")
+    w_h, why = store.begin({"world_key": "wrld_ctx", "world_name": "Ctx", "world_source": "manual_id"}, {})
+    assert w_h is not None and why is None
+    wid = world_dir_name("wrld_ctx")
+    h_dir, h_sid = w_h.dir, w_h.session_id
+    store.end(None)
+    (h_dir / "thumb").mkdir(parents=True, exist_ok=True)
+    (h_dir / "thumb" / "000007.jpg").write_bytes(b"\xff\xd8\xffsnow")
+    (h_dir / "semantic_obbs.json").write_text(json.dumps({
+        "version": 1, "session_id": h_sid, "world_scale": 1.0,
+        "entities": [
+            {"entity_id": "ent_s", "label": "Snowman", "best_kf_id": 7, "kf_ids": [7]},
+            {"entity_id": "ent_m", "label": "Mirror", "best_kf_id": 7, "kf_ids": [7]},
+        ],
+        "poses": {"7": [[1, 0, 0, 1.0], [0, 1, 0, 0.0], [0, 0, 1, 0.0], [0, 0, 0, 1]]},
+    }), encoding="utf-8")
+    with mock.patch.object(nm_mod, "_read_json", wraps=nm_mod._read_json) as spy_rj:
+        lbls1 = store.world_label_summary(wid, exclude_session="cur_s")
+        lbls2 = store.world_label_summary(wid, exclude_session="cur_s")
+        assert lbls1 == ["mirror", "snowman"] and lbls2 == lbls1
+        assert spy_rj.call_count == 1  # TTL 缓存命中，不重复读盘
+
+    g = np.full((80, 80), UNK, np.uint8)
+    g[10:70, 10:70] = FREE
+    ng = NavGrid(g, GridMeta(0.1, (0.0, 0.0), 1.0))
+    ng.build(0.25)
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0),
+    )
+    nav._reset()
+    nav.session.ng = ng
+    nav.session.last = {"grid": {"observed_free_m2": 36.4}}
+    pose_xy = [3.0, 3.0]
+    nav._est = lambda offset=None: {"state": "localized", "xy": list(pose_xy), "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav._kf_poses_snap = {1: (2.0, 3.0, 0.0)}
+    nav._mem = SimpleNamespace(
+        thumb_ids=lambda: frozenset({1}),
+        status=lambda: {"world_id": wid, "world_key": "wrld_ctx", "session_id": "cur_s"},
+    )
+    ents = [{"entity_id": "ent_1", "label": "sofa", "center_map_world": [5.5, 3.0, 0.4], "best_kf_id": 1, "kf_ids": [1]}]
+    nav._semantic = SimpleNamespace(
+        list_landmarks=lambda **kw: list(ents),
+        query_landmark=lambda q, **kw: [e for e in ents if q.lower() in e["label"].lower()],
+    )
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+
+    svc = object.__new__(BackendService)
+    svc.navmesh = nav
+    svc.navmesh_memory = store
+    svc.world_model = None
+    svc.autonomy = SimpleNamespace(snapshot=lambda: {"armed": True, "armed_left_s": 180.0})
+
+    c1 = svc.navmesh_context()
+    assert c1["available"] is True and c1["armed"] is True
+    assert "armed=true(180s)" in c1["dynamic_text"]
+    assert "PAST: mirror, snowman" in c1["static_text"]
+    assert "sofa 2.5m(ent_1)" in c1["dynamic_text"]
+
+    # 小幅位移不改 static_rev，且 refresh=False 不重跑 _build_frontier_list/_build_zone_list
+    pose_xy[0] = 3.3
+    with mock.patch.object(nav, "_build_frontier_list", side_effect=AssertionError("should reuse")) as _, \
+         mock.patch.object(nav, "_build_zone_list", side_effect=AssertionError("should reuse")) as _:
+        c2 = svc.navmesh_context(refresh=False)
+    assert c2["static_rev"] == c1["static_rev"] and c2["static_text"] == c1["static_text"]
+    assert c2["dynamic_text"] != c1["dynamic_text"]
+
+    # query RAG 命中本场 sofa 与历史 snowman
+    c_sofa = svc.navmesh_context(query="sofa")
+    assert len(c_sofa["matched_landmarks"]) == 1 and "MATCH(sofa)" in c_sofa["dynamic_text"]
+    c_snow = svc.navmesh_context(query="snowman")
+    assert len(c_snow["matched_history"]) == 1 and "MATCH_PAST:" in c_snow["dynamic_text"]
+
+    # CLI context --text 与 JSON
+    spec = importlib.util.spec_from_file_location("dsh_ctl_ctx", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    got_q: list[object] = []
+    monkeypatch.setattr(ctl.NavClient, "get", lambda self, p, params=None, **kw: (got_q.append((p, params)) or {"text": "HI_CTX"}))
+    assert ctl.main(["context", "-q", "sofa", "--text"]) == 0
+    assert "HI_CTX" in capsys.readouterr().out
+    assert got_q[0][0] == "/worldmodel/navmesh/context" and got_q[0][1]["q"] == "sofa"

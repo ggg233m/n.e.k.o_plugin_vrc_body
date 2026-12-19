@@ -488,6 +488,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("zones", help="List origin and deduplicated explored open-space waypoints (Z1..Zk)")
     sp.add_argument("--limit", type=int, default=6)
 
+    sp = sub.add_parser("context", help="Get compact L0 spatial context digest (static/dynamic split + optional query RAG)")
+    sp.add_argument("-q", "--query", default=None, help="Optional query string for local/history landmark RAG")
+    sp.add_argument("--refresh", action="store_true", help="Force recomputing frontiers and zones before building digest")
+    sp.add_argument("--no-history", action="store_true", help="Exclude past-session label index and history matches")
+    sp.add_argument("--near-m", type=float, default=8.0, help="Near landmark radius in world meters (default: 8.0)")
+    sp.add_argument("--text", action="store_true", help="Print combined plain text digest instead of JSON")
+
     sp = sub.add_parser("recall-kf", help="Recall keyframe thumbnails by landmark, query, frontier, zone, (x, y), or kf id")
     g_rc = sp.add_mutually_exclusive_group(required=True)
     g_rc.add_argument("--id", dest="entity_id", help="Exact landmark entity_id")
@@ -646,6 +653,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "zones":
         return _emit(cli.get("/worldmodel/navmesh/zones", {"limit": max(1, min(16, int(args.limit)))}))
+
+    if cmd == "context":
+        res = cli.get("/worldmodel/navmesh/context", {
+            "q": args.query,
+            "refresh": "1" if args.refresh else None,
+            "history": "0" if args.no_history else "1",
+            "near_m": _clamp(args.near_m, 1.0, 30.0),
+        })
+        if args.text and isinstance(res.get("text"), str):
+            print(res["text"])
+            return 0
+        return _emit(res)
 
     if cmd == "recall-kf":
         params: dict[str, Any] = {

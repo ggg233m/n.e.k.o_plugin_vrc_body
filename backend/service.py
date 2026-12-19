@@ -690,6 +690,82 @@ class BackendService:
             lim = 6
         return self.navmesh.list_zones(limit=lim)
 
+    def navmesh_context(
+        self,
+        *,
+        query: Any = None,
+        include_history: bool = True,
+        refresh: bool = False,
+        near_m: Any = 8.0,
+        near_limit: Any = 8,
+    ) -> dict[str, Any]:
+        """聚合通用 L0 空间上下文（分 ``static_text`` / ``dynamic_text``，附带历史标签缓存、armed 状态与可选 RAG）。"""
+        import urllib.parse as _up
+
+        try:
+            nm = max(1.0, min(30.0, float(near_m)))
+        except (TypeError, ValueError):
+            nm = 8.0
+        try:
+            nl = max(1, min(20, int(near_limit)))
+        except (TypeError, ValueError):
+            nl = 8
+        q_s = None if query is None or not str(query).strip() else str(query).strip()
+
+        mem = getattr(self.navmesh, "_mem", None)
+        mem_st = mem.status() if mem is not None else {}
+        wid = mem_st.get("world_id") or (world_dir_name(str(mem_st["world_key"])) if mem_st.get("world_key") else None)
+        cur_sid = mem_st.get("session_id")
+        if not wid and getattr(self, "world_model", None) is not None:
+            ident = self.world_model.identity()
+            wk = ident.get("world_key") if isinstance(ident, dict) else None
+            wid = world_dir_name(str(wk)) if wk else None
+
+        past_labels: list[str] = []
+        if include_history and wid and hasattr(self.navmesh_memory, "world_label_summary"):
+            try:
+                past_labels = self.navmesh_memory.world_label_summary(wid, exclude_session=cur_sid, limit=16)
+            except Exception:  # noqa: BLE001
+                past_labels = []
+
+        ctx = self.navmesh.spatial_context(
+            query=q_s, near_m=nm, near_limit=nl, past_labels=past_labels, refresh_lists=bool(refresh),
+        )
+        aut = self.autonomy.snapshot() if getattr(self, "autonomy", None) is not None else {}
+        armed = bool(aut.get("armed"))
+        left_s = aut.get("armed_left_s")
+        arm_tag = f"armed=true({int(round(float(left_s)))}s)" if (armed and isinstance(left_s, (int, float))) else f"armed={'true' if armed else 'false'}"
+        dyn_lines = str(ctx.get("dynamic_text") or "").splitlines()
+        if dyn_lines:
+            dyn_lines[0] = f"{dyn_lines[0]} | {arm_tag}"
+        else:
+            dyn_lines = [f"[NOW] {arm_tag}"]
+
+        matched_hist: list[dict[str, Any]] = []
+        if include_history and q_s and wid and hasattr(self.navmesh_memory, "recall_semantic_keyframes"):
+            try:
+                hist = self.navmesh_memory.recall_semantic_keyframes(
+                    wid, query=q_s, exclude_session=cur_sid, limit=2,
+                )
+                for h in hist:
+                    h["thumb_url"] = "/worldmodel/navmesh/memory/thumb?" + _up.urlencode(
+                        {"world": wid, "session": h["session_id"], "k": int(h["k"])}
+                    )
+                matched_hist = list(hist)
+                if matched_hist and not ctx.get("matched_landmarks"):
+                    dyn_lines.append("MATCH_PAST: " + " | ".join(
+                        f"{h.get('label', '?')}(session={h.get('session_id')},k={h.get('k')})" for h in matched_hist
+                    ))
+            except Exception:  # noqa: BLE001
+                matched_hist = []
+
+        ctx["armed"] = armed
+        ctx["armed_left_s"] = None if left_s is None else round(float(left_s), 1)
+        ctx["matched_history"] = matched_hist
+        ctx["dynamic_text"] = "\n".join(dyn_lines)
+        ctx["text"] = f"{ctx['static_text']}\n{ctx['dynamic_text']}"
+        return ctx
+
     def navmesh_goto_zone(self, zone_id: Any) -> dict[str, Any]:
         if zone_id is None or not str(zone_id).strip():
             return {"ok": False, "reason": "zone_id_required"}

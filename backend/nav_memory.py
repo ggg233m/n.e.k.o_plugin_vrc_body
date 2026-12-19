@@ -417,6 +417,7 @@ class NavMemoryStore:
         self._recovered = 0
         self._last_prune: dict[str, Any] | None = None
         self._size_cache: dict[str, tuple[float, int]] = {}
+        self._label_cache: dict[tuple[str, str | None], tuple[float, list[str]]] = {}
 
     # ---- 生命周期 ----
     def recover(self) -> int:
@@ -534,6 +535,57 @@ class NavMemoryStore:
             return path.read_bytes()
         except OSError:
             raise KeyError("thumbnail_not_found") from None
+
+    def world_label_summary(
+        self,
+        world_id: str,
+        *,
+        exclude_session: str | None = None,
+        limit: int = 16,
+        max_sessions: int = 10,
+        cache_ttl_s: float = 60.0,
+    ) -> list[str]:
+        """返回指定世界最近若干场历史 ``semantic_obbs.json`` 的去重高频地标标签（带 TTL 缓存，防每次扫 HDD）。"""
+        lim = max(1, min(64, int(limit)))
+        key = (str(world_id), exclude_session)
+        now = time.monotonic()
+        with self._lock:
+            cached = self._label_cache.get(key)
+            if cached is not None and (now - cached[0]) < float(cache_ttl_s):
+                return list(cached[1][:lim])
+            try:
+                wdir = self._world(world_id)
+                sdirs = list(reversed(self._session_dirs(wdir)))
+            except (KeyError, ValueError):
+                return []
+        counts: dict[str, int] = {}
+        scanned = 0
+        for sdir in sdirs:
+            if exclude_session and sdir.name == exclude_session:
+                continue
+            if scanned >= max(1, int(max_sessions)):
+                break
+            obbs_p = sdir / "semantic_obbs.json"
+            if not obbs_p.is_file():
+                continue
+            scanned += 1
+            data = _read_json(obbs_p)
+            ents = data.get("entities") if isinstance(data, dict) else None
+            if not isinstance(ents, list):
+                continue
+            seen_s: set[str] = set()
+            for e in ents:
+                if not isinstance(e, dict):
+                    continue
+                raw_l = " ".join(str(e.get("label") or "").strip().lower().split())
+                lbl = "".join(ch for ch in raw_l if 32 <= ord(ch) < 127)[:32].strip()
+                if lbl and lbl not in seen_s:
+                    seen_s.add(lbl)
+                    counts[lbl] = counts.get(lbl, 0) + 1
+        ranked = [lbl for lbl, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:64]]
+        with self._lock:
+            self._label_cache[key] = (now, ranked)
+        return ranked[:lim]
 
     def recall_semantic_keyframes(
         self,

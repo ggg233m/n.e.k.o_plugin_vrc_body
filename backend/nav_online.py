@@ -6523,6 +6523,238 @@ class OnlineNavigator:
 
         return {"ok": False, "reason": "target_required", "keyframes": []}
 
+    def spatial_context(
+        self,
+        *,
+        query: str | None = None,
+        near_m: float = 8.0,
+        near_limit: int = 8,
+        zone_limit: int = 6,
+        frontier_limit: int = 6,
+        past_labels: Sequence[str] = (),
+        refresh_lists: bool = False,
+    ) -> dict[str, Any]:
+        """生成面向任意 LLM 宿主的紧凑 L0 空间上下文（分 ``static_text`` / ``dynamic_text`` 保 KV cache）。
+
+        仅读取已发布快照，不触碰活 ``mapper``；当已有 ``_zone_choices`` / ``_frontier_choices`` 且
+        ``refresh_lists=False`` 时直接复用并按当前关键帧位姿重算锚点（避免每轮聊天重跑 Dijkstra）。
+        """
+        import zlib
+
+        def _num_key(entry: dict[str, Any]) -> tuple[int, str]:
+            eid = str(entry.get("id") or "")
+            if len(eid) >= 2 and eid[1:].isdigit():
+                return int(eid[1:]), eid
+            return 999, eid
+
+        with self._nav_lock:
+            ng = self.session.ng
+            mode = str(self.session.mode)
+            last_plan = dict(self.session.last) if isinstance(self.session.last, dict) else {}
+            kf_poses = self._kf_poses_snap
+            f_choices = dict(self._frontier_choices)
+            z_choices = dict(self._zone_choices)
+            active_lm = dict(self._active_landmark) if isinstance(self._active_landmark, dict) else None
+        mem = self._mem
+        mem_st = mem.status() if mem is not None else {}
+        world_id = mem_st.get("world_id") or mem_st.get("world_key")
+        world_key = mem_st.get("world_key") or world_id or "unknown"
+        session_id = mem_st.get("session_id")
+        est = self._est()
+        loc_ok = est.get("state") == "localized" and est.get("xy") is not None
+        here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
+        th_raw = est.get("theta") if loc_ok else None
+        theta = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
+
+        if ng is not None and here is not None and (refresh_lists or not f_choices or not z_choices):
+            if refresh_lists or not f_choices:
+                try:
+                    self._build_frontier_list(ng, here, theta, limit=max(8, int(frontier_limit)))
+                except Exception:  # noqa: BLE001
+                    pass
+            if refresh_lists or not z_choices:
+                try:
+                    with self._nav_lock:
+                        f_excl = [tuple(e["goal_xy_m"]) for e in self._frontier_choices.values()]
+                    self._build_zone_list(ng, here, theta, limit=max(6, int(zone_limit)), exclude_xy=f_excl)
+                except Exception:  # noqa: BLE001
+                    pass
+            with self._nav_lock:
+                f_choices = dict(self._frontier_choices)
+                z_choices = dict(self._zone_choices)
+
+        lp_grid = last_plan.get("grid") if isinstance(last_plan.get("grid"), dict) else {}
+        free_m2 = float(lp_grid.get("observed_free_m2") or 0.0)
+        free_bucket = int(round(free_m2 / 10.0) * 10)
+
+        def _clean_lbl(s: Any, max_len: int = 24) -> str:
+            raw = " ".join(str(s or "").strip().split())
+            return "".join(ch for ch in raw if 32 <= ord(ch) < 127)[:max_len].strip()
+
+        sm = self._semantic
+        ents: list[dict[str, Any]] = []
+        if sm is not None:
+            try:
+                ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
+            except Exception:  # noqa: BLE001
+                ents = []
+
+        # ---- 慢变 static_text（不含相对当前位姿的距离/朝向，便于宿主守住 Prompt Cache）----
+        z_ordered = sorted(
+            z_choices.values(),
+            key=lambda e: (0 if e.get("kind") == "origin" else 1, *_num_key(e)),
+        )[: max(1, int(zone_limit)) + 1]
+        z_static_parts: list[str] = []
+        for z in z_ordered:
+            zid = "ORG" if z.get("kind") == "origin" else str(z.get("id") or "?")
+            near_s = _clean_lbl(z.get("near"), 22) if z.get("near") else ("start" if zid == "ORG" else "open")
+            z_static_parts.append(f"{zid}({near_s})")
+        past_clean = sorted({lb for lb in (_clean_lbl(x, 24).lower() for x in past_labels) if lb})[:16]
+        static_lines = [
+            f"[MAP world={_clean_lbl(world_key, 32)} free~={free_bucket}m2 entities={len(ents)}]",
+        ]
+        if z_static_parts:
+            static_lines.append("ZONES: " + " | ".join(z_static_parts))
+        if past_clean:
+            static_lines.append("PAST: " + ", ".join(past_clean))
+        static_text = "\n".join(static_lines)
+        static_rev = f"{zlib.crc32(static_text.encode('utf-8')) & 0xFFFFFFFF:08x}"
+
+        # ---- 快变 dynamic_text（每轮 user 消息附带）----
+        def _compass_of(rad: float | None) -> str:
+            if rad is None:
+                return "?"
+            deg = math.degrees(rad) % 360.0
+            names = ("E", "NE", "N", "NW", "W", "SW", "S", "SE")
+            return f"{names[int(math.floor((deg + 22.5) / 45.0)) % 8]}({int(round(math.degrees(rad)))}deg)"
+
+        mode_s = mode
+        if mode == "goto" and active_lm and active_lm.get("label"):
+            mode_s = f"goto->{_clean_lbl(active_lm.get('label'), 20)}"
+        pose_s = f"({here[0]:.1f},{here[1]:.1f}) facing={_compass_of(theta)}" if here is not None else "unlocalized"
+
+        zones_rel: list[dict[str, Any]] = []
+        closest_zone_s = ""
+        for z in z_ordered:
+            gx, gy = self._resolve_kf_anchor(z, kf_poses)
+            d_m = round(math.hypot(gx - here[0], gy - here[1]), 1) if here is not None else None
+            d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy)) if here is not None else (None, None)
+            zones_rel.append({
+                "id": z.get("id"), "kind": z.get("kind"),
+                "goal_xy_m": [round(gx, 2), round(gy, 2)],
+                "dist_m": d_m, "dir": d_lbl, "bearing_deg": b_deg, "near": z.get("near"),
+            })
+        if zones_rel and here is not None:
+            cz = min((z for z in zones_rel if z["dist_m"] is not None), key=lambda z: z["dist_m"], default=None)
+            if cz is not None:
+                closest_zone_s = f" | near={cz['id']}({cz['dist_m']:.1f}m)"
+
+        dyn_lines = [f"[NOW] {mode_s} | pose={pose_s}{closest_zone_s} | free={free_m2:.1f}m2"]
+
+        near_items: list[dict[str, Any]] = []
+        if here is not None and ents:
+            rad_n = max(1.0, min(30.0, float(near_m)))
+            scored: list[tuple[float, dict[str, Any]]] = []
+            for e in ents:
+                cw = e.get("center_map_world")
+                if not cw or len(cw) < 2:
+                    continue
+                d = math.hypot(float(cw[0]) - here[0], float(cw[1]) - here[1])
+                if d <= rad_n:
+                    scored.append((d, e))
+            scored.sort(key=lambda it: (it[0], str(it[1].get("entity_id") or "")))
+            by_dir: dict[str, list[str]] = {}
+            for d, e in scored[: max(1, min(20, int(near_limit)))]:
+                cw = e["center_map_world"]
+                d_lbl, b_deg = self._bearing_label(here, theta, (float(cw[0]), float(cw[1])))
+                lbl = _clean_lbl(e.get("label"), 20) or "?"
+                eid = str(e.get("entity_id") or "")
+                near_items.append({
+                    "id": eid, "label": lbl, "dist_m": round(d, 1),
+                    "dir": d_lbl, "bearing_deg": b_deg,
+                })
+                by_dir.setdefault(d_lbl or "near", []).append(f"{lbl} {d:.1f}m({eid})")
+            if by_dir:
+                dyn_lines.append(f"NEAR(<={rad_n:.0f}m): " + " | ".join(
+                    f"{sec} {', '.join(vs)}" for sec, vs in by_dir.items()
+                ))
+
+        if zones_rel and here is not None:
+            zr_parts = [
+                f"{'ORG' if z['kind'] == 'origin' else z['id']} {z['dist_m']:.1f}m {z['dir'] or ''}".strip()
+                for z in zones_rel if z["dist_m"] is not None
+            ]
+            if zr_parts:
+                dyn_lines.append("ZONES_REL: " + " | ".join(zr_parts))
+
+        frontiers_rel: list[dict[str, Any]] = []
+        f_ordered = sorted(f_choices.values(), key=_num_key)[: max(1, int(frontier_limit))]
+        for fr in f_ordered:
+            gx, gy = self._resolve_kf_anchor(fr, kf_poses)
+            d_m = round(math.hypot(gx - here[0], gy - here[1]), 1) if here is not None else fr.get("dist_m")
+            d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy)) if here is not None else (fr.get("dir"), fr.get("bearing_deg"))
+            frontiers_rel.append({
+                "id": fr.get("id"), "goal_xy_m": [round(gx, 2), round(gy, 2)],
+                "dist_m": d_m, "dir": d_lbl, "bearing_deg": b_deg, "unk_m2": fr.get("unk_m2"),
+            })
+        if frontiers_rel and here is not None:
+            fr_parts = [
+                f"{f['id']} {f['dist_m']:.1f}m {f['dir'] or ''}(unk {f.get('unk_m2', 0)}m2)".strip()
+                for f in frontiers_rel if f["dist_m"] is not None
+            ]
+            if fr_parts:
+                dyn_lines.append("FRONTIERS: " + " | ".join(fr_parts))
+        elif mode == "done":
+            dyn_lines.append("FRONTIERS: none (explored)")
+
+        matched_lm: list[dict[str, Any]] = []
+        matched_kf: list[dict[str, Any]] = []
+        q_s = str(query or "").strip()
+        if q_s and sm is not None:
+            try:
+                hits = list(sm.query_landmark(q_s, ref_xy_world=here, include_neighbors=False, include_overhead=True) or ())
+                for e in hits[:3]:
+                    cw = e.get("center_map_world") or []
+                    d_m = None
+                    d_lbl = None
+                    if here is not None and len(cw) >= 2:
+                        d_m = round(math.hypot(float(cw[0]) - here[0], float(cw[1]) - here[1]), 1)
+                        d_lbl, _ = self._bearing_label(here, theta, (float(cw[0]), float(cw[1])))
+                    matched_lm.append({
+                        "id": e.get("entity_id"), "label": _clean_lbl(e.get("label"), 24),
+                        "dist_m": d_m, "dir": d_lbl, "best_kf": e.get("best_kf_id"),
+                    })
+                rc = self.recall_keyframes(query=q_s, limit=3)
+                matched_kf = list(rc.get("keyframes") or ())
+            except Exception:  # noqa: BLE001
+                pass
+        if matched_lm:
+            dyn_lines.append(f"MATCH({_clean_lbl(q_s, 18)}): " + " | ".join(
+                f"{m['label']}({m['id']}) {m['dist_m']}m {m['dir'] or ''}".strip() for m in matched_lm
+            ))
+
+        dynamic_text = "\n".join(dyn_lines)
+        return {
+            "available": bool(ng is not None and loc_ok),
+            "running": bool(self.running),
+            "mode": mode,
+            "world": world_id,
+            "world_key": world_key,
+            "session": session_id,
+            "static_rev": static_rev,
+            "static_text": static_text,
+            "dynamic_text": dynamic_text,
+            "text": f"{static_text}\n{dynamic_text}",
+            "pose": None if here is None else {"xy_m": [round(here[0], 2), round(here[1], 2)],
+                                               "theta_rad": None if theta is None else round(theta, 3)},
+            "observed_free_m2": round(free_m2, 1),
+            "near_landmarks": near_items,
+            "zones": zones_rel,
+            "frontiers": frontiers_rel,
+            "matched_landmarks": matched_lm,
+            "matched_keyframes": matched_kf,
+        }
+
     # ---- 外部控制头（VLA 头 A）的输入口 ----
     def policy_frame(self) -> tuple[np.ndarray, float] | None:
         """最近一帧左目 RGB 及采集时刻（perf_counter 域）；需要 ``policy_frames``。"""
