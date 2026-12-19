@@ -2355,13 +2355,14 @@ class NavSession:
     EXPLORE_SAT_MIN_FREE_M2 = 20.0
     EXPLORE_SAT_GAIN_M2 = 4.0
     EXPLORE_SAT_GAIN_FRAC = 0.02
-    EXPLORE_SAT_DIST_M = 45.0
-    EXPLORE_SAT_MIN_S = 50.0
+    EXPLORE_SAT_DIST_M = 40.0
+    EXPLORE_SAT_MIN_S = 45.0
     EXPLORE_SAT_MAX_EDGE_M = 3.5      # 用 FREE↔UNK 实际边界长（非含外墙外侧 UNK 的 box 面积）判是否仍有宽敞未知口
-    EXPLORE_SAT_HARD_DIST_M = 75.0    # 兜底：即使仍有较长边界（如玻璃/家具后），走满 75 m / 90 s 无增图仍收敛
-    EXPLORE_SAT_HARD_MIN_S = 90.0
-    EXPLORE_SAT_MIN_BL = 4
-    EXPLORE_SAT_MIN_BL_FRAC = 0.35
+    EXPLORE_SAT_HARD_DIST_M = 60.0    # 兜底：即使仍有较长边界或密集家具小缝，走满 60 m / 70 s 无增图仍收敛
+    EXPLORE_SAT_HARD_MIN_S = 70.0
+    EXPLORE_SAT_MIN_BL = 3
+    EXPLORE_SAT_MIN_BL_FRAC = 0.25
+    EXPLORE_SAT_HARD_MIN_BL = 2
     LOCAL_TURN_ALIGN_RAD = math.radians(20.0)   # local_stop 下仍允许原地转向目标，直到落入前向近距锥（~20°）
     LOCAL_TURN_MAX_S = 4.0                      # 单次 local_stop 原地转向兜底上限（防冻结朝向桩无限转）
     STALL_DETOUR_TURNS = 2                      # 扫描预算耗尽后，原地最多允许向几个新绕行方向尝试转身（防 360° 死角抖动）
@@ -2992,17 +2993,23 @@ class NavSession:
                 bl_cnt >= int(self.EXPLORE_SAT_MIN_BL)
                 and bl_cnt >= float(self.EXPLORE_SAT_MIN_BL_FRAC) * len(fs)
             )
+            soft_sat = (
+                bl_ok
+                and sat_dist >= float(self.EXPLORE_SAT_DIST_M)
+                and sat_s >= float(self.EXPLORE_SAT_MIN_S)
+                and max_edge_m <= float(self.EXPLORE_SAT_MAX_EDGE_M)
+            )
+            # 密集家具房间前沿碎片多（几十条家具背缝），硬阈值不卡黑名单占比，
+            # 只要持续空走 >=60 m / >=70 s 无净增图且已有 >=2 处冷却前沿即收敛。
+            hard_sat = (
+                bl_cnt >= int(self.EXPLORE_SAT_HARD_MIN_BL)
+                and sat_dist >= float(self.EXPLORE_SAT_HARD_DIST_M)
+                and sat_s >= float(self.EXPLORE_SAT_HARD_MIN_S)
+            )
             if (cur_free_m2 >= float(self.EXPLORE_SAT_MIN_FREE_M2)
                     and not res.get("exp_sat_reset")
-                    and bl_ok
                     and not _is_isolated_pocket(ng, int(ng.labels[sn[0]]))
-                    and (
-                        (sat_dist >= float(self.EXPLORE_SAT_DIST_M)
-                         and sat_s >= float(self.EXPLORE_SAT_MIN_S)
-                         and max_edge_m <= float(self.EXPLORE_SAT_MAX_EDGE_M))
-                        or (sat_dist >= float(self.EXPLORE_SAT_HARD_DIST_M)
-                            and sat_s >= float(self.EXPLORE_SAT_HARD_MIN_S))
-                    )):
+                    and (soft_sat or hard_sat)):
                 if bl_add:
                     res["frontier_blacklist_add"] = bl_add
                 res["mode"], res["anchor"] = "done", None
@@ -3515,10 +3522,11 @@ class NavSession:
             return out
         self._local_turn_since = None
         self._local_turn_sign = 0.0
-        if out["state"] == "turning" and loc_ok and self._last_xy is not None:
-            # _stall_scan 把障碍刚转出前向锥后，PathFollower 若想立刻原地 turning 折回刚被堵死的
-            # 方向扇区（±35°），禁止直接甩头撞回：首次折返立即拍临时障碍并触发重规划；
-            # 若重规划仍指向同一受阻方向，则继续单向扫视直至额度耗尽后安静停住。
+        if out["state"] in ("turning", "following") and loc_ok and self._last_xy is not None:
+            # _stall_scan 把障碍刚转出前向锥后，PathFollower 若想立刻折回刚被堵死的方向扇区（±35°）——
+            # 无论返回 turning 还是夹角 < turn_in_place 时的带转向 following——都禁止直接甩头撞回：
+            # 对 following 仅在机身已转离受阻朝向 >=10° 时拦截（避免误伤"障碍自己走开"的直行通过）；
+            # 首次折返立即拍临时障碍并触发重规划，若重规划仍指向同一受阻方向则继续单向扫视直至停稳。
             ge = self._follower_goal_err(self._last_xy, cur_th)
             if ge is not None:
                 _err, goal_th = ge
@@ -3532,10 +3540,22 @@ class NavSession:
                                        self._last_xy[1] - self._stuck_xy[1]) < 0.25)
                 )
                 aims_stuck = False
+                turned_away_from_stuck = False
                 if in_obs_scan and self._stuck_fwd is not None:
                     st_th = math.atan2(self._stuck_fwd[1], self._stuck_fwd[0])
                     aims_stuck = abs(self._wrap_rad(goal_th - st_th)) <= self.BLOCKED_HEADING_RAD
-                if aims_stuck or self._is_heading_blocked(self._last_xy, goal_th, now):
+                    turned_away_from_stuck = abs(self._wrap_rad(cur_th - st_th)) >= math.radians(10.0)
+                heading_blocked = self._is_heading_blocked(self._last_xy, goal_th, now)
+                turned_away_from_blk = False
+                if heading_blocked and self._blocked_fwd is not None:
+                    blk_th = math.atan2(self._blocked_fwd[1], self._blocked_fwd[0])
+                    turned_away_from_blk = abs(self._wrap_rad(cur_th - blk_th)) >= math.radians(10.0)
+                should_block = (
+                    (aims_stuck or heading_blocked)
+                    if out["state"] == "turning"
+                    else ((aims_stuck and turned_away_from_stuck) or (heading_blocked and turned_away_from_blk))
+                )
+                if should_block:
                     if self._block_marked_for != key_obs:
                         self._record_local_block(self._last_xy, self._stuck_fwd, key_obs, now)
                         self._need_update(est)

@@ -694,8 +694,8 @@ class BackendService:
             lim = 6
         return self.navmesh.list_zones(limit=lim)
 
-    def _visible_person_bboxes_norm(self, max_age_ms: float = 1500.0) -> list[tuple[float, float, float, float]]:
-        """读取世界状态中近期可见人物/Avatar 的归一化 2D 框，供语义建图屏蔽动态玩家。"""
+    def _snapshot_world_for_players(self) -> tuple[dict[str, Any], bool]:
+        """读取视觉/世界状态快照，并判断 VRChat 玩家日志通道是否已接入（权威在场名单）。"""
         snap: dict[str, Any] = {}
         vis = getattr(self, "vision", None)
         ws_store = getattr(self, "world_state", None)
@@ -705,6 +705,86 @@ class BackendService:
             elif ws_store is not None and callable(getattr(ws_store, "snapshot", None)):
                 snap = ws_store.snapshot() or {}
         except Exception:  # noqa: BLE001
+            return {}, False
+        vrchat_log_active = False
+        for e in snap.get("entities") or ():
+            if not isinstance(e, dict):
+                continue
+            eid = str(e.get("id") or "")
+            src = e.get("source")
+            src_list = [src] if isinstance(src, str) else (list(src) if isinstance(src, (list, tuple)) else [])
+            if eid.startswith("vrchat:player:") or "vrchat_log" in src_list:
+                vrchat_log_active = True
+                break
+        if not vrchat_log_active:
+            for ev in snap.get("events") or ():
+                if not isinstance(ev, dict):
+                    continue
+                src = ev.get("source")
+                src_list = [src] if isinstance(src, str) else (list(src) if isinstance(src, (list, tuple)) else [])
+                if "vrchat_log" in src_list:
+                    vrchat_log_active = True
+                    break
+        if not vrchat_log_active and ws_store is not None:
+            for attr_name in ("_source_reset_watermarks", "_delete_watermarks"):
+                wm = getattr(ws_store, attr_name, None)
+                if isinstance(wm, dict) and any("vrchat_log" in str(k) for k in wm.keys()):
+                    vrchat_log_active = True
+                    break
+        return snap, vrchat_log_active
+
+    @staticmethod
+    def _visual_person_ok(
+        entity: Mapping[str, Any],
+        *,
+        for_mask: bool = False,
+        has_roster: bool = False,
+    ) -> tuple[float, float, float, float] | None:
+        """校验本地视觉人物框的置信度与表观尺寸，过滤空房画作/面板头像等 YOLO 假阳性。"""
+        bx = entity.get("bbox")
+        if not (isinstance(bx, (list, tuple)) and len(bx) >= 4):
+            return None
+        try:
+            x1, y1, x2, y2 = (float(bx[i]) for i in range(4))
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+            return None
+        x1, x2 = max(0.0, min(1.0, min(x1, x2))), max(0.0, min(1.0, max(x1, x2)))
+        y1, y2 = max(0.0, min(1.0, min(y1, y2))), max(0.0, min(1.0, max(y1, y2)))
+        bw, bh = x2 - x1, y2 - y1
+        if has_roster:
+            min_w, min_h, min_area, min_conf = (0.035, 0.12, 0.005, 0.50) if for_mask else (0.03, 0.10, 0.004, 0.45)
+        else:
+            min_w, min_h, min_area, min_conf = (0.045, 0.16, 0.009, 0.60) if for_mask else (0.04, 0.14, 0.008, 0.55)
+        if bw < min_w or bh < min_h or (bw * bh) < min_area:
+            return None
+        if "confidence" in entity and entity.get("confidence") is not None:
+            try:
+                conf = float(entity["confidence"])
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(conf) or conf < min_conf:
+                return None
+        return (x1, y1, x2, y2)
+
+    def _visible_person_bboxes_norm(self, max_age_ms: float = 1500.0) -> list[tuple[float, float, float, float]]:
+        """读取世界状态中近期可见人物/Avatar 的归一化 2D 框，供语义建图屏蔽动态玩家。"""
+        snap, vrchat_log_active = self._snapshot_world_for_players()
+        if not snap:
+            return []
+        has_other_player = False
+        for e in snap.get("entities") or ():
+            if not isinstance(e, dict):
+                continue
+            eid = str(e.get("id") or "")
+            if eid.startswith("vrchat:player:"):
+                attrs = e.get("attributes") if isinstance(e.get("attributes"), dict) else {}
+                if not (attrs.get("is_local") or attrs.get("is_self")):
+                    has_other_player = True
+                    break
+        # 玩家日志权威确认房内无其他玩家时，直接放行静态建图，不被画作/面板头像误遮罩。
+        if vrchat_log_active and not has_other_player:
             return []
         person_lbls = {"person", "player", "avatar", "人物", "玩家"}
         out: list[tuple[float, float, float, float]] = []
@@ -718,31 +798,20 @@ class BackendService:
             age = e.get("age_ms")
             if isinstance(age, (int, float)) and float(age) > float(max_age_ms):
                 continue
-            bx = e.get("bbox")
-            if isinstance(bx, (list, tuple)) and len(bx) >= 4:
-                try:
-                    out.append((float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])))
-                except (TypeError, ValueError):
-                    pass
+            box = self._visual_person_ok(e, for_mask=True, has_roster=has_other_player)
+            if box is not None:
+                out.append(box)
         return out
 
     def _collect_players_context(self) -> dict[str, Any]:
         """桥接已有 VRChat 日志玩家名单与本地视觉人形/ReID 轨迹，并用双目点云融合 3D 测距。"""
-        snap: dict[str, Any] = {}
-        vis = getattr(self, "vision", None)
-        ws_store = getattr(self, "world_state", None)
-        try:
-            if vis is not None and callable(getattr(vis, "snapshot", None)):
-                snap = vis.snapshot() or {}
-            elif ws_store is not None and callable(getattr(ws_store, "snapshot", None)):
-                snap = ws_store.snapshot() or {}
-        except Exception:  # noqa: BLE001
-            snap = {}
+        snap, vrchat_log_active = self._snapshot_world_for_players()
         roster: list[str] = []
         roster_seen: set[str] = set()
         visible_players: list[dict[str, Any]] = []
         person_lbls = {"person", "player", "avatar", "人物", "玩家"}
         est_fn = getattr(self.navmesh, "estimate_bbox_world", None)
+        visual_raw: list[dict[str, Any]] = []
         for e in snap.get("entities") or ():
             if not isinstance(e, dict):
                 continue
@@ -762,33 +831,41 @@ class BackendService:
                 continue
             if e.get("visible") is False:
                 continue
-            bx = e.get("bbox")
-            if not (isinstance(bx, (list, tuple)) and len(bx) >= 4):
-                continue
-            r3d = None
-            if callable(est_fn):
-                try:
-                    r3d = est_fn(bx)
-                except Exception:  # noqa: BLE001
-                    r3d = None
-            short_id = eid.split(":")[-1][:14] if ":" in eid else eid[:14]
-            if eid.startswith("avatar:session:"):
-                short_id = f"av_{short_id[:8]}"
-            disp = str(attrs.get("display_name") or "").strip()
-            disp = "".join(ch for ch in " ".join(disp.split()) if 32 <= ord(ch) < 127)[:20].strip()
-            age_ms = float(e.get("age_ms") or 0.0)
-            st_s = str(e.get("state") or "")
-            visible_players.append({
-                "id": eid,
-                "tag": disp or short_id,
-                "dist_m": None if not isinstance(r3d, dict) else r3d.get("dist_m"),
-                "dir": None if not isinstance(r3d, dict) else r3d.get("dir"),
-                "bearing_deg": None if not isinstance(r3d, dict) else r3d.get("bearing_deg"),
-                "xy_m": None if not isinstance(r3d, dict) else r3d.get("xy_m"),
-                "range_source": None if not isinstance(r3d, dict) else r3d.get("range_source"),
-                "state": None if st_s in ("", "unknown") else st_s[:16],
-                "age_s": round(max(0.0, age_ms / 1000.0), 1),
-            })
+            visual_raw.append(e)
+        # VRChat 玩家日志已在线且权威确认房内无其他玩家时，屏蔽纯视觉误检，避免空房报幽灵玩家。
+        allow_visual = not (vrchat_log_active and not roster)
+        if allow_visual:
+            has_roster = bool(roster)
+            for e in visual_raw:
+                bx = self._visual_person_ok(e, for_mask=False, has_roster=has_roster)
+                if bx is None:
+                    continue
+                eid = str(e.get("id") or "")
+                attrs = e.get("attributes") if isinstance(e.get("attributes"), dict) else {}
+                r3d = None
+                if callable(est_fn):
+                    try:
+                        r3d = est_fn(bx)
+                    except Exception:  # noqa: BLE001
+                        r3d = None
+                short_id = eid.split(":")[-1][:14] if ":" in eid else eid[:14]
+                if eid.startswith("avatar:session:"):
+                    short_id = f"av_{short_id[:8]}"
+                disp = str(attrs.get("display_name") or "").strip()
+                disp = "".join(ch for ch in " ".join(disp.split()) if 32 <= ord(ch) < 127)[:20].strip()
+                age_ms = float(e.get("age_ms") or 0.0)
+                st_s = str(e.get("state") or "")
+                visible_players.append({
+                    "id": eid,
+                    "tag": disp or short_id,
+                    "dist_m": None if not isinstance(r3d, dict) else r3d.get("dist_m"),
+                    "dir": None if not isinstance(r3d, dict) else r3d.get("dir"),
+                    "bearing_deg": None if not isinstance(r3d, dict) else r3d.get("bearing_deg"),
+                    "xy_m": None if not isinstance(r3d, dict) else r3d.get("xy_m"),
+                    "range_source": None if not isinstance(r3d, dict) else r3d.get("range_source"),
+                    "state": None if st_s in ("", "unknown") else st_s[:16],
+                    "age_s": round(max(0.0, age_ms / 1000.0), 1),
+                })
         visible_players.sort(key=lambda p: (
             float("inf") if p.get("dist_m") is None else float(p["dist_m"]),
             float(p.get("age_s") or 0.0),
@@ -796,6 +873,7 @@ class BackendService:
         ))
         return {
             "in_world_count": len(roster),
+            "vrchat_log_active": vrchat_log_active,
             "roster": roster[:16],
             "visible": visible_players[:6],
         }

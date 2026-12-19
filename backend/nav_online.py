@@ -7075,9 +7075,25 @@ class OnlineNavigator:
         free_m2 = float(lp_grid.get("observed_free_m2") or 0.0)
         free_bucket = int(round(free_m2 / 10.0) * 10)
 
-        def _clean_lbl(s: Any, max_len: int = 24) -> str:
+        _TAIL_STOPS = frozenset({"a", "an", "the", "and", "or", "with", "of", "in", "on", "to", "by", "at", "for", "from", "near", "along"})
+
+        def _clean_lbl(s: Any, max_len: int = 24, *, drop_tail_stop: bool = False) -> str:
             raw = " ".join(str(s or "").strip().split())
-            return "".join(ch for ch in raw if 32 <= ord(ch) < 127)[:max_len].strip()
+            clean = "".join(ch for ch in raw if 32 <= ord(ch) < 127).strip()
+            if len(clean) <= max_len:
+                return clean
+            cut = clean[:max_len]
+            if clean[max_len].isalnum() and " " in cut:
+                trimmed = cut.rsplit(" ", 1)[0].rstrip(",;:- ")
+                if len(trimmed) >= max(4, max_len // 3):
+                    cut = trimmed
+            cut = cut.rstrip(",;:- ")
+            if drop_tail_stop:
+                words = cut.split()
+                while len(words) > 2 and words[-1].rstrip(".,;:").lower() in _TAIL_STOPS:
+                    words.pop()
+                cut = " ".join(words).rstrip(",;:- ")
+            return cut.strip()
 
         sm = self._semantic
         ents: list[dict[str, Any]] = []
@@ -7109,21 +7125,28 @@ class OnlineNavigator:
             zid = "ORG" if z.get("kind") == "origin" else str(z.get("id") or "?")
             z_rz_s = _clean_lbl(z.get("room_zone"), 22)
             z_head = f"{zid}[{z_rz_s}]" if z_rz_s else zid
-            z_lms = [lb for lb in (_clean_lbl(x, 22) for x in (z.get("landmarks") or ())) if lb][:3]
+            z_lms = [lb for lb in (_clean_lbl(x, 24) for x in (z.get("landmarks") or ())) if lb][:3]
             if z_lms:
-                z_desc = ", ".join(z_lms)[:48].rstrip(", ")
+                picked_lms: list[str] = []
+                for lb in z_lms:
+                    cand = ", ".join(picked_lms + [lb])
+                    if not picked_lms or len(cand) <= 54:
+                        picked_lms.append(lb)
+                    else:
+                        break
+                z_desc = ", ".join(picked_lms)
             else:
                 near_raw = z.get("near")
                 near_base = re.sub(r"\s*\(\d+(?:\.\d+)?m\)\s*$", "", str(near_raw)).strip() if near_raw else ""
                 z_desc = (_clean_lbl(near_base, 24) if near_base else "") or ("start" if zid == "ORG" else "open")
             z_static_parts.append(f"{z_head}({z_desc})")
-            z_sum_s = _clean_lbl(z.get("summary"), 72)
+            z_sum_s = _clean_lbl(z.get("summary"), 78, drop_tail_stop=True)
             if z_sum_s and z_sum_s.lower() not in seen_scene and len(scene_parts) < 2:
                 seen_scene.add(z_sum_s.lower())
                 scene_parts.append(f"{zid}: {z_sum_s}")
         if not scene_parts and kf_sums_ctx:
             latest_k = max(kf_sums_ctx)
-            latest_s = _clean_lbl(kf_sums_ctx.get(latest_k), 96)
+            latest_s = _clean_lbl(kf_sums_ctx.get(latest_k), 96, drop_tail_stop=True)
             if latest_s:
                 scene_parts.append(latest_s)
         _aff_pri = {"portal": 0, "mirror": 1, "door": 2, "screen": 3, "sit": 4, "interact": 5}

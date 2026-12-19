@@ -232,7 +232,11 @@ def build_semantic_system_prompt(max_landmarks: int = 15, *, dimmed_far: bool = 
         "9. Set top-level `room_zone` to a concise 1-3 word lowercase functional zone name (e.g. "
         '"art studio", "lounge", "mirror corner", "hallway", "entrance", "balcony", "bedroom"). '
         "For each landmark, optionally include `affordances` using ONLY tags from "
-        '["sit","mirror","portal","door","screen","interact"] when clearly applicable (omit or [] if none).\n'
+        '["sit","mirror","portal","door","screen","interact"] when clearly applicable (omit or [] if none): '
+        '"sit"=chair/stool/bench/sofa, "mirror"=avatar mirror, "portal"=world portal, "door"=door/gate, '
+        '"screen"=TV/video player/display board, "interact"=ONLY explicit clickable controls/buttons/switches/'
+        "panels/levers/pickups (NEVER tag ordinary passive furniture, tables, easels, shelves, books, plants, "
+        "canvases, or decor as \"interact\").\n"
         "10. Output STRICT JSON only (no markdown fences):\n"
         "{\n"
         '  "room_zone": "short 1-3 word zone name",\n'

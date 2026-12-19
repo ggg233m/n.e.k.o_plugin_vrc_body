@@ -6740,3 +6740,164 @@ def test_scene_understanding_step2_players_and_step3_v4_affordances_bumps(
     assert bhits >= 2 and abs(bx - 3.75) < 0.05 and abs(by - 3.0) < 0.05 and abs(br - 0.35) < 1e-6
     assert seen_added == [[3.75, 3.0]]
     assert req_cnt[0] >= 1
+
+
+def test_s13_fixes_player_fp_gate_interact_trim_backswing_and_hard_sat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """s13 实测 4 项修复回归：单人房玩家误检门控、interact 静物防泛化、static_text 词边界截断、following 回摆拦截与密集家具饱和收敛。"""
+    import math
+    from types import SimpleNamespace
+    import backend.nav_mapping as nm_mod
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from backend.nav_mapping import Frontier, KeyframeGridMapper, MapperConfig, NavSession
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from backend.nav_semantic import normalize_affordances
+    from backend.nav_semantic_vlm import build_semantic_system_prompt
+    from tests import _bootstrap  # noqa: F401
+    from neko_anyadance_body.backend.service import BackendService
+
+    # 1) 单人房日志权威门控 + 独立模式 YOLO 置信度/尺寸门控
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0),
+    )
+    nav._reset()
+    g = np.full((100, 100), UNK, np.uint8)
+    g[10:90, 10:90] = FREE
+    ng = NavGrid(g, GridMeta(0.1, (0.0, 0.0), 1.0))
+    ng.build(0.25)
+    nav.session.ng = ng
+    nav.session.last = {"grid": {"observed_free_m2": 64.0}}
+    nav._est = lambda offset=None: {"state": "localized", "xy": [2.0, 2.0], "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav._kf_poses_snap = {1: (2.0, 2.0, 0.0)}
+    nav._mem = SimpleNamespace(
+        thumb_ids=lambda: frozenset({1}),
+        status=lambda: {"world_id": "wrld_s13", "world_key": "wrld_s13", "session_id": "s13"},
+    )
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+
+    vis_snap: dict[str, object] = {"entities": []}
+    svc = BackendService.__new__(BackendService)
+    svc.navmesh = nav
+    svc.vision = SimpleNamespace(snapshot=lambda: dict(vis_snap))
+    svc.world_state = SimpleNamespace(snapshot=lambda: {"entities": []})
+    svc.autonomy = SimpleNamespace(snapshot=lambda: {"armed": True, "armed_left_s": None})
+    svc.world_model = None
+    svc.navmesh_memory = SimpleNamespace()
+
+    # (a) VRChat 日志已接入且仅本机玩家 -> 权威确认空房，即便高置信大框也屏蔽
+    vis_snap["entities"] = [
+        {"id": "vrchat:player:usr_self", "label": "Me", "source": ["vrchat_log"], "attributes": {"is_local": True}},
+        {"id": "avatar:session:8", "label": "person", "visible": True, "confidence": 0.85, "bbox": [0.4, 0.2, 0.6, 0.8], "age_ms": 100.0},
+    ]
+    assert svc._visible_person_bboxes_norm() == []
+    ctx_solo = svc.navmesh_context(include_history=False)
+    assert ctx_solo["players"]["vrchat_log_active"] is True
+    assert ctx_solo["players"]["in_world_count"] == 0 and ctx_solo["players"]["visible"] == []
+    assert "PLAYERS(" not in ctx_solo["dynamic_text"]
+
+    # (b) 独立模式（无 vrchat_log）：低置信（0.38）与墙面小头像（bh=0.09）被滤掉，近处高置信真人保留
+    vis_snap["entities"] = [
+        {"id": "avatar:session:low", "label": "person", "visible": True, "confidence": 0.38, "bbox": [0.4, 0.2, 0.6, 0.8], "age_ms": 100.0},
+        {"id": "avatar:session:icon", "label": "person", "visible": True, "confidence": 0.88, "bbox": [0.70, 0.40, 0.78, 0.49], "age_ms": 100.0},
+        {"id": "avatar:session:real", "label": "person", "visible": True, "confidence": 0.82, "bbox": [0.35, 0.20, 0.55, 0.70], "age_ms": 100.0},
+    ]
+    boxes_sa = svc._visible_person_bboxes_norm()
+    assert len(boxes_sa) == 1 and abs(boxes_sa[0][0] - 0.35) < 1e-6
+    ctx_sa = svc.navmesh_context(include_history=False)
+    assert ctx_sa["players"]["vrchat_log_active"] is False
+    assert [p["id"] for p in ctx_sa["players"]["visible"]] == ["avatar:session:real"]
+
+    # 2) v4 interact 提示词收紧 + 普通静物 interact 过滤
+    p_v4 = build_semantic_system_prompt()
+    assert "NEVER tag ordinary passive furniture" in p_v4
+    assert normalize_affordances(["interact"], label="wooden easel", category="furniture") == []
+    assert normalize_affordances(["interact"], label="wooden worktable", category="furniture") == []
+    assert normalize_affordances(["interact"], label="stack of books", category="prop") == []
+    assert normalize_affordances(["interact"], label="art supplies", category="prop") == []
+    assert normalize_affordances(["door", "interact"], label="dark door", category="doorway") == ["door", "interact"]
+    assert normalize_affordances(["interact"], label="control panel", category="prop") == ["interact"]
+
+    # 3) static_text 词边界截断（不劈开英文单词、不留悬空连接词）
+    fake_ents_t = [
+        {"entity_id": "e1", "label": "indoor grass patch", "category": "hazard_zone", "tier": "major", "center_map_world": [2.2, 2.0, 0.1], "kf_ids": [1], "best_kf_id": 1},
+        {"entity_id": "e2", "label": "wooden worktable", "category": "furniture", "tier": "major", "center_map_world": [2.4, 2.0, 0.5], "kf_ids": [1], "best_kf_id": 1},
+        {"entity_id": "e3", "label": "framed painting", "category": "decor", "tier": "major", "center_map_world": [2.6, 2.0, 1.0], "kf_ids": [1], "best_kf_id": 1},
+    ]
+    nav._semantic = SimpleNamespace(
+        revision=9,
+        list_landmarks=lambda include_props=True, **kw: list(fake_ents_t),
+        query_landmark=lambda q, **kw: [],
+        keyframe_summaries=lambda: {1: "An open-air art studio with easels, artwork, tables, shelving, and a patch of overgrown grass."},
+        keyframe_room_zones=lambda: {1: "art studio"},
+    )
+    ctx_tr = nav.spatial_context(refresh_lists=True)
+    assert "framed pai)" not in ctx_tr["static_text"] and not ctx_tr["static_text"].endswith("and a pat")
+    assert "ORG[art studio](indoor grass patch, wooden worktable, framed painting)" in ctx_tr["static_text"]
+    scene_ln = next(ln for ln in ctx_tr["static_text"].splitlines() if ln.startswith("SCENE:"))
+    assert scene_ln.endswith("and a patch") and not scene_ln.endswith((" a", " an", " the", " and", " pat"))
+
+    # 4) _stall_scan 转离受阻方向 >=10° 后，PathFollower 的 following 回摆必须被即时拦截
+    now = [100.0]
+    m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    T0 = np.eye(4); T0[0, 3] = 5.0; T0[1, 3] = 5.0
+    m.add_keyframe(0, np.array([[2.0, 0.0, -1.0]], np.float32), T0)
+    g_sat = np.full((100, 100), OCC, np.uint8)
+    g_sat[5:95, 5:95] = FREE  # 81.0 m²
+    g_sat[45:55, 95:100] = UNK
+    m.rasterize = lambda extra=None: NavGrid(g_sat.copy(), GridMeta(0.1, (0.0, 0.0), 1.0))  # type: ignore[method-assign]
+    sess = NavSession(m, radius_m=0.25, clock=lambda: now[0])
+    sess.ng = NavGrid(g_sat.copy(), GridMeta(0.1, (0.0, 0.0), 1.0))
+    sess.goto((8.0, 5.0))
+    sess._awaiting = False
+    sess._stuck_key = ("stopped", "local_obstacle")
+    sess._stuck_since = now[0] - 3.0
+    sess._scan_turn_since = now[0] - 0.5
+    sess._stuck_fwd = (1.0, 0.0)
+    sess._stuck_xy = (5.0, 5.0)
+    sess.follower = SimpleNamespace(
+        path=np.array([[5.0, 5.0], [8.0, 5.0]]),
+        cfg=SimpleNamespace(goal_tol_m=0.3),
+        local_goal=lambda xy, th: (
+            -math.sin(0.0 - th) * 3.0,
+            math.cos(0.0 - th) * 3.0,
+        ),
+        step=lambda est, local_stop=False: {"state": "following", "forward": 0.4, "turn_rate": -1.5},
+    )
+    # 机身已左转 25° 脱离近距锥 -> following 想回摆向 0° 必须触发 replan_after_local_block
+    out_blk = sess.step({"state": "localized", "xy": (5.0, 5.0), "theta": math.radians(25.0), "sigma_m": 0.1}, local_stop=False)
+    assert out_blk["state"] == "wait_map" and out_blk["reason"] == "replan_after_local_block"
+
+    # 若未转向（theta=0°，说明前方障碍自己走开了）-> 正常放行 following
+    sess2 = NavSession(m, radius_m=0.25, clock=lambda: now[0])
+    sess2.ng = sess.ng
+    sess2.goto((8.0, 5.0))
+    sess2._awaiting = False
+    sess2._stuck_key = ("stopped", "local_obstacle")
+    sess2._stuck_since = now[0] - 3.0
+    sess2._scan_turn_since = now[0] - 0.5
+    sess2._stuck_fwd = (1.0, 0.0)
+    sess2._stuck_xy = (5.0, 5.0)
+    sess2.follower = sess.follower
+    out_go = sess2.step({"state": "localized", "xy": (5.0, 5.0), "theta": 0.0, "sigma_m": 0.1}, local_stop=False)
+    assert out_go["state"] == "following"
+
+    # 5) 密集家具房间（25 个小前沿仅 2 个在冷却表，8% < 25%）走满硬阈值 60 m / 70 s 仍能干净饱和收敛
+    many_fs = [Frontier((2.0 + 0.1 * i, 2.0), 1.0, 3.0) for i in range(2)] + [
+        Frontier((7.5, 2.0 + 0.25 * i), 1.0, 3.5) for i in range(23)
+    ]
+    monkeypatch.setattr(nm_mod, "frontiers", lambda ng_, xy, limit=500: list(many_fs))
+    monkeypatch.setattr(NavSession, "_frontier_metrics", staticmethod(lambda ng_, fs_: [(4.0, 4.5, 0.8) for _ in fs_]))
+    est_s = {"state": "localized", "xy": (5.0, 5.0), "theta": 0.0, "sigma_m": 0.1}
+    sess.explore()
+    sess._blacklist_frontier((2.05, 2.0), now[0])  # 仅命中 2/25 = 8%
+    sess.on_map_update(est_s)
+    assert sess.mode == "explore"
+    sess._exp_sat_dist_m = 50.0; sess._exp_sat_s = 55.0
+    sess.on_map_update(est_s)
+    assert sess.mode == "explore"
+    sess._exp_sat_dist_m = 62.0; sess._exp_sat_s = 72.0
+    info_sat = sess.on_map_update(est_s)
+    assert sess.mode == "done" and info_sat["reason"] == "explore_saturated"

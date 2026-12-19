@@ -344,6 +344,14 @@ _VALID_AFFORDANCE_SET = frozenset(VALID_AFFORDANCES)
 _SIT_LABEL_RE = re.compile(r"\b(sofa|couch|chair|stool|bench|ottoman|armchair|seat|beanbag|loveseat|recliner|cushion)\b", re.IGNORECASE)
 _DOOR_LABEL_RE = re.compile(r"\b(door|doorway|gate|archway|entrance|exit)\b", re.IGNORECASE)
 _SCREEN_LABEL_RE = re.compile(r"\b(tv|television|screen|monitor|video player|projector|whiteboard|display board)\b", re.IGNORECASE)
+_INTERACT_EXPLICIT_RE = re.compile(
+    r"\b(button|switch|panel|console|keypad|lever|toggle|control|menu|pickup|door|doorway|gate|portal|mirror|sign|kiosk|arcade|vending|radio|piano|guitar|bell|faucet|pen|marker|brush)\b",
+    re.IGNORECASE,
+)
+_PASSIVE_NO_INTERACT_RE = re.compile(
+    r"\b(table|worktable|desk|sideboard|shelf|shelving|easel|canvas|painting|portrait|poster|book|books|plant|pot|vase|bottle|cup|bowl|bucket|box|crate|supplies|prop cluster|rock|tree|vine|vines|grass|rug|carpet|curtain|window|clock|pillar|column|statue|cabinet|draped)\b",
+    re.IGNORECASE,
+)
 
 
 def normalize_affordances(
@@ -376,6 +384,9 @@ def normalize_affordances(
         found.add("sit")
     if _SCREEN_LABEL_RE.search(lbl_l):
         found.add("screen")
+    # 抑制 VLM 对普通静物（桌/架/画架/书/盆栽等）泛化标出 interact，避免挤占 INTERACT 槽位
+    if "interact" in found and _PASSIVE_NO_INTERACT_RE.search(lbl_l) and not _INTERACT_EXPLICIT_RE.search(lbl_l):
+        found.discard("interact")
     return [a for a in VALID_AFFORDANCES if a in found]
 
 
