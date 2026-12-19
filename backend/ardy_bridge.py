@@ -51,9 +51,9 @@ class ArdyRuntimeSettings:
     timeout_s: float = 3.0
     hmd_stabilize: bool = True
     crossfade_ms: int = 300
-    reanchor_crossfade_ms: int = 450
-    max_idle_chain: int = 5
-    max_moving_chain: int = 12
+    reanchor_crossfade_ms: int = 800
+    max_idle_chain: int = 10
+    max_moving_chain: int = 15
     prefetch_lead_s: float = 0.90
     stale_after_s: float = 1.50
     default_prompt: str = DEFAULT_ARDY_PROMPT

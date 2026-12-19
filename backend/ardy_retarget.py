@@ -149,6 +149,23 @@ _CANONICAL_DEVICE_POSITIONS: dict[str, np.ndarray] = {
 # Proper 180-deg rotation around +Y: maps ARDY (+X left, +Y up, +Z fwd) -> AnyaDance (+X right, +Y up, -Z fwd).
 _R_180_Y: np.ndarray = np.diag((-1.0, 1.0, -1.0))
 
+# Valve Index controller rest orientation in AnyaDance T-pose (fingers straight along -X / +X,
+# thumb edge forward -Z, palm down -Y), matching vmd_bake.py's calibrated Index grip basis
+# (_NEUTRAL_INDEX_LEFT/RIGHT + _CONTROLLER_LOCAL_FORWARD). Using LEFT/RIGHT_CANONICAL_QUAT
+# directly leaves a 59.5-deg forward wrist bend because the Index handle tilts forward.
+INDEX_TPOSE_LEFT_QUAT: Quat = (
+    -0.3800943947908253,
+    0.3039723477891827,
+    -0.6822359062708019,
+    0.5456035474802066,
+)
+INDEX_TPOSE_RIGHT_QUAT: Quat = (
+    -0.3800943947908253,
+    -0.3039723477891827,
+    0.6822359062708019,
+    0.5456035474802066,
+)
+
 _REST_FLOOR_Y: float = float(min(CORE27_NEUTRAL_JOINTS[_IDX_LEFT_TOE, 1], CORE27_NEUTRAL_JOINTS[_IDX_RIGHT_TOE, 1]))
 _REST_HEAD_Y: float = float(CORE27_NEUTRAL_JOINTS[_IDX_HEAD, 1])
 _SOURCE_HEIGHT_M: float = (_REST_HEAD_Y - _REST_FLOOR_Y) + 0.12
@@ -569,9 +586,9 @@ class ArdyRetargeter:
                 else:
                     q_delta = rotmat_to_quat_xyzw(r_delta)
                     if dev == "left_controller":
-                        quat = quat_multiply(q_delta, LEFT_CANONICAL_QUAT)
+                        quat = quat_multiply(q_delta, INDEX_TPOSE_LEFT_QUAT)
                     elif dev == "right_controller":
-                        quat = quat_multiply(q_delta, RIGHT_CANONICAL_QUAT)
+                        quat = quat_multiply(q_delta, INDEX_TPOSE_RIGHT_QUAT)
                     else:
                         quat = q_delta
                 devices[dev] = DeviceState(

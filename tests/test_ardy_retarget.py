@@ -11,6 +11,8 @@ from neko_anyadance_body.backend.ardy_retarget import (
     ArdyRetargeter,
     CORE27_NEUTRAL_JOINTS,
     HMD_STABILIZE_MODES,
+    INDEX_TPOSE_LEFT_QUAT,
+    INDEX_TPOSE_RIGHT_QUAT,
     assess_chunk_health,
     crossfade_frames,
     fk_core27,
@@ -18,6 +20,7 @@ from neko_anyadance_body.backend.ardy_retarget import (
     rotmat_to_yxz_euler_deg,
     sample_chunk_at,
 )
+from neko_anyadance_body import vmd_bake as _vmd_bake
 from neko_anyadance_body.config import BodyProfile, SafetyConfig
 from neko_anyadance_body.model import (
     DEVICE_IDS,
@@ -76,15 +79,36 @@ def _rest_pose(frames: int = 1, heading_deg: float = 0.0, root_xz: tuple[float, 
     return rots, roots, headings
 
 
-def test_rest_tpose_matches_neutral_frame_exactly():
+def test_rest_tpose_matches_neutral_positions_and_index_hand_basis():
     retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig())
     rots, roots, headings = _rest_pose(frames=2)
     frames = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="off")
     ref = neutral_frame()
+    expected_rot = {
+        **{dev: ref.devices[dev].rotation for dev in DEVICE_IDS},
+        "left_controller": INDEX_TPOSE_LEFT_QUAT,
+        "right_controller": INDEX_TPOSE_RIGHT_QUAT,
+    }
     for dev in DEVICE_IDS:
         assert np.allclose(frames[0].devices[dev].position, ref.devices[dev].position, atol=1e-6), dev
-        assert _quat_angle_deg(frames[0].devices[dev].rotation, ref.devices[dev].rotation) < 1e-4, dev
+        assert _quat_angle_deg(frames[0].devices[dev].rotation, expected_rot[dev]) < 1e-4, dev
+    # Verify Valve Index finger vector aligns straight along -X (left) / +X (right) in T-pose
+    ml = _quat_to_mat(frames[0].devices["left_controller"].rotation)
+    mr = _quat_to_mat(frames[0].devices["right_controller"].rotation)
+    assert np.allclose(ml @ np.asarray(_vmd_bake._NEUTRAL_INDEX_LEFT), [-1.0, 0.0, 0.0], atol=1e-4)
+    assert np.allclose(mr @ np.asarray(_vmd_bake._NEUTRAL_INDEX_RIGHT), [+1.0, 0.0, 0.0], atol=1e-4)
     validate_frame(frames[0], SafetyConfig())
+
+    # Arms dropped straight down along body: Index fingers must point straight down (0, -1, 0)
+    rots_d, roots_d, headings_d = _rest_pose(frames=1)
+    # In ARDY (+X left, +Y up, +Z fwd), dropping LeftArm (+X -> -Y) is Rz(-90), RightArm (-X -> -Y) is Rz(+90)
+    rots_d[0, 14] = _rz(-90.0)
+    rots_d[0, 8] = _rz(+90.0)
+    fd = retargeter.retarget_arrays(rots_d, roots_d, headings_d, stabilize_mode="off")[0]
+    mld = _quat_to_mat(fd.devices["left_controller"].rotation)
+    mrd = _quat_to_mat(fd.devices["right_controller"].rotation)
+    assert np.allclose(mld @ np.asarray(_vmd_bake._NEUTRAL_INDEX_LEFT), [0.0, -1.0, 0.0], atol=1e-4)
+    assert np.allclose(mrd @ np.asarray(_vmd_bake._NEUTRAL_INDEX_RIGHT), [0.0, -1.0, 0.0], atol=1e-4)
 
 
 def test_root_lock_invariance_under_world_translation_and_heading():
