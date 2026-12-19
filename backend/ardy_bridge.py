@@ -51,7 +51,10 @@ class ArdyRuntimeSettings:
     timeout_s: float = 3.0
     hmd_stabilize: bool = True
     crossfade_ms: int = 300
+    seamless_seam_ms: int = 80
     reanchor_crossfade_ms: int = 800
+    switch_history_frames: int = 4
+    branch_lead_frames: int = 8
     max_idle_chain: int = 10
     max_moving_chain: int = 15
     prefetch_lead_s: float = 0.90
@@ -80,6 +83,10 @@ class _MotionChunk:
     regime: str = "idle"
     explicit: bool = False
     reanchored: bool = False
+    seamless_seam: bool = False
+    cutover_at_elapsed_s: float | None = None
+    anchor_heading_rad: float | None = None
+    anchor_origin_xz: tuple[float, float] | None = None
 
     @property
     def duration_s(self) -> float:
@@ -272,16 +279,12 @@ class ArdyMotionBridge:
         now = self._clock()
         clean = prompt.strip()
         with self._lock:
-            changed_prompt = (self._explicit_prompt != clean)
             self._explicit_prompt = clean
             self._explicit_expires_at = now + dur
             self._explicit_generation += 1
             if immediate:
                 self._next_chunk = None
                 self._urgent_cutover = True
-                if changed_prompt:
-                    # 切换新表演提示词时重置自回归历史，摆脱上一段惯性束缚，首段立刻把幅度做开。
-                    self._pending_reset = True
         self._wakeup.set()
         return {
             "accepted": True,
@@ -336,11 +339,13 @@ class ArdyMotionBridge:
         return self._explicit_prompt
 
     def _activate_chunk_locked(self, chunk: _MotionChunk, now: float) -> None:
-        blend_ms = (
-            max(self.settings.crossfade_ms, self.settings.reanchor_crossfade_ms)
-            if chunk.reanchored
-            else self.settings.crossfade_ms
-        )
+        if chunk.reanchored:
+            blend_ms = max(self.settings.crossfade_ms, self.settings.reanchor_crossfade_ms)
+        elif chunk.seamless_seam:
+            # True ARDY 4-frame neural branch cutover: pose & velocity already match, only micro-polish 80 ms.
+            blend_ms = min(self.settings.crossfade_ms, self.settings.seamless_seam_ms)
+        else:
+            blend_ms = self.settings.crossfade_ms
         if self._last_sampled_frame is not None and blend_ms > 0:
             self._blend_from = self._last_sampled_frame.clone()
             self._blend_started_at = now
@@ -369,7 +374,12 @@ class ArdyMotionBridge:
             elif self._current_chunk is not None and self._next_chunk is not None:
                 assert self._current_chunk.started_at is not None
                 elapsed = now - self._current_chunk.started_at
-                if self._urgent_cutover or elapsed >= self._current_chunk.duration_s:
+                cutover_at = (
+                    self._next_chunk.cutover_at_elapsed_s
+                    if self._next_chunk.cutover_at_elapsed_s is not None
+                    else self._current_chunk.duration_s
+                )
+                if self._urgent_cutover or elapsed >= cutover_at:
                     self._urgent_cutover = False
                     self._activate_chunk_locked(self._next_chunk, now)
                     self._next_chunk = None
@@ -445,6 +455,7 @@ class ArdyMotionBridge:
             cur = self._current_chunk
             nxt = self._next_chunk
             explicit = self._active_explicit_prompt_locked(now)
+            explicit_gen = self._explicit_generation
             urgent = self._urgent_cutover
             service_ready = self._service_ready
 
@@ -515,9 +526,31 @@ class ArdyMotionBridge:
             and chain_len >= chain_limit
         )
         do_reset = bool(pending_reset or periodic_reanchor)
-        # 静止显式表演（跳舞、扭胯、叉腰、原地转圈）使用 sparse 约束：只软锚首尾帧，放开中段骨盆与朝向。
+        # 静止显式表演（跳舞、扭胯、踢腿、原地转圈）使用 sparse 约束：只锚定起点帧 0，放开后段骨盆与朝向。
         expressive_stationary = bool(explicit is not None and regime == "idle")
         constraint_mode = "sparse" if expressive_stationary else "dense"
+
+        # 真无缝切换（对齐 NVIDIA ARDY 官方 DEFAULT_HISTORY_CROP_LENGTH=4）：
+        # 切换提示词或运动状态时，不清空历史，而是从当前播放块前方 ~0.4s 的 4 帧对齐检查点
+        # 切出 4 帧（0.2s = 1 token）短历史续写——既由 ARDY 神经网络按物理力学生成自然衔接，
+        # 又摆脱 20 帧旧动作惯性，同时直接命中 Graph-Replay（~240ms）。
+        prompt_or_regime_changed = (
+            cur is not None and (cur.prompt != prompt or cur.regime != regime)
+        )
+        branch_frame: int | None = None
+        branch_seq: int | None = None
+        history_frames: int | None = None
+        if not do_reset and cur is not None:
+            if prompt_or_regime_changed:
+                history_frames = max(4, (int(self.settings.switch_history_frames) // 4) * 4)
+            if (urgent or regime_changed) and cur.started_at is not None and cur.seq > 0:
+                cur_elapsed = max(0.0, now - cur.started_at)
+                cur_frame = int(math.floor(cur_elapsed * cur.fps))
+                lead = max(4, int(self.settings.branch_lead_frames))
+                raw_bf = ((cur_frame + lead + 3) // 4) * 4
+                max_frames = max(4, (len(cur.frames) // 4) * 4)
+                branch_frame = min(max_frames, max(4, raw_bf))
+                branch_seq = cur.seq
 
         payload: dict[str, Any] = {
             "session_id": session_id,
@@ -528,6 +561,12 @@ class ArdyMotionBridge:
             "reset_history": do_reset,
             "constraint_mode": constraint_mode,
         }
+        if history_frames is not None:
+            payload["history_frames"] = history_frames
+        if branch_frame is not None:
+            payload["branch_frame"] = branch_frame
+            if branch_seq is not None:
+                payload["branch_seq"] = branch_seq
         try:
             resp = self.client.step(payload, timeout_s=self.settings.timeout_s)
         except Exception as exc:
@@ -548,11 +587,40 @@ class ArdyMotionBridge:
             return False
 
         fps = float(resp.get("fps") or 20.0)
+        pose_dict = resp["pose"]
+        inherited_heading = (
+            cur.anchor_heading_rad
+            if (cur is not None and not do_reset and expressive_stationary)
+            else None
+        )
+        inherited_origin = (
+            cur.anchor_origin_xz
+            if (cur is not None and not do_reset and expressive_stationary)
+            else None
+        )
         frames = self.retargeter.retarget_pose_dict(
-            resp["pose"],
+            pose_dict,
             stabilize_mode=stab_mode,
             open_hands=_prompt_wants_open_hands(prompt),
             preserve_relative_yaw=expressive_stationary,
+            anchor_heading_rad=inherited_heading,
+            anchor_origin_xz=inherited_origin,
+        )
+        raw_hdg = pose_dict.get("root_heading")
+        raw_rpos = pose_dict.get("root_positions")
+        chunk_heading = (
+            float(inherited_heading)
+            if inherited_heading is not None
+            else (float(raw_hdg[0]) if isinstance(raw_hdg, list) and raw_hdg else None)
+        )
+        chunk_origin = (
+            inherited_origin
+            if inherited_origin is not None
+            else (
+                (float(raw_rpos[0][0]), float(raw_rpos[0][2]))
+                if isinstance(raw_rpos, list) and raw_rpos and len(raw_rpos[0]) >= 3
+                else None
+            )
         )
         healthy, reject_reason, _health_metrics = assess_chunk_health(
             frames,
@@ -569,6 +637,10 @@ class ArdyMotionBridge:
                 self._next_chunk = None
             return True
 
+        used_bf = resp.get("branch_frame")
+        if used_bf is None and branch_frame is not None and not do_reset:
+            # Fake clients in tests may omit branch_frame echo; honor requested branch_frame if still on same chunk.
+            used_bf = branch_frame
         chunk = _MotionChunk(
             seq=int(resp.get("seq") or 0),
             prompt=prompt,
@@ -577,14 +649,19 @@ class ArdyMotionBridge:
             frames=frames,
             regime=regime,
             explicit=bool(explicit),
-            # 只有待机周期性静默重锚才走 800ms 慢淡入；显式表演切入保持 300ms 利落过渡，避免吞掉起跳/挥手前半段。
+            # 只有待机周期性静默重锚才走 800ms 慢淡入；真神经分支走 80ms 微抛光；迟到或重锚兜底走 300ms。
             reanchored=periodic_reanchor,
+            anchor_heading_rad=chunk_heading,
+            anchor_origin_xz=chunk_origin,
         )
         gen_ms = resp.get("generation_ms")
         now_done = self._clock()
         with self._lock:
             if not self._enabled or session_id != self._session_id:
                 return False
+            if self._explicit_generation != explicit_gen:
+                # Newer prompt arrived while this chunk was generating; discard stale candidate.
+                return True
             self._pending_reset = False
             self._consecutive_failures = 0
             self._last_error = None
@@ -601,11 +678,39 @@ class ArdyMotionBridge:
             if resp.get("text_encoder_mode"):
                 self._text_encoder_mode = str(resp["text_encoder_mode"])
 
-            if self._current_chunk is None or urgent or regime_changed:
+            if self._current_chunk is None:
+                self._urgent_cutover = False
+                self._next_chunk = None
+                self._activate_chunk_locked(chunk, now_done)
+            elif (
+                (urgent or regime_changed)
+                and not do_reset
+                and isinstance(used_bf, int)
+                and self._current_chunk is cur
+                and self._current_chunk.started_at is not None
+            ):
+                cutover_elapsed = min(self._current_chunk.duration_s, used_bf / max(1.0, self._current_chunk.fps))
+                cur_elapsed_now = now_done - self._current_chunk.started_at
+                if cur_elapsed_now < cutover_elapsed:
+                    # Arrived BEFORE the planned branch frame: schedule exact neural handoff!
+                    chunk.cutover_at_elapsed_s = cutover_elapsed
+                    chunk.seamless_seam = True
+                    self._urgent_cutover = False
+                    self._next_chunk = chunk
+                else:
+                    # Slightly late past branch frame: cut immediately with safe 300ms crossfade.
+                    chunk.seamless_seam = False
+                    self._urgent_cutover = False
+                    self._next_chunk = None
+                    self._activate_chunk_locked(chunk, now_done)
+            elif urgent or regime_changed:
                 self._urgent_cutover = False
                 self._next_chunk = None
                 self._activate_chunk_locked(chunk, now_done)
             else:
+                # Normal end-of-chunk continuation (or natural return to idle at frame 40):
+                # neural history is already continuous across frame 39 -> 0!
+                chunk.seamless_seam = (not do_reset)
                 self._next_chunk = chunk
         return True
 

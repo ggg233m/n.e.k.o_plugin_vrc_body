@@ -600,6 +600,8 @@ class ArdyRetargeter:
         stabilize_mode: str = "idle",
         open_hands: bool = False,
         preserve_relative_yaw: bool = False,
+        anchor_heading_rad: float | None = None,
+        anchor_origin_xz: tuple[float, float] | None = None,
     ) -> list[FrameState]:
         """Convert ARDY Core27 numpy arrays into a list of Root-Locked FrameStates."""
         global_rots, posed_joints = fk_core27(local_rot_mats, root_positions)
@@ -610,14 +612,28 @@ class ArdyRetargeter:
             if headings.shape[0] != t_len:
                 raise ValueError(f"root_heading length {headings.shape[0]} != frames {t_len}")
         bends_template = _OPEN_FINGER_BENDS if open_hands else _RELAXED_FINGER_BENDS
-        base_theta = (
+        frame0_theta = (
             float(headings[0])
             if headings is not None
             else _infer_heading_from_hips(global_rots[0, _IDX_HIPS])
         )
+        if anchor_heading_rad is not None and preserve_relative_yaw:
+            # Inherit previous chunk's playspace yaw anchor across seamless branches unless
+            # the avatar turned far away (>55 deg), keeping branch seams 0-deg continuous.
+            diff_deg = abs(((math.degrees(frame0_theta - anchor_heading_rad) + 180.0) % 360.0) - 180.0)
+            base_theta = float(anchor_heading_rad) if diff_deg <= 55.0 else frame0_theta
+        else:
+            base_theta = frame0_theta
         # During stationary expressive motions (dance/spin), anchor horizontal root to frame 0
-        # so the body can sway hips and step naturally within ±0.35 m without drifting away.
-        base_origin_xz = np.asarray((float(root_positions[0, 0]), 0.0, float(root_positions[0, 2])), dtype=np.float64)
+        # (or inherited seamless branch anchor within leash) so hip sway stays smooth within ±0.35 m.
+        if (
+            anchor_origin_xz is not None
+            and preserve_relative_yaw
+            and math.hypot(float(root_positions[0, 0]) - anchor_origin_xz[0], float(root_positions[0, 2]) - anchor_origin_xz[1]) <= 0.35
+        ):
+            base_origin_xz = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
+        else:
+            base_origin_xz = np.asarray((float(root_positions[0, 0]), 0.0, float(root_positions[0, 2])), dtype=np.float64)
 
         frames: list[FrameState] = []
         for t in range(t_len):
@@ -695,6 +711,8 @@ class ArdyRetargeter:
         stabilize_mode: str = "idle",
         open_hands: bool = False,
         preserve_relative_yaw: bool = False,
+        anchor_heading_rad: float | None = None,
+        anchor_origin_xz: tuple[float, float] | None = None,
     ) -> list[FrameState]:
         """Convert a ``/pcvr/step`` JSON ``pose`` dictionary into FrameStates."""
         local_rots = np.asarray(pose["local_rot_mats"], dtype=np.float64)
@@ -708,4 +726,6 @@ class ArdyRetargeter:
             stabilize_mode=stabilize_mode,
             open_hands=open_hands,
             preserve_relative_yaw=preserve_relative_yaw,
+            anchor_heading_rad=anchor_heading_rad,
+            anchor_origin_xz=anchor_origin_xz,
         )

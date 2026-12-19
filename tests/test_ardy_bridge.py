@@ -76,6 +76,8 @@ class _FakeArdyClient:
             "seq": self.seq,
             "fps": 20.0,
             "frames": 40,
+            "branch_frame": payload.get("branch_frame"),
+            "history_used": payload.get("history_frames", 20 if self.seq > 1 else 0),
             "generation_ms": 162.5,
             "text_encoder_mode": "minilm_onnx",
             "prompt": prompt,
@@ -151,20 +153,30 @@ def test_ardy_bridge_prefetch_cutover_and_stale_fallback():
     assert snap["ardy"]["text_encoder_mode"] == "minilm_onnx"
     assert snap["ardy"]["chunks_generated"] == 1
 
-    # Explicit prompt triggers urgent cutover on next step with sparse expressive constraint & fresh history.
+    # Explicit prompt triggers true ARDY 4-frame neural branching on a future 4-frame boundary!
     res = bridge.set_prompt("A person waves happily.", duration_s=3.0)
     assert res["accepted"] is True
-    now[0] += 0.3
+    now[0] += 0.3  # cur at frame 6 -> lead 8 -> branch_frame = 16 (t = 0.80s)
     assert bridge.step_once_for_test() is True
     assert client.calls[-1]["prompt"] == "A person waves happily."
     assert client.calls[-1]["constraint_mode"] == "sparse"
-    assert client.calls[-1]["reset_history"] is True
-    assert bridge._current_chunk is not None and bridge._current_chunk.reanchored is False
-    assert abs(bridge._blend_duration_s - 0.2) < 1e-6  # explicit cutover uses crossfade_ms, not 800ms reanchor fade
-    assert bridge.snapshot()["active_prompt"] == "A person waves happily."
+    assert client.calls[-1]["reset_history"] is False
+    assert client.calls[-1]["history_frames"] == 4
+    assert client.calls[-1]["branch_frame"] == 16
+    assert client.calls[-1]["branch_seq"] == 1
+    # Arrived at t=0.3s BEFORE branch_frame=16 (t=0.80s): queued for exact neural handoff!
+    assert bridge._next_chunk is not None
+    assert bridge._next_chunk.seamless_seam is True
+    assert abs((bridge._next_chunk.cutover_at_elapsed_s or 0.0) - 0.80) < 1e-6
+
+    # Advance to branch boundary t=0.80s -> promotes seamlessly with 80ms micro-seam polish!
+    now[0] += 0.55
     f_wave = composite.latest_frame()
     assert f_wave is not None
     validate_frame(f_wave, SafetyConfig())
+    assert bridge.snapshot()["active_prompt"] == "A person waves happily."
+    assert bridge._current_chunk is not None and bridge._current_chunk.reanchored is False
+    assert abs(bridge._blend_duration_s - 0.08) < 1e-6
 
     # If motion-service goes offline and current chunk expires past stale_after_s,
     # bridge returns None and CompositeIdleSource smoothly falls back to VMC!
