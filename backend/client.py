@@ -92,6 +92,7 @@ class BackendClient:
         self.host_vmc = RemoteHostVmc(self)
         self.vision = RemoteVision(self)
         self.navmesh = RemoteNavmesh(self)
+        self.ardy = RemoteArdy(self)
         self._request_lock = threading.RLock()
 
     def start(self, *, timeout_s: float = 10.0, _retry: int = 0) -> None:
@@ -1123,4 +1124,41 @@ class RemoteNavmesh:
             return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
 
 
-__all__ = ["BackendClient", "BackendRejected", "BackendUnavailable", "RemoteNavmesh"]
+class RemoteArdy:
+    """ARDY 生成式动作桥接的薄外壳回环代理。"""
+
+    def __init__(self, client: BackendClient) -> None:
+        self.client = client
+
+    def status(self) -> dict[str, Any]:
+        try:
+            return self.client.request("GET", "/ardy/status", timeout_s=3.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"enabled": False, "state": "backend_unavailable", "error": str(exc)}
+
+    def set_enabled(self, enabled: bool) -> dict[str, Any]:
+        try:
+            return self.client.request("POST", "/ardy/mode", {"enabled": bool(enabled)}, timeout_s=3.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def set_prompt(self, prompt: str | None, *, duration_s: float = 4.0, immediate: bool = True) -> dict[str, Any]:
+        try:
+            return self.client.request(
+                "POST",
+                "/ardy/prompt",
+                {"prompt": prompt, "duration_s": float(duration_s), "immediate": bool(immediate)},
+                timeout_s=3.0,
+                concurrent=True,
+            )
+        except BackendUnavailable as exc:
+            return {"ok": False, "accepted": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def reset(self) -> dict[str, Any]:
+        try:
+            return self.client.request("POST", "/ardy/reset", {}, timeout_s=3.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
+
+
+__all__ = ["BackendClient", "BackendRejected", "BackendUnavailable", "RemoteArdy", "RemoteNavmesh"]

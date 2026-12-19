@@ -2408,6 +2408,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         side: Any = "auto",
         intensity: Any = None,
         duration_ms: Any = None,
+        motion_prompt: Any = None,
         **_: Any,
     ):
         try:
@@ -2419,20 +2420,26 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             normalized_duration = None if duration_ms is None else _integer(
                 "duration_ms", duration_ms, minimum=500, maximum=5000
             )
+            normalized_motion_prompt = None
+            if motion_prompt is not None and str(motion_prompt).strip():
+                normalized_motion_prompt = str(motion_prompt).strip()[:320]
         except (KeyError, ValueError) as exc:
             return Ok(await self._invalid(str(exc)))
         if not self._backend_client:
             return Ok(await self._invalid("backend is not initialized"))
-        # VMD 选择、片段加载和程序化回退都由后端负责；插件只校验面向 LLM 的输入，
+        # VMD 选择、片段加载、ARDY 优先路由和程序化回退都由后端负责；插件只校验面向 LLM 的输入，
         # 然后通过本机回环 IPC 发送一个粗粒度语义命令。
+        payload = {
+            "intent": normalized_intent,
+            "side": normalized_side,
+            "intensity": normalized_intensity,
+            "duration_ms": normalized_duration,
+        }
+        if normalized_motion_prompt is not None:
+            payload["motion_prompt"] = normalized_motion_prompt
         result = await asyncio.to_thread(
             self._backend_client.semantic_express,
-            {
-                "intent": normalized_intent,
-                "side": normalized_side,
-                "intensity": normalized_intensity,
-                "duration_ms": normalized_duration,
-            },
+            payload,
         )
         return Ok(result)
 

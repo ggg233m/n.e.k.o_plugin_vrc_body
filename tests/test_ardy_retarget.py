@@ -1,0 +1,186 @@
+"""Unit tests for backend.ardy_retarget (CoreSkeleton27 FK & Root-Locked 6-pt retargeting)."""
+
+from __future__ import annotations
+
+import math
+import numpy as np
+import pytest
+
+from tests import _bootstrap  # noqa: F401
+from neko_anyadance_body.backend.ardy_retarget import (
+    ArdyRetargeter,
+    CORE27_NEUTRAL_JOINTS,
+    HMD_STABILIZE_MODES,
+    crossfade_frames,
+    fk_core27,
+    rotmat_to_quat_xyzw,
+    rotmat_to_yxz_euler_deg,
+    sample_chunk_at,
+)
+from neko_anyadance_body.config import BodyProfile, SafetyConfig
+from neko_anyadance_body.model import (
+    DEVICE_IDS,
+    IDENTITY_QUAT,
+    LEFT_CANONICAL_QUAT,
+    RIGHT_CANONICAL_QUAT,
+    neutral_frame,
+)
+from neko_anyadance_body.protocol import validate_frame
+
+
+def _rx(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.asarray([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def _ry(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.asarray([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+
+def _rz(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.asarray([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def _quat_to_mat(q: tuple[float, float, float, float]) -> np.ndarray:
+    x, y, z, w = q
+    return np.asarray(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _quat_angle_deg(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    dot = abs(sum(x * y for x, y in zip(a, b)))
+    return math.degrees(2.0 * math.acos(min(1.0, max(0.0, dot))))
+
+
+def _rest_pose(frames: int = 1, heading_deg: float = 0.0, root_xz: tuple[float, float] = (0.0, 0.0)):
+    floor_y = float(min(CORE27_NEUTRAL_JOINTS[22, 1], CORE27_NEUTRAL_JOINTS[26, 1]))
+    rots = np.broadcast_to(np.eye(3, dtype=np.float64), (frames, 27, 3, 3)).copy()
+    rots[:, 0] = _ry(heading_deg)
+    roots = np.zeros((frames, 3), dtype=np.float64)
+    roots[:, 0] = root_xz[0]
+    roots[:, 1] = -floor_y
+    roots[:, 2] = root_xz[1]
+    headings = np.full((frames,), math.radians(heading_deg), dtype=np.float64)
+    return rots, roots, headings
+
+
+def test_rest_tpose_matches_neutral_frame_exactly():
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig())
+    rots, roots, headings = _rest_pose(frames=2)
+    frames = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="off")
+    ref = neutral_frame()
+    for dev in DEVICE_IDS:
+        assert np.allclose(frames[0].devices[dev].position, ref.devices[dev].position, atol=1e-6), dev
+        assert _quat_angle_deg(frames[0].devices[dev].rotation, ref.devices[dev].rotation) < 1e-4, dev
+    validate_frame(frames[0], SafetyConfig())
+
+
+def test_root_lock_invariance_under_world_translation_and_heading():
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig())
+    rots0, roots0, headings0 = _rest_pose(frames=1, heading_deg=0.0, root_xz=(0.0, 0.0))
+    # Raise right arm forward & nod head slightly
+    rots0[0, 6] = _rx(15.0) @ _ry(20.0)
+    rots0[0, 8] = _ry(-60.0)
+
+    rots1, roots1, headings1 = _rest_pose(frames=1, heading_deg=67.0, root_xz=(12.3, -8.4))
+    rots1[0, 6] = rots0[0, 6]
+    rots1[0, 8] = rots0[0, 8]
+
+    f0 = retargeter.retarget_arrays(rots0, roots0, headings0, stabilize_mode="idle")[0]
+    f1 = retargeter.retarget_arrays(rots1, roots1, headings1, stabilize_mode="idle")[0]
+
+    for dev in DEVICE_IDS:
+        assert np.allclose(f0.devices[dev].position, f1.devices[dev].position, atol=1e-5), dev
+        assert _quat_angle_deg(f0.devices[dev].rotation, f1.devices[dev].rotation) < 1e-3, dev
+
+
+def test_head_rotation_axis_signs_match_anyadance():
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=False)
+
+    # 1) ARDY +30 deg around +X (Left) nods chin DOWN -> AnyaDance -30 deg pitch around +X (Right)
+    rots, roots, headings = _rest_pose(1)
+    rots[0, 6] = _rx(30.0)
+    f = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="off")[0]
+    yaw, pitch, roll = rotmat_to_yxz_euler_deg(_quat_to_mat(f.devices["hmd"].rotation))
+    assert abs(pitch - (-30.0)) < 0.2
+    assert abs(yaw) < 0.2 and abs(roll) < 0.2
+
+    # 2) ARDY +25 deg around +Y (Up) turns head LEFT -> AnyaDance +25 deg yaw around +Y (Up)
+    rots, roots, headings = _rest_pose(1)
+    rots[0, 6] = _ry(25.0)
+    f = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="off")[0]
+    yaw, pitch, roll = rotmat_to_yxz_euler_deg(_quat_to_mat(f.devices["hmd"].rotation))
+    assert abs(yaw - 25.0) < 0.2
+    assert abs(pitch) < 0.2 and abs(roll) < 0.2
+
+    # 3) ARDY +20 deg around +Z (Forward) tilts head toward RIGHT shoulder -> AnyaDance -20 deg roll around +Z (Back)
+    rots, roots, headings = _rest_pose(1)
+    rots[0, 6] = _rz(20.0)
+    f = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="off")[0]
+    yaw, pitch, roll = rotmat_to_yxz_euler_deg(_quat_to_mat(f.devices["hmd"].rotation))
+    assert abs(roll - (-20.0)) < 0.2
+    assert abs(yaw) < 0.2 and abs(pitch) < 0.2
+
+
+def test_stratified_hmd_stabilization_clamps_walking_tighter_than_idle():
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, headings = _rest_pose(1)
+    # Extreme head rotation: 50 deg yaw, 35 deg pitch, 25 deg roll
+    rots[0, 6] = _ry(50.0) @ _rx(35.0) @ _rz(25.0)
+
+    f_walk = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="walking")[0]
+    f_idle = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="idle")[0]
+
+    yw, pw, rw = rotmat_to_yxz_euler_deg(_quat_to_mat(f_walk.devices["hmd"].rotation))
+    yi, pi, ri = rotmat_to_yxz_euler_deg(_quat_to_mat(f_idle.devices["hmd"].rotation))
+
+    w_env = HMD_STABILIZE_MODES["walking"]
+    i_env = HMD_STABILIZE_MODES["idle"]
+    assert abs(yw) <= w_env.max_yaw_deg + 0.1
+    assert abs(pw) <= w_env.max_pitch_deg + 0.1
+    assert abs(rw) <= w_env.max_roll_deg + 0.1
+    assert abs(yi) > abs(yw) and abs(yi) <= i_env.max_yaw_deg + 0.1
+    assert abs(pi) > abs(pw) and abs(pi) <= i_env.max_pitch_deg + 0.1
+    validate_frame(f_walk, SafetyConfig())
+    validate_frame(f_idle, SafetyConfig())
+
+
+def test_20hz_to_60hz_sampling_and_crossfade_continuity():
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig())
+    rots, roots, headings = _rest_pose(frames=3)
+    rots[1, 6] = _ry(15.0)
+    rots[2, 6] = _ry(30.0)
+    frames = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="off")
+
+    mid = sample_chunk_at(frames, elapsed_s=0.025, fps=20.0)  # halfway between frame 0 and 1
+    yaw_mid, _, _ = rotmat_to_yxz_euler_deg(_quat_to_mat(mid.devices["hmd"].rotation))
+    assert abs(yaw_mid - 7.5) < 0.25
+
+    blended = crossfade_frames(frames[0], frames[2], 0.5)
+    yaw_blend, _, _ = rotmat_to_yxz_euler_deg(_quat_to_mat(blended.devices["hmd"].rotation))
+    assert abs(yaw_blend - 15.0) < 0.25
+
+
+def test_fk_core27_rest_and_single_joint_rotation():
+    rots = np.broadcast_to(np.eye(3, dtype=np.float64), (1, 27, 3, 3)).copy()
+    roots = np.asarray([[0.0, 0.9544128, 0.0]], dtype=np.float64)
+    grots, posed = fk_core27(rots, roots)
+    assert np.allclose(grots[0, 6], np.eye(3), atol=1e-12)
+    assert np.allclose(posed[0, 0], roots[0], atol=1e-12)
+    assert np.allclose(posed[0, 6], roots[0] + CORE27_NEUTRAL_JOINTS[6], atol=1e-12)
+    # RightArm (idx 8) rotated +90 deg around +Y swings RightHand forward (+Z in ARDY)
+    rots[0, 8] = _ry(90.0)
+    _, posed2 = fk_core27(rots, roots)
+    # RightArm -> RightHand vector in rest is (-0.528, 0, 0); Ry(+90) maps (-1, 0, 0) -> (0, 0, +1)
+    assert posed2[0, 10, 2] > posed[0, 10, 2] + 0.45

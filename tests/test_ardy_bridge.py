@@ -1,0 +1,322 @@
+"""Unit tests for backend.ardy_bridge, CompositeIdleSource, config [ardy], and BackendService wiring."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from tests import _bootstrap  # noqa: F401
+from neko_anyadance_body.backend.ardy_bridge import (
+    ArdyMotionBridge,
+    ArdyRuntimeSettings,
+    CompositeIdleSource,
+    MotionContext,
+    compile_motion_directive,
+)
+from neko_anyadance_body.backend.ardy_retarget import CORE27_NEUTRAL_JOINTS
+from neko_anyadance_body.backend.service import BackendService
+from neko_anyadance_body.config import BodyProfile, PluginConfig, SafetyConfig
+from neko_anyadance_body.model import FrameState, neutral_frame
+from neko_anyadance_body.protocol import validate_frame
+
+
+def _ry(deg: float) -> list[list[float]]:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+
+
+def _make_fake_pose(frames: int = 40, head_yaw_deg: float = 0.0) -> dict[str, Any]:
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    floor_y = float(min(CORE27_NEUTRAL_JOINTS[22, 1], CORE27_NEUTRAL_JOINTS[26, 1]))
+    rots = []
+    for _ in range(frames):
+        frame_rots = [eye for _ in range(27)]
+        frame_rots[6] = _ry(head_yaw_deg)
+        rots.append(frame_rots)
+    return {
+        "local_rot_mats": rots,
+        "root_positions": [[0.0, -floor_y, 0.0] for _ in range(frames)],
+        "root_heading": [0.0 for _ in range(frames)],
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(frames)],
+    }
+
+
+class _FakeArdyClient:
+    def __init__(self, *, online: bool = True, ready: bool = True) -> None:
+        self.online = online
+        self.ready = ready
+        self.calls: list[dict[str, Any]] = []
+        self.head_yaw_by_prompt: dict[str, float] = {}
+        self.seq = 0
+
+    def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+        if not self.online:
+            raise ConnectionError("offline")
+        return {
+            "ready": self.ready,
+            "pcvr_supported": True,
+            "text_encoder_mode": "minilm_onnx",
+        }
+
+    def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+        if not self.online:
+            raise ConnectionError("offline")
+        self.calls.append(dict(payload))
+        self.seq += 1
+        prompt = str(payload.get("prompt") or "")
+        yaw = self.head_yaw_by_prompt.get(prompt, 0.0)
+        return {
+            "ok": True,
+            "session_id": payload.get("session_id"),
+            "seq": self.seq,
+            "fps": 20.0,
+            "frames": 40,
+            "generation_ms": 162.5,
+            "text_encoder_mode": "minilm_onnx",
+            "prompt": prompt,
+            "pose": _make_fake_pose(40, head_yaw_deg=yaw),
+        }
+
+
+class _FakeFallbackSource:
+    def __init__(self, frame: FrameState | None = None) -> None:
+        self.frame = frame if frame is not None else neutral_frame()
+
+    def latest_frame(self) -> FrameState | None:
+        return self.frame.clone() if self.frame is not None else None
+
+    def snapshot(self) -> dict[str, Any]:
+        return {"enabled": True, "connection": "connected", "source_available": self.frame is not None}
+
+
+def test_compile_motion_directive_regimes_and_slam_protection():
+    p_idle, s_idle, r_idle = compile_motion_directive(MotionContext())
+    assert r_idle == "idle" and s_idle == "idle" and "stands" in p_idle
+
+    p_walk, s_walk, r_walk = compile_motion_directive(MotionContext(v_fwd_mps=1.2))
+    assert r_walk == "walking" and s_walk == "walking" and "walks forward" in p_walk
+
+    p_jog, s_jog, r_jog = compile_motion_directive(MotionContext(v_fwd_mps=2.8))
+    assert r_jog == "walking" and s_jog == "walking" and "jogs" in p_jog
+
+    p_turn, s_turn, r_turn = compile_motion_directive(MotionContext(yaw_rate_rps=0.8))
+    assert r_turn == "turning" and s_turn == "turning" and "turns" in p_turn
+
+    # Explicit prompt while idle uses expressive HMD clamp; while walking keeps strict walking clamp!
+    p_exp, s_exp, _ = compile_motion_directive(
+        MotionContext(), explicit_prompt="A person waves cheerfully."
+    )
+    assert p_exp == "A person waves cheerfully." and s_exp == "expressive"
+
+    p_walk_exp, s_walk_exp, _ = compile_motion_directive(
+        MotionContext(v_fwd_mps=1.0), explicit_prompt="A person waves while walking."
+    )
+    assert p_walk_exp == "A person waves while walking." and s_walk_exp == "walking"
+
+
+def test_ardy_bridge_prefetch_cutover_and_stale_fallback():
+    now = [100.0]
+    ctx = [MotionContext()]
+    client = _FakeArdyClient()
+    client.head_yaw_by_prompt["A person waves happily."] = 20.0
+
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, crossfade_ms=200, prefetch_lead_s=0.9, stale_after_s=1.0),
+        BodyProfile(),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    vmc = _FakeFallbackSource()
+    composite = CompositeIdleSource(bridge, vmc, crossfade_ms=200, clock=lambda: now[0])
+
+    # Before first chunk arrives, CompositeIdleSource falls back cleanly to VMC.
+    f_vmc = composite.latest_frame()
+    assert f_vmc is not None
+    assert composite.snapshot()["active_source"] == "vmc"
+
+    # First producer iteration fetches initial idle chunk.
+    assert bridge.step_once_for_test() is True
+    f_ardy = composite.latest_frame()
+    assert f_ardy is not None
+    validate_frame(f_ardy, SafetyConfig())
+    snap = composite.snapshot()
+    assert snap["active_source"] == "ardy"
+    assert snap["ardy"]["text_encoder_mode"] == "minilm_onnx"
+    assert snap["ardy"]["chunks_generated"] == 1
+
+    # Explicit prompt triggers urgent cutover on next step.
+    res = bridge.set_prompt("A person waves happily.", duration_s=3.0)
+    assert res["accepted"] is True
+    now[0] += 0.3
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["prompt"] == "A person waves happily."
+    assert bridge.snapshot()["active_prompt"] == "A person waves happily."
+    f_wave = composite.latest_frame()
+    assert f_wave is not None
+    validate_frame(f_wave, SafetyConfig())
+
+    # If motion-service goes offline and current chunk expires past stale_after_s,
+    # bridge returns None and CompositeIdleSource smoothly falls back to VMC!
+    client.online = False
+    now[0] += 4.0  # > chunk duration (1.95s) + stale_after_s (1.0s)
+    f_fb = composite.latest_frame()
+    assert f_fb is not None
+    assert composite.snapshot()["active_source"] == "vmc"
+    assert bridge.snapshot()["state"] == "stale"
+
+
+def test_config_parses_and_validates_ardy_section():
+    cfg = PluginConfig.from_mapping({
+        "ardy": {
+            "enabled": True,
+            "service_url": "http://127.0.0.1:2346",
+            "timeout_s": 4.0,
+            "hmd_stabilize": False,
+            "crossfade_ms": 250,
+            "default_prompt": "A person stands relaxed.",
+        }
+    })
+    assert cfg.ardy.enabled is True
+    assert cfg.ardy.service_url == "http://127.0.0.1:2346"
+    assert cfg.ardy.hmd_stabilize is False
+    assert cfg.ardy.crossfade_ms == 250
+
+    with pytest.raises(ValueError, match="ardy.service_url"):
+        PluginConfig.from_mapping({"ardy": {"service_url": "ftp://bad"}})
+
+
+def test_backend_service_ardy_wiring_and_express_routing(tmp_path: Path):
+    svc = BackendService(
+        {"vmc_idle": {"enabled": False, "manage_host_output": False}, "vision": {"enabled": False}},
+        config_dir=tmp_path,
+        dry_run=True,
+    )
+    svc.start()
+    try:
+        # Default: disabled, zero background thread spawned
+        st = svc.ardy_status()
+        assert st["enabled"] is False
+        assert st["state"] == "disabled"
+        assert "ardy" in svc.snapshot()
+
+        # Inject fake online ARDY client and enable
+        assert svc.ardy is not None
+        fake = _FakeArdyClient(online=True, ready=True)
+        svc.ardy.client = fake
+        # Set enabled & drive one synchronous poll so service_ready flips True cleanly
+        svc.ardy.set_enabled(True)
+        svc.ardy.step_once_for_test()
+        assert svc.ardy_status()["service_ready"] is True
+
+        # semantic_express with motion_prompt routes straight to ARDY
+        res = svc.semantic_express({
+            "intent": "greet",
+            "motion_prompt": "A person waves cheerfully with their right hand.",
+            "duration_ms": 3000,
+        })
+        assert res["accepted"] is True
+        assert res["source"] == "ardy"
+        assert res["motion_prompt"] == "A person waves cheerfully with their right hand."
+    finally:
+        svc.stop()
+
+
+def test_end_to_end_loopback_http_feeds_body_scheduler(tmp_path: Path):
+    """Real loopback HTTP stub motion-service -> ArdyMotionBridge -> BodyScheduler 60Hz packets."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import threading
+    import time
+
+    step_calls: list[dict[str, Any]] = []
+
+    class _StubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def _send(self, code: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._send(200, {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"})
+            else:
+                self._send(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:
+            size = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(size) or b"{}")
+            if self.path == "/pcvr/step":
+                step_calls.append(data)
+                self._send(200, {
+                    "ok": True,
+                    "session_id": data.get("session_id", "s"),
+                    "seq": len(step_calls),
+                    "fps": 20.0,
+                    "frames": 40,
+                    "generation_ms": 155.0,
+                    "text_encoder_mode": "minilm_onnx",
+                    "prompt": data.get("prompt", ""),
+                    "pose": _make_fake_pose(40, head_yaw_deg=12.0),
+                })
+            elif self.path == "/pcvr/reset":
+                self._send(200, {"ok": True})
+            else:
+                self._send(404, {"error": "not_found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    svc = BackendService(
+        {
+            "vmc_idle": {"enabled": False, "manage_host_output": False},
+            "vision": {"enabled": False},
+            "ardy": {
+                "enabled": True,
+                "service_url": f"http://127.0.0.1:{port}",
+                "timeout_s": 2.0,
+                "crossfade_ms": 100,
+            },
+        },
+        config_dir=tmp_path,
+        dry_run=True,
+    )
+    try:
+        svc.start()
+        assert svc.scheduler is not None
+        svc.scheduler.submit("enable", {})
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            snap = svc.snapshot()
+            if (
+                snap["ardy"].get("state") == "active"
+                and snap["idle_relay"].get("active_source") == "ardy"
+                and snap["body"]["udp"]["sent_packets"] > 5
+            ):
+                break
+            time.sleep(0.05)
+        snap = svc.snapshot()
+        assert snap["ardy"]["state"] == "active"
+        assert snap["ardy"]["text_encoder_mode"] == "minilm_onnx"
+        assert snap["idle_relay"]["active_source"] == "ardy"
+        assert snap["body"]["idle_relay"]["applied"] is True
+        assert snap["body"]["error_count"] == 0
+        assert len(step_calls) >= 1
+    finally:
+        svc.stop()
+        srv.shutdown()
+        srv.server_close()

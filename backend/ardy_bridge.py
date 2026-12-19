@@ -1,0 +1,639 @@
+"""Loopback bridge from H:\\AI\\NVidia motion-service (/pcvr/step) to BodyScheduler.
+
+Implements the ``IdleFrameSource`` protocol with:
+  - Non-blocking background lookahead chunk prefetching (2.0 s @ 20 Hz chunks,
+    resampled continuously at 60 Hz via SLERP in ``latest_frame()``).
+  - Automatic locomotion/idle English prompt compilation & stratified HMD
+    stabilization driven by live OnlineNavigator / VRChat OSC motion state.
+  - Explicit LLM motion prompt overrides with urgent chunk cutover & 300 ms
+    smoothstep crossfade.
+  - ``CompositeIdleSource`` wrapping ARDY (primary) + VmcIdleRelay (fallback)
+    with seamless crossfade on connect/disconnect.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import math
+import threading
+import time
+from typing import Any, Callable, Mapping
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+import uuid
+
+from ..config import BodyProfile, SafetyConfig
+from ..model import FrameState
+from .ardy_retarget import (
+    ArdyRetargeter,
+    crossfade_frames,
+    sample_chunk_at,
+)
+
+
+DEFAULT_ARDY_PROMPT = "A person stands calmly with relaxed arms."
+
+
+@dataclass(frozen=True)
+class ArdyRuntimeSettings:
+    """Runtime settings for ArdyMotionBridge (mirrors config.ArdyMotionConfig)."""
+
+    enabled: bool = False
+    service_url: str = "http://127.0.0.1:2346"
+    timeout_s: float = 3.0
+    hmd_stabilize: bool = True
+    crossfade_ms: int = 300
+    prefetch_lead_s: float = 0.90
+    stale_after_s: float = 1.50
+    default_prompt: str = DEFAULT_ARDY_PROMPT
+
+
+@dataclass(frozen=True)
+class MotionContext:
+    """Live locomotion & navigation snapshot fed into ARDY conditioning."""
+
+    v_fwd_mps: float = 0.0
+    v_right_mps: float = 0.0
+    yaw_rate_rps: float = 0.0
+    nav_mode: str = "idle"  # walking | turning | following | holding | idle
+
+
+@dataclass
+class _MotionChunk:
+    seq: int
+    prompt: str
+    stabilize_mode: str
+    fps: float
+    frames: list[FrameState]
+    started_at: float | None = None
+    regime: str = "idle"
+    explicit: bool = False
+
+    @property
+    def duration_s(self) -> float:
+        if len(self.frames) <= 1:
+            return 0.0
+        return (len(self.frames) - 1) / max(1.0, self.fps)
+
+
+def compile_motion_directive(
+    ctx: MotionContext,
+    *,
+    explicit_prompt: str | None = None,
+    default_prompt: str = DEFAULT_ARDY_PROMPT,
+) -> tuple[str, str, str]:
+    """Compile live motion state + optional explicit prompt into (prompt, stabilize_mode, regime)."""
+    speed = math.hypot(float(ctx.v_fwd_mps), float(ctx.v_right_mps))
+    yaw_abs = abs(float(ctx.yaw_rate_rps))
+    moving = speed >= 0.25
+    turning = (not moving) and yaw_abs >= 0.30
+
+    if moving:
+        regime = "walking"
+        stab = "walking"
+    elif turning:
+        regime = "turning"
+        stab = "turning"
+    else:
+        regime = "idle"
+        stab = "idle"
+
+    if explicit_prompt and explicit_prompt.strip():
+        prompt = explicit_prompt.strip()
+        if regime == "idle":
+            stab = "expressive"
+        return prompt, stab, regime
+
+    if speed >= 2.2:
+        return "A person jogs forward steadily with natural swinging arms.", "walking", "walking"
+    if ctx.v_fwd_mps <= -0.25 and abs(ctx.v_fwd_mps) >= abs(ctx.v_right_mps):
+        return "A person walks backward carefully with balanced relaxed arms.", "walking", "walking"
+    if moving:
+        return "A person walks forward naturally with relaxed swinging arms.", "walking", "walking"
+    if turning:
+        return "A person turns smoothly in place with balanced relaxed arms.", "turning", "turning"
+    return (default_prompt or DEFAULT_ARDY_PROMPT), "idle", "idle"
+
+
+class ArdyHttpClient:
+    """Minimal loopback HTTP JSON client for motion-service /health and /pcvr/*."""
+
+    def __init__(self, base_url: str, *, timeout_s: float = 3.0) -> None:
+        self.base_url = str(base_url).rstrip("/")
+        self.timeout_s = max(0.3, float(timeout_s))
+
+    def _request(self, method: str, path: str, payload: Mapping[str, Any] | None = None, *, timeout_s: float | None = None) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        data = None
+        headers = {"Accept": "application/json"}
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        req = Request(url, data=data, headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=timeout_s or self.timeout_s) as resp:
+                raw = resp.read()
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:200]
+            raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+        except (URLError, OSError, TimeoutError) as exc:
+            raise ConnectionError(f"motion-service unreachable: {exc}") from exc
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise RuntimeError("invalid motion-service response")
+        return parsed
+
+    def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+        return self._request("GET", "/health", timeout_s=timeout_s)
+
+    def step(self, payload: Mapping[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+        return self._request("POST", "/pcvr/step", payload, timeout_s=timeout_s)
+
+    def reset(self, session_id: str, *, timeout_s: float = 1.5) -> dict[str, Any]:
+        return self._request("POST", "/pcvr/reset", {"session_id": session_id}, timeout_s=timeout_s)
+
+
+class ArdyMotionBridge:
+    """Background ARDY chunk producer & 60 Hz IdleFrameSource consumer."""
+
+    def __init__(
+        self,
+        settings: ArdyRuntimeSettings,
+        profile: BodyProfile,
+        safety: SafetyConfig | None = None,
+        *,
+        context_provider: Callable[[], MotionContext] | None = None,
+        client: Any | None = None,
+        logger: Any = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.settings = settings
+        self.retargeter = ArdyRetargeter(profile, safety, hmd_stabilize=settings.hmd_stabilize)
+        self.client = client if client is not None else ArdyHttpClient(settings.service_url, timeout_s=settings.timeout_s)
+        self._context_provider = context_provider
+        self.logger = logger
+        self._clock = clock
+
+        self._lock = threading.Lock()
+        self._wakeup = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self._enabled = bool(settings.enabled)
+        self._session_id = uuid.uuid4().hex
+        self._state = "offline" if self._enabled else "disabled"
+        self._service_ready = False
+        self._text_encoder_mode: str | None = None
+        self._last_error: str | None = None
+        self._consecutive_failures = 0
+
+        self._current_chunk: _MotionChunk | None = None
+        self._next_chunk: _MotionChunk | None = None
+        self._last_sampled_frame: FrameState | None = None
+        self._blend_from: FrameState | None = None
+        self._blend_started_at: float | None = None
+
+        self._explicit_prompt: str | None = None
+        self._explicit_expires_at: float | None = None
+        self._explicit_generation = 0
+        self._urgent_cutover = False
+        self._pending_reset = False
+
+        self._chunks_generated = 0
+        self._last_generation_ms: float | None = None
+        self._last_chunk_at: float | None = None
+        self._last_prompt: str = settings.default_prompt
+        self._last_stabilize_mode: str = "idle"
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._run, name="neko-ardy-bridge", daemon=True)
+            self._thread.start()
+            self._wakeup.set()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_event.set()
+        self._wakeup.set()
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=timeout)
+        self._thread = None
+
+    def set_enabled(self, enabled: bool) -> dict[str, Any]:
+        flag = bool(enabled)
+        with self._lock:
+            changed = self._enabled != flag
+            self._enabled = flag
+            if not flag:
+                self._state = "disabled"
+                self._current_chunk = None
+                self._next_chunk = None
+                self._blend_from = None
+                self._blend_started_at = None
+            else:
+                if changed:
+                    self._state = "loading" if self._service_ready else "offline"
+                    self._pending_reset = True
+        self._wakeup.set()
+        return self.snapshot()
+
+    def set_prompt(
+        self,
+        prompt: str,
+        *,
+        duration_s: float = 4.0,
+        immediate: bool = True,
+    ) -> dict[str, Any]:
+        if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 320:
+            raise ValueError("prompt must be a non-empty string up to 320 characters")
+        if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)) or not math.isfinite(float(duration_s)):
+            raise ValueError("duration_s must be a finite number")
+        dur = max(0.5, min(60.0, float(duration_s)))
+        now = self._clock()
+        clean = prompt.strip()
+        with self._lock:
+            self._explicit_prompt = clean
+            self._explicit_expires_at = now + dur
+            self._explicit_generation += 1
+            if immediate:
+                self._next_chunk = None
+                self._urgent_cutover = True
+        self._wakeup.set()
+        return {
+            "accepted": True,
+            "enabled": self._enabled,
+            "prompt": clean,
+            "duration_s": round(dur, 2),
+            "ardy": self.snapshot(),
+        }
+
+    def clear_prompt(self) -> dict[str, Any]:
+        with self._lock:
+            self._explicit_prompt = None
+            self._explicit_expires_at = None
+            self._explicit_generation += 1
+            self._next_chunk = None
+            self._urgent_cutover = True
+        self._wakeup.set()
+        return {"accepted": True, "ardy": self.snapshot()}
+
+    def reset(self) -> dict[str, Any]:
+        with self._lock:
+            self._current_chunk = None
+            self._next_chunk = None
+            self._blend_from = None
+            self._blend_started_at = None
+            self._explicit_prompt = None
+            self._explicit_expires_at = None
+            self._pending_reset = True
+            self._urgent_cutover = False
+            self._session_id = uuid.uuid4().hex
+        self._wakeup.set()
+        return {"accepted": True, "ardy": self.snapshot()}
+
+    def _current_context(self) -> MotionContext:
+        provider = self._context_provider
+        if provider is None:
+            return MotionContext()
+        try:
+            ctx = provider()
+            return ctx if isinstance(ctx, MotionContext) else MotionContext()
+        except Exception:
+            return MotionContext()
+
+    def _active_explicit_prompt_locked(self, now: float) -> str | None:
+        if self._explicit_prompt is None:
+            return None
+        if self._explicit_expires_at is not None and now >= self._explicit_expires_at:
+            self._explicit_prompt = None
+            self._explicit_expires_at = None
+            return None
+        return self._explicit_prompt
+
+    def _activate_chunk_locked(self, chunk: _MotionChunk, now: float) -> None:
+        if self._last_sampled_frame is not None and self.settings.crossfade_ms > 0:
+            self._blend_from = self._last_sampled_frame.clone()
+            self._blend_started_at = now
+        else:
+            self._blend_from = None
+            self._blend_started_at = None
+        chunk.started_at = now
+        self._current_chunk = chunk
+        self._state = "active"
+        self._last_prompt = chunk.prompt
+        self._last_stabilize_mode = chunk.stabilize_mode
+
+    def latest_frame(self) -> FrameState | None:
+        """Sample the latest 60 Hz retargeted ARDY frame (O(1), non-blocking)."""
+        now = self._clock()
+        with self._lock:
+            if not self._enabled:
+                return None
+
+            # Promote prefetched chunk immediately on urgent cutover or when current ends.
+            if self._current_chunk is None and self._next_chunk is not None:
+                self._activate_chunk_locked(self._next_chunk, now)
+                self._next_chunk = None
+            elif self._current_chunk is not None and self._next_chunk is not None:
+                assert self._current_chunk.started_at is not None
+                elapsed = now - self._current_chunk.started_at
+                if self._urgent_cutover or elapsed >= self._current_chunk.duration_s:
+                    self._urgent_cutover = False
+                    self._activate_chunk_locked(self._next_chunk, now)
+                    self._next_chunk = None
+
+            chunk = self._current_chunk
+            if chunk is None or chunk.started_at is None:
+                return None
+
+            elapsed = now - chunk.started_at
+            overflow = elapsed - chunk.duration_s
+            if overflow > self.settings.stale_after_s:
+                # Producer stalled/offline — drop frame so CompositeIdleSource falls back cleanly.
+                self._state = "stale"
+                return None
+
+            frame = sample_chunk_at(chunk.frames, max(0.0, elapsed), fps=chunk.fps)
+            if self._blend_from is not None and self._blend_started_at is not None:
+                blend_dur = self.settings.crossfade_ms / 1000.0
+                if blend_dur > 0.0:
+                    progress = (now - self._blend_started_at) / blend_dur
+                    if progress < 1.0:
+                        frame = crossfade_frames(self._blend_from, frame, progress)
+                    else:
+                        self._blend_from = None
+                        self._blend_started_at = None
+                else:
+                    self._blend_from = None
+                    self._blend_started_at = None
+
+            self._last_sampled_frame = frame
+            return frame
+
+    def snapshot(self) -> dict[str, Any]:
+        now = self._clock()
+        with self._lock:
+            explicit = self._active_explicit_prompt_locked(now)
+            remaining = 0.0
+            if self._current_chunk is not None and self._current_chunk.started_at is not None:
+                remaining = max(0.0, self._current_chunk.duration_s - (now - self._current_chunk.started_at))
+            if self._next_chunk is not None:
+                remaining += self._next_chunk.duration_s
+            return {
+                "enabled": self._enabled,
+                "state": self._state if self._enabled else "disabled",
+                "service_url": self.settings.service_url,
+                "service_ready": self._service_ready,
+                "text_encoder_mode": self._text_encoder_mode,
+                "hmd_stabilize": self.settings.hmd_stabilize,
+                "stabilize_mode": self._last_stabilize_mode,
+                "active_prompt": self._last_prompt if self._enabled else None,
+                "explicit_prompt": explicit,
+                "chunks_generated": self._chunks_generated,
+                "last_generation_ms": self._last_generation_ms,
+                "buffer_remaining_s": round(remaining, 3),
+                "last_error": self._last_error,
+            }
+
+    def step_once_for_test(self) -> bool:
+        """Execute one producer iteration synchronously (for deterministic unit tests)."""
+        return self._produce_once()
+
+    def _produce_once(self) -> bool:
+        now = self._clock()
+        with self._lock:
+            if not self._enabled:
+                return False
+            pending_reset = self._pending_reset
+            session_id = self._session_id
+            cur = self._current_chunk
+            nxt = self._next_chunk
+            explicit = self._active_explicit_prompt_locked(now)
+            urgent = self._urgent_cutover
+            service_ready = self._service_ready
+
+        ctx = self._current_context()
+        prompt, stab_mode, regime = compile_motion_directive(
+            ctx,
+            explicit_prompt=explicit,
+            default_prompt=self.settings.default_prompt,
+        )
+
+        # Trigger early cutover if locomotion regime flips between idle and walking.
+        regime_changed = (
+            cur is not None
+            and cur.regime != regime
+            and explicit is None
+            and nxt is None
+        )
+
+        # Decide whether we need to call /health or /pcvr/step right now.
+        if not service_ready:
+            try:
+                health = self.client.health(timeout_s=min(1.5, self.settings.timeout_s))
+            except Exception as exc:
+                with self._lock:
+                    self._service_ready = False
+                    self._state = "offline"
+                    self._last_error = str(exc)[:240]
+                    self._consecutive_failures += 1
+                return False
+            ready = bool(health.get("ready"))
+            pcvr_ok = bool(health.get("pcvr_supported", True))
+            with self._lock:
+                self._text_encoder_mode = health.get("text_encoder_mode")
+                if not pcvr_ok:
+                    self._service_ready = False
+                    self._state = "error"
+                    self._last_error = "motion-service does not support /pcvr/step"
+                    self._consecutive_failures += 1
+                    return False
+                self._service_ready = ready
+                if not ready:
+                    self._state = "loading"
+                    self._last_error = None
+                    return False
+                self._consecutive_failures = 0
+                self._last_error = None
+
+        need_chunk = False
+        if cur is None or pending_reset or urgent or regime_changed:
+            need_chunk = True
+        elif nxt is None and cur.started_at is not None:
+            remaining = cur.duration_s - (now - cur.started_at)
+            if remaining <= self.settings.prefetch_lead_s:
+                need_chunk = True
+
+        if not need_chunk:
+            return False
+
+        payload: dict[str, Any] = {
+            "session_id": session_id,
+            "prompt": prompt,
+            "v_fwd_mps": round(float(ctx.v_fwd_mps), 4),
+            "v_right_mps": round(float(ctx.v_right_mps), 4),
+            "yaw_rate_rps": round(float(ctx.yaw_rate_rps), 4),
+            "reset_history": bool(pending_reset),
+        }
+        try:
+            resp = self.client.step(payload, timeout_s=self.settings.timeout_s)
+        except Exception as exc:
+            with self._lock:
+                self._consecutive_failures += 1
+                self._last_error = str(exc)[:240]
+                if isinstance(exc, ConnectionError) or self._consecutive_failures >= 3:
+                    self._service_ready = False
+                    self._state = "offline"
+                else:
+                    self._state = "error"
+            return False
+
+        if not resp.get("ok") or not isinstance(resp.get("pose"), Mapping):
+            with self._lock:
+                self._last_error = f"invalid /pcvr/step response: {resp.get('error') or 'missing pose'}"
+                self._state = "error"
+            return False
+
+        fps = float(resp.get("fps") or 20.0)
+        frames = self.retargeter.retarget_pose_dict(resp["pose"], stabilize_mode=stab_mode)
+        chunk = _MotionChunk(
+            seq=int(resp.get("seq") or 0),
+            prompt=prompt,
+            stabilize_mode=stab_mode,
+            fps=fps,
+            frames=frames,
+            regime=regime,
+            explicit=bool(explicit),
+        )
+        gen_ms = resp.get("generation_ms")
+        now_done = self._clock()
+        with self._lock:
+            if not self._enabled or session_id != self._session_id:
+                return False
+            self._pending_reset = False
+            self._consecutive_failures = 0
+            self._last_error = None
+            self._chunks_generated += 1
+            self._last_chunk_at = now_done
+            if isinstance(gen_ms, (int, float)):
+                self._last_generation_ms = round(float(gen_ms), 2)
+            if resp.get("text_encoder_mode"):
+                self._text_encoder_mode = str(resp["text_encoder_mode"])
+
+            if self._current_chunk is None or urgent or regime_changed:
+                self._urgent_cutover = False
+                self._next_chunk = None
+                self._activate_chunk_locked(chunk, now_done)
+            else:
+                self._next_chunk = chunk
+        return True
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            did_work = False
+            try:
+                did_work = self._produce_once()
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"ardy bridge error: {type(exc).__name__}: {exc}"[:240]
+                    self._state = "error"
+                    self._consecutive_failures += 1
+            if self._stop_event.is_set():
+                break
+            with self._lock:
+                enabled = self._enabled
+                ready = self._service_ready
+                fails = self._consecutive_failures
+            if not enabled:
+                wait_s = 0.5
+            elif not ready:
+                wait_s = min(5.0, 1.0 + 0.5 * min(fails, 8))
+            elif did_work:
+                wait_s = 0.05
+            else:
+                wait_s = 0.10
+            self._wakeup.wait(timeout=wait_s)
+            self._wakeup.clear()
+
+
+class CompositeIdleSource:
+    """Routes BodyScheduler idle frames to ARDY (when active) with auto-fallback to VMC."""
+
+    def __init__(
+        self,
+        primary: ArdyMotionBridge | None,
+        fallback: Any | None,
+        *,
+        crossfade_ms: int = 300,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self._crossfade_s = max(0.0, float(crossfade_ms) / 1000.0)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._active_source = "none"
+        self._last_frame: FrameState | None = None
+        self._handoff_from: FrameState | None = None
+        self._handoff_started_at: float | None = None
+
+    def latest_frame(self) -> FrameState | None:
+        now = self._clock()
+        frame: FrameState | None = None
+        source = "none"
+
+        if self.primary is not None:
+            frame = self.primary.latest_frame()
+            if frame is not None:
+                source = "ardy"
+        if frame is None and self.fallback is not None:
+            frame = self.fallback.latest_frame()
+            if frame is not None:
+                source = "vmc"
+
+        with self._lock:
+            if source != self._active_source:
+                if (
+                    frame is not None
+                    and self._last_frame is not None
+                    and self._active_source != "none"
+                    and self._crossfade_s > 0.0
+                ):
+                    self._handoff_from = self._last_frame.clone()
+                    self._handoff_started_at = now
+                else:
+                    self._handoff_from = None
+                    self._handoff_started_at = None
+                self._active_source = source
+
+            if frame is None:
+                return None
+
+            out = frame
+            if self._handoff_from is not None and self._handoff_started_at is not None:
+                progress = (now - self._handoff_started_at) / self._crossfade_s
+                if progress < 1.0:
+                    out = crossfade_frames(self._handoff_from, frame, progress)
+                else:
+                    self._handoff_from = None
+                    self._handoff_started_at = None
+            self._last_frame = out
+            return out
+
+    def snapshot(self) -> dict[str, Any]:
+        base: dict[str, Any] = {}
+        if self.fallback is not None:
+            try:
+                base = dict(self.fallback.snapshot())
+            except Exception as exc:
+                base = {"enabled": False, "connection": "error", "last_error": str(exc)}
+        with self._lock:
+            active_source = self._active_source
+        base["active_source"] = active_source
+        if self.primary is not None:
+            base["ardy"] = self.primary.snapshot()
+        return base

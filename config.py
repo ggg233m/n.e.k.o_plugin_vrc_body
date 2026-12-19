@@ -122,6 +122,20 @@ class VmcIdleConfig:
 
 
 @dataclass(frozen=True)
+class ArdyMotionConfig:
+    """ARDY Core40 生成式全身动作服务配置（默认关闭，显式启用后接管待机/行走/表达姿态）。"""
+
+    enabled: bool = False
+    service_url: str = "http://127.0.0.1:2346"
+    timeout_s: float = 3.0
+    hmd_stabilize: bool = True
+    crossfade_ms: int = 300
+    prefetch_lead_s: float = 0.90
+    stale_after_s: float = 1.50
+    default_prompt: str = "A person stands calmly with relaxed arms."
+
+
+@dataclass(frozen=True)
 class VrchatOscConfig:
     enabled: bool = True
     send_host: str = "127.0.0.1"
@@ -595,6 +609,7 @@ class PluginConfig:
     clip_max_duration_seconds: float = 300.0
     behavior: BehaviorConfig = BehaviorConfig()
     vmc_idle: VmcIdleConfig = VmcIdleConfig()
+    ardy: ArdyMotionConfig = ArdyMotionConfig()
     vrchat_osc: VrchatOscConfig = VrchatOscConfig()
     chatbox_relay: ChatboxRelayConfig = ChatboxRelayConfig()
     driver_log: DriverLogConfig = DriverLogConfig()
@@ -617,6 +632,7 @@ class PluginConfig:
         clips = _section(root, "clips")
         behavior = _section(root, "behavior")
         vmc_idle = _section(root, "vmc_idle")
+        ardy = _section(root, "ardy")
         vrchat_osc = _section(root, "vrchat_osc")
         chatbox_relay = _section(root, "chatbox_relay")
         driver_log = _section(root, "driver_log")
@@ -1187,6 +1203,23 @@ class PluginConfig:
         if not vmc_idle_config.host_output_host or "\x00" in vmc_idle_config.host_output_host:
             raise ValueError("vmc_idle.host_output_host must not be empty")
 
+        ardy_url = str(ardy.get("service_url", "http://127.0.0.1:2346")).strip()
+        if not ardy_url.lower().startswith(("http://", "https://")) or "\x00" in ardy_url:
+            raise ValueError("ardy.service_url must be an http(s) URL")
+        ardy_prompt = str(ardy.get("default_prompt", "A person stands calmly with relaxed arms.")).strip()
+        if not ardy_prompt or len(ardy_prompt) > 320 or "\x00" in ardy_prompt:
+            raise ValueError("ardy.default_prompt must be a non-empty string up to 320 characters")
+        ardy_config = ArdyMotionConfig(
+            enabled=_boolean(ardy.get("enabled"), False, name="ardy.enabled"),
+            service_url=ardy_url,
+            timeout_s=_finite_float(ardy.get("timeout_s"), 3.0, minimum=0.3, maximum=30.0, name="ardy.timeout_s"),
+            hmd_stabilize=_boolean(ardy.get("hmd_stabilize"), True, name="ardy.hmd_stabilize"),
+            crossfade_ms=_bounded_int(ardy.get("crossfade_ms"), 300, minimum=0, maximum=2000, name="ardy.crossfade_ms"),
+            prefetch_lead_s=_finite_float(ardy.get("prefetch_lead_s"), 0.90, minimum=0.1, maximum=1.8, name="ardy.prefetch_lead_s"),
+            stale_after_s=_finite_float(ardy.get("stale_after_s"), 1.50, minimum=0.2, maximum=10.0, name="ardy.stale_after_s"),
+            default_prompt=ardy_prompt,
+        )
+
         return cls(
             host=host,
             port=_bounded_int(anyadance.get("port"), 39570, minimum=1, maximum=65535, name="anyadance.port"),
@@ -1199,6 +1232,7 @@ class PluginConfig:
             clip_max_duration_seconds=_finite_float(clips.get("max_duration_seconds"), 300.0, minimum=0.1, maximum=3600.0, name="clips.max_duration_seconds"),
             behavior=behavior_config,
             vmc_idle=vmc_idle_config,
+            ardy=ardy_config,
             vrchat_osc=osc_config,
             chatbox_relay=chatbox_relay_config,
             driver_log=driver_log_config,

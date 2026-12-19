@@ -56,6 +56,12 @@ from .vision import (
 from .world_state import WorldStateStore
 from .world_model import WorldModel
 from .vrchat_log import VRChatLogWatcher
+from .ardy_bridge import (
+    ArdyMotionBridge,
+    ArdyRuntimeSettings,
+    CompositeIdleSource,
+    MotionContext,
+)
 from .time_alignment import TimeAlignmentBuffer
 from .nav_memory import NavMemoryStore, config_from_plugin as nav_memory_config, world_dir_name
 from .nav_online import OnlineNavConfig, OnlineNavigator
@@ -468,6 +474,8 @@ class BackendService:
         # 为 False 时它就是 None，所有接线点退化成 no-op，行为与它出现之前完全一致。
         self.action_timeline: ActionTimeline | None = None
         self.vmc_idle: VmcIdleRelay | None = None
+        self.ardy: ArdyMotionBridge | None = None
+        self._idle_source: CompositeIdleSource | None = None
         self.host_vmc: HostVmcController | None = None
         self._vmc_calibration_stop = threading.Event()
         self._vmc_calibration_thread: threading.Thread | None = None
@@ -1895,6 +1903,32 @@ class BackendService:
             try:
                 self.vmc_idle = VmcIdleRelay(self.config.vmc_idle, self.config.profile, logger=self.logger)
                 self.vmc_idle.start()
+                ardy_cfg = self.config.ardy
+                ardy_enabled = bool(ardy_cfg.enabled or _env_flag("VRC_ARDY_ENABLED", False))
+                ardy_url = (os.getenv("VRC_ARDY_URL") or ardy_cfg.service_url).strip()
+                self.ardy = ArdyMotionBridge(
+                    ArdyRuntimeSettings(
+                        enabled=ardy_enabled,
+                        service_url=ardy_url,
+                        timeout_s=ardy_cfg.timeout_s,
+                        hmd_stabilize=ardy_cfg.hmd_stabilize,
+                        crossfade_ms=ardy_cfg.crossfade_ms,
+                        prefetch_lead_s=ardy_cfg.prefetch_lead_s,
+                        stale_after_s=ardy_cfg.stale_after_s,
+                        default_prompt=ardy_cfg.default_prompt,
+                    ),
+                    self.config.profile,
+                    self.config.safety,
+                    context_provider=self._ardy_motion_context,
+                    logger=self.logger,
+                )
+                if ardy_enabled:
+                    self.ardy.start()
+                self._idle_source = CompositeIdleSource(
+                    self.ardy,
+                    self.vmc_idle,
+                    crossfade_ms=ardy_cfg.crossfade_ms,
+                )
                 self.host_vmc = HostVmcController(self.config.vmc_idle, logger=self.logger)
                 self.host_vmc.start()
                 self._start_vmc_calibration()
@@ -1902,7 +1936,7 @@ class BackendService:
                     self.config,
                     logger=self.logger,
                     transport=_DryRunDatagramTransport() if self.dry_run else None,
-                    idle_frame_source=self.vmc_idle,
+                    idle_frame_source=self._idle_source,
                     motion_started_callback=self._on_motion_started,
                 )
                 self.scheduler.start()
@@ -2176,6 +2210,8 @@ class BackendService:
                 self._run_stop_step(timings, "scheduler", self.scheduler.shutdown)
             if self.host_vmc:
                 self._run_stop_step(timings, "host_vmc", self.host_vmc.stop)
+            if self.ardy:
+                self._run_stop_step(timings, "ardy", self.ardy.stop)
             if self.vmc_idle:
                 self._run_stop_step(timings, "vmc_idle", self.vmc_idle.stop)
             self.driver_log = None
@@ -2183,6 +2219,8 @@ class BackendService:
             self.osc = None
             self.scheduler = None
             self.host_vmc = None
+            self.ardy = None
+            self._idle_source = None
             self.vmc_idle = None
             self._started = False
         _emit_event(
@@ -3491,7 +3529,8 @@ class BackendService:
             "vrchat_osc": self.osc.snapshot() if self.osc else {"enabled": False},
             "driver_log": driver_log,
             "action_timeline": self.action_timeline_status(),
-            "idle_relay": self.vmc_idle.snapshot() if self.vmc_idle else {"enabled": False},
+            "idle_relay": self._idle_source.snapshot() if self._idle_source else (self.vmc_idle.snapshot() if self.vmc_idle else {"enabled": False}),
+            "ardy": self.ardy_status(),
             "host_vmc": self.host_vmc.snapshot() if self.host_vmc else {"managed": False, "active": False},
             "world": self.vision.snapshot(),
             "vision_worker": self._vision_worker_status(),
@@ -4922,8 +4961,119 @@ class BackendService:
         """
         return self.clip_library.catalog()
 
+    def _ardy_motion_context(self) -> MotionContext:
+        """汇总实时 OSC 速度与调度器转向状态，驱动 ARDY 运动条件与分层 HMD 稳像。"""
+        v_fwd = 0.0
+        v_right = 0.0
+        yaw_rate = 0.0
+        osc = self.osc
+        if osc is not None:
+            try:
+                fb = osc.motion_feedback()
+            except Exception:
+                fb = None
+            if isinstance(fb, Mapping) and fb.get("available"):
+                vz = fb.get("velocity_z")
+                vx = fb.get("velocity_x")
+                ang = fb.get("angular_speed")
+                if isinstance(vz, (int, float)) and math.isfinite(float(vz)):
+                    v_fwd = float(vz)
+                if isinstance(vx, (int, float)) and math.isfinite(float(vx)):
+                    v_right = float(vx)
+                if isinstance(ang, (int, float)) and math.isfinite(float(ang)):
+                    # VRChat Unity AngularY 正向为顺时针（右转），ARDY 右手系正向为逆时针（左转）。
+                    yaw_rate = -float(ang)
+        scheduler = self.scheduler
+        if scheduler is not None and abs(yaw_rate) < 0.05:
+            try:
+                heading = scheduler.snapshot().get("heading")
+            except Exception:
+                heading = None
+            if isinstance(heading, Mapping) and heading.get("turning"):
+                cur_deg = float(heading.get("yaw_deg") or 0.0)
+                tgt_deg = float(heading.get("target_yaw_deg") or 0.0)
+                diff = ((tgt_deg - cur_deg + 180.0) % 360.0) - 180.0
+                if abs(diff) > 2.0:
+                    yaw_rate = math.copysign(min(1.8, max(0.5, math.radians(abs(diff)))), diff)
+        speed = math.hypot(v_fwd, v_right)
+        if speed >= 0.25:
+            nav_mode = "walking"
+        elif abs(yaw_rate) >= 0.30:
+            nav_mode = "turning"
+        else:
+            nav_mode = "idle"
+        return MotionContext(
+            v_fwd_mps=v_fwd,
+            v_right_mps=v_right,
+            yaw_rate_rps=yaw_rate,
+            nav_mode=nav_mode,
+        )
+
+    def ardy_status(self) -> dict[str, Any]:
+        bridge = self.ardy
+        if bridge is None:
+            return {
+                "enabled": False,
+                "state": "disabled",
+                "service_url": self.config.ardy.service_url,
+                "service_ready": False,
+            }
+        return bridge.snapshot()
+
+    def ardy_set_enabled(self, enabled: bool) -> dict[str, Any]:
+        bridge = self.ardy
+        if bridge is None:
+            return {"ok": False, "reason": "ardy_not_initialized", "ardy": self.ardy_status()}
+        if enabled:
+            bridge.start()
+        snap = bridge.set_enabled(bool(enabled))
+        return {"ok": True, "ardy": snap}
+
+    def ardy_set_prompt(
+        self,
+        prompt: str | None,
+        *,
+        duration_s: float = 4.0,
+        immediate: bool = True,
+    ) -> dict[str, Any]:
+        bridge = self.ardy
+        if bridge is None:
+            return {"ok": False, "accepted": False, "reason": "ardy_not_initialized"}
+        if prompt is None or not str(prompt).strip():
+            res = bridge.clear_prompt()
+            return {"ok": True, **res}
+        try:
+            res = bridge.set_prompt(str(prompt), duration_s=float(duration_s), immediate=bool(immediate))
+        except ValueError as exc:
+            return {"ok": False, "accepted": False, "reason": str(exc)}
+        return {"ok": True, **res}
+
+    def ardy_reset(self) -> dict[str, Any]:
+        bridge = self.ardy
+        if bridge is None:
+            return {"ok": False, "reason": "ardy_not_initialized"}
+        return {"ok": True, **bridge.reset()}
+
     def semantic_express(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        """在后端选择 VMD，然后提交生成的动作。"""
+        """在后端选择 VMD，然后提交生成的动作；若提供英文 motion_prompt 且 ARDY 在线则优先交由 ARDY 生成。"""
+        motion_prompt = str(params.get("motion_prompt") or "").strip()
+        if motion_prompt:
+            bridge = self.ardy
+            if bridge is not None:
+                snap = bridge.snapshot()
+                if snap.get("enabled") and snap.get("service_ready"):
+                    dur_ms = params.get("duration_ms")
+                    dur_s = float(dur_ms) / 1000.0 if isinstance(dur_ms, (int, float)) and dur_ms > 0 else 4.0
+                    res = self.ardy_set_prompt(motion_prompt, duration_s=dur_s, immediate=True)
+                    if res.get("accepted"):
+                        return {
+                            "accepted": True,
+                            "source": "ardy",
+                            "intent": str(params.get("intent") or "").strip() or "custom",
+                            "motion_prompt": motion_prompt,
+                            "duration_s": res.get("duration_s"),
+                            "ardy": res.get("ardy"),
+                        }
         # 只 strip 不 lower：EXPRESSION_PROFILES 的键全是小写，lower 对行为路径没有
         # 增益，却可能改变 VMD 目录里按原样登记的 intent 名的匹配结果。
         intent = str(params.get("intent") or "").strip()

@@ -123,7 +123,7 @@ BODY_GESTURE = {
 
 BODY_EXPRESS = {
     "name": "body_express",
-    "description": "按语义意图请求自然表达动作。状态机优先从真实 VMD 动作目录选片，无匹配时回退到程序化覆盖层，并保护正在播放的高优先级全身动作。",
+    "description": "按语义意图请求自然表达动作。若已启用 ARDY 且提供了英文 motion_prompt，优先交由 ARDY 生成连续全身动作；否则状态机优先从真实 VMD 动作目录选片，无匹配时回退到程序化覆盖层，并保护正在播放的高优先级全身动作。",
     "parameters": {
         "type": "object",
         "properties": {
@@ -139,6 +139,7 @@ BODY_EXPRESS = {
             "side": {"type": "string", "enum": ["auto", "left", "right", "both"], "default": "auto"},
             "intensity": {"type": "number", "minimum": 0, "maximum": 1, "description": "省略时使用该意图的自然默认强度"},
             "duration_ms": {"type": "integer", "minimum": 500, "maximum": 5000, "description": "省略时使用该意图的自然默认时长"},
+            "motion_prompt": {"type": "string", "maxLength": 320, "description": "可选：英文全身动作描述（如 'A person waves cheerfully with their right hand.'），ARDY 在线时优先触发自然生成动作，离线时自动回退到 intent"},
         },
         "required": ["intent"],
     },

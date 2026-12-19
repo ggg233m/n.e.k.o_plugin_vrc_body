@@ -1,0 +1,518 @@
+"""Pure-NumPy CoreSkeleton27 FK and Root-Locked 6-point AnyaDance retargeting.
+
+Converts ARDY Core40 27-joint motion output (right-handed Y-up, +X left, +Z forward)
+into AnyaDance 6-tracker FrameStates (right-handed Y-up, +X right, -Z forward):
+  - Strips global horizontal root translation (x, z) and root heading (Root-Lock),
+    keeping OnlineNavigator + BodyScheduler play-space yaw as the single locomotion owner.
+  - Applies calibrated canonical tracker mount offsets so ARDY rest T-pose maps
+    identically to AnyaDance neutral_frame().
+  - Applies stratified HMD stabilization clamping to protect stereo SLAM / NavMesh
+    during walking and turning while preserving expressive head motion while idle.
+  - Provides 20 Hz -> 60 Hz linear/SLERP resampling and smooth crossfades.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from ..config import BodyProfile, SafetyConfig
+from ..model import (
+    CONTROLLER_IDS,
+    DEVICE_IDS,
+    IDENTITY_QUAT,
+    LEFT_CANONICAL_QUAT,
+    RIGHT_CANONICAL_QUAT,
+    ControllerState,
+    DeviceState,
+    FrameState,
+    Quat,
+    Vec3,
+    normalized_quat,
+)
+from ..motion import euler_rotation, quat_multiply, quat_slerp, smoothstep, vec_lerp
+
+
+CORE27_JOINT_NAMES: tuple[str, ...] = (
+    "Hips",             # 0
+    "Spine",            # 1
+    "Spine1",           # 2
+    "Spine2",           # 3
+    "Spine3",           # 4
+    "Neck",             # 5
+    "Head",             # 6
+    "RightShoulder",    # 7
+    "RightArm",         # 8
+    "RightForeArm",     # 9
+    "RightHand",        # 10
+    "RightHandEnd",     # 11
+    "RightHandThumb1",  # 12
+    "LeftShoulder",     # 13
+    "LeftArm",          # 14
+    "LeftForeArm",      # 15
+    "LeftHand",         # 16
+    "LeftHandEnd",      # 17
+    "LeftHandThumb1",   # 18
+    "RightUpLeg",       # 19
+    "RightLeg",         # 20
+    "RightFoot",        # 21
+    "RightToeBase",     # 22
+    "LeftUpLeg",        # 23
+    "LeftLeg",          # 24
+    "LeftFoot",         # 25
+    "LeftToeBase",      # 26
+)
+
+CORE27_PARENTS: tuple[int, ...] = (
+    -1,
+    0, 1, 2, 3, 4, 5,
+    4, 7, 8, 9, 10, 10,
+    4, 13, 14, 15, 16, 16,
+    0, 19, 20, 21,
+    0, 23, 24, 25,
+)
+
+# Exact float32 neutral rest positions from ARDY CoreSkeleton27 (meters, Y-up, +X left, +Z forward).
+CORE27_NEUTRAL_JOINTS: np.ndarray = np.asarray(
+    (
+        (0.0, 0.0, 0.0),
+        (0.0, 0.07098910212516785, -0.04732609912753105),
+        (0.0, 0.16420331597328186, -0.06376229226589203),
+        (0.0, 0.2584953308105469, -0.07201182097196579),
+        (0.0, 0.3531475365161896, -0.07201191782951355),
+        (0.0, 0.6016095280647278, -0.03651756793260574),
+        (0.0, 0.7297793626785278, -0.013917896896600723),
+        (-0.03199490159749985, 0.5259195566177368, -0.01868729293346405),
+        (-0.19090290367603302, 0.525919497013092, -0.01868729293346405),
+        (-0.48633891344070435, 0.5259194374084473, -0.01868729293346405),
+        (-0.7189909219741821, 0.5259193181991577, -0.01868729293346405),
+        (-0.7886024117469788, 0.5259193181991577, -0.01868729293346405),
+        (-0.746835470199585, 0.5073562860488892, 0.02772042341530323),
+        (0.03199490159749985, 0.5259195566177368, -0.01868729293346405),
+        (0.19090290367603302, 0.5259195566177368, -0.01868729293346405),
+        (0.48633891344070435, 0.5259195566177368, -0.01868729293346405),
+        (0.7189909219741821, 0.5259195566177368, -0.01868729293346405),
+        (0.7886024117469788, 0.5259195566177368, -0.01868729293346405),
+        (0.746835470199585, 0.5073565244674683, 0.02772042341530323),
+        (-0.09491819888353348, -0.02772890031337738, 0.0),
+        (-0.09491819888353348, -0.4398469030857086, 0.0),
+        (-0.09491819888353348, -0.8959379196166992, 1.0127254295803483e-16),
+        (-0.09491819888353348, -0.9544128179550171, 0.16065827012062073),
+        (0.09491819888353348, -0.02772890031337738, 0.0),
+        (0.09491819888353348, -0.4398469030857086, 0.0),
+        (0.09491819888353348, -0.8959379196166992, 1.0127254295803483e-16),
+        (0.09491819888353348, -0.9544128179550171, 0.16065827012062073),
+    ),
+    dtype=np.float64,
+)
+
+# Relative bone vectors in neutral T-pose (rel[j] = neutral[j] - neutral[parent[j]]).
+_CORE27_REL_OFFSETS: np.ndarray = np.zeros_like(CORE27_NEUTRAL_JOINTS)
+for _j, _p in enumerate(CORE27_PARENTS):
+    if _p >= 0:
+        _CORE27_REL_OFFSETS[_j] = CORE27_NEUTRAL_JOINTS[_j] - CORE27_NEUTRAL_JOINTS[_p]
+
+_IDX_HIPS = 0
+_IDX_HEAD = 6
+_IDX_RIGHT_HAND = 10
+_IDX_RIGHT_HAND_END = 11
+_IDX_LEFT_HAND = 16
+_IDX_LEFT_HAND_END = 17
+_IDX_RIGHT_FOOT = 21
+_IDX_RIGHT_TOE = 22
+_IDX_LEFT_FOOT = 25
+_IDX_LEFT_TOE = 26
+
+_DEVICE_JOINT_INDEX: dict[str, int] = {
+    "hmd": _IDX_HEAD,
+    "left_controller": _IDX_LEFT_HAND,
+    "right_controller": _IDX_RIGHT_HAND,
+    "hip": _IDX_HIPS,
+    "left_foot": _IDX_LEFT_FOOT,
+    "right_foot": _IDX_RIGHT_FOOT,
+}
+
+# AnyaDance canonical mount positions at 1.50 m (identical to model.neutral_frame & vmc_idle).
+_CANONICAL_HEIGHT_M = 1.50
+_CANONICAL_DEVICE_POSITIONS: dict[str, np.ndarray] = {
+    "hmd": np.asarray((0.0, 1.50, 0.0), dtype=np.float64),
+    "left_controller": np.asarray((-0.68, 1.33, -0.10), dtype=np.float64),
+    "right_controller": np.asarray((0.68, 1.33, -0.10), dtype=np.float64),
+    "hip": np.asarray((0.0, 1.07, -0.05), dtype=np.float64),
+    "left_foot": np.asarray((-0.09, 0.26, 0.10), dtype=np.float64),
+    "right_foot": np.asarray((0.09, 0.26, 0.10), dtype=np.float64),
+}
+
+# Proper 180-deg rotation around +Y: maps ARDY (+X left, +Y up, +Z fwd) -> AnyaDance (+X right, +Y up, -Z fwd).
+_R_180_Y: np.ndarray = np.diag((-1.0, 1.0, -1.0))
+
+_REST_FLOOR_Y: float = float(min(CORE27_NEUTRAL_JOINTS[_IDX_LEFT_TOE, 1], CORE27_NEUTRAL_JOINTS[_IDX_RIGHT_TOE, 1]))
+_REST_HEAD_Y: float = float(CORE27_NEUTRAL_JOINTS[_IDX_HEAD, 1])
+_SOURCE_HEIGHT_M: float = (_REST_HEAD_Y - _REST_FLOOR_Y) + 0.12
+
+
+@dataclass(frozen=True)
+class HmdStabilizeEnvelope:
+    """Bounds applied to HMD pose in Root-Locked AnyaDance space."""
+
+    max_yaw_deg: float
+    max_pitch_deg: float
+    max_roll_deg: float
+    max_horiz_m: float
+    vertical_gain: float
+
+
+HMD_STABILIZE_MODES: dict[str, HmdStabilizeEnvelope] = {
+    "walking": HmdStabilizeEnvelope(
+        max_yaw_deg=15.0,
+        max_pitch_deg=8.0,
+        max_roll_deg=3.0,
+        max_horiz_m=0.08,
+        vertical_gain=0.35,
+    ),
+    "turning": HmdStabilizeEnvelope(
+        max_yaw_deg=10.0,
+        max_pitch_deg=6.0,
+        max_roll_deg=2.0,
+        max_horiz_m=0.06,
+        vertical_gain=0.30,
+    ),
+    "idle": HmdStabilizeEnvelope(
+        max_yaw_deg=35.0,
+        max_pitch_deg=20.0,
+        max_roll_deg=10.0,
+        max_horiz_m=0.18,
+        vertical_gain=0.75,
+    ),
+    "expressive": HmdStabilizeEnvelope(
+        max_yaw_deg=45.0,
+        max_pitch_deg=25.0,
+        max_roll_deg=12.0,
+        max_horiz_m=0.22,
+        vertical_gain=0.85,
+    ),
+}
+
+
+def fk_core27(
+    local_rot_mats: np.ndarray,
+    root_positions: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Forward kinematics for ARDY CoreSkeleton27 (pure NumPy).
+
+    Args:
+        local_rot_mats: shape ``(T, 27, 3, 3)`` local rotation matrices.
+        root_positions: shape ``(T, 3)`` world-space pelvis positions.
+
+    Returns:
+        ``(global_rot_mats, posed_joints)`` with shapes ``(T, 27, 3, 3)`` and ``(T, 27, 3)``.
+    """
+    rots = np.asarray(local_rot_mats, dtype=np.float64)
+    roots = np.asarray(root_positions, dtype=np.float64)
+    if rots.ndim != 4 or rots.shape[1:] != (27, 3, 3):
+        raise ValueError(f"Expected local_rot_mats shape (T, 27, 3, 3), got {rots.shape}")
+    if roots.ndim != 2 or roots.shape != (rots.shape[0], 3):
+        raise ValueError(f"Expected root_positions shape ({rots.shape[0]}, 3), got {roots.shape}")
+
+    t_len = rots.shape[0]
+    global_rots = np.empty((t_len, 27, 3, 3), dtype=np.float64)
+    posed_noroot = np.zeros((t_len, 27, 3), dtype=np.float64)
+
+    global_rots[:, 0] = rots[:, 0]
+    for j in range(1, 27):
+        p = CORE27_PARENTS[j]
+        # Every parent index p < j in CoreSkeleton27 topological order.
+        posed_noroot[:, j] = posed_noroot[:, p] + np.einsum("tij,j->ti", global_rots[:, p], _CORE27_REL_OFFSETS[j])
+        global_rots[:, j] = global_rots[:, p] @ rots[:, j]
+
+    posed_joints = posed_noroot + roots[:, None, :]
+    return global_rots, posed_joints
+
+
+def rotmat_to_quat_xyzw(mat: np.ndarray) -> Quat:
+    """Convert a 3x3 proper rotation matrix into a normalized (x, y, z, w) quaternion."""
+    m00, m01, m02 = float(mat[0, 0]), float(mat[0, 1]), float(mat[0, 2])
+    m10, m11, m12 = float(mat[1, 0]), float(mat[1, 1]), float(mat[1, 2])
+    m20, m21, m22 = float(mat[2, 0]), float(mat[2, 1]), float(mat[2, 2])
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (m21 - m12) / s
+        qy = (m02 - m20) / s
+        qz = (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        s = math.sqrt(max(1e-12, 1.0 + m00 - m11 - m22)) * 2.0
+        qw = (m21 - m12) / s
+        qx = 0.25 * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+    elif m11 > m22:
+        s = math.sqrt(max(1e-12, 1.0 + m11 - m00 - m22)) * 2.0
+        qw = (m02 - m20) / s
+        qx = (m01 + m10) / s
+        qy = 0.25 * s
+        qz = (m12 + m21) / s
+    else:
+        s = math.sqrt(max(1e-12, 1.0 + m22 - m00 - m11)) * 2.0
+        qw = (m10 - m01) / s
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = 0.25 * s
+    if qw < 0.0:
+        qx, qy, qz, qw = -qx, -qy, -qz, -qw
+    return normalized_quat((qx, qy, qz, qw))
+
+
+def rotmat_to_yxz_euler_deg(mat: np.ndarray) -> tuple[float, float, float]:
+    """Decompose R = R_y(yaw) @ R_x(pitch) @ R_z(roll) into (yaw_deg, pitch_deg, roll_deg).
+
+    Matches motion.euler_rotation(pitch_deg=..., yaw_deg=..., roll_deg=...).
+    """
+    # For R = Ry(y) Rx(p) Rz(r):
+    #   R[1, 2] = -sin(p)
+    #   R[0, 2] = sin(y) cos(p),  R[2, 2] = cos(y) cos(p)
+    #   R[1, 0] = sin(r) cos(p),  R[1, 1] = cos(r) cos(p)
+    sin_p = max(-1.0, min(1.0, -float(mat[1, 2])))
+    pitch = math.asin(sin_p)
+    cos_p = math.cos(pitch)
+    if abs(cos_p) > 1e-5:
+        yaw = math.atan2(float(mat[0, 2]), float(mat[2, 2]))
+        roll = math.atan2(float(mat[1, 0]), float(mat[1, 1]))
+    else:
+        yaw = math.atan2(-float(mat[2, 0]), float(mat[0, 0]))
+        roll = 0.0
+    return math.degrees(yaw), math.degrees(pitch), math.degrees(roll)
+
+
+def _soft_clamp(value: float, limit: float) -> float:
+    """Smoothly saturate ``value`` inside ``[-limit, +limit]`` via scaled tanh."""
+    if limit <= 0.0:
+        return 0.0
+    if abs(value) <= limit * 0.6:
+        return value
+    return limit * math.tanh(value / limit)
+
+
+def _r_align_matrix(root_heading_rad: float) -> np.ndarray:
+    """Proper rotation R_180_Y @ R_y(-heading) mapping ARDY world -> Root-Locked AnyaDance."""
+    c = math.cos(root_heading_rad)
+    s = math.sin(root_heading_rad)
+    return np.asarray(
+        (
+            (-c, 0.0, s),
+            (0.0, 1.0, 0.0),
+            (-s, 0.0, -c),
+        ),
+        dtype=np.float64,
+    )
+
+
+def _infer_heading_from_hips(hips_rot_mat: np.ndarray) -> float:
+    """Fallback heading angle if root_heading array is absent (forward = +Z column)."""
+    fwd_x = float(hips_rot_mat[0, 2])
+    fwd_z = float(hips_rot_mat[2, 2])
+    if fwd_x * fwd_x + fwd_z * fwd_z < 1e-8:
+        return 0.0
+    return math.atan2(fwd_x, fwd_z)
+
+
+def interpolate_frame_linear(a: FrameState, b: FrameState, alpha: float) -> FrameState:
+    """Linearly resample two adjacent FrameStates (positions lerp + rotations SLERP)."""
+    t = min(1.0, max(0.0, float(alpha)))
+    if t <= 0.0:
+        return a.clone()
+    if t >= 1.0:
+        return b.clone()
+    devices: dict[str, DeviceState] = {}
+    for name in DEVICE_IDS:
+        da = a.devices[name]
+        db = b.devices[name]
+        devices[name] = DeviceState(
+            position=vec_lerp(da.position, db.position, t),
+            rotation=quat_slerp(da.rotation, db.rotation, t),
+            valid=da.valid and db.valid,
+            connected=da.connected and db.connected,
+        )
+    return FrameState(
+        devices=devices,
+        controllers={name: ControllerState() for name in CONTROLLER_IDS},
+    )
+
+
+def crossfade_frames(prev: FrameState, curr: FrameState, progress: float) -> FrameState:
+    """Smoothstep crossfade between two FrameStates across seams or handoffs."""
+    return interpolate_frame_linear(prev, curr, smoothstep(progress))
+
+
+def sample_chunk_at(frames: Sequence[FrameState], elapsed_s: float, fps: float = 20.0) -> FrameState:
+    """Sample a 20 Hz FrameState sequence at arbitrary monotonic offset ``elapsed_s``."""
+    if not frames:
+        raise ValueError("frames sequence is empty")
+    if len(frames) == 1 or elapsed_s <= 0.0:
+        return frames[0].clone()
+    pos = float(elapsed_s) * float(fps)
+    idx0 = int(math.floor(pos))
+    if idx0 >= len(frames) - 1:
+        return frames[-1].clone()
+    frac = pos - idx0
+    return interpolate_frame_linear(frames[idx0], frames[idx0 + 1], frac)
+
+
+class ArdyRetargeter:
+    """Retargets ARDY CoreSkeleton27 chunks into Root-Locked AnyaDance FrameStates."""
+
+    def __init__(
+        self,
+        profile: BodyProfile | None = None,
+        safety: SafetyConfig | None = None,
+        *,
+        hmd_stabilize: bool = True,
+    ) -> None:
+        self.profile = profile or BodyProfile()
+        self.safety = safety or SafetyConfig()
+        self.hmd_stabilize = bool(hmd_stabilize)
+
+        self._scale: float = self.profile.height_m / _SOURCE_HEIGHT_M
+        profile_scale = self.profile.height_m / _CANONICAL_HEIGHT_M
+
+        # Compute rest joint anchors in Root-Locked AnyaDance space so rest T-pose
+        # matches AnyaDance canonical tracker mounts identically.
+        rest_shifted = CORE27_NEUTRAL_JOINTS.copy()
+        rest_shifted[:, 1] -= _REST_FLOOR_Y
+        rest_anchors_ardy = self._extract_device_anchors_single(rest_shifted)
+        self._mount_offsets: dict[str, np.ndarray] = {}
+        self._canonical_scaled: dict[str, np.ndarray] = {}
+        for dev in DEVICE_IDS:
+            rest_anya = (_R_180_Y @ rest_anchors_ardy[dev]) * self._scale
+            canonical = _CANONICAL_DEVICE_POSITIONS[dev] * profile_scale
+            self._canonical_scaled[dev] = canonical
+            self._mount_offsets[dev] = canonical - rest_anya
+
+    @staticmethod
+    def _extract_device_anchors_single(joints_27: np.ndarray) -> dict[str, np.ndarray]:
+        """Extract the 6 anatomical anchor points from a single (27, 3) frame."""
+        # Palm center lies halfway between Hand and HandEnd, rotating rigidly with Hand.
+        left_palm = 0.5 * (joints_27[_IDX_LEFT_HAND] + joints_27[_IDX_LEFT_HAND_END])
+        right_palm = 0.5 * (joints_27[_IDX_RIGHT_HAND] + joints_27[_IDX_RIGHT_HAND_END])
+        return {
+            "hmd": joints_27[_IDX_HEAD],
+            "left_controller": left_palm,
+            "right_controller": right_palm,
+            "hip": joints_27[_IDX_HIPS],
+            "left_foot": joints_27[_IDX_LEFT_FOOT],
+            "right_foot": joints_27[_IDX_RIGHT_FOOT],
+        }
+
+    def _clamp_position(self, pos: np.ndarray) -> Vec3:
+        max_abs = float(self.safety.max_position_abs_m) - 1e-3
+        max_y = float(self.safety.max_y_m) - 1e-3
+        x = max(-max_abs, min(max_abs, float(pos[0])))
+        y = max(0.0, min(max_y, float(pos[1])))
+        z = max(-max_abs, min(max_abs, float(pos[2])))
+        return (x, y, z)
+
+    def _stabilize_hmd(
+        self,
+        hmd_pos: np.ndarray,
+        hmd_rot_mat: np.ndarray,
+        mode: str,
+    ) -> tuple[np.ndarray, Quat]:
+        if not self.hmd_stabilize or mode == "off":
+            return hmd_pos, rotmat_to_quat_xyzw(hmd_rot_mat)
+        env = HMD_STABILIZE_MODES.get(mode, HMD_STABILIZE_MODES["idle"])
+        yaw_deg, pitch_deg, roll_deg = rotmat_to_yxz_euler_deg(hmd_rot_mat)
+        yaw_c = _soft_clamp(yaw_deg, env.max_yaw_deg)
+        pitch_c = _soft_clamp(pitch_deg, env.max_pitch_deg)
+        roll_c = _soft_clamp(roll_deg, env.max_roll_deg)
+        q_clamped = euler_rotation(pitch_deg=pitch_c, yaw_deg=yaw_c, roll_deg=roll_c)
+
+        ref = self._canonical_scaled["hmd"]
+        dx = float(hmd_pos[0] - ref[0])
+        dz = float(hmd_pos[2] - ref[2])
+        horiz = math.hypot(dx, dz)
+        if horiz > env.max_horiz_m and horiz > 1e-9:
+            ratio = _soft_clamp(horiz, env.max_horiz_m) / horiz
+            dx *= ratio
+            dz *= ratio
+        dy = (float(hmd_pos[1]) - float(ref[1])) * env.vertical_gain
+        pos_clamped = np.asarray((ref[0] + dx, ref[1] + dy, ref[2] + dz), dtype=np.float64)
+        return pos_clamped, q_clamped
+
+    def retarget_arrays(
+        self,
+        local_rot_mats: np.ndarray,
+        root_positions: np.ndarray,
+        root_heading: np.ndarray | None = None,
+        *,
+        stabilize_mode: str = "idle",
+    ) -> list[FrameState]:
+        """Convert ARDY Core27 numpy arrays into a list of Root-Locked FrameStates."""
+        global_rots, posed_joints = fk_core27(local_rot_mats, root_positions)
+        t_len = posed_joints.shape[0]
+        headings: np.ndarray | None = None
+        if root_heading is not None:
+            headings = np.asarray(root_heading, dtype=np.float64).reshape(-1)
+            if headings.shape[0] != t_len:
+                raise ValueError(f"root_heading length {headings.shape[0]} != frames {t_len}")
+
+        frames: list[FrameState] = []
+        for t in range(t_len):
+            theta = float(headings[t]) if headings is not None else _infer_heading_from_hips(global_rots[t, _IDX_HIPS])
+            r_align = _r_align_matrix(theta)
+            root_xz_origin = np.asarray((float(root_positions[t, 0]), 0.0, float(root_positions[t, 2])), dtype=np.float64)
+
+            anchors = self._extract_device_anchors_single(posed_joints[t])
+            devices: dict[str, DeviceState] = {}
+            for dev in DEVICE_IDS:
+                j_idx = _DEVICE_JOINT_INDEX[dev]
+                # Delta rotation in Root-Locked AnyaDance space (rest T-pose -> I).
+                r_delta = r_align @ global_rots[t, j_idx] @ _R_180_Y
+                joint_anya = (r_align @ (anchors[dev] - root_xz_origin)) * self._scale
+                pos = joint_anya + (r_delta @ self._mount_offsets[dev])
+
+                if dev == "hmd":
+                    pos, quat = self._stabilize_hmd(pos, r_delta, stabilize_mode)
+                else:
+                    q_delta = rotmat_to_quat_xyzw(r_delta)
+                    if dev == "left_controller":
+                        quat = quat_multiply(q_delta, LEFT_CANONICAL_QUAT)
+                    elif dev == "right_controller":
+                        quat = quat_multiply(q_delta, RIGHT_CANONICAL_QUAT)
+                    else:
+                        quat = q_delta
+                devices[dev] = DeviceState(
+                    position=self._clamp_position(pos),
+                    rotation=quat,
+                    valid=True,
+                    connected=True,
+                )
+
+            frames.append(
+                FrameState(
+                    devices=devices,
+                    controllers={name: ControllerState() for name in CONTROLLER_IDS},
+                )
+            )
+        return frames
+
+    def retarget_pose_dict(
+        self,
+        pose: Mapping[str, Any],
+        *,
+        stabilize_mode: str = "idle",
+    ) -> list[FrameState]:
+        """Convert a ``/pcvr/step`` JSON ``pose`` dictionary into FrameStates."""
+        local_rots = np.asarray(pose["local_rot_mats"], dtype=np.float64)
+        root_pos = np.asarray(pose["root_positions"], dtype=np.float64)
+        raw_heading = pose.get("root_heading")
+        headings = np.asarray(raw_heading, dtype=np.float64) if raw_heading is not None else None
+        return self.retarget_arrays(
+            local_rots,
+            root_pos,
+            headings,
+            stabilize_mode=stabilize_mode,
+        )

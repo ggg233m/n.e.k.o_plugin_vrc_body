@@ -514,6 +514,9 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         if path == "/policy/state":
             self._json(200, self.server.service.policy_state())
             return
+        if path == "/ardy/status":
+            self._json(200, self.server.service.ardy_status())
+            return
         if path == "/world/delta":
             query = parse_qs(urlsplit(self.path).query)
             def query_int(name: str, default: int) -> int:
@@ -763,6 +766,16 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.service.cognition_feedback(value)
             elif self.path == "/policy/prompt":
                 result = self.server.service.policy_prompt(value.get("text"))
+            elif self.path == "/ardy/mode":
+                result = self.server.service.ardy_set_enabled(bool(value.get("enabled")))
+            elif self.path == "/ardy/prompt":
+                result = self.server.service.ardy_set_prompt(
+                    value.get("prompt"),
+                    duration_s=value.get("duration_s", 4.0),
+                    immediate=value.get("immediate", True) is not False,
+                )
+            elif self.path == "/ardy/reset":
+                result = self.server.service.ardy_reset()
             elif self.path == "/shutdown":
                 result = {"accepted": True, "stopping": True}
                 shutdown_reason = "http:/shutdown"
