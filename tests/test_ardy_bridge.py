@@ -159,6 +159,8 @@ def test_ardy_bridge_prefetch_cutover_and_stale_fallback():
     assert client.calls[-1]["prompt"] == "A person waves happily."
     assert client.calls[-1]["constraint_mode"] == "sparse"
     assert client.calls[-1]["reset_history"] is True
+    assert bridge._current_chunk is not None and bridge._current_chunk.reanchored is False
+    assert abs(bridge._blend_duration_s - 0.2) < 1e-6  # explicit cutover uses crossfade_ms, not 800ms reanchor fade
     assert bridge.snapshot()["active_prompt"] == "A person waves happily."
     f_wave = composite.latest_frame()
     assert f_wave is not None

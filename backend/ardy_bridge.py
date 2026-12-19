@@ -577,7 +577,8 @@ class ArdyMotionBridge:
             frames=frames,
             regime=regime,
             explicit=bool(explicit),
-            reanchored=do_reset,
+            # 只有待机周期性静默重锚才走 800ms 慢淡入；显式表演切入保持 300ms 利落过渡，避免吞掉起跳/挥手前半段。
+            reanchored=periodic_reanchor,
         )
         gen_ms = resp.get("generation_ms")
         now_done = self._clock()
