@@ -34,12 +34,21 @@ from .ardy_retarget import (
 
 
 DEFAULT_ARDY_PROMPT = "A person stands calmly with relaxed arms."
-_OPEN_HAND_KEYWORDS = ("wave", "waving", "clap", "clapping", "high five", "salute", "open hand", "palm")
+_OPEN_HAND_KEYWORDS = ("wave", "waving", "clap", "clapping", "high five", "high-five", "salute", "open hand", "palm", "jumping jack")
+_FIST_HAND_KEYWORDS = ("box", "punch", "fist", "jab", "uppercut", "martial", "karate", "kung fu", "kick", "fight", "flex")
+
+
+def _prompt_hand_pose(prompt: str) -> str:
+    low = (prompt or "").lower()
+    if any(kw in low for kw in _FIST_HAND_KEYWORDS):
+        return "fist"
+    if any(kw in low for kw in _OPEN_HAND_KEYWORDS):
+        return "open"
+    return "relaxed"
 
 
 def _prompt_wants_open_hands(prompt: str) -> bool:
-    low = (prompt or "").lower()
-    return any(kw in low for kw in _OPEN_HAND_KEYWORDS)
+    return _prompt_hand_pose(prompt) == "open"
 
 
 @dataclass(frozen=True)
@@ -621,7 +630,7 @@ class ArdyMotionBridge:
         frames = self.retargeter.retarget_pose_dict(
             pose_dict,
             stabilize_mode=stab_mode,
-            open_hands=_prompt_wants_open_hands(prompt),
+            hand_pose=_prompt_hand_pose(prompt),
             preserve_relative_yaw=expressive_stationary,
             anchor_heading_rad=inherited_heading,
             anchor_origin_xz=inherited_origin,

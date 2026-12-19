@@ -139,7 +139,7 @@ BODY_EXPRESS = {
             "side": {"type": "string", "enum": ["auto", "left", "right", "both"], "default": "auto"},
             "intensity": {"type": "number", "minimum": 0, "maximum": 1, "description": "省略时使用该意图的自然默认强度"},
             "duration_ms": {"type": "integer", "minimum": 500, "maximum": 5000, "description": "省略时使用该意图的自然默认时长"},
-            "motion_prompt": {"type": "string", "maxLength": 320, "description": "可选：简短直接的英文全身动作描述（如 'A person waves both hands happily in the air.' / 'A person is dancing.' / 'A person kicks their right leg forward.'，避免冗长修饰或 'in place' 导致幅度变小），ARDY 在线时优先触发自然生成动作，离线时自动回退到 intent"},
+            "motion_prompt": {"type": "string", "maxLength": 320, "description": "可选：6–12 词具体动词英文全身动作短句（HumanML3D 风格），优先写明身体动作部位，例如 'A person raises both hands and waves enthusiastically.' / 'A person dances salsa, stepping rhythmically and moving both arms.' / 'A person does jumping jacks.' / 'A person shadow boxes, throwing left and right punches.' / 'A person claps their hands happily.' / 'A person throws a high kick.'。避免过空泛（如单写 'is dancing'）或超长多从句以及 'in place'，否则会稀释编码语义导致幅度偏小；ARDY 在线时优先触发，离线时回退到 intent"},
         },
         "required": ["intent"],
     },

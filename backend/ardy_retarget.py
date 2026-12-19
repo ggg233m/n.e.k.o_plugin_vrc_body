@@ -241,6 +241,18 @@ _OPEN_FINGER_BENDS: dict[str, float] = {
     "ring": 0.0,
     "pinky": 0.0,
 }
+_FIST_FINGER_BENDS: dict[str, float] = {
+    "thumb": 0.78,
+    "index": 0.90,
+    "middle": 0.92,
+    "ring": 0.92,
+    "pinky": 0.92,
+}
+_HAND_POSE_BENDS: dict[str, dict[str, float]] = {
+    "relaxed": _RELAXED_FINGER_BENDS,
+    "open": _OPEN_FINGER_BENDS,
+    "fist": _FIST_FINGER_BENDS,
+}
 
 
 def _quat_angle_deg(a: Quat, b: Quat) -> float:
@@ -286,6 +298,7 @@ def assess_chunk_health(
     p90_speed = hand_speeds[min(n - 1, int(n * 0.90))]
     max_speed = hand_speeds[-1]
     med_rot = hand_rot_dps[n // 2]
+    p90_rot = hand_rot_dps[min(n - 1, int(n * 0.90))]
     max_rot = hand_rot_dps[-1]
     min_hip_ratio = min(hip_ys) / max(0.2, rest_hip_y)
 
@@ -294,6 +307,7 @@ def assess_chunk_health(
         "p90_hand_speed_mps": round(p90_speed, 3),
         "max_hand_speed_mps": round(max_speed, 3),
         "median_hand_rot_dps": round(med_rot, 1),
+        "p90_hand_rot_dps": round(p90_rot, 1),
         "max_hand_rot_dps": round(max_rot, 1),
         "min_hip_y_ratio": round(min_hip_ratio, 3),
     }
@@ -307,10 +321,11 @@ def assess_chunk_health(
             return False, f"hand_pos_jitter(med={med_speed:.2f}mps,p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
         return True, None, metrics
 
-    # Expressive / locomotion chunks legitimately reach ~3.5-5 m/s and ~400 dps during
-    # rapid waving, dancing, or boxing; only reject genuine violent diffusion divergence.
-    if med_rot > 720.0 or max_rot > 2500.0:
-        return False, f"hand_rot_jitter(med={med_rot:.0f}dps,max={max_rot:.0f}dps)", metrics
+    # Expressive / locomotion chunks legitimately reach ~3.5-5 m/s and occasional single-frame
+    # fast wrist pronation snaps (~3500 dps at 20 Hz) during boxing punches; reject sustained
+    # violent rotation divergence via median/p90 rather than single-frame max_rot.
+    if med_rot > 720.0 or p90_rot > 1800.0:
+        return False, f"hand_rot_jitter(med={med_rot:.0f}dps,p90={p90_rot:.0f}dps,max={max_rot:.0f}dps)", metrics
     if p90_speed > 6.5 or max_speed > 10.5:
         return False, f"hand_pos_jitter(p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
     return True, None, metrics
@@ -614,6 +629,7 @@ class ArdyRetargeter:
         *,
         stabilize_mode: str = "idle",
         open_hands: bool = False,
+        hand_pose: str | None = None,
         preserve_relative_yaw: bool = False,
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
@@ -627,7 +643,8 @@ class ArdyRetargeter:
             headings = np.asarray(root_heading, dtype=np.float64).reshape(-1)
             if headings.shape[0] != t_len:
                 raise ValueError(f"root_heading length {headings.shape[0]} != frames {t_len}")
-        bends_template = _OPEN_FINGER_BENDS if open_hands else _RELAXED_FINGER_BENDS
+        resolved_pose = (hand_pose or ("open" if open_hands else "relaxed")).strip().lower()
+        bends_template = _HAND_POSE_BENDS.get(resolved_pose, _RELAXED_FINGER_BENDS)
         frame0_theta = (
             float(headings[0])
             if headings is not None
@@ -751,6 +768,7 @@ class ArdyRetargeter:
         *,
         stabilize_mode: str = "idle",
         open_hands: bool = False,
+        hand_pose: str | None = None,
         preserve_relative_yaw: bool = False,
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
@@ -767,6 +785,7 @@ class ArdyRetargeter:
             headings,
             stabilize_mode=stabilize_mode,
             open_hands=open_hands,
+            hand_pose=hand_pose,
             preserve_relative_yaw=preserve_relative_yaw,
             anchor_heading_rad=anchor_heading_rad,
             anchor_origin_xz=anchor_origin_xz,

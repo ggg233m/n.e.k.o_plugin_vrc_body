@@ -307,9 +307,12 @@ def test_assess_chunk_health_accepts_calm_and_rejects_twitch_or_crouch():
     ok, reason, _ = assess_chunk_health(calm, fps=20.0, mode="idle", profile=retargeter.profile)
     assert ok is True and reason is None
 
-    # Open hands mode -> fingers 0.0
+    # Open hands and fist hand poses -> distinct finger curl targets
     wave = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="expressive", open_hands=True)
     assert wave[0].controllers["right_controller"].finger_bends["middle"] == 0.0
+    fist = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="expressive", hand_pose="fist")
+    assert fist[0].controllers["right_controller"].finger_bends["middle"] >= 0.85
+    assert fist[0].controllers["left_controller"].finger_bends["thumb"] >= 0.70
 
     # High-frequency wrist twitch (alternating +60/-60 deg every 50ms = 2400 dps) -> rejected in idle and expressive
     rots_j, roots_j, headings_j = _rest_pose(frames=10)
@@ -320,6 +323,14 @@ def test_assess_chunk_health_accepts_calm_and_rejects_twitch_or_crouch():
     assert ok_j is False and reason_j is not None and "jitter" in reason_j
     ok_je, reason_je, _ = assess_chunk_health(jitter, fps=20.0, mode="expressive", profile=retargeter.profile)
     assert ok_je is False and reason_je is not None and "jitter" in reason_je
+
+    # Single-frame fast wrist pronation snap (~3500 dps on 1 frame out of 20 during boxing jab) -> accepted in expressive
+    rots_snap, roots_snap, headings_snap = _rest_pose(frames=20)
+    for t in range(10, 20):
+        rots_snap[t, 10] = _rx(175.0)
+    snap_frames = retargeter.retarget_arrays(rots_snap, roots_snap, headings_snap, stabilize_mode="expressive", hand_pose="fist")
+    ok_snap, reason_snap, snap_m = assess_chunk_health(snap_frames, fps=20.0, mode="expressive", profile=retargeter.profile)
+    assert ok_snap is True and reason_snap is None and snap_m["max_hand_rot_dps"] > 3000.0
 
     # Vigorous expressive waving (~3.8 m/s, ~400 dps) -> accepted in expressive mode, rejected in idle
     rots_w, roots_w, headings_w = _rest_pose(frames=10)

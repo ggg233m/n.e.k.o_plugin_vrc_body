@@ -120,6 +120,13 @@ def test_compile_motion_directive_regimes_and_slam_protection():
     )
     assert p_walk_exp == "A person waves while walking." and s_walk_exp == "walking"
 
+    from neko_anyadance_body.backend.ardy_bridge import _prompt_hand_pose
+    assert _prompt_hand_pose("A person shadow boxes, throwing left and right punches.") == "fist"
+    assert _prompt_hand_pose("A person throws a high kick.") == "fist"
+    assert _prompt_hand_pose("A person raises both hands and waves enthusiastically.") == "open"
+    assert _prompt_hand_pose("A person does jumping jacks.") == "open"
+    assert _prompt_hand_pose("A person stands calmly with relaxed arms.") == "relaxed"
+
 
 def test_ardy_bridge_prefetch_cutover_and_stale_fallback():
     now = [100.0]
