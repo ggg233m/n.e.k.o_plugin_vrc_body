@@ -540,14 +540,14 @@ class ArdyMotionBridge:
             and chain_len >= chain_limit
         )
         do_reset = bool(pending_reset or periodic_reanchor)
-        # 静止显式表演（跳舞、扭胯、踢腿、原地转圈）使用 sparse 约束：只锚定起点帧 0，放开后段骨盆与朝向。
+        # 静止显式表演（跳舞、拳击、开合跳、踢腿、原地转圈）使用 free 2-pass 纯文本 CFG（对齐 NVIDIA 官方交互 Demo）：
+        # 彻底移除根约束分支 2.0*(cstr-uncond) 把身体往原地静立拉回的阻力，且始终用 4 帧（0.2s=1 token）短历史命中预热 (44, False) 2-pass 图！
         expressive_stationary = bool(explicit is not None and regime == "idle")
-        constraint_mode = "sparse" if expressive_stationary else "dense"
+        constraint_mode = "free" if expressive_stationary else "dense"
 
         # 真无缝切换（对齐 NVIDIA ARDY 官方 DEFAULT_HISTORY_CROP_LENGTH=4）：
-        # 切换提示词或运动状态时，不清空历史，而是从当前播放块前方 ~0.4s 的 4 帧对齐检查点
-        # 切出 4 帧（0.2s = 1 token）短历史续写——既由 ARDY 神经网络按物理力学生成自然衔接，
-        # 又摆脱 20 帧旧动作惯性，同时直接命中 Graph-Replay（~240ms）。
+        # 切换提示词或表演续段均采用 4 帧短历史，既由 ARDY 神经网络按物理力学生成自然衔接，
+        # 又摆脱 20 帧旧动作惯性与 3-pass 根约束阻力，同时命中更快的 2-pass Graph-Replay（~160ms）。
         prompt_or_regime_changed = (
             cur is not None and (cur.prompt != prompt or cur.regime != regime)
         )
@@ -555,7 +555,7 @@ class ArdyMotionBridge:
         branch_seq: int | None = None
         history_frames: int | None = None
         if not do_reset and cur is not None:
-            if prompt_or_regime_changed:
+            if prompt_or_regime_changed or expressive_stationary:
                 history_frames = max(4, (int(self.settings.switch_history_frames) // 4) * 4)
             if (urgent or regime_changed) and cur.started_at is not None and cur.seq > 0:
                 cur_elapsed = max(0.0, now - cur.started_at)

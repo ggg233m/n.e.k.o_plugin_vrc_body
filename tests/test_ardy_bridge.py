@@ -159,7 +159,7 @@ def test_ardy_bridge_prefetch_cutover_and_stale_fallback():
     now[0] += 0.3  # cur at frame 6 -> lead 8 -> branch_frame = 16 (t = 0.80s)
     assert bridge.step_once_for_test() is True
     assert client.calls[-1]["prompt"] == "A person waves happily."
-    assert client.calls[-1]["constraint_mode"] == "sparse"
+    assert client.calls[-1]["constraint_mode"] == "free"
     assert client.calls[-1]["reset_history"] is False
     assert client.calls[-1]["history_frames"] == 4
     assert client.calls[-1]["branch_frame"] == 16
