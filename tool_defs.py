@@ -535,3 +535,68 @@ BODY_CHATBOX = {
         "required": ["text"],
     },
 }
+
+VRC_NAV_BRIEF = {
+    "name": "vrc_nav_brief",
+    "description": (
+        "一跳读取后端 NavMesh 全局空间简报：静态地图记忆（按 static_rev 增量跳过以保 KV Cache）、"
+        "当前位置/朝向/三向余隙/在房玩家名单（含 VRChat 日志权威人数与镜面倒影过滤）、"
+        "近期新增地标与导航事件、恢复建议，以及可选第一人称 3D SoM 标号图（#1/#2...）或俯视栅格图。"
+        "启用在线 NavMesh 建图时优先用本工具了解环境与房间地图。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "with_image": {
+                "type": "string",
+                "enum": ["none", "som", "overview", "both"],
+                "default": "som",
+                "description": "som=注入带 #1/#2 3D 标号的第一人称画面；overview=注入标注俯视图；none=仅文字",
+            },
+            "query": {"type": "string", "maxLength": 80, "description": "可选：按名称/语义检索地图地标与历史记忆"},
+            "since_static_rev": {"type": "string", "maxLength": 32, "description": "上次返回的 cursors.static_rev，未变则省略静态段"},
+            "since_entity_seq": {"type": "integer", "minimum": 0, "default": 0},
+            "since_event_seq": {"type": "integer", "minimum": 0, "default": 0},
+        },
+        "required": [],
+    },
+}
+
+VRC_NAV_ACT = {
+    "name": "vrc_nav_act",
+    "description": (
+        "统一后端 NavMesh 高层移动与社交跟随入口（薄外壳直转后端）："
+        "goto（按 3D SoM 标号 mark='#1' / 地标 query / 区域 zone / 前沿 frontier / 方向 direction / 玩家 player 寻路避障前往）、"
+        "find_and_goto（边探索未知区域边找目标，一发现立即 0 延迟接力前往）、"
+        "follow（10 Hz 本地社交跟随：保持舒适距离、停驻面向、拐弯自动追寻扫视，单人空房自动拒收）、"
+        "approach_player（单次走近玩家并面向后停止）、explore（自主探索未知区域）、cancel（取消当前导航/跟随）。"
+        "wait_s=0 立即异步返回；wait_s>0 在后端事件驱动等到到达/跟丢后带回执与最新画面返回。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["goto", "find_and_goto", "follow", "approach_player", "explore", "cancel"],
+            },
+            "mark": {"type": "string", "maxLength": 16, "description": "3D SoM 标号（如 '#1'）"},
+            "query": {"type": "string", "maxLength": 80, "description": "地标关键词（如 'mirror'、'dark door'、'sofa'）"},
+            "affordance": {"type": "string", "enum": ["sit", "mirror", "portal", "door", "screen", "interact"]},
+            "category": {"type": "string", "maxLength": 32},
+            "entity_id": {"type": "string", "maxLength": 64},
+            "zone": {"type": "string", "maxLength": 32, "description": "区域 ID（如 'ORG'、'Z1'）"},
+            "frontier": {"type": "string", "maxLength": 16, "description": "未知前沿 ID（如 'F1'）"},
+            "direction": {"type": "string", "maxLength": 24, "description": "相对或罗盘方向（如 'front'/'left'/'N'）"},
+            "bearing_deg": {"type": "number", "minimum": -180.0, "maximum": 180.0},
+            "dist_m": {"type": "number", "minimum": 0.4, "maximum": 12.0},
+            "player": {"type": "string", "maxLength": 64, "description": "玩家名、P1/P2 或留空跟最近玩家"},
+            "stop_dist_m": {"type": "number", "minimum": 0.9, "maximum": 4.0, "default": 1.6},
+            "resume_dist_m": {"type": "number", "minimum": 1.25, "maximum": 6.0},
+            "max_lost_s": {"type": "number", "minimum": 4.0, "maximum": 45.0, "default": 12.0},
+            "wait_s": {"type": "number", "minimum": 0.0, "maximum": 60.0, "default": 0.0, "description": "0=异步快返；>0=服务端事件等待并带回执"},
+            "with_image": {"type": "string", "enum": ["none", "som", "overview", "both"], "default": "none"},
+            "auto_cancel": {"type": "boolean", "default": True},
+        },
+        "required": ["action"],
+    },
+}

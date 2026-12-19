@@ -182,6 +182,9 @@ def _compact_status(st: dict[str, Any]) -> dict[str, Any]:
             "last_error": (sem.get("vlm") or {}).get("last_error") if isinstance(sem.get("vlm"), dict) else None,
             "active_landmark": sem.get("active_landmark"),
         },
+        "mirror_guard": st.get("mirror_guard"),
+        "follow_goal": st.get("follow_goal"),
+        "vrchat_log": st.get("vrchat_log"),
         "recording": None if not isinstance(rec, dict) else {
             "keyframes": rec.get("keyframes"),
             "images": rec.get("images"),
@@ -782,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
                 ov["bytes"] = len(raw)
 
     if cmd == "brief":
-        img_mode = "som" if args.som_out else ("overview" if args.ov_out else "none")
+        img_mode = "both" if (args.som_out and args.ov_out) else ("som" if args.som_out else ("overview" if args.ov_out else "none"))
         res = cli.get("/worldmodel/navmesh/brief", {
             "since_static_rev": args.since_rev,
             "since_entity_seq": max(0, int(args.since_entity)),
@@ -809,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(res)
 
     if cmd == "find-goto":
-        img_mode = "som" if args.som_out else ("overview" if args.ov_out else "none")
+        img_mode = "both" if (args.som_out and args.ov_out) else ("som" if args.som_out else ("overview" if args.ov_out else "none"))
         if args.wait:
             ws = _clamp(float(args.timeout), 1.0, 90.0)
             body_fg: dict[str, Any] = {
@@ -861,7 +864,7 @@ def main(argv: list[str] | None = None) -> int:
         }))
 
     if cmd == "act":
-        img_mode = "som" if args.som_out else ("overview" if args.ov_out else "none")
+        img_mode = "both" if (args.som_out and args.ov_out) else ("som" if args.som_out else ("overview" if args.ov_out else "none"))
         ws = _clamp(float(args.wait_s), 0.0, 90.0)
         body_a: dict[str, Any] = {
             "action": args.intent,

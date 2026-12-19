@@ -37,6 +37,8 @@ from .tool_defs import (
     BODY_STOP,
     BODY_TURN,
     VRC_AUTONOMY_GOAL,
+    VRC_NAV_ACT,
+    VRC_NAV_BRIEF,
     VRC_WANDER_STEP,
     VRC_SEMANTIC_COMMIT,
     VRC_VISION_FRAME,
@@ -225,6 +227,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         self._chatbox_relay: ChatboxRelay | None = None
         # 视觉状态独立于 60 Hz 身体调度器；后端可以发布观测而不改变 VMC 待机路径。
         self._vision: Any | None = None
+        self._navmesh: Any | None = None
         # 宿主以 asyncio.run() 执行每个生命周期/入口，那个事件循环会在入口返回
         # 后关闭；长驻桥接必须拥有独立线程和事件循环，不能挂在 startup 的临时 loop。
         self._world_bridge_thread: threading.Thread | None = None
@@ -423,6 +426,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             self._vmc_idle = self._backend_client.vmc_idle
             self._host_vmc = self._backend_client.host_vmc
             self._vision = self._backend_client.vision
+            self._navmesh = self._backend_client.navmesh
             # 后端进程已重建，世界修订号从新实例重新开始。
             self._llm_consumed_revision = 0
             self._llm_pending_revision = 0
@@ -436,6 +440,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             self._vmc_idle = None
             self._host_vmc = None
             self._vision = None
+            self._navmesh = None
         # 安装包里的静态 entry 索引可能落后于热更新源码。给 Agent 注册独立的
         # 任务级别名，避免它把“走到墙后”误塞给 body_arm_pose 之类的低层命令。
         self._register_agent_entries()
@@ -506,6 +511,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         self._host_vmc = None
         self._vmc_idle = None
         self._vision = None
+        self._navmesh = None
         return Ok({"status": "stopped"})
 
     def _register_agent_entries(self) -> None:
@@ -3296,6 +3302,153 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         if not self._backend_client:
             return Ok({"accepted": False, "reason": "backend is not initialized"})
         return Ok(await asyncio.to_thread(self._backend_client.autonomy.disarm, normalized_reason))
+
+    def _push_nav_embedded_images(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+        """剥离后端简报/回执中的大块 base64 并按标准 image part 注入当前会话，保持工具返回紧凑。"""
+        out = dict(payload)
+        parts: list[dict[str, Any]] = []
+
+        def _extract_from(box: dict[str, Any]) -> None:
+            som = box.get("som_frame")
+            if isinstance(som, Mapping):
+                som_copy = dict(som)
+                b64 = som_copy.pop("jpeg_base64", None)
+                box["som_frame"] = som_copy
+                if isinstance(b64, str) and b64 and len(b64) <= _FRAME_MAX_BASE64_CHARS:
+                    try:
+                        parts.append({"type": "image", "data": base64.b64decode(b64, validate=True), "mime": "image/jpeg"})
+                    except Exception:  # noqa: BLE001
+                        pass
+            ov = box.get("overview")
+            if isinstance(ov, Mapping):
+                ov_copy = dict(ov)
+                b64 = ov_copy.pop("png_base64", None)
+                box["overview"] = ov_copy
+                if isinstance(b64, str) and b64 and len(b64) <= _FRAME_MAX_BASE64_CHARS:
+                    try:
+                        parts.append({"type": "image", "data": base64.b64decode(b64, validate=True), "mime": "image/png"})
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        _extract_from(out)
+        if isinstance(out.get("receipt"), Mapping):
+            rec_copy = dict(out["receipt"])
+            _extract_from(rec_copy)
+            out["receipt"] = rec_copy
+
+        pushed = 0
+        if parts:
+            try:
+                self.push_message(
+                    source="neko_anyadance_body.navmesh",
+                    ai_behavior="read",
+                    parts=parts,
+                )
+                pushed = len(parts)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug("NavMesh image push failed: %s", exc)
+        return out, pushed
+
+    @llm_tool(**VRC_NAV_BRIEF)
+    async def vrc_nav_brief(
+        self,
+        *,
+        with_image: Any = "som",
+        query: Any = None,
+        since_static_rev: Any = None,
+        since_entity_seq: Any = 0,
+        since_event_seq: Any = 0,
+        **_: Any,
+    ):
+        nav = self._navmesh
+        if nav is None:
+            return Ok({"ok": False, "available": False, "reason": "backend_unavailable"})
+        img_mode = _enum("with_image", with_image or "som", ("none", "som", "overview", "both"))
+        s_ent = _integer("since_entity_seq", 0 if since_entity_seq is None else since_entity_seq, minimum=0, maximum=10_000_000)
+        s_ev = _integer("since_event_seq", 0 if since_event_seq is None else since_event_seq, minimum=0, maximum=10_000_000)
+        q_s = None if query is None or not str(query).strip() else str(query).strip()[:80]
+        rev_s = None if since_static_rev is None or not str(since_static_rev).strip() else str(since_static_rev).strip()[:32]
+        res = await asyncio.to_thread(
+            nav.brief,
+            since_static_rev=rev_s,
+            since_entity_seq=s_ent,
+            since_event_seq=s_ev,
+            with_image=img_mode,
+            query=q_s,
+        )
+        if isinstance(res, Mapping):
+            clean, pushed = self._push_nav_embedded_images(res)
+            if pushed > 0:
+                clean["images_submitted"] = pushed
+            return Ok(clean)
+        return Ok(res)
+
+    @llm_tool(**VRC_NAV_ACT)
+    async def vrc_nav_act(
+        self,
+        *,
+        action: Any,
+        mark: Any = None,
+        query: Any = None,
+        affordance: Any = None,
+        category: Any = None,
+        entity_id: Any = None,
+        zone: Any = None,
+        frontier: Any = None,
+        direction: Any = None,
+        bearing_deg: Any = None,
+        dist_m: Any = None,
+        player: Any = None,
+        stop_dist_m: Any = 1.6,
+        resume_dist_m: Any = None,
+        max_lost_s: Any = 12.0,
+        wait_s: Any = 0.0,
+        with_image: Any = "none",
+        auto_cancel: Any = True,
+        **_: Any,
+    ):
+        nav = self._navmesh
+        if nav is None:
+            return Ok({"ok": False, "reason": "backend_unavailable"})
+        act_s = _enum("action", action, ("goto", "find_and_goto", "follow", "approach_player", "explore", "cancel"))
+        img_mode = _enum("with_image", with_image or "none", ("none", "som", "overview", "both"))
+        w_s = _number("wait_s", 0.0 if wait_s is None else wait_s, minimum=0.0, maximum=60.0)
+        sd = _number("stop_dist_m", 1.6 if stop_dist_m is None else stop_dist_m, minimum=0.9, maximum=4.0)
+        ml = _number("max_lost_s", 12.0 if max_lost_s is None else max_lost_s, minimum=4.0, maximum=45.0)
+        payload: dict[str, Any] = {
+            "action": act_s,
+            "wait_s": w_s,
+            "with_image": img_mode,
+            "stop_dist_m": sd,
+            "max_lost_s": ml,
+            "auto_cancel": bool(auto_cancel),
+        }
+        if resume_dist_m is not None:
+            payload["resume_dist_m"] = _number("resume_dist_m", resume_dist_m, minimum=1.25, maximum=6.0)
+        if bearing_deg is not None:
+            payload["bearing_deg"] = _number("bearing_deg", bearing_deg, minimum=-180.0, maximum=180.0)
+        if dist_m is not None:
+            payload["dist_m"] = _number("dist_m", dist_m, minimum=0.4, maximum=12.0)
+        for k, v, lim in (
+            ("mark", mark, 16),
+            ("query", query, 80),
+            ("affordance", affordance, 24),
+            ("category", category, 32),
+            ("entity_id", entity_id, 64),
+            ("zone", zone, 32),
+            ("frontier", frontier, 16),
+            ("direction", direction, 24),
+            ("player", player, 64),
+        ):
+            if v is not None and str(v).strip():
+                payload[k] = str(v).strip()[:lim]
+        res = await asyncio.to_thread(nav.act, payload)
+        if isinstance(res, Mapping):
+            clean, pushed = self._push_nav_embedded_images(res)
+            if pushed > 0:
+                clean["images_submitted"] = pushed
+            return Ok(clean)
+        return Ok(res)
 
 
 __all__ = ["NekoAnyadanceBodyPlugin"]

@@ -7531,3 +7531,148 @@ def test_mirror_plane_guard_barrier_clipping_clearance_reflection_and_standoff()
     chosen_vp, (gx, gy), _sd = nav._pick_landmark_goal(sm, close_vp, g_stand, (0.5, 0.0))
     assert math.hypot(gx - 3.0, gy - 0.0) >= 1.85 and gx < 1.2
     assert abs(chosen_vp["view_xy_world"][0] - gx) < 0.02
+
+
+def test_backend_vrchat_log_watcher_solo_gate_both_images_and_thin_shell(tmp_path: Path, monkeypatch, capsys) -> None:
+    """后端内置 VRChatLogWatcher 单人房门控/多人增删/切房/文件轮转 + brief(both) + CLI 状态透出 + 薄外壳代理回归。"""
+    import base64
+    import importlib.util
+    import json
+    import os
+    import time
+    from types import SimpleNamespace
+    from tests import _bootstrap  # noqa: F401
+    from neko_anyadance_body.backend.client import BackendClient, RemoteNavmesh
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from neko_anyadance_body.backend.service import BackendService
+    from neko_anyadance_body.backend.vrchat_log import VRChatLogWatcher
+    from neko_anyadance_body.backend.world_state import WorldStateStore
+
+    # 1) 后端内置 VRChatLogWatcher：首扫单人房 -> 权威门控 YOLO 幽灵 av_7 & follow 拒收
+    log_dir = tmp_path / "vrc_logs"
+    log_dir.mkdir()
+    log1 = log_dir / "output_log_2026-12-20_01-00-00.txt"
+    log1.write_text(
+        "\n".join([
+            "2026.12.20 01:00:01 Debug      -  [Behaviour] Joining wrld_aaaaaaaa-1111:12345~private",
+            "2026.12.20 01:00:01 Debug      -  [Behaviour] Entering Room: Spring and you",
+            "2026.12.20 01:00:02 Debug      -  [Behaviour] OnPlayerJoined HostMe (usr_local-0001)",
+            '2026.12.20 01:00:03 Debug      -  [Behaviour] Initialized PlayerAPI "HostMe" is local',
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    ws = WorldStateStore()
+    watcher = VRChatLogWatcher(ws, log_dir=log_dir, poll_interval_s=0.1)
+    st0 = watcher.poll_once()
+    assert st0["active"] is True
+    assert st0["world_id"] == "wrld_aaaaaaaa-1111"
+    assert st0["room_name"] == "Spring and you"
+    assert st0["local_player"] == "HostMe"
+    assert st0["other_players_count"] == 0
+
+    nav = OnlineNavigator(
+        motion_history=lambda: [],
+        send_move=lambda f, ms: None,
+        send_turn=lambda d: None,
+        stop_motion=lambda: None,
+        drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(world_scale=1.0),
+    )
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda _s: True))
+    svc = BackendService.__new__(BackendService)
+    svc.navmesh = nav
+    svc.world_state = ws
+    svc.vrchat_log = watcher
+    # 注入一个单人房 YOLO 误检幽灵 av_7，验证被 vrchat_log 单人房门控彻底挡住
+    ws.ingest(entities=[{
+        "id": "avatar:session:7",
+        "label": "person",
+        "confidence": 0.85,
+        "bbox": [0.35, 0.20, 0.55, 0.85],
+        "source": ["yolo"],
+        "ttl_s": 30.0,
+    }], source="yolo")
+    svc.vision = SimpleNamespace(snapshot=ws.snapshot)
+    nav._players_provider = svc._collect_players_context
+
+    p_solo = svc._collect_players_context()
+    assert p_solo["vrchat_log_active"] is True
+    assert p_solo["in_world_count"] == 0
+    assert p_solo["visible"] == []  # 单人房幽灵 av_7 被权威屏蔽
+    assert p_solo["vrchat_world_id"] == "wrld_aaaaaaaa-1111"
+    fl_refuse = nav.follow_player()
+    assert fl_refuse["ok"] is False and fl_refuse["reason"] == "no_other_players_in_world"
+
+    # 2) 好友进房 -> 放行名单与视觉；好友离房 -> 恢复单人房门控；切房 + 日志轮转
+    with log1.open("a", encoding="utf-8") as f:
+        f.write("2026.12.20 01:02:00 Debug      -  [Behaviour] OnPlayerJoined Alice (usr_alice-0002)\n")
+    st1 = watcher.poll_once()
+    assert st1["other_players_count"] == 1 and st1["other_players"] == ["Alice"]
+    p_multi = svc._collect_players_context()
+    assert p_multi["in_world_count"] == 1 and p_multi["roster"] == ["Alice"]
+    assert len(p_multi["visible"]) == 1  # 多人房正常放行视觉人物
+
+    with log1.open("a", encoding="utf-8") as f:
+        f.write("2026.12.20 01:03:00 Debug      -  [Behaviour] OnPlayerLeft Alice (usr_alice-0002)\n")
+    st2 = watcher.poll_once()
+    assert st2["other_players_count"] == 0
+    assert svc._collect_players_context()["visible"] == []
+
+    # 新日志文件轮转（VRChat 重启）
+    log2 = log_dir / "output_log_2026-12-20_02-00-00.txt"
+    log2.write_text(
+        "2026.12.20 02:00:01 Debug      -  [Behaviour] Joining wrld_bbbbbbbb-2222:999\n"
+        "2026.12.20 02:00:01 Debug      -  [Behaviour] Entering Room: Mirror Lounge\n",
+        encoding="utf-8",
+    )
+    t_future = time.time() + 10.0
+    os.utime(log2, (t_future, t_future))
+    st3 = watcher.poll_once()
+    assert st3["log_file"] == log2.name and st3["world_id"] == "wrld_bbbbbbbb-2222" and st3["room_name"] == "Mirror Lounge"
+
+    # 3) navmesh_status 暴露 vrchat_log + navmesh_brief(with_image="both") 同时返回 som_frame 与 overview
+    ns = svc.navmesh_status()
+    assert ns["vrchat_log"]["active"] is True and ns["vrchat_log"]["world_id"] == "wrld_bbbbbbbb-2222"
+    svc.autonomy = SimpleNamespace(snapshot=lambda: {"armed": True, "armed_left_s": 100.0})
+    svc.world_model = None
+    svc.navmesh_memory = SimpleNamespace()
+    monkeypatch.setattr(svc, "navmesh_som_frame", lambda **kw: {"available": True, "jpeg_base64": base64.b64encode(b"fakejpg").decode("ascii"), "marks": []})
+    monkeypatch.setattr(nav, "grid_view", lambda **kw: {"available": True, "png_base64": base64.b64encode(b"fakepng").decode("ascii")})
+    br_both = svc.navmesh_brief(with_image="both")
+    assert br_both["som_frame"]["available"] is True and br_both["overview"]["available"] is True
+
+    # 4) dsh_nav_ctl.py _compact_status 透出 mirror_guard/follow_goal/vrchat_log & --som-out + --ov-out 走 both
+    spec = importlib.util.spec_from_file_location("dsh_ctl_vl", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    comp = ctl._compact_status({
+        "running": True,
+        "mode": "idle",
+        "mirror_guard": {"active_mirrors": 1, "points_clipped": 42},
+        "follow_goal": {"state": "holding", "tag": "Alice"},
+        "vrchat_log": {"active": True, "other_players_count": 1},
+    })
+    assert comp["mirror_guard"]["active_mirrors"] == 1
+    assert comp["follow_goal"]["state"] == "holding"
+    assert comp["vrchat_log"]["active"] is True
+    got_calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(ctl.NavClient, "get", lambda self, p, params=None, **kw: (got_calls.append((p, params)) or {"ok": True}))
+    assert ctl.main(["brief", "--som-out", str(tmp_path / "a.jpg"), "--ov-out", str(tmp_path / "b.png")]) == 0
+    _ = json.loads(capsys.readouterr().out)
+    assert got_calls[-1][0] == "/worldmodel/navmesh/brief" and got_calls[-1][1]["with_image"] == "both"
+
+    # 5) RemoteNavmesh 并发 HTTP 转发代理
+    bc = BackendClient({}, tmp_path, state_dir=tmp_path)
+    assert isinstance(bc.navmesh, RemoteNavmesh)
+    reqs: list[tuple[str, str, object, bool]] = []
+    monkeypatch.setattr(
+        bc, "request",
+        lambda m, p, payload=None, *, timeout_s=3.0, concurrent=False: (
+            reqs.append((m, p, payload, concurrent)) or {"ok": True}
+        ),
+    )
+    assert bc.navmesh.brief(with_image="som", query="mirror")["ok"] is True
+    assert reqs[-1][0] == "GET" and "with_image=som" in reqs[-1][1] and reqs[-1][3] is True
+    assert bc.navmesh.act({"action": "follow", "player": "Alice", "wait_s": 5.0})["ok"] is True
+    assert reqs[-1][0] == "POST" and reqs[-1][1] == "/worldmodel/navmesh/act" and reqs[-1][3] is True

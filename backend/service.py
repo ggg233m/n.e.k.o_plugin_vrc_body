@@ -55,6 +55,7 @@ from .vision import (
 )
 from .world_state import WorldStateStore
 from .world_model import WorldModel
+from .vrchat_log import VRChatLogWatcher
 from .time_alignment import TimeAlignmentBuffer
 from .nav_memory import NavMemoryStore, config_from_plugin as nav_memory_config, world_dir_name
 from .nav_online import OnlineNavConfig, OnlineNavigator
@@ -289,9 +290,12 @@ class BackendService:
         vision_source: FrameSource | None = None,
         vision_detector: FrameDetector | None = None,
         vision_source_factory: Callable[[], FrameSource] | None = None,
+        vrchat_log_dir: str | Path | None = None,
     ) -> None:
         self.config = PluginConfig.from_mapping(config_data)
         self.config_dir = Path(config_dir)
+        self._vrchat_log_dir = vrchat_log_dir
+        self.vrchat_log: VRChatLogWatcher | None = None
         # 运行时写盘一律走 state_dir，绝不落回 config_dir。宿主把安装目录当成包
         # 内容的指纹：start_plugin 先比对 plugin.meta.json 里的 source_files，一
         # 致就直接用打包期算好的元数据，不一致就回落到起一个 worker 子进程去真
@@ -642,6 +646,8 @@ class BackendService:
     def navmesh_status(self, include_grid: bool = False,
                        layer: str = "tristate", annotate: bool = False) -> dict[str, Any]:
         status = self.navmesh.status()
+        vl = getattr(self, "vrchat_log", None)
+        status["vrchat_log"] = vl.status() if vl is not None else {"active": False}
         if include_grid:
             view = self.navmesh.grid_view(layer, annotate=True) if annotate else self.navmesh.grid_view(layer)
             status["grid_png_base64"] = None if view is None else view.pop("png_base64")
@@ -707,7 +713,7 @@ class BackendService:
                 snap = ws_store.snapshot() or {}
         except Exception:  # noqa: BLE001
             return {}, False
-        vrchat_log_active = False
+        vrchat_log_active = bool(getattr(self, "vrchat_log", None) is not None and self.vrchat_log.active)
         for e in snap.get("entities") or ():
             if not isinstance(e, dict):
                 continue
@@ -914,6 +920,13 @@ class BackendService:
             "roster": roster[:16],
             "visible": visible_players[:6],
         }
+        vl = getattr(self, "vrchat_log", None)
+        if vl is not None and vl.active:
+            vst = vl.status()
+            if vst.get("world_id"):
+                out_p["vrchat_world_id"] = vst["world_id"]
+            if vst.get("room_name"):
+                out_p["vrchat_room_name"] = vst["room_name"]
         if reflections_filtered > 0:
             out_p["reflections_filtered"] = reflections_filtered
         return out_p
@@ -1168,7 +1181,7 @@ class BackendService:
         except (TypeError, ValueError):
             s_ev = 0
         img_mode = str(with_image or "none").strip().lower()
-        if img_mode not in ("none", "som", "overview"):
+        if img_mode not in ("none", "som", "overview", "both"):
             img_mode = "none"
 
         ctx = self.navmesh_context(
@@ -1219,7 +1232,7 @@ class BackendService:
             "matched_history": ctx.get("matched_history"),
             "recovery_options": rec_opts,
         }
-        if img_mode == "som":
+        if img_mode in ("som", "both"):
             som = self.navmesh_som_frame(max_width=max_width)
             out["som_frame"] = som
             if som.get("marks"):
@@ -1228,7 +1241,7 @@ class BackendService:
                     for m in som["marks"][:8]
                 )
                 prompt_parts.append(f"SOM_MARKS: {m_s}")
-        elif img_mode == "overview":
+        if img_mode in ("overview", "both"):
             out["overview"] = self.navmesh.grid_view(layer="tristate", annotate=True)
         out["prompt_text"] = "\n".join(prompt_parts)
         return out
@@ -1242,7 +1255,7 @@ class BackendService:
         data = dict(payload) if isinstance(payload, Mapping) else {}
         action = str(data.get("action") or data.get("intent") or "goto").strip().lower()
         with_image = str(data.get("with_image") or "none").strip().lower()
-        if with_image not in ("none", "som", "overview"):
+        if with_image not in ("none", "som", "overview", "both"):
             with_image = "none"
         try:
             wait_s = max(0.0, min(90.0, float(data.get("wait_s") or 0.0)))
@@ -1913,6 +1926,16 @@ class BackendService:
                                if self.action_timeline is not None else None),
                 )
                 self.driver_log.start()
+                if self._vrchat_log_dir is not None or (
+                    not self.dry_run
+                    and os.getenv("VRC_DISABLE_LOG_WATCHER", "").strip().lower() not in ("1", "true", "yes")
+                ):
+                    self.vrchat_log = VRChatLogWatcher(
+                        self.world_state,
+                        log_dir=self._vrchat_log_dir,
+                        logger=self.logger,
+                    )
+                    self.vrchat_log.start()
                 if self.vision_worker is None and self.config.vision.enabled:
                     source = self._fresh_vision_source()
                     if source is not None:
@@ -2141,6 +2164,9 @@ class BackendService:
             self._run_stop_step(timings, "vision_close", self.vision.close)
             if self.driver_log:
                 self._run_stop_step(timings, "driver_log", self.driver_log.stop)
+            if self.vrchat_log:
+                self._run_stop_step(timings, "vrchat_log", self.vrchat_log.stop)
+                self.vrchat_log = None
             if self.action_timeline:
                 self._run_stop_step(timings, "action_timeline", self.action_timeline.close)
             if self.osc:

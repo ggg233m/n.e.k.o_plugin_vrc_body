@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 
@@ -91,6 +91,7 @@ class BackendClient:
         self.vmc_idle = RemoteVmcIdle(self)
         self.host_vmc = RemoteHostVmc(self)
         self.vision = RemoteVision(self)
+        self.navmesh = RemoteNavmesh(self)
         self._request_lock = threading.RLock()
 
     def start(self, *, timeout_s: float = 10.0, _retry: int = 0) -> None:
@@ -357,21 +358,26 @@ class BackendClient:
         payload: Mapping[str, Any] | None = None,
         *,
         timeout_s: float = 3.0,
+        concurrent: bool = False,
     ) -> dict[str, Any]:
-        if not self.port or not self.token:
+        port, token = self.port, self.token
+        if not port or not token:
             raise BackendUnavailable("backend is not started")
         body = None if payload is None else json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
         request = Request(
-            f"http://127.0.0.1:{self.port}{path}",
+            f"http://127.0.0.1:{port}{path}",
             data=body,
             method=method,
             headers={
                 "Accept": "application/json",
                 "Content-Type": "application/json",
-                "X-Neko-Backend-Token": self.token,
+                "X-Neko-Backend-Token": token,
             },
         )
-        with self._request_lock:
+        lock_ctx = None if concurrent else self._request_lock
+        if lock_ctx is not None:
+            lock_ctx.acquire()
+        try:
             try:
                 with urlopen(request, timeout=timeout_s) as response:
                     value = json.loads(response.read().decode("utf-8"))
@@ -396,6 +402,9 @@ class BackendClient:
                 raise BackendUnavailable(message or str(exc)) from exc
             except (OSError, URLError, TimeoutError) as exc:
                 raise BackendUnavailable(str(exc)) from exc
+        finally:
+            if lock_ctx is not None:
+                lock_ctx.release()
         if not isinstance(value, dict):
             raise BackendUnavailable("backend returned a non-object response")
         if "error" in value and len(value) == 1:
@@ -999,4 +1008,119 @@ class RemoteVision:
             }
 
 
-__all__ = ["BackendClient", "BackendRejected", "BackendUnavailable"]
+class RemoteNavmesh:
+    """NavMesh / 语义建图 / 3D SoM / 社交跟随的纯薄 HTTP 转发代理（所有核心逻辑均在后端）。"""
+
+    def __init__(self, client: BackendClient) -> None:
+        self.client = client
+
+    def status(self, *, include_grid: bool = False, annotate: bool = False) -> dict[str, Any]:
+        qs: dict[str, str] = {}
+        if include_grid:
+            qs["grid"] = "1"
+        if annotate:
+            qs["annotate"] = "1"
+        path = "/worldmodel/navmesh/status" + (f"?{urlencode(qs)}" if qs else "")
+        try:
+            return self.client.request("GET", path, timeout_s=5.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "running": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def brief(
+        self,
+        *,
+        since_static_rev: str | None = None,
+        since_entity_seq: int = 0,
+        since_event_seq: int = 0,
+        with_image: str = "none",
+        query: str | None = None,
+        refresh: bool = False,
+        include_history: bool = True,
+        max_width: int = 640,
+    ) -> dict[str, Any]:
+        qs: dict[str, str] = {
+            "since_entity_seq": str(max(0, int(since_entity_seq))),
+            "since_event_seq": str(max(0, int(since_event_seq))),
+            "with_image": str(with_image or "none"),
+            "history": "1" if include_history else "0",
+            "max_width": str(max(240, min(1280, int(max_width)))),
+        }
+        if since_static_rev:
+            qs["since_static_rev"] = str(since_static_rev)
+        if query:
+            qs["q"] = str(query)
+        if refresh:
+            qs["refresh"] = "1"
+        try:
+            return self.client.request(
+                "GET",
+                f"/worldmodel/navmesh/brief?{urlencode(qs)}",
+                timeout_s=10.0,
+                concurrent=True,
+            )
+        except BackendUnavailable as exc:
+            return {"ok": False, "available": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def act(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        body = dict(payload)
+        try:
+            wait_s = max(0.0, min(90.0, float(body.get("wait_s") or 0.0)))
+        except (TypeError, ValueError):
+            wait_s = 0.0
+        # wait_s > 0 会在后端事件长轮询等待，必须走 concurrent=True 避免阻塞插件侧急停/状态查询
+        try:
+            return self.client.request(
+                "POST",
+                "/worldmodel/navmesh/act",
+                body,
+                timeout_s=max(10.0, wait_s + 10.0),
+                concurrent=True,
+            )
+        except BackendUnavailable as exc:
+            return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def follow(
+        self,
+        *,
+        target: str | None = None,
+        stop_dist_m: float = 1.6,
+        resume_dist_m: float | None = None,
+        max_lost_s: float = 12.0,
+        approach_once: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "target": target,
+            "stop_dist_m": float(stop_dist_m),
+            "max_lost_s": float(max_lost_s),
+            "approach_once": bool(approach_once),
+        }
+        if resume_dist_m is not None:
+            body["resume_dist_m"] = float(resume_dist_m)
+        try:
+            return self.client.request("POST", "/worldmodel/navmesh/follow", body, timeout_s=5.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def events(self, *, since: int = 0, wait_s: float = 0.0, kinds: str | None = None) -> dict[str, Any]:
+        w_s = max(0.0, min(30.0, float(wait_s)))
+        qs: dict[str, str] = {"since": str(max(0, int(since))), "wait_s": f"{w_s:.2f}"}
+        if kinds:
+            qs["kinds"] = str(kinds)
+        try:
+            return self.client.request(
+                "GET",
+                f"/worldmodel/navmesh/events?{urlencode(qs)}",
+                timeout_s=max(5.0, w_s + 5.0),
+                concurrent=True,
+            )
+        except BackendUnavailable as exc:
+            return {"ok": False, "events": [], "reason": "backend_unavailable", "error": str(exc)}
+
+    def cancel(self) -> dict[str, Any]:
+        try:
+            return self.client.request("POST", "/worldmodel/navmesh/cancel", {}, timeout_s=3.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
+
+
+__all__ = ["BackendClient", "BackendRejected", "BackendUnavailable", "RemoteNavmesh"]
