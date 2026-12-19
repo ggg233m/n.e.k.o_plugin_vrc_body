@@ -107,7 +107,16 @@ def test_compile_motion_directive_regimes_and_slam_protection():
     assert r_jog == "walking" and s_jog == "walking" and "jogs" in p_jog
 
     p_turn, s_turn, r_turn = compile_motion_directive(MotionContext(yaw_rate_rps=0.8))
-    assert r_turn == "turning" and s_turn == "turning" and "turns" in p_turn
+    assert r_turn == "turning" and s_turn == "turning" and "turns to the left" in p_turn
+
+    p_turn_r, s_turn_r, r_turn_r = compile_motion_directive(MotionContext(yaw_rate_rps=-0.8))
+    assert r_turn_r == "turning" and s_turn_r == "turning" and "turns to the right" in p_turn_r
+
+    p_sr, s_sr, r_sr = compile_motion_directive(MotionContext(v_right_mps=1.0))
+    assert r_sr == "walking" and s_sr == "walking" and "sidesteps to the right" in p_sr
+
+    p_sl, s_sl, r_sl = compile_motion_directive(MotionContext(v_right_mps=-1.0))
+    assert r_sl == "walking" and s_sl == "walking" and "sidesteps to the left" in p_sl
 
     # Explicit prompt while idle uses expressive HMD clamp; while walking keeps strict walking clamp!
     p_exp, s_exp, _ = compile_motion_directive(
@@ -409,3 +418,53 @@ def test_periodic_reanchor_and_jitter_watchdog_self_heal():
     assert bridge.step_once_for_test() is True
     assert client.calls[-1]["reset_history"] is True
     assert bridge.snapshot()["chain_len"] == 1
+
+
+def test_locomotion_regime_and_direction_preempts_stale_prefetch():
+    now = [500.0]
+    ctx = [MotionContext()]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, max_idle_chain=2, prefetch_lead_s=0.9, branch_lead_frames=8),
+        BodyProfile(),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    # Chunk 1 (idle) active, then prefetch Chunk 2 (idle) into _next_chunk
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    now[0] += 1.2
+    assert bridge.step_once_for_test() is True
+    assert len(client.calls) == 2 and bridge._next_chunk is not None and bridge._next_chunk.regime == "idle"
+
+    # Start walking BEFORE Chunk 1 finishes -> MUST immediately preempt stale idle _next_chunk via branch_frame!
+    ctx[0] = MotionContext(v_fwd_mps=1.5, nav_mode="walking")
+    assert bridge.step_once_for_test() is True
+    assert len(client.calls) == 3
+    assert "walks forward" in client.calls[-1]["prompt"]
+    assert client.calls[-1]["reset_history"] is False
+    assert client.calls[-1]["history_frames"] == 4
+    assert isinstance(client.calls[-1].get("branch_frame"), int)
+    # Next poll with same walking ctx should NOT spam extra chunks while waiting for branch_frame cutover
+    assert bridge.step_once_for_test() is False
+
+    # Promote walking chunk, then flip direction walk_fwd -> walk_back -> MUST immediately branch!
+    now[0] += 0.5
+    assert bridge.latest_frame() is not None
+    assert bridge.snapshot()["stabilize_mode"] == "walking"
+    ctx[0] = MotionContext(v_fwd_mps=-1.2, nav_mode="walking")
+    assert bridge.step_once_for_test() is True
+    assert "walks backward" in client.calls[-1]["prompt"]
+    assert isinstance(client.calls[-1].get("branch_frame"), int)
+
+    # Stop walking (even though chain_len >= max_idle_chain=2!) -> MUST neural-branch back to idle without cold reset!
+    now[0] += 0.5
+    assert bridge.latest_frame() is not None
+    ctx[0] = MotionContext()
+    assert bridge.step_once_for_test() is True
+    assert "stands calmly" in client.calls[-1]["prompt"]
+    assert client.calls[-1]["reset_history"] is False
+    assert client.calls[-1]["history_frames"] == 4
+    assert isinstance(client.calls[-1].get("branch_frame"), int)

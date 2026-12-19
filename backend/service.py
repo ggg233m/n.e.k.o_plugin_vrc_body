@@ -475,6 +475,7 @@ class BackendService:
         self.action_timeline: ActionTimeline | None = None
         self.vmc_idle: VmcIdleRelay | None = None
         self.ardy: ArdyMotionBridge | None = None
+        self._last_locomotion_stop_mono: float = 0.0
         self._idle_source: CompositeIdleSource | None = None
         self.host_vmc: HostVmcController | None = None
         self._vmc_calibration_stop = threading.Event()
@@ -4682,6 +4683,11 @@ class BackendService:
                 duration_s,
             )
             record(bool(result[0]))
+            if result[0]:
+                if abs(normalized_vertical) > 0.05 or abs(normalized_horizontal) > 0.05:
+                    self._last_locomotion_stop_mono = 0.0
+                if self.ardy is not None:
+                    self.ardy.notify_context_changed()
             return result
         vertical_result = self.osc.set_axis("move_vertical", normalized_vertical, duration_s)
         if not vertical_result[0]:
@@ -4735,6 +4741,8 @@ class BackendService:
             recorder(source, delta_deg, bool(result.get("accepted")))
         if self.action_timeline is not None:
             self.action_timeline.record_turn(yaw_delta=delta_deg, sent=bool(result.get("accepted")))
+        if result.get("accepted") and self.ardy is not None:
+            self.ardy.notify_context_changed()
         return bool(result.get("accepted")), result.get("reason")
 
     def stop_movement(self) -> tuple[bool, str | None]:
@@ -4757,9 +4765,15 @@ class BackendService:
         if self.osc is not None:
             osc_ok, osc_reason = self.osc.stop_all_axes()
             if osc_ok:
+                self._last_locomotion_stop_mono = time.monotonic()
+                if self.ardy is not None:
+                    self.ardy.notify_context_changed()
                 return True, None
             return False, osc_reason or "VRChat OSC movement release failed"
         if direct_ok:
+            self._last_locomotion_stop_mono = time.monotonic()
+            if self.ardy is not None:
+                self.ardy.notify_context_changed()
             return True, None
         return False, direct_reason or "movement release failed"
 
@@ -4962,27 +4976,83 @@ class BackendService:
         return self.clip_library.catalog()
 
     def _ardy_motion_context(self) -> MotionContext:
-        """汇总实时 OSC 速度与调度器转向状态，驱动 ARDY 运动条件与分层 HMD 稳像。"""
+        """汇总实时 OSC 速度、指令前瞻与调度器转向状态，驱动 ARDY 步态与分层 HMD 稳像。"""
         v_fwd = 0.0
         v_right = 0.0
         yaw_rate = 0.0
+        cmd_fwd = 0.0
+        cmd_right = 0.0
+        cmd_yaw = 0.0
+        has_cmd_move = False
         osc = self.osc
         if osc is not None:
+            # 1) 0 ms 指令前瞻：正在下发 move_vertical / move_horizontal / look_horizontal 时无需苦等 VRChat 速度回传。
             try:
-                fb = osc.motion_feedback()
+                osc_snap = osc.snapshot(include_parameters=False)
             except Exception:
-                fb = None
+                osc_snap = None
+            active_axes = osc_snap.get("active_axes") if isinstance(osc_snap, Mapping) else None
+            if isinstance(active_axes, Mapping):
+                mv = active_axes.get("move_vertical")
+                mh = active_axes.get("move_horizontal")
+                lh = active_axes.get("look_horizontal")
+                if isinstance(mv, Mapping) and float(mv.get("remaining_ms") or 0.0) > 0.0:
+                    val = float(mv.get("value") or 0.0)
+                    if abs(val) >= 0.08:
+                        cmd_fwd = val * 2.0
+                        has_cmd_move = True
+                if isinstance(mh, Mapping) and float(mh.get("remaining_ms") or 0.0) > 0.0:
+                    val = float(mh.get("value") or 0.0)
+                    if abs(val) >= 0.08:
+                        cmd_right = val * 1.6
+                        has_cmd_move = True
+                if isinstance(lh, Mapping) and float(lh.get("remaining_ms") or 0.0) > 0.0:
+                    val = float(lh.get("value") or 0.0)
+                    if abs(val) >= 0.08:
+                        cmd_yaw = -val * 1.5
+
+            # 2) 收紧到 350 ms 的实测 OSC 速度反馈（避免停止后沿用 2 秒过期速度原地踏步）；
+            #    显式调用 stop_movement 后 450 ms 内忽略停止前的残留速度样本，立刻触发神经减速回待机。
+            recently_stopped = (
+                not has_cmd_move
+                and self._last_locomotion_stop_mono > 0.0
+                and (time.monotonic() - self._last_locomotion_stop_mono) < 0.45
+            )
+            fb = None
+            if not recently_stopped:
+                try:
+                    fb = osc.motion_feedback(max_age_ms=350)
+                except TypeError:
+                    try:
+                        fb = osc.motion_feedback()
+                    except Exception:
+                        fb = None
+                except Exception:
+                    fb = None
             if isinstance(fb, Mapping) and fb.get("available"):
                 vz = fb.get("velocity_z")
                 vx = fb.get("velocity_x")
                 ang = fb.get("angular_speed")
+                ang_age = fb.get("angular_age_ms")
                 if isinstance(vz, (int, float)) and math.isfinite(float(vz)):
                     v_fwd = float(vz)
                 if isinstance(vx, (int, float)) and math.isfinite(float(vx)):
                     v_right = float(vx)
-                if isinstance(ang, (int, float)) and math.isfinite(float(ang)):
+                if (
+                    isinstance(ang, (int, float))
+                    and math.isfinite(float(ang))
+                    and (ang_age is None or float(ang_age) <= 350.0)
+                ):
                     # VRChat Unity AngularY 正向为顺时针（右转），ARDY 右手系正向为逆时针（左转）。
                     yaw_rate = -float(ang)
+
+            # 指令前瞻兜底：刚起走尚未收到第一包 VelocityX/Z 时立即喂入指令方向，避免起步滞后。
+            if has_cmd_move and math.hypot(v_fwd, v_right) < 0.25:
+                v_fwd = cmd_fwd
+                v_right = cmd_right
+            if abs(yaw_rate) < 0.05 and abs(cmd_yaw) >= 0.08:
+                yaw_rate = cmd_yaw
+
         scheduler = self.scheduler
         if scheduler is not None and abs(yaw_rate) < 0.05:
             try:

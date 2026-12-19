@@ -131,14 +131,20 @@ def compile_motion_directive(
             stab = "expressive"
         return prompt, stab, regime
 
-    if speed >= 2.2:
+    if speed >= 2.8:
         return "A person jogs forward steadily with natural swinging arms.", "walking", "walking"
+    if abs(ctx.v_right_mps) >= 0.35 and abs(ctx.v_right_mps) > abs(ctx.v_fwd_mps) * 1.15:
+        if ctx.v_right_mps > 0.0:
+            return "A person sidesteps to the right with balanced arms.", "walking", "walking"
+        return "A person sidesteps to the left with balanced arms.", "walking", "walking"
     if ctx.v_fwd_mps <= -0.25 and abs(ctx.v_fwd_mps) >= abs(ctx.v_right_mps):
         return "A person walks backward carefully with balanced relaxed arms.", "walking", "walking"
     if moving:
-        return "A person walks forward naturally with relaxed swinging arms.", "walking", "walking"
+        return "A person walks forward naturally with swinging arms.", "walking", "walking"
     if turning:
-        return "A person turns smoothly in place with balanced relaxed arms.", "turning", "turning"
+        if ctx.yaw_rate_rps > 0.0:
+            return "A person turns to the left in place.", "turning", "turning"
+        return "A person turns to the right in place.", "turning", "turning"
     return (default_prompt or DEFAULT_ARDY_PROMPT), "idle", "idle"
 
 
@@ -301,6 +307,10 @@ class ArdyMotionBridge:
             "duration_s": round(dur, 2),
             "ardy": self.snapshot(),
         }
+
+    def notify_context_changed(self) -> None:
+        """Wake the producer immediately when locomotion/turn/stop state changes."""
+        self._wakeup.set()
 
     def clear_prompt(self) -> dict[str, Any]:
         with self._lock:
@@ -489,13 +499,20 @@ class ArdyMotionBridge:
             default_prompt=self.settings.default_prompt,
         )
 
-        # Trigger early cutover if locomotion regime flips between idle and walking.
-        regime_changed = (
+        # Trigger immediate neural cutover whenever locomotion regime or locomotion gait direction
+        # changes (e.g. idle <-> walking <-> turning, or walk_back <-> walk_fwd <-> strafe),
+        # even if a stale prefetched `nxt` chunk from the previous regime/direction already exists!
+        active_mismatch = (
             cur is not None
-            and cur.regime != regime
             and explicit is None
-            and nxt is None
+            and (cur.regime != regime or (not cur.explicit and cur.prompt != prompt))
         )
+        nxt_already_matches = (
+            nxt is not None
+            and nxt.regime == regime
+            and (explicit is not None or (not nxt.explicit and nxt.prompt == prompt))
+        )
+        regime_changed = bool(active_mismatch and not nxt_already_matches)
 
         # Decide whether we need to call /health or /pcvr/step right now.
         if not service_ready:
@@ -544,6 +561,7 @@ class ArdyMotionBridge:
         chain_limit = self.settings.max_idle_chain if regime == "idle" else self.settings.max_moving_chain
         periodic_reanchor = (
             not pending_reset
+            and not regime_changed
             and explicit is None
             and chain_limit > 0
             and chain_len >= chain_limit
