@@ -79,36 +79,67 @@ def _rest_pose(frames: int = 1, heading_deg: float = 0.0, root_xz: tuple[float, 
     return rots, roots, headings
 
 
-def test_rest_tpose_matches_neutral_positions_and_index_hand_basis():
+def test_rest_tpose_anatomical_positions_and_index_hand_basis():
     retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig())
     rots, roots, headings = _rest_pose(frames=2)
     frames = retargeter.retarget_arrays(rots, roots, headings, stabilize_mode="off")
-    ref = neutral_frame()
+    f0 = frames[0]
+    # Anatomical rest heights at 1.50 m (matching vmd_bake.py: HMD=1.50, hip~0.79, ankles~0.05, hands symmetric & zero Z bias)
+    assert abs(f0.devices["hmd"].position[1] - 1.50) < 0.01
+    assert 0.75 <= f0.devices["hip"].position[1] <= 0.85
+    assert 0.03 <= f0.devices["left_foot"].position[1] <= 0.08
+    assert 0.03 <= f0.devices["right_foot"].position[1] <= 0.08
+    assert abs(f0.devices["left_controller"].position[0] + f0.devices["right_controller"].position[0]) < 1e-6
+    assert f0.devices["right_controller"].position[0] > 0.65
+    assert abs(f0.devices["right_controller"].position[2]) < 0.03  # zero artificial forward bias
+
     expected_rot = {
-        **{dev: ref.devices[dev].rotation for dev in DEVICE_IDS},
+        "hmd": IDENTITY_QUAT,
+        "hip": IDENTITY_QUAT,
+        "left_foot": IDENTITY_QUAT,
+        "right_foot": IDENTITY_QUAT,
         "left_controller": INDEX_TPOSE_LEFT_QUAT,
         "right_controller": INDEX_TPOSE_RIGHT_QUAT,
     }
     for dev in DEVICE_IDS:
-        assert np.allclose(frames[0].devices[dev].position, ref.devices[dev].position, atol=1e-6), dev
-        assert _quat_angle_deg(frames[0].devices[dev].rotation, expected_rot[dev]) < 1e-4, dev
+        assert _quat_angle_deg(f0.devices[dev].rotation, expected_rot[dev]) < 1e-4, dev
     # Verify Valve Index finger vector aligns straight along -X (left) / +X (right) in T-pose
-    ml = _quat_to_mat(frames[0].devices["left_controller"].rotation)
-    mr = _quat_to_mat(frames[0].devices["right_controller"].rotation)
+    ml = _quat_to_mat(f0.devices["left_controller"].rotation)
+    mr = _quat_to_mat(f0.devices["right_controller"].rotation)
     assert np.allclose(ml @ np.asarray(_vmd_bake._NEUTRAL_INDEX_LEFT), [-1.0, 0.0, 0.0], atol=1e-4)
     assert np.allclose(mr @ np.asarray(_vmd_bake._NEUTRAL_INDEX_RIGHT), [+1.0, 0.0, 0.0], atol=1e-4)
-    validate_frame(frames[0], SafetyConfig())
+    validate_frame(f0, SafetyConfig())
 
-    # Arms dropped straight down along body: Index fingers must point straight down (0, -1, 0)
+    # Arms dropped straight down along body: hands hang close to thighs (no chicken-wing flare) and fingers point straight down
     rots_d, roots_d, headings_d = _rest_pose(frames=1)
     # In ARDY (+X left, +Y up, +Z fwd), dropping LeftArm (+X -> -Y) is Rz(-90), RightArm (-X -> -Y) is Rz(+90)
     rots_d[0, 14] = _rz(-90.0)
     rots_d[0, 8] = _rz(+90.0)
     fd = retargeter.retarget_arrays(rots_d, roots_d, headings_d, stabilize_mode="off")[0]
+    assert abs(fd.devices["right_controller"].position[0] - 0.16) < 0.05  # straight below shoulder (~0.16m)
+    assert abs(fd.devices["right_controller"].position[2]) < 0.04  # not pushed forward
+    assert 0.55 <= fd.devices["right_controller"].position[1] <= 0.72
     mld = _quat_to_mat(fd.devices["left_controller"].rotation)
     mrd = _quat_to_mat(fd.devices["right_controller"].rotation)
     assert np.allclose(mld @ np.asarray(_vmd_bake._NEUTRAL_INDEX_LEFT), [0.0, -1.0, 0.0], atol=1e-4)
     assert np.allclose(mrd @ np.asarray(_vmd_bake._NEUTRAL_INDEX_RIGHT), [0.0, -1.0, 0.0], atol=1e-4)
+
+
+def test_preserve_relative_yaw_allows_in_place_spin_without_owl_neck():
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, headings = _rest_pose(frames=2)
+    # Frame 0 faces 0 deg; Frame 1 spins +90 deg CCW in place (body + head both turn +90 deg)
+    rots[1, 0] = _ry(90.0)
+    headings[1] = math.radians(90.0)
+    frames = retargeter.retarget_arrays(
+        rots, roots, headings, stabilize_mode="expressive", preserve_relative_yaw=True
+    )
+    hmd_yaw_0, _, _ = rotmat_to_yxz_euler_deg(_quat_to_mat(frames[0].devices["hmd"].rotation))
+    hmd_yaw_1, _, _ = rotmat_to_yxz_euler_deg(_quat_to_mat(frames[1].devices["hmd"].rotation))
+    hip_yaw_1, _, _ = rotmat_to_yxz_euler_deg(_quat_to_mat(frames[1].devices["hip"].rotation))
+    assert abs(hmd_yaw_0) < 0.5
+    assert abs(hip_yaw_1 - 90.0) < 1.0
+    assert abs(hmd_yaw_1 - 90.0) < 1.0  # HMD turns smoothly with body instead of twisting neck 90 deg
 
 
 def test_root_lock_invariance_under_world_translation_and_heading():

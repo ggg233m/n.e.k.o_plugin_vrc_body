@@ -151,12 +151,14 @@ def test_ardy_bridge_prefetch_cutover_and_stale_fallback():
     assert snap["ardy"]["text_encoder_mode"] == "minilm_onnx"
     assert snap["ardy"]["chunks_generated"] == 1
 
-    # Explicit prompt triggers urgent cutover on next step.
+    # Explicit prompt triggers urgent cutover on next step with sparse expressive constraint & fresh history.
     res = bridge.set_prompt("A person waves happily.", duration_s=3.0)
     assert res["accepted"] is True
     now[0] += 0.3
     assert bridge.step_once_for_test() is True
     assert client.calls[-1]["prompt"] == "A person waves happily."
+    assert client.calls[-1]["constraint_mode"] == "sparse"
+    assert client.calls[-1]["reset_history"] is True
     assert bridge.snapshot()["active_prompt"] == "A person waves happily."
     f_wave = composite.latest_frame()
     assert f_wave is not None

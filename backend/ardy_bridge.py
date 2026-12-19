@@ -272,12 +272,16 @@ class ArdyMotionBridge:
         now = self._clock()
         clean = prompt.strip()
         with self._lock:
+            changed_prompt = (self._explicit_prompt != clean)
             self._explicit_prompt = clean
             self._explicit_expires_at = now + dur
             self._explicit_generation += 1
             if immediate:
                 self._next_chunk = None
                 self._urgent_cutover = True
+                if changed_prompt:
+                    # 切换新表演提示词时重置自回归历史，摆脱上一段惯性束缚，首段立刻把幅度做开。
+                    self._pending_reset = True
         self._wakeup.set()
         return {
             "accepted": True,
@@ -511,6 +515,9 @@ class ArdyMotionBridge:
             and chain_len >= chain_limit
         )
         do_reset = bool(pending_reset or periodic_reanchor)
+        # 静止显式表演（跳舞、扭胯、叉腰、原地转圈）使用 sparse 约束：只软锚首尾帧，放开中段骨盆与朝向。
+        expressive_stationary = bool(explicit is not None and regime == "idle")
+        constraint_mode = "sparse" if expressive_stationary else "dense"
 
         payload: dict[str, Any] = {
             "session_id": session_id,
@@ -519,6 +526,7 @@ class ArdyMotionBridge:
             "v_right_mps": round(float(ctx.v_right_mps), 4),
             "yaw_rate_rps": round(float(ctx.yaw_rate_rps), 4),
             "reset_history": do_reset,
+            "constraint_mode": constraint_mode,
         }
         try:
             resp = self.client.step(payload, timeout_s=self.settings.timeout_s)
@@ -544,6 +552,7 @@ class ArdyMotionBridge:
             resp["pose"],
             stabilize_mode=stab_mode,
             open_hands=_prompt_wants_open_hands(prompt),
+            preserve_relative_yaw=expressive_stationary,
         )
         healthy, reject_reason, _health_metrics = assess_chunk_health(
             frames,

@@ -117,8 +117,12 @@ for _j, _p in enumerate(CORE27_PARENTS):
 
 _IDX_HIPS = 0
 _IDX_HEAD = 6
+_IDX_RIGHT_ARM = 8
+_IDX_RIGHT_FOREARM = 9
 _IDX_RIGHT_HAND = 10
 _IDX_RIGHT_HAND_END = 11
+_IDX_LEFT_ARM = 14
+_IDX_LEFT_FOREARM = 15
 _IDX_LEFT_HAND = 16
 _IDX_LEFT_HAND_END = 17
 _IDX_RIGHT_FOOT = 21
@@ -135,16 +139,13 @@ _DEVICE_JOINT_INDEX: dict[str, int] = {
     "right_foot": _IDX_RIGHT_FOOT,
 }
 
-# AnyaDance canonical mount positions at 1.50 m (identical to model.neutral_frame & vmc_idle).
+# Anatomical retarget parameters matching vmd_bake.py (proven on VRChat anime avatars):
+# - No fake rotated mount offsets on hands/hips/feet (which flared elbows outward and lifted ankles).
+# - Hand reach extended 1.20x from shoulder so scaled mocap arms (0.47m) match 1.50m avatar arms (~0.56-0.58m).
+# - Only HMD receives the +0.10 m anatomical head-origin -> headset mount lift.
 _CANONICAL_HEIGHT_M = 1.50
-_CANONICAL_DEVICE_POSITIONS: dict[str, np.ndarray] = {
-    "hmd": np.asarray((0.0, 1.50, 0.0), dtype=np.float64),
-    "left_controller": np.asarray((-0.68, 1.33, -0.10), dtype=np.float64),
-    "right_controller": np.asarray((0.68, 1.33, -0.10), dtype=np.float64),
-    "hip": np.asarray((0.0, 1.07, -0.05), dtype=np.float64),
-    "left_foot": np.asarray((-0.09, 0.26, 0.10), dtype=np.float64),
-    "right_foot": np.asarray((0.09, 0.26, 0.10), dtype=np.float64),
-}
+_DEFAULT_HAND_REACH_SCALE = 1.20
+_DEFAULT_HEAD_MOUNT_UP_M = 0.10
 
 # Proper 180-deg rotation around +Y: maps ARDY (+X left, +Y up, +Z fwd) -> AnyaDance (+X right, +Y up, -Z fwd).
 _R_180_Y: np.ndarray = np.diag((-1.0, 1.0, -1.0))
@@ -248,8 +249,8 @@ def assess_chunk_health(
     if len(frames) < 2:
         return True, None, {}
     dt = 1.0 / max(1.0, float(fps))
-    height_scale = (profile.height_m if profile else _CANONICAL_HEIGHT_M) / _CANONICAL_HEIGHT_M
-    rest_hip_y = float(_CANONICAL_DEVICE_POSITIONS["hip"][1]) * height_scale
+    scale = (profile.height_m if profile else _CANONICAL_HEIGHT_M) / _SOURCE_HEIGHT_M
+    rest_hip_y = (-_REST_FLOOR_Y) * scale
 
     hand_speeds: list[float] = []
     hand_rot_dps: list[float] = []
@@ -476,37 +477,40 @@ class ArdyRetargeter:
         safety: SafetyConfig | None = None,
         *,
         hmd_stabilize: bool = True,
+        hand_reach_scale: float = _DEFAULT_HAND_REACH_SCALE,
+        head_mount_up_m: float = _DEFAULT_HEAD_MOUNT_UP_M,
     ) -> None:
         self.profile = profile or BodyProfile()
         self.safety = safety or SafetyConfig()
         self.hmd_stabilize = bool(hmd_stabilize)
+        self.hand_reach_scale = float(hand_reach_scale)
+        self.head_mount_up_m = float(head_mount_up_m)
 
         self._scale: float = self.profile.height_m / _SOURCE_HEIGHT_M
         profile_scale = self.profile.height_m / _CANONICAL_HEIGHT_M
+        self._head_lift_y: float = self.head_mount_up_m * profile_scale
+        self._hmd_ref: np.ndarray = np.asarray((0.0, self.profile.height_m, 0.0), dtype=np.float64)
 
-        # Compute rest joint anchors in Root-Locked AnyaDance space so rest T-pose
-        # matches AnyaDance canonical tracker mounts identically.
-        rest_shifted = CORE27_NEUTRAL_JOINTS.copy()
-        rest_shifted[:, 1] -= _REST_FLOOR_Y
-        rest_anchors_ardy = self._extract_device_anchors_single(rest_shifted)
-        self._mount_offsets: dict[str, np.ndarray] = {}
-        self._canonical_scaled: dict[str, np.ndarray] = {}
-        for dev in DEVICE_IDS:
-            rest_anya = (_R_180_Y @ rest_anchors_ardy[dev]) * self._scale
-            canonical = _CANONICAL_DEVICE_POSITIONS[dev] * profile_scale
-            self._canonical_scaled[dev] = canonical
-            self._mount_offsets[dev] = canonical - rest_anya
+    def _extract_device_anchors_single(self, joints_27: np.ndarray) -> dict[str, np.ndarray]:
+        """Extract the 6 anatomical anchor points in ARDY space using vmd_bake reach geometry."""
+        # Palm center from wrist + 0.21*(wrist - forearm) extended along shoulder->palm by hand_reach_scale
+        # so 1.80m mocap arms scaled to 1.50m reach VRChat anime avatar arm length without elbow flare.
+        l_wrist = joints_27[_IDX_LEFT_HAND]
+        l_elbow = joints_27[_IDX_LEFT_FOREARM]
+        l_shoulder = joints_27[_IDX_LEFT_ARM]
+        l_palm = l_wrist + 0.21 * (l_wrist - l_elbow)
+        l_hand = l_shoulder + self.hand_reach_scale * (l_palm - l_shoulder)
 
-    @staticmethod
-    def _extract_device_anchors_single(joints_27: np.ndarray) -> dict[str, np.ndarray]:
-        """Extract the 6 anatomical anchor points from a single (27, 3) frame."""
-        # Palm center lies halfway between Hand and HandEnd, rotating rigidly with Hand.
-        left_palm = 0.5 * (joints_27[_IDX_LEFT_HAND] + joints_27[_IDX_LEFT_HAND_END])
-        right_palm = 0.5 * (joints_27[_IDX_RIGHT_HAND] + joints_27[_IDX_RIGHT_HAND_END])
+        r_wrist = joints_27[_IDX_RIGHT_HAND]
+        r_elbow = joints_27[_IDX_RIGHT_FOREARM]
+        r_shoulder = joints_27[_IDX_RIGHT_ARM]
+        r_palm = r_wrist + 0.21 * (r_wrist - r_elbow)
+        r_hand = r_shoulder + self.hand_reach_scale * (r_palm - r_shoulder)
+
         return {
             "hmd": joints_27[_IDX_HEAD],
-            "left_controller": left_palm,
-            "right_controller": right_palm,
+            "left_controller": l_hand,
+            "right_controller": r_hand,
             "hip": joints_27[_IDX_HIPS],
             "left_foot": joints_27[_IDX_LEFT_FOOT],
             "right_foot": joints_27[_IDX_RIGHT_FOOT],
@@ -525,17 +529,25 @@ class ArdyRetargeter:
         hmd_pos: np.ndarray,
         hmd_rot_mat: np.ndarray,
         mode: str,
+        *,
+        body_rel_yaw_deg: float = 0.0,
+        preserve_relative_yaw: bool = False,
     ) -> tuple[np.ndarray, Quat]:
         if not self.hmd_stabilize or mode == "off":
             return hmd_pos, rotmat_to_quat_xyzw(hmd_rot_mat)
         env = HMD_STABILIZE_MODES.get(mode, HMD_STABILIZE_MODES["idle"])
         yaw_deg, pitch_deg, roll_deg = rotmat_to_yxz_euler_deg(hmd_rot_mat)
-        yaw_c = _soft_clamp(yaw_deg, env.max_yaw_deg)
+        if preserve_relative_yaw:
+            # Allow full body spin/groove while clamping neck yaw relative to hips (no owl neck).
+            rel_neck_yaw = ((yaw_deg - body_rel_yaw_deg + 180.0) % 360.0) - 180.0
+            yaw_c = body_rel_yaw_deg + _soft_clamp(rel_neck_yaw, env.max_yaw_deg)
+        else:
+            yaw_c = _soft_clamp(yaw_deg, env.max_yaw_deg)
         pitch_c = _soft_clamp(pitch_deg, env.max_pitch_deg)
         roll_c = _soft_clamp(roll_deg, env.max_roll_deg)
         q_clamped = euler_rotation(pitch_deg=pitch_c, yaw_deg=yaw_c, roll_deg=roll_c)
 
-        ref = self._canonical_scaled["hmd"]
+        ref = self._hmd_ref
         dx = float(hmd_pos[0] - ref[0])
         dz = float(hmd_pos[2] - ref[2])
         horiz = math.hypot(dx, dz)
@@ -555,6 +567,7 @@ class ArdyRetargeter:
         *,
         stabilize_mode: str = "idle",
         open_hands: bool = False,
+        preserve_relative_yaw: bool = False,
     ) -> list[FrameState]:
         """Convert ARDY Core27 numpy arrays into a list of Root-Locked FrameStates."""
         global_rots, posed_joints = fk_core27(local_rot_mats, root_positions)
@@ -565,12 +578,37 @@ class ArdyRetargeter:
             if headings.shape[0] != t_len:
                 raise ValueError(f"root_heading length {headings.shape[0]} != frames {t_len}")
         bends_template = _OPEN_FINGER_BENDS if open_hands else _RELAXED_FINGER_BENDS
+        base_theta = (
+            float(headings[0])
+            if headings is not None
+            else _infer_heading_from_hips(global_rots[0, _IDX_HIPS])
+        )
+        # During stationary expressive motions (dance/spin), anchor horizontal root to frame 0
+        # so the body can sway hips and step naturally within ±0.35 m without drifting away.
+        base_origin_xz = np.asarray((float(root_positions[0, 0]), 0.0, float(root_positions[0, 2])), dtype=np.float64)
 
         frames: list[FrameState] = []
         for t in range(t_len):
-            theta = float(headings[t]) if headings is not None else _infer_heading_from_hips(global_rots[t, _IDX_HIPS])
-            r_align = _r_align_matrix(theta)
-            root_xz_origin = np.asarray((float(root_positions[t, 0]), 0.0, float(root_positions[t, 2])), dtype=np.float64)
+            frame_theta = (
+                float(headings[t])
+                if headings is not None
+                else _infer_heading_from_hips(global_rots[t, _IDX_HIPS])
+            )
+            align_theta = base_theta if preserve_relative_yaw else frame_theta
+            body_rel_yaw_deg = math.degrees(frame_theta - base_theta) if preserve_relative_yaw else 0.0
+            r_align = _r_align_matrix(align_theta)
+            if preserve_relative_yaw:
+                # Keep expressive hip sway bounded inside a gentle ±0.35 m leash around start spot.
+                dx_w = float(root_positions[t, 0] - base_origin_xz[0])
+                dz_w = float(root_positions[t, 2] - base_origin_xz[2])
+                dist_w = math.hypot(dx_w, dz_w)
+                if dist_w > 0.35:
+                    excess = (dist_w - 0.35) / dist_w
+                    root_xz_origin = np.asarray((base_origin_xz[0] + dx_w * excess, 0.0, base_origin_xz[2] + dz_w * excess), dtype=np.float64)
+                else:
+                    root_xz_origin = base_origin_xz
+            else:
+                root_xz_origin = np.asarray((float(root_positions[t, 0]), 0.0, float(root_positions[t, 2])), dtype=np.float64)
 
             anchors = self._extract_device_anchors_single(posed_joints[t])
             devices: dict[str, DeviceState] = {}
@@ -578,11 +616,16 @@ class ArdyRetargeter:
                 j_idx = _DEVICE_JOINT_INDEX[dev]
                 # Delta rotation in Root-Locked AnyaDance space (rest T-pose -> I).
                 r_delta = r_align @ global_rots[t, j_idx] @ _R_180_Y
-                joint_anya = (r_align @ (anchors[dev] - root_xz_origin)) * self._scale
-                pos = joint_anya + (r_delta @ self._mount_offsets[dev])
-
+                pos = (r_align @ (anchors[dev] - root_xz_origin)) * self._scale
                 if dev == "hmd":
-                    pos, quat = self._stabilize_hmd(pos, r_delta, stabilize_mode)
+                    pos = pos + np.asarray((0.0, self._head_lift_y, 0.0), dtype=np.float64)
+                    pos, quat = self._stabilize_hmd(
+                        pos,
+                        r_delta,
+                        stabilize_mode,
+                        body_rel_yaw_deg=body_rel_yaw_deg,
+                        preserve_relative_yaw=preserve_relative_yaw,
+                    )
                 else:
                     q_delta = rotmat_to_quat_xyzw(r_delta)
                     if dev == "left_controller":
@@ -615,6 +658,7 @@ class ArdyRetargeter:
         *,
         stabilize_mode: str = "idle",
         open_hands: bool = False,
+        preserve_relative_yaw: bool = False,
     ) -> list[FrameState]:
         """Convert a ``/pcvr/step`` JSON ``pose`` dictionary into FrameStates."""
         local_rots = np.asarray(pose["local_rot_mats"], dtype=np.float64)
@@ -627,4 +671,5 @@ class ArdyRetargeter:
             headings,
             stabilize_mode=stabilize_mode,
             open_hands=open_hands,
+            preserve_relative_yaw=preserve_relative_yaw,
         )
