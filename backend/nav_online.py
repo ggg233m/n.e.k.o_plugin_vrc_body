@@ -5822,17 +5822,29 @@ class OnlineNavigator:
                     step_info["avoid_turn"] = round(turn_rate, 3)
                 else:
                     self._avoid_bias_ema *= 0.5
-            elif (near_eff and out.get("state") == "stopped" and out.get("reason") == "local_obstacle"
-                  and turn_rate == 0.0 and v_cur < 1.5 and (near or dc < dyn_stop + 0.05)
-                  and tick >= self._avoid_osc_cooldown_until
-                  and (tick - self._avoid_pivot_since) <= 2.2):
-                # 使用上升沿已锁死的 _avoid_pivot_sign 单向旋转最多 2.2 s，绝不在 U 型角落左右反悔；
-                # 超过 2.2 s 仍未脱困或进入拉锯冷却期，则交回 _stall_scan + A* 重规划。
-                if self._avoid_pivot_used or max(dl, dr) > 1.25 or (abs(dl - dr) > 0.15 and max(dl, dr) > 0.85):
-                    self._avoid_pivot_used = True
-                    forward = 0.0
-                    turn_rate = self._avoid_pivot_sign * math.radians(45.0)
-                    step_info["avoid_pivot"] = round(turn_rate, 3)
+            elif near_eff and v_cur < 1.5 and (near or dc < dyn_stop + 0.05):
+                pivot_can_run = (
+                    tick >= self._avoid_osc_cooldown_until
+                    and (tick - self._avoid_pivot_since) <= 2.2
+                )
+                is_local_turn = (out.get("state") == "turning" and out.get("reason") == "local_obstacle_turn")
+                # avoid_pivot（±45°/s）一旦启动，在 2.2 s 窗与 |err| <= 75° 内禁止 local_obstacle_turn（∓90°/s）
+                # 反向把头甩回 20° 边界内（消除 s12 实测 ~3.3 Hz 的 ±4.5°/∓9.0° 高频抖头）；
+                # 若 A* 规划了 > 75° 的大角度绕行或 2.2 s 窗已过，则立即让位并关闭本次 pivot 防在边界反复拉锯。
+                pivot_fight = (
+                    self._avoid_pivot_used and pivot_can_run and is_local_turn
+                    and turn_rate * self._avoid_pivot_sign < 0.0
+                    and goal_err_rad is not None and abs(goal_err_rad) <= math.radians(75.0)
+                )
+                if pivot_can_run and ((out.get("state") == "stopped" and out.get("reason") == "local_obstacle" and turn_rate == 0.0) or pivot_fight):
+                    if self._avoid_pivot_used or max(dl, dr) > 1.25 or (abs(dl - dr) > 0.15 and max(dl, dr) > 0.85):
+                        self._avoid_pivot_used = True
+                        forward = 0.0
+                        turn_rate = self._avoid_pivot_sign * math.radians(45.0)
+                        step_info["avoid_pivot"] = round(turn_rate, 3)
+                elif is_local_turn and turn_rate * self._avoid_pivot_sign < 0.0:
+                    self._avoid_pivot_used = False
+                    self._avoid_pivot_since = -math.inf
             if len(step_info) != step_base_len:
                 with self._nav_lock:
                     if self._avoid_reset_gen == step_avoid_gen:

@@ -6104,3 +6104,141 @@ def test_s12_semantic_rebuild_unlocked_and_loop_mapper_coalesce(monkeypatch: pyt
     nav._mapping_loop(nav._gen, nav._stop, ev)
     # 首回环 t=10.0 立即同步；t=10.5/11.0 均推迟合并；t=13.2 统一补同步 -> 共 2 次（而非 3 次）
     assert up_calls == [10.0, 13.2]
+
+
+def test_s12_pivot_no_jitter_and_explore_saturation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """回归 s12 复盘：avoid_pivot 与 local_obstacle_turn 在 20° 边界不打架；探索长尾饱和收敛及大边界放行。"""
+    import importlib.util
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    import backend.nav_mapping as nm_mod
+    from backend.nav_mapping import Frontier, KeyframeGridMapper, MapperConfig, NavSession
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    # 1) avoid_pivot vs local_obstacle_turn 互斥
+    clk = [10.0]
+    turns: list[float] = []
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda d: turns.append(float(d)),
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0, control_hz=10.0, local_avoid=True),
+        clock=lambda: clk[0],
+    )
+    nav._reset()
+    nav.session.mode = "goto"
+    nav._est = lambda offset=None: {"state": "localized", "xy": [0.0, 0.0], "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav._stereo_at = clk[0]; nav._near = True; nav._clearance = (0.5, 0.6, 2.2)
+    nav._avoid_stopped = True; nav._avoid_pivot_locked = True
+    nav._avoid_pivot_sign = -1.0; nav._avoid_pivot_since = clk[0]; nav._avoid_pivot_used = True
+    # |err|=22° (<= 75°) 时 local_obstacle_turn (+90°/s) 试图反向甩回：必须由 avoid_pivot (-45°/s) 稳住
+    nav.session.step = lambda est, local_stop=False: {"state": "turning", "reason": "local_obstacle_turn", "forward": 0.0, "turn_rate": math.radians(90.0)}  # type: ignore[method-assign]
+    nav.session._follower_goal_err = lambda xy, th: (math.radians(22.0), math.radians(22.0))  # type: ignore[method-assign]
+    clk[0] = 10.5; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert len(turns) == 1 and turns[0] == pytest.approx(-4.5) and "avoid_pivot" in nav._last_step
+
+    # |err|=95° (> 75°) 大角度绕行：让位给 local_obstacle_turn，并关闭本次 pivot（防止回到 20° 再反弹）
+    turns.clear()
+    nav.session._follower_goal_err = lambda xy, th: (math.radians(95.0), math.radians(95.0))  # type: ignore[method-assign]
+    clk[0] = 10.8; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert len(turns) == 1 and turns[0] == pytest.approx(9.0)
+    assert nav._avoid_pivot_used is False and nav._avoid_pivot_since == -math.inf
+
+    # 同一停顿内落回 stopped / local_obstacle：因 _avoid_pivot_since 已清，不重新抢回抖动
+    turns.clear()
+    nav.session.step = lambda est, local_stop=False: {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}  # type: ignore[method-assign]
+    clk[0] = 10.9; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert turns == []
+
+    # 超过 2.2 s 窗：同样让位给 local_obstacle_turn
+    nav._avoid_pivot_since = 20.0; nav._avoid_pivot_used = True
+    nav.session.step = lambda est, local_stop=False: {"state": "turning", "reason": "local_obstacle_turn", "forward": 0.0, "turn_rate": math.radians(90.0)}  # type: ignore[method-assign]
+    nav.session._follower_goal_err = lambda xy, th: (math.radians(25.0), math.radians(25.0))  # type: ignore[method-assign]
+    clk[0] = 22.5; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert len(turns) == 1 and turns[0] == pytest.approx(9.0) and nav._avoid_pivot_used is False
+
+    # 2) 探索长尾收敛（explore_saturated）
+    meta = GridMeta(0.1, (0.0, 0.0), 1.0)
+    g = np.full((100, 100), OCC, np.uint8)
+    g[5:95, 5:95] = FREE  # 81.0 m²
+    g[45:55, 95:100] = UNK
+    m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    T0 = np.eye(4); T0[0, 3] = 5.0; T0[1, 3] = 5.0
+    m.add_keyframe(0, np.array([[2.0, 0.0, -1.0]], np.float32), T0)
+    m.rasterize = lambda extra=None: NavGrid(g.copy(), meta)  # type: ignore[method-assign]
+    now = [100.0]
+    sess = NavSession(m, radius_m=0.25, clock=lambda: now[0])
+    fake_fs = [
+        Frontier((2.0, 2.0), 1.0, 3.0),
+        Frontier((2.2, 2.0), 1.0, 3.0),
+        Frontier((2.0, 2.2), 1.0, 3.0),
+        Frontier((2.2, 2.2), 1.0, 3.0),
+        Frontier((8.5, 5.0), 1.0, 3.5),
+        Frontier((8.5, 5.2), 1.0, 3.6),
+    ]
+    monkeypatch.setattr(nm_mod, "frontiers", lambda ng, xy, limit=500: list(fake_fs))
+    edge_val = [1.8]
+    monkeypatch.setattr(NavSession, "_frontier_metrics", staticmethod(lambda ng, fs: [(4.0, edge_val[0], 0.8) for _ in fs]))
+    est = {"state": "localized", "xy": (5.0, 5.0), "theta": 0.0, "sigma_m": 0.1}
+    sess.explore()
+    sess._blacklist_frontier((2.1, 2.1), now[0])  # 命中 4/6 (67% >= 35%)
+
+    # (a) 首次初始化水位 -> 保持 explore
+    info0 = sess.on_map_update(est)
+    assert sess.mode == "explore" and sess._exp_sat_free_m2 == pytest.approx(81.0)
+
+    # (b) 走满 50 m / 55 s 但仍有宽敞边界 (5.0 > 3.5) -> 不提前停
+    sess._exp_sat_dist_m = 50.0; sess._exp_sat_s = 55.0
+    edge_val[0] = 5.0
+    sess.on_map_update(est)
+    assert sess.mode == "explore"
+
+    # (c) 走满硬阈值 80 m / 95 s（即使边界 5.0）-> 收敛为 done / explore_saturated，且 apply 后重置水位
+    sess._exp_sat_dist_m = 80.0; sess._exp_sat_s = 95.0
+    info_h = sess.on_map_update(est)
+    assert sess.mode == "done" and info_h["reason"] == "explore_saturated" and info_h.get("explore_saturated") is True
+    assert sess.step(est) == {"state": "explore_done", "reason": "explore_saturated", "forward": 0.0, "turn_rate": 0.0}
+    assert sess._exp_sat_free_m2 is None and sess._exp_sat_dist_m == 0.0
+
+    # (d) 再次 explore() + 标准档 (50 m / 55 s, edge=1.8 <= 3.5) -> 先验证增图 6 m² 会清零水位，再验证收敛
+    sess.explore()
+    sess._exp_sat_free_m2 = 75.0; sess._exp_sat_dist_m = 50.0; sess._exp_sat_s = 55.0
+    edge_val[0] = 1.8
+    sess.on_map_update(est)
+    assert sess.mode == "explore" and sess._exp_sat_dist_m == 0.0 and sess._exp_sat_free_m2 == pytest.approx(81.0)
+    sess._exp_sat_dist_m = 50.0; sess._exp_sat_s = 55.0
+    info_s = sess.on_map_update(est)
+    assert sess.mode == "done" and info_s["reason"] == "explore_saturated"
+
+    # (e) step() 仅累计合法位移/时长，忽略 >1.5 m 跳变与 >2 s 空档；cancel->explore 保留，goto 清零
+    sess.explore()
+    sess.on_map_update(est)
+    sess._exp_sat_dist_m = 0.0; sess._exp_sat_s = 0.0
+    sess._exp_sat_step_xy = None; sess._exp_sat_step_t = None
+    sess.follower = type("_F", (), {"step": lambda self, e, local_stop=False: {"state": "following", "forward": 0.5, "turn_rate": 0.0}})()
+    sess.step({**est, "xy": (5.0, 5.0)})
+    now[0] += 1.0
+    sess.step({**est, "xy": (5.8, 5.0)})  # +0.8 m, +1.0 s
+    now[0] += 5.0  # > 2.0 s 忽略 dt
+    sess.step({**est, "xy": (8.5, 5.0)})  # +2.7 m > 1.5 m 忽略跳变
+    assert sess._exp_sat_dist_m == pytest.approx(0.8) and sess._exp_sat_s == pytest.approx(1.0)
+    sess.cancel()
+    sess.explore()
+    assert sess._exp_sat_dist_m == pytest.approx(0.8)
+    sess.goto((6.0, 5.0))
+    assert sess._exp_sat_dist_m == 0.0 and sess._exp_sat_free_m2 is None
+
+    # (f) dsh_nav_ctl.wait_for_nav 识别 explore_saturated 为 ok=True
+    spec = importlib.util.spec_from_file_location("dsh_ctl_sat", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    cli = type("_C", (), {"get": lambda self, p, **kw: {
+        "running": True, "mode": "done", "pose": {"xy_m": [5.0, 5.0], "theta_rad": 0.0},
+        "last_step": {"state": "explore_done", "reason": "explore_saturated"},
+        "last_plan": {"reason": "explore_saturated"},
+    }})()
+    wr = ctl._wait_loop(cli, timeout_s=5.0, poll_s=0.25, stall_s=10.0)
+    assert wr["ok"] is True and wr["done_reason"] == "explore_saturated"

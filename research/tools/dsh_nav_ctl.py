@@ -341,6 +341,7 @@ def _wait_loop(
         step_reason = str(step_obj.get("reason") or "").lower()
         plan = st.get("last_plan") or {}
         plan_state = str(plan.get("state") or plan.get("status") or plan.get("reason") or "").lower()
+        plan_reason = str(plan.get("reason") or "").lower()
         act_lm = (st.get("semantic") or {}).get("active_landmark")
         act_state = str((act_lm or {}).get("state") or "").lower() if isinstance(act_lm, dict) else ""
 
@@ -364,6 +365,9 @@ def _wait_loop(
                 ok = False
             elif act_state == "arrived_view":
                 reason = "arrived_view"
+                ok = True
+            elif mode == "done" and (plan_reason == "explore_saturated" or step_reason == "explore_saturated"):
+                reason = "explore_saturated"
                 ok = True
             elif mode == "done" and (plan_state == "no_frontier" or step_state == "explore_done"):
                 reason = "no_frontier"

@@ -2350,6 +2350,18 @@ class NavSession:
     FRONTIER_STALE_GAIN_M2 = 2.0      # 判定“正在增图”的最小 observed_free_m2 增量
     FRONTIER_STALE_CLOSE_M = 0.8      # 判定“正在逼近”的最小距离缩短量
     FRONTIER_LOCK_RATIO = 0.25        # 目标粘性：当前目标得分 >= 0.25 * best 时不中途换目标（新目标需 >=4× 更优）
+    # 探索长尾收敛：已探面积达到下限后，若持续行走与计时均超阈且有效增图不足、
+    # 且已有足够比例前沿被拉黑，则停止空转并报 done / explore_saturated。
+    EXPLORE_SAT_MIN_FREE_M2 = 20.0
+    EXPLORE_SAT_GAIN_M2 = 4.0
+    EXPLORE_SAT_GAIN_FRAC = 0.02
+    EXPLORE_SAT_DIST_M = 45.0
+    EXPLORE_SAT_MIN_S = 50.0
+    EXPLORE_SAT_MAX_EDGE_M = 3.5      # 用 FREE↔UNK 实际边界长（非含外墙外侧 UNK 的 box 面积）判是否仍有宽敞未知口
+    EXPLORE_SAT_HARD_DIST_M = 75.0    # 兜底：即使仍有较长边界（如玻璃/家具后），走满 75 m / 90 s 无增图仍收敛
+    EXPLORE_SAT_HARD_MIN_S = 90.0
+    EXPLORE_SAT_MIN_BL = 4
+    EXPLORE_SAT_MIN_BL_FRAC = 0.35
     LOCAL_TURN_ALIGN_RAD = math.radians(20.0)   # local_stop 下仍允许原地转向目标，直到落入前向近距锥（~20°）
     LOCAL_TURN_MAX_S = 4.0                      # 单次 local_stop 原地转向兜底上限（防冻结朝向桩无限转）
     STALL_DETOUR_TURNS = 2                      # 扫描预算耗尽后，原地最多允许向几个新绕行方向尝试转身（防 360° 死角抖动）
@@ -2408,6 +2420,11 @@ class NavSession:
         self._exp_target_since: float | None = None
         self._exp_target_free_m2: float | None = None
         self._exp_target_dist_m: float | None = None
+        self._exp_sat_free_m2: float | None = None
+        self._exp_sat_dist_m: float = 0.0
+        self._exp_sat_s: float = 0.0
+        self._exp_sat_step_xy: tuple[float, float] | None = None
+        self._exp_sat_step_t: float | None = None
         self._pause_until: float = -math.inf
         # 给了就异步：跟随器要重规划 / 到达 frontier 时只发请求，由建图线程去算；
         # 不给（离线回放、测试）就当场 on_map_update。
@@ -2474,18 +2491,31 @@ class NavSession:
         self._exp_target_dist_m = None
         self._pause_until = -math.inf
 
+    def _reset_explore_sat(self) -> None:
+        self._exp_sat_free_m2 = None
+        self._exp_sat_dist_m = 0.0
+        self._exp_sat_s = 0.0
+        self._exp_sat_step_xy = None
+        self._exp_sat_step_t = None
+
     def goto(self, xy_world: tuple[float, float]) -> None:
+        self._reset_explore_sat()
         self._intent("goto", goal_req=(float(xy_world[0]), float(xy_world[1])))
 
     def explore(self) -> None:
+        if self.mode == "done":
+            self._reset_explore_sat()
         self._intent("explore")
 
     def cancel(self) -> None:
+        self._exp_sat_step_xy = None
+        self._exp_sat_step_t = None
         self._intent("idle")
 
     def clear_frontier_blacklist(self) -> None:
         """清空探索前沿冷却表（如手动重扫或切新区域时调用）。"""
         self._frontier_bl.clear()
+        self._reset_explore_sat()
 
     def _prune_frontier_bl(self, now: float) -> None:
         if self._frontier_bl:
@@ -2625,6 +2655,9 @@ class NavSession:
             "exp_target_since": self._exp_target_since,
             "exp_target_free_m2": self._exp_target_free_m2,
             "exp_target_dist_m": self._exp_target_dist_m,
+            "exp_sat_free_m2": self._exp_sat_free_m2,
+            "exp_sat_dist_m": self._exp_sat_dist_m,
+            "exp_sat_s": self._exp_sat_s,
         }
 
     def compute(self, est: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]:
@@ -2844,6 +2877,50 @@ class NavSession:
                 info["reason"] = "frontier_too_close"
                 return res
             metrics = self._frontier_metrics(ng, far)
+            sat_free = snap.get("exp_sat_free_m2")
+            gain_thr = max(
+                float(self.EXPLORE_SAT_GAIN_M2),
+                float(self.EXPLORE_SAT_GAIN_FRAC) * float(sat_free or 0.0),
+            )
+            if sat_free is None or (cur_free_m2 - float(sat_free)) >= gain_thr:
+                res["exp_sat_reset"] = True
+                res["exp_sat_free_m2"] = cur_free_m2
+                sat_dist = 0.0
+                sat_s = 0.0
+                sat_gain = 0.0
+            else:
+                sat_dist = float(snap.get("exp_sat_dist_m") or 0.0)
+                sat_s = float(snap.get("exp_sat_s") or 0.0)
+                sat_gain = cur_free_m2 - float(sat_free)
+            max_edge_m = max((float(le) for _lu, le, _cl in metrics), default=0.0)
+            bl_cnt = int(info["frontiers_blacklisted"])
+            info["explore_sat"] = {
+                "dist_m": round(sat_dist, 1),
+                "s": round(sat_s, 1),
+                "gain_m2": round(sat_gain, 1),
+                "max_edge_m": round(max_edge_m, 2),
+            }
+            bl_ok = (
+                bl_cnt >= int(self.EXPLORE_SAT_MIN_BL)
+                and bl_cnt >= float(self.EXPLORE_SAT_MIN_BL_FRAC) * len(fs)
+            )
+            if (cur_free_m2 >= float(self.EXPLORE_SAT_MIN_FREE_M2)
+                    and not res.get("exp_sat_reset")
+                    and bl_ok
+                    and not _is_isolated_pocket(ng, int(ng.labels[sn[0]]))
+                    and (
+                        (sat_dist >= float(self.EXPLORE_SAT_DIST_M)
+                         and sat_s >= float(self.EXPLORE_SAT_MIN_S)
+                         and max_edge_m <= float(self.EXPLORE_SAT_MAX_EDGE_M))
+                        or (sat_dist >= float(self.EXPLORE_SAT_HARD_DIST_M)
+                            and sat_s >= float(self.EXPLORE_SAT_HARD_MIN_S))
+                    )):
+                if bl_add:
+                    res["frontier_blacklist_add"] = bl_add
+                res["mode"], res["anchor"] = "done", None
+                info["reason"] = "explore_saturated"
+                info["explore_saturated"] = True
+                return res
             th_raw = est.get("theta")
             cur_th = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
             here_xy = (float(here[0]), float(here[1]))
@@ -2941,6 +3018,12 @@ class NavSession:
             self._exp_target_since = None
             self._exp_target_free_m2 = None
             self._exp_target_dist_m = None
+        if info.get("explore_saturated"):
+            self._reset_explore_sat()
+        elif res.get("exp_sat_reset"):
+            self._exp_sat_free_m2 = float(res.get("exp_sat_free_m2") or 0.0)
+            self._exp_sat_dist_m = 0.0
+            self._exp_sat_s = 0.0
         if res["anchor"] is not None:
             self._goal_req = None
         if res["contract"] is not None:
@@ -3239,15 +3322,24 @@ class NavSession:
             if th is not None:
                 self._last_fwd = (math.cos(float(th)), math.sin(float(th)))
         if self.mode == "idle":
+            self._exp_sat_step_xy = None
+            self._exp_sat_step_t = None
             return {"state": "idle", "reason": "no_goal", **idle}
         if self.mode == "done":
-            return {"state": "explore_done", "reason": "no_frontier", **idle}
+            self._exp_sat_step_xy = None
+            self._exp_sat_step_t = None
+            why = str(self.last.get("reason") or "no_frontier")
+            return {"state": "explore_done", "reason": why, **idle}
         if self.mode == "explore":
             now_p = float(self._clock())
             if now_p < self._pause_until:
+                self._exp_sat_step_xy = None
+                self._exp_sat_step_t = None
                 return {"state": "wait_map", "reason": "frontier_pause",
                         "pause_left_s": round(self._pause_until - now_p, 2), **idle}
         if self.follower is None:
+            self._exp_sat_step_xy = None
+            self._exp_sat_step_t = None
             if self._awaiting and self.ng is not None:
                 return self._stall_scan(est, "wait_map", "replanning", idle) or {
                     "state": "wait_map", "reason": "replanning", **idle}
@@ -3267,6 +3359,21 @@ class NavSession:
             return {**out, "forward": 0.0, "turn_rate": 0.0}
         now = self._clock()
         loc_ok = (est.get("state") == "localized" and self._last_xy is not None and est.get("theta") is not None)
+        if self.mode == "explore" and loc_ok and self._last_xy is not None and out.get("state") in ("following", "turning", "arrived"):
+            now_s = float(now)
+            if self._exp_sat_step_t is not None and self._exp_sat_step_xy is not None:
+                dt_s = now_s - self._exp_sat_step_t
+                if 0.0 < dt_s <= 2.0:
+                    self._exp_sat_s += dt_s
+                sd = math.hypot(self._last_xy[0] - self._exp_sat_step_xy[0],
+                                self._last_xy[1] - self._exp_sat_step_xy[1])
+                if sd <= 1.5:
+                    self._exp_sat_dist_m += sd
+            self._exp_sat_step_xy = self._last_xy
+            self._exp_sat_step_t = now_s
+        else:
+            self._exp_sat_step_xy = None
+            self._exp_sat_step_t = None
         cur_th = float(est["theta"]) if loc_ok else 0.0
         if out["state"] == "stopped":
             reason = str(out.get("reason", "stopped"))
