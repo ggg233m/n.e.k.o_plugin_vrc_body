@@ -659,10 +659,11 @@ class BackendService:
             return {"ok": True, **res}
 
     def navmesh_semantic_landmarks(self, query: str | None = None, category: str | None = None,
-                                   navigable_only: bool = False, include_overhead: bool = False) -> dict[str, Any]:
+                                   navigable_only: bool = False, include_overhead: bool = False,
+                                   include_props: bool = True) -> dict[str, Any]:
         return self.navmesh.semantic_landmarks(
             query=query, category=category, navigable_only=bool(navigable_only),
-            include_overhead=bool(include_overhead),
+            include_overhead=bool(include_overhead), include_props=bool(include_props),
         )
 
     def navmesh_semantic_goto(self, entity_id: Any = None, query: Any = None) -> dict[str, Any]:

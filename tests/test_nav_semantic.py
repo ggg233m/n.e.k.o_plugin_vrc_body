@@ -6242,3 +6242,165 @@ def test_s12_pivot_no_jitter_and_explore_saturation(monkeypatch: pytest.MonkeyPa
     }})()
     wr = ctl._wait_loop(cli, timeout_s=5.0, poll_s=0.25, stall_s=10.0)
     assert wr["ok"] is True and wr["done_reason"] == "explore_saturated"
+
+
+def test_scene_understanding_step1_summaries_tiers_and_zone_semantics(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """场景理解第 1 步：scene_summary/note 入库落盘、major/prop 实体分级、Z# 区域语义摘要与 context/CLI 降噪。"""
+    import importlib.util
+    from types import SimpleNamespace
+    from backend.nav_grid import FREE, UNK, GridMeta, NavGrid
+    from backend.nav_obb import PinholeIntrinsics
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from backend.nav_semantic import (
+        IncrementalSemanticMap, SemanticConfig, classify_entity_tier,
+    )
+    from backend.nav_semantic_vlm import SemanticVlmWorker
+
+    # 1) 实体分级规则
+    assert classify_entity_tier("furniture", "solid_obb", [0.4, 0.4, 0.5]) == "major"
+    assert classify_entity_tier("mirror", "wall_plane", [0.4, 0.05, 0.4]) == "major"
+    assert classify_entity_tier("prop", "solid_obb", [0.25, 0.18, 0.15]) == "prop"
+    assert classify_entity_tier("prop", "solid_obb", [0.7, 0.7, 2.2]) == "major"
+    assert classify_entity_tier("decor", "wall_plane", [0.8, 0.08, 0.9]) == "major"
+    assert classify_entity_tier("decor", "wall_plane", [0.3, 0.05, 0.3]) == "prop"
+
+    # 2) SemanticVlmWorker 透传 scene_summary，note 保留、支持 note 检索、save/load 往返一致
+    intr = PinholeIntrinsics(width=720, height=405, fx=360.0, fy=360.0, cx=360.0, cy=202.5)
+    rng = np.random.default_rng(7)
+    floor = np.column_stack([rng.uniform(0.8, 3.8, 600), rng.uniform(-1.5, 1.5, 600), np.full(600, -1.2)])
+    # 左侧大木桌（furniture -> major），右侧小瓶子（prop 0.16x0.16x0.24 -> prop）
+    table = np.column_stack([rng.uniform(2.0, 2.8, 400), rng.uniform(0.3, 1.1, 400), rng.uniform(-1.15, -0.45, 400)])
+    bottle = np.column_stack([rng.uniform(2.0, 2.16, 250), rng.uniform(-0.76, -0.60, 250), rng.uniform(-1.15, -0.90, 250)])
+    pts = np.vstack([floor, table, bottle]).astype(np.float32)
+
+    def _bbox(p: np.ndarray) -> list[int]:
+        u = intr.fx * (-p[:, 1] / p[:, 0]) + intr.cx
+        v = intr.fy * (-p[:, 2] / p[:, 0]) + intr.cy
+        return [
+            max(0, int(round(u.min() / intr.width * 1000.0)) - 10),
+            max(0, int(round(v.min() / intr.height * 1000.0)) - 10),
+            min(1000, int(round(u.max() / intr.width * 1000.0)) + 10),
+            min(1000, int(round(v.max() / intr.height * 1000.0)) + 10),
+        ]
+
+    sm = IncrementalSemanticMap(
+        SemanticConfig(enabled=True, world_scale=1.0, default_eye_height_m=1.2, min_points_for_vlm=200),
+        session_id="s_u1",
+    )
+    tk = sm.try_reserve_keyframe(1, pts, np.eye(4, dtype=np.float64), now_s=1.0, skip_novelty_gate=True)
+    assert tk is not None
+
+    lms_in = [
+        {"label": "wooden worktable", "category": "furniture", "bbox_2d": _bbox(table), "note": "stained oak desk"},
+        {"label": "glass bottle", "category": "prop", "bbox_2d": _bbox(bottle), "note": "cobalt pigment jar"},
+    ]
+    done_ev = __import__("threading").Event()
+    worker = SemanticVlmWorker(
+        base_url="", api_key="", model="stub", max_workers=1, dim_far=False,
+        vlm_fn=lambda img, **kw: ("Bright indoor art studio with oak worktable", lms_in, {}),
+    )
+    rgb = np.full((64, 64, 3), 120, np.uint8)
+    assert worker.submit(tk, rgb, pts, intr, sm, on_committed=lambda _r: done_ev.set())
+    assert done_ev.wait(timeout=3.0)
+    worker.shutdown(wait=True)
+
+    assert sm.keyframe_summaries() == {1: "Bright indoor art studio with oak worktable"}
+    st_sm = sm.status()
+    assert st_sm["entities_major"] == 1 and st_sm["entities_prop"] == 1 and st_sm["kf_summaries"] == 1
+    all_lms = sm.list_landmarks(include_props=True)
+    maj_lms = sm.list_landmarks(include_props=False)
+    assert len(all_lms) == 2 and len(maj_lms) == 1 and maj_lms[0]["label"] == "wooden worktable"
+    assert maj_lms[0]["tier"] == "major" and maj_lms[0]["note"] == "stained oak desk"
+    # 按 note 也能搜到（含 prop）
+    hit_note = sm.query_landmark("cobalt pigment")
+    assert len(hit_note) == 1 and hit_note[0]["label"] == "glass bottle" and hit_note[0]["tier"] == "prop"
+
+    # save/load 持久化往返
+    p_json = tmp_path / "semantic_obbs.json"
+    sm.save(p_json)
+    sm2 = IncrementalSemanticMap.load(p_json)
+    assert sm2.keyframe_summaries() == {1: "Bright indoor art studio with oak worktable"}
+    maj2 = sm2.list_landmarks(include_props=False)
+    assert len(maj2) == 1 and maj2[0]["note"] == "stained oak desk" and maj2[0]["tier"] == "major"
+
+    # 3) OnlineNavigator：Z# 区域摘要、context 主地标降噪 + SCENE 行 + static_rev 稳定 + CLI --major-only
+    g = np.full((100, 100), UNK, np.uint8)
+    g[10:90, 10:90] = FREE
+    ng = NavGrid(g, GridMeta(0.1, (0.0, 0.0), 1.0))
+    ng.build(0.25)
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0),
+    )
+    nav._reset()
+    nav.session.ng = ng
+    nav.session.last = {"grid": {"observed_free_m2": 64.0}}
+    pose_xy = [3.0, 3.0]
+    nav._est = lambda offset=None: {"state": "localized", "xy": list(pose_xy), "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav._kf_poses_snap = {1: (3.0, 3.0, 0.0)}
+    nav._mem = SimpleNamespace(
+        thumb_ids=lambda: frozenset({1}),
+        status=lambda: {"world_id": "wrld_s1", "world_key": "wrld_s1", "session_id": "s1"},
+    )
+    fake_ents = [
+        {"entity_id": "ent_p1", "label": "rolled paper", "category": "prop", "tier": "prop", "note": "near stool",
+         "center_map_world": [3.5, 3.0, 0.2], "kf_ids": [1], "best_kf_id": 1},
+        {"entity_id": "ent_p2", "label": "glass bottle", "category": "prop", "tier": "prop", "note": "blue tint",
+         "center_map_world": [3.8, 3.1, 0.2], "kf_ids": [1], "best_kf_id": 1},
+        {"entity_id": "ent_m1", "label": "wooden easel", "category": "furniture", "tier": "major", "note": "large canvas",
+         "center_map_world": [4.5, 3.0, 0.8], "kf_ids": [1, 2], "best_kf_id": 1},
+        {"entity_id": "ent_m2", "label": "wooden worktable", "category": "furniture", "tier": "major", "note": "",
+         "center_map_world": [5.0, 3.2, 0.6], "kf_ids": [1], "best_kf_id": 1},
+    ]
+    nav._semantic = SimpleNamespace(
+        revision=3,
+        list_landmarks=lambda include_props=True, **kw: [e for e in fake_ents if include_props or e["tier"] != "prop"],
+        query_landmark=lambda q, **kw: [e for e in fake_ents if q.lower() in e["label"].lower() or q.lower() in e["note"].lower()],
+        keyframe_summaries=lambda: {1: "Bright sunlit studio corner with easel and worktable"},
+    )
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+
+    lz = nav.list_zones(limit=4)
+    z0 = lz["zones"][0]
+    assert z0["id"] == "origin" and z0["near"].startswith("wooden easel")  # 优先选 major 而非更近的 prop
+    assert z0["landmarks"] == ["wooden easel", "wooden worktable"]
+    assert z0["summary"] == "Bright sunlit studio corner with easel and worktable"
+
+    ctx1 = nav.spatial_context(refresh_lists=False, query="bottle")
+    assert "entities=4(major=2)" in ctx1["static_text"]
+    assert "ORG(wooden easel, wooden worktable)" in ctx1["static_text"]
+    assert "SCENE: ORG: Bright sunlit studio corner with easel and worktable" in ctx1["static_text"]
+    assert "wooden easel 1.5m(ent_m1)" in ctx1["dynamic_text"]
+    assert "(+2 props)" in ctx1["dynamic_text"] and "rolled paper" not in ctx1["dynamic_text"]
+    assert ctx1["near_props_omitted"] == 2
+    assert len(ctx1["matched_landmarks"]) == 1 and ctx1["matched_landmarks"][0]["tier"] == "prop"
+    assert ctx1["matched_landmarks"][0]["note"] == "blue tint"
+
+    # 位移不变动 static_rev
+    pose_xy[0] = 3.2
+    ctx2 = nav.spatial_context(refresh_lists=False)
+    assert ctx2["static_rev"] == ctx1["static_rev"]
+
+    # semantic_landmarks(include_props=False) 过滤 prop
+    sl_maj = nav.semantic_landmarks(include_props=False)
+    assert [e["entity_id"] for e in sl_maj["entities"]] == ["ent_m1", "ent_m2"]
+
+    # CLI landmarks --major-only 透传 include_props=0 且输出含 tier/note
+    spec = importlib.util.spec_from_file_location("dsh_ctl_s1", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    got_p: list[object] = []
+    monkeypatch.setattr(
+        ctl.NavClient, "get",
+        lambda self, p, params=None, **kw: (got_p.append((p, params)) or {
+            "available": True, "revision": 3, "entities": fake_ents[2:], "frontiers": [], "active_landmark": None,
+        }),
+    )
+    assert ctl.main(["landmarks", "--major-only"]) == 0
+    out_cli = __import__("json").loads(capsys.readouterr().out)
+    assert got_p[0][1]["include_props"] == "0"
+    assert out_cli["entities"][0]["tier"] == "major" and out_cli["entities"][0]["note"] == "large canvas"

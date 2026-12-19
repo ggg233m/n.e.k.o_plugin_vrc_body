@@ -36,7 +36,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Iterable, Any
+from typing import Any, Iterable, Sequence
 
 import cv2
 import numpy as np
@@ -277,6 +277,7 @@ class LocalObservation:
     local_z_lvl_range: list[float]           # [z_lo, z_hi]
     miss_kfs: list[int] = field(default_factory=list)
     roll_ccw_deg: float = 0.0
+    note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -301,6 +302,7 @@ class LocalObservation:
             "local_size_lwh": self.local_size_lwh,
             "local_pts_lvl_world": self.local_pts_lvl_world,
             "local_z_lvl_range": self.local_z_lvl_range,
+            "note": self.note,
         }
 
     @classmethod
@@ -327,7 +329,37 @@ class LocalObservation:
             local_pts_lvl_world=d.get("local_pts_lvl_world") or [],
             local_z_lvl_range=[float(v) for v in d.get("local_z_lvl_range") or [-1.0, 0.0]],
             roll_ccw_deg=float(d.get("roll_ccw_deg") or 0.0),
+            note=str(d.get("note") or "").strip()[:160],
         )
+
+
+_MAJOR_ENTITY_CATEGORIES = frozenset({"furniture", "mirror", "doorway", "portal", "hazard_zone"})
+
+
+def classify_entity_tier(
+    category: str,
+    fit_mode: str,
+    size_lwh: Sequence[float],
+    blocks_nav: bool = False,
+) -> str:
+    """将 3D 语义实体分为 ``major``（主家具/出入口/镜子/大件装饰/危险区）与 ``prop``（细碎小物件）。"""
+    if blocks_nav or str(category or "").strip().lower() in _MAJOR_ENTITY_CATEGORIES:
+        return "major"
+    vals: list[float] = []
+    for v in (size_lwh or ())[:3]:
+        try:
+            fv = abs(float(v))
+            if math.isfinite(fv):
+                vals.append(fv)
+        except (TypeError, ValueError):
+            pass
+    horiz = max(vals[:2], default=0.0)
+    height = vals[2] if len(vals) >= 3 else 0.0
+    if horiz >= 0.55 or height >= 0.85:
+        return "major"
+    if str(fit_mode or "").strip().lower() == "floor_patch" and horiz >= 0.45:
+        return "major"
+    return "prop"
 
 
 @dataclass
@@ -355,6 +387,8 @@ class SemanticEntity:
     is_overhead: bool = False
     min_height_m: float = 0.0
     hard_kf_ids: list[int] = field(default_factory=list)
+    tier: str = "major"
+    note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -362,6 +396,8 @@ class SemanticEntity:
             "label": self.label,
             "canonical_family": self.canonical_family,
             "category": self.category,
+            "tier": self.tier,
+            "note": self.note,
             "hazard_level": self.hazard_level,
             "blocks_nav": self.blocks_nav,
             "navigable": self.navigable,
@@ -407,6 +443,7 @@ class IncrementalSemanticMap:
 
         self._observations: dict[str, LocalObservation] = {}
         self._obs_seq: int = 0
+        self._kf_summaries: dict[int, str] = {}
         self._entities: dict[str, SemanticEntity] = {}
         self._prev_obs_to_eid: dict[str, str] = {}
         self._prev_eid_size: dict[str, int] = {}
@@ -456,6 +493,7 @@ class IncrementalSemanticMap:
             self._applied_manh_rad = None
             self._applied_manh_conf = 0.0
             self._observations.clear()
+            self._kf_summaries.clear()
             self._entities.clear()
             self._prev_obs_to_eid.clear()
             self._prev_eid_size.clear()
@@ -749,6 +787,7 @@ class IncrementalSemanticMap:
         intrinsics: IntrinsicsLike,
         *,
         now_s: float | None = None,
+        scene_summary: str | None = None,
     ) -> dict[str, Any]:
         """提交异步云端 VLM 返回的 2D 框：使用拍摄快照提取局部 3D OBB，并懒绑定此刻最新 ``T_map[kf_id]``。"""
         t_now = time.monotonic() if now_s is None else float(now_s)
@@ -797,6 +836,10 @@ class IncrementalSemanticMap:
                 self._rebuild_cov_grid_locked()
             self._committed_kfs += 1
             self._vlm_landmarks_total += len(landmarks)
+            if scene_summary is not None:
+                sum_s = " ".join(str(scene_summary).strip().split())[:200]
+                if sum_s:
+                    self._kf_summaries[int(ticket.kf_id)] = sum_s
             for rj in rejected:
                 self._rejected_total += 1
                 r_raw = str((rj.get("reason") if isinstance(rj, dict) else rj) or "unknown")
@@ -840,6 +883,7 @@ class IncrementalSemanticMap:
                     local_pts_lvl_world=_downsample_pts(cl_pts, max_n=96),
                     local_z_lvl_range=[round(float(min(zs)), 4), round(float(max(zs)), 4)],
                     roll_ccw_deg=ticket.roll_ccw_deg,
+                    note=" ".join(str(lm.get("note") or "").strip().split())[:160],
                 )
                 added += 1
 
@@ -1118,11 +1162,25 @@ class IncrementalSemanticMap:
                         and classify_hazard_level(self._observations[oid].label, self._observations[oid].category)[1]
                     })
 
+            cat_str = str(m["category"])
+            tier_str = classify_entity_tier(cat_str, fm_str, m["size_lwh"], blk_flag)
+            note_str = str(best_o.note).strip() if (best_o is not None and best_o.note) else ""
+            if not note_str:
+                for oid in sorted(
+                    oids,
+                    key=lambda x: float(self._observations[x].quality_score) if x in self._observations else 0.0,
+                    reverse=True,
+                ):
+                    ob_n = self._observations.get(oid)
+                    if ob_n is not None and ob_n.note:
+                        note_str = str(ob_n.note).strip()
+                        break
+
             ent = SemanticEntity(
                 entity_id=chosen_eid,
                 label=lbl_str,
                 canonical_family=str(m["canonical_family"]),
-                category=str(m["category"]),
+                category=cat_str,
                 hazard_level=haz_lvl,
                 blocks_nav=blk_flag,
                 navigable=nav_flag,
@@ -1140,6 +1198,8 @@ class IncrementalSemanticMap:
                 is_overhead=is_ov,
                 min_height_m=h_min,
                 hard_kf_ids=hard_kf_ids,
+                tier=tier_str,
+                note=note_str,
             )
             ci = len(cluster_meta)
             cluster_meta.append((best_oid, oids, str(m["canonical_family"]), str(m["category"])))
@@ -1526,6 +1586,11 @@ class IncrementalSemanticMap:
                     break
             return out
 
+    def keyframe_summaries(self) -> dict[int, str]:
+        """返回已入库关键帧的 VLM 单句场景摘要（只读快照，零额外 VLM 成本）。"""
+        with self._lock:
+            return dict(self._kf_summaries)
+
     def list_landmarks(
         self,
         *,
@@ -1533,12 +1598,15 @@ class IncrementalSemanticMap:
         category: str | None = None,
         include_neighbors: bool = False,
         include_overhead: bool = False,
+        include_props: bool = True,
     ) -> list[dict[str, Any]]:
-        """返回供高层 LLM 浏览的当前语义地标清单（默认过滤头顶/天花板吊饰 ``is_overhead``）。"""
+        """返回供高层 LLM 浏览的当前语义地标清单（默认过滤头顶/天花板吊饰 ``is_overhead``；``include_props=False`` 仅返主地标）。"""
         with self._lock:
             out = []
             for e in self._entities.values():
                 if not include_overhead and e.is_overhead:
+                    continue
+                if not include_props and e.tier == "prop":
                     continue
                 if navigable_only and not e.navigable:
                     continue
@@ -1559,7 +1627,7 @@ class IncrementalSemanticMap:
         include_neighbors: bool = False,
         include_overhead: bool = False,
     ) -> list[dict[str, Any]]:
-        """按标签关键词或语义族检索候选地标（若提供 ``ref_xy_world`` 则按距离升序，默认排除高空吊饰）。"""
+        """按标签关键词、语义族或观察备注检索候选地标（若提供 ``ref_xy_world`` 则按距离升序，默认排除高空吊饰）。"""
         q_low = query.lower().strip()
         if not q_low:
             return []
@@ -1573,9 +1641,10 @@ class IncrementalSemanticMap:
                     continue
                 exact = (e.label == q_low) or (q_low in e.label)
                 fam_hit = (e.canonical_family == q_fam)
-                if not (exact or fam_hit):
+                note_hit = bool(len(q_low) >= 3 and e.note and q_low in e.note.lower())
+                if not (exact or fam_hit or note_hit):
                     continue
-                pri = 0 if exact else 1
+                pri = 0 if exact else (1 if fam_hit else 2)
                 dist = (
                     math.hypot(e.center_map_world[0] - ref_xy_world[0], e.center_map_world[1] - ref_xy_world[1])
                     if ref_xy_world is not None
@@ -1719,7 +1788,10 @@ class IncrementalSemanticMap:
                 "revision": self._revision,
                 "entities": len(self._entities),
                 "entities_ground": sum(1 for e in self._entities.values() if not e.is_overhead),
+                "entities_major": sum(1 for e in self._entities.values() if not e.is_overhead and e.tier != "prop"),
+                "entities_prop": sum(1 for e in self._entities.values() if not e.is_overhead and e.tier == "prop"),
                 "entities_overhead": sum(1 for e in self._entities.values() if e.is_overhead),
+                "kf_summaries": len(self._kf_summaries),
                 "multi_view_fused": sum(1 for e in self._entities.values() if len(e.kf_ids) >= 2),
                 "hard_hazards": sum(
                     1 for e in self._entities.values()
@@ -1789,6 +1861,7 @@ class IncrementalSemanticMap:
                     if st.status == "completed"
                 ],
                 "poses": {str(k): self._poses[k].tolist() for k in sorted(anchored_kfs) if k in self._poses},
+                "kf_summaries": {str(k): v for k, v in sorted(self._kf_summaries.items()) if v},
                 "observations": [o.to_dict() for o in self._observations.values()],
                 "entities": [e.to_dict() for e in self._entities.values()],
             }
@@ -1823,6 +1896,11 @@ class IncrementalSemanticMap:
         sm._prev_obs_to_eid = {str(k): str(v) for k, v in (data.get("prev_obs_to_eid") or {}).items()}
         sm._prev_eid_size = {str(k): int(v) for k, v in (data.get("prev_eid_size") or {}).items()}
         sm._poses = {int(k): np.asarray(v, dtype=np.float64) for k, v in (data.get("poses") or {}).items()}
+        sm._kf_summaries = {
+            int(k): " ".join(str(v).strip().split())[:200]
+            for k, v in (data.get("kf_summaries") or {}).items()
+            if str(v or "").strip()
+        }
         for td in data.get("completed_tickets") or []:
             cov = np.asarray(td.get("local_cov_xy_tr") or [], dtype=np.float32).reshape(-1, 2)
             tk = CoverageTicket(

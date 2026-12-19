@@ -434,11 +434,13 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             nav_only = str(q.get("navigable_only", "0")).lower() in {"1", "true", "yes"}
             inc_ov = str(q.get("include_overhead", "0")).lower() in {"1", "true", "yes"}
+            inc_pr = str(q.get("include_props", "1")).lower() not in {"0", "false", "no"}
             self._json(200, self.server.service.navmesh_semantic_landmarks(
                 query=q.get("q") or q.get("query"),
                 category=q.get("category"),
                 navigable_only=nav_only,
                 include_overhead=inc_ov,
+                include_props=inc_pr,
             ))
             return
         if path.startswith("/worldmodel/navmesh/memory"):

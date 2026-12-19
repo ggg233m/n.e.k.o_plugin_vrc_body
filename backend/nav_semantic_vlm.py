@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 import http.client
+import inspect
 import json
 import math
 import os
@@ -712,7 +713,16 @@ class SemanticVlmWorker:
                 raise VlmAbortedError("vlm_aborted")
             dt = time.perf_counter() - t0
             p_tok, cached, c_tok, cost = _estimate_cost_rmb(usage or {})
-            res = semantic_map.commit_vlm_result(ticket, lms, pts_snapshot, intrinsics)
+            commit_kw: dict[str, Any] = {}
+            try:
+                c_params = inspect.signature(semantic_map.commit_vlm_result).parameters
+                if "scene_summary" in c_params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in c_params.values()
+                ):
+                    commit_kw["scene_summary"] = summary
+            except (TypeError, ValueError):
+                pass
+            res = semantic_map.commit_vlm_result(ticket, lms, pts_snapshot, intrinsics, **commit_kw)
             with self._lock:
                 self._calls_ok += 1
                 self._consecutive_failures = 0

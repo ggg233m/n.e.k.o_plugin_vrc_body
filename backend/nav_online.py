@@ -6075,6 +6075,7 @@ class OnlineNavigator:
         navigable_only: bool = False,
         include_neighbors: bool = True,
         include_overhead: bool = False,
+        include_props: bool = True,
     ) -> dict[str, Any]:
         sm = self._semantic
         if sm is None:
@@ -6099,13 +6100,25 @@ class OnlineNavigator:
             )
             if category:
                 ents = [e for e in ents if e.get("category") == category]
+            if not include_props:
+                ents = [e for e in ents if e.get("tier") != "prop"]
         else:
-            ents = sm.list_landmarks(
-                navigable_only=navigable_only,
-                category=category or None,
-                include_neighbors=include_neighbors,
-                include_overhead=include_overhead,
-            )
+            list_kw: dict[str, Any] = {
+                "navigable_only": navigable_only,
+                "category": category or None,
+                "include_neighbors": include_neighbors,
+                "include_overhead": include_overhead,
+            }
+            if not include_props:
+                try:
+                    lp = inspect.signature(sm.list_landmarks).parameters
+                    if "include_props" in lp or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in lp.values()):
+                        list_kw["include_props"] = False
+                except (TypeError, ValueError):
+                    pass
+            ents = sm.list_landmarks(**list_kw)
+            if not include_props:
+                ents = [e for e in ents if e.get("tier") != "prop"]
         if here is not None:
             for e in ents:
                 e["dist_m"] = round(math.hypot(e["center_map_world"][0] - here[0],
@@ -6270,13 +6283,18 @@ class OnlineNavigator:
             gx, gy = float(fr.goal_xy_m[0]), float(fr.goal_xy_m[1])
             near_lbl: str | None = None
             near_d = 5.0
+            near_is_major = False
             for e in ents:
                 cw = e.get("center_map_world")
                 if not cw or len(cw) < 2:
                     continue
                 d = math.hypot(float(cw[0]) - gx, float(cw[1]) - gy)
-                if d < near_d:
+                if d >= 5.0:
+                    continue
+                is_maj = e.get("tier") != "prop"
+                if (is_maj and not near_is_major) or (is_maj == near_is_major and d < near_d):
                     near_d = d
+                    near_is_major = is_maj
                     near_lbl = f"{e.get('label', '?')} ({d:.1f}m)"
             d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
             tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
@@ -6383,24 +6401,65 @@ class OnlineNavigator:
             thumb_kfs = tid_fn()
         sm = self._semantic
         ents: list[dict[str, Any]] = []
+        kf_sums: dict[int, str] = {}
         if sm is not None:
             try:
                 ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
             except Exception:  # noqa: BLE001
                 ents = []
+            ks_fn = getattr(sm, "keyframe_summaries", None)
+            if callable(ks_fn):
+                try:
+                    kf_sums = dict(ks_fn() or {})
+                except Exception:  # noqa: BLE001
+                    kf_sums = {}
 
-        def _nearest_landmark(gx: float, gy: float) -> str | None:
-            near_lbl: str | None = None
-            near_d = 6.0
+        def _zone_semantics(gx: float, gy: float, tkf: int | None) -> tuple[str | None, list[str], str | None]:
+            maj: list[tuple[float, int, str, str]] = []
+            prp: list[tuple[float, int, str, str]] = []
             for e in ents:
                 cw = e.get("center_map_world")
                 if not cw or len(cw) < 2:
                     continue
                 d = math.hypot(float(cw[0]) - gx, float(cw[1]) - gy)
-                if d < near_d:
-                    near_d = d
-                    near_lbl = f"{e.get('label', '?')} ({d:.1f}m)"
-            return near_lbl
+                if d >= 6.0:
+                    continue
+                item = (d, -len(e.get("kf_ids") or ()), str(e.get("entity_id") or ""), str(e.get("label") or "?"))
+                if e.get("tier") != "prop":
+                    maj.append(item)
+                else:
+                    prp.append(item)
+            pool = maj if maj else prp
+            pool.sort()
+            near_lbl = f"{pool[0][3]} ({pool[0][0]:.1f}m)" if pool else None
+            top_lbls: list[str] = []
+            seen_low: set[str] = set()
+            for d, _nk, _eid, lb in pool:
+                if d > 5.0 and top_lbls:
+                    break
+                key = lb.strip().lower()
+                if key and key not in seen_low:
+                    seen_low.add(key)
+                    top_lbls.append(lb.strip())
+                    if len(top_lbls) >= 3:
+                        break
+            z_sum: str | None = None
+            if kf_sums:
+                if tkf is not None and int(tkf) in kf_sums:
+                    z_sum = kf_sums[int(tkf)]
+                else:
+                    best_d = 5.0
+                    for k_s, txt_s in kf_sums.items():
+                        kp = kf_poses.get(int(k_s))
+                        if kp is None or not txt_s:
+                            continue
+                        dk = math.hypot(float(kp[0]) - gx, float(kp[1]) - gy)
+                        if dk < best_d:
+                            best_d = dk
+                            z_sum = txt_s
+                if z_sum:
+                    z_sum = " ".join(str(z_sum).strip().split())[:100]
+            return near_lbl, top_lbls, z_sum
 
         items: list[dict[str, Any]] = []
         choices: dict[str, dict[str, Any]] = {}
@@ -6414,6 +6473,7 @@ class OnlineNavigator:
             d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
             tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
             anc_kf, anc_local = self._make_kf_anchor(gx, gy, {k_orig: kf_poses[k_orig]})
+            z_near, z_lms, z_sum = _zone_semantics(gx, gy, tkf)
             rec = {
                 "id": "origin",
                 "kind": "origin",
@@ -6422,7 +6482,9 @@ class OnlineNavigator:
                 "dir": d_lbl,
                 "bearing_deg": b_deg,
                 "clearance_m": round(cl_v, 2),
-                "near": _nearest_landmark(gx, gy),
+                "near": z_near,
+                "landmarks": z_lms,
+                "summary": z_sum,
                 "thumb_kf": tkf,
             }
             items.append(rec)
@@ -6435,6 +6497,7 @@ class OnlineNavigator:
             d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
             tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
             anc_kf, anc_local = self._make_kf_anchor(gx, gy, kf_poses)
+            z_near, z_lms, z_sum = _zone_semantics(gx, gy, tkf)
             rec = {
                 "id": zid,
                 "kind": "open_space",
@@ -6443,7 +6506,9 @@ class OnlineNavigator:
                 "dir": d_lbl,
                 "bearing_deg": b_deg,
                 "clearance_m": round(cl_v, 2),
-                "near": _nearest_landmark(gx, gy),
+                "near": z_near,
+                "landmarks": z_lms,
+                "summary": z_sum,
                 "thumb_kf": tkf,
             }
             items.append(rec)
@@ -6844,30 +6909,57 @@ class OnlineNavigator:
 
         sm = self._semantic
         ents: list[dict[str, Any]] = []
+        kf_sums_ctx: dict[int, str] = {}
         if sm is not None:
             try:
                 ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
             except Exception:  # noqa: BLE001
                 ents = []
+            ks_fn = getattr(sm, "keyframe_summaries", None)
+            if callable(ks_fn):
+                try:
+                    kf_sums_ctx = dict(ks_fn() or {})
+                except Exception:  # noqa: BLE001
+                    kf_sums_ctx = {}
 
         # ---- 慢变 static_text（不含相对当前位姿的距离/朝向，便于宿主守住 Prompt Cache）----
+        major_cnt = sum(1 for e in ents if e.get("tier") != "prop")
+        prop_cnt = len(ents) - major_cnt
+        ent_tag = f"entities={len(ents)}(major={major_cnt})" if prop_cnt > 0 else f"entities={len(ents)}"
         z_ordered = sorted(
             z_choices.values(),
             key=lambda e: (0 if e.get("kind") == "origin" else 1, *_num_key(e)),
         )[: max(1, int(zone_limit)) + 1]
         z_static_parts: list[str] = []
+        scene_parts: list[str] = []
+        seen_scene: set[str] = set()
         for z in z_ordered:
             zid = "ORG" if z.get("kind") == "origin" else str(z.get("id") or "?")
-            near_raw = z.get("near")
-            near_base = re.sub(r"\s*\(\d+(?:\.\d+)?m\)\s*$", "", str(near_raw)).strip() if near_raw else ""
-            near_s = (_clean_lbl(near_base, 24) if near_base else "") or ("start" if zid == "ORG" else "open")
-            z_static_parts.append(f"{zid}({near_s})")
+            z_lms = [lb for lb in (_clean_lbl(x, 22) for x in (z.get("landmarks") or ())) if lb][:3]
+            if z_lms:
+                z_desc = ", ".join(z_lms)[:48].rstrip(", ")
+            else:
+                near_raw = z.get("near")
+                near_base = re.sub(r"\s*\(\d+(?:\.\d+)?m\)\s*$", "", str(near_raw)).strip() if near_raw else ""
+                z_desc = (_clean_lbl(near_base, 24) if near_base else "") or ("start" if zid == "ORG" else "open")
+            z_static_parts.append(f"{zid}({z_desc})")
+            z_sum_s = _clean_lbl(z.get("summary"), 72)
+            if z_sum_s and z_sum_s.lower() not in seen_scene and len(scene_parts) < 2:
+                seen_scene.add(z_sum_s.lower())
+                scene_parts.append(f"{zid}: {z_sum_s}")
+        if not scene_parts and kf_sums_ctx:
+            latest_k = max(kf_sums_ctx)
+            latest_s = _clean_lbl(kf_sums_ctx.get(latest_k), 96)
+            if latest_s:
+                scene_parts.append(latest_s)
         past_clean = sorted({lb for lb in (_clean_lbl(x, 24).lower() for x in past_labels) if lb})[:16]
         static_lines = [
-            f"[MAP world={_clean_lbl(world_key, 32)} free~={free_bucket}m2 entities={len(ents)}]",
+            f"[MAP world={_clean_lbl(world_key, 32)} free~={free_bucket}m2 {ent_tag}]",
         ]
         if z_static_parts:
             static_lines.append("ZONES: " + " | ".join(z_static_parts))
+        if scene_parts:
+            static_lines.append("SCENE: " + " | ".join(scene_parts))
         if past_clean:
             static_lines.append("PAST: " + ", ".join(past_clean))
         static_text = "\n".join(static_lines)
@@ -6895,7 +6987,10 @@ class OnlineNavigator:
             zones_rel.append({
                 "id": z.get("id"), "kind": z.get("kind"),
                 "goal_xy_m": [round(gx, 2), round(gy, 2)],
-                "dist_m": d_m, "dir": d_lbl, "bearing_deg": b_deg, "near": z.get("near"),
+                "dist_m": d_m, "dir": d_lbl, "bearing_deg": b_deg,
+                "near": z.get("near"),
+                "landmarks": list(z.get("landmarks") or ()),
+                "summary": z.get("summary"),
             })
         if zones_rel and here is not None:
             cz = min((z for z in zones_rel if z["dist_m"] is not None), key=lambda z: z["dist_m"], default=None)
@@ -6905,32 +7000,42 @@ class OnlineNavigator:
         dyn_lines = [f"[NOW] {mode_s} | pose={pose_s}{closest_zone_s} | free={free_m2:.1f}m2"]
 
         near_items: list[dict[str, Any]] = []
+        near_props_omitted = 0
         if here is not None and ents:
             rad_n = max(1.0, min(30.0, float(near_m)))
-            scored: list[tuple[float, dict[str, Any]]] = []
+            scored_maj: list[tuple[float, dict[str, Any]]] = []
+            scored_prp: list[tuple[float, dict[str, Any]]] = []
             for e in ents:
                 cw = e.get("center_map_world")
                 if not cw or len(cw) < 2:
                     continue
                 d = math.hypot(float(cw[0]) - here[0], float(cw[1]) - here[1])
                 if d <= rad_n:
-                    scored.append((d, e))
-            scored.sort(key=lambda it: (it[0], str(it[1].get("entity_id") or "")))
+                    if e.get("tier") != "prop":
+                        scored_maj.append((d, e))
+                    else:
+                        scored_prp.append((d, e))
+            scored_maj.sort(key=lambda it: (it[0], str(it[1].get("entity_id") or "")))
+            scored_prp.sort(key=lambda it: (it[0], str(it[1].get("entity_id") or "")))
+            lim_n = max(1, min(20, int(near_limit)))
+            chosen = scored_maj[:lim_n] if scored_maj else scored_prp[:lim_n]
+            near_props_omitted = len(scored_prp) if scored_maj else max(0, len(scored_prp) - len(chosen))
             by_dir: dict[str, list[str]] = {}
-            for d, e in scored[: max(1, min(20, int(near_limit)))]:
+            for d, e in chosen:
                 cw = e["center_map_world"]
                 d_lbl, b_deg = self._bearing_label(here, theta, (float(cw[0]), float(cw[1])))
                 lbl = _clean_lbl(e.get("label"), 20) or "?"
                 eid = str(e.get("entity_id") or "")
                 near_items.append({
-                    "id": eid, "label": lbl, "dist_m": round(d, 1),
-                    "dir": d_lbl, "bearing_deg": b_deg,
+                    "id": eid, "label": lbl, "tier": str(e.get("tier") or "major"),
+                    "dist_m": round(d, 1), "dir": d_lbl, "bearing_deg": b_deg,
                 })
                 by_dir.setdefault(d_lbl or "near", []).append(f"{lbl} {d:.1f}m({eid})")
             if by_dir:
+                tail_p = f" (+{near_props_omitted} props)" if near_props_omitted > 0 else ""
                 dyn_lines.append(f"NEAR(<={rad_n:.0f}m): " + " | ".join(
                     f"{sec} {', '.join(vs)}" for sec, vs in by_dir.items()
-                ))
+                ) + tail_p)
 
         if zones_rel and here is not None:
             zr_parts = [
@@ -6975,6 +7080,8 @@ class OnlineNavigator:
                         d_lbl, _ = self._bearing_label(here, theta, (float(cw[0]), float(cw[1])))
                     matched_lm.append({
                         "id": e.get("entity_id"), "label": _clean_lbl(e.get("label"), 24),
+                        "tier": str(e.get("tier") or "major"),
+                        "note": _clean_lbl(e.get("note"), 48) or None,
                         "dist_m": d_m, "dir": d_lbl, "best_kf": e.get("best_kf_id"),
                     })
                 rc = self.recall_keyframes(query=q_s, limit=3)
@@ -7002,6 +7109,7 @@ class OnlineNavigator:
                                                "theta_rad": None if theta is None else round(theta, 3)},
             "observed_free_m2": round(free_m2, 1),
             "near_landmarks": near_items,
+            "near_props_omitted": near_props_omitted,
             "zones": zones_rel,
             "frontiers": frontiers_rel,
             "matched_landmarks": matched_lm,
@@ -7790,7 +7898,7 @@ class OnlineNavigator:
         if sm is not None:
             try:
                 ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
-                ents.sort(key=lambda e: (-len(e.get("kf_ids") or ()), str(e.get("entity_id") or "")))
+                ents.sort(key=lambda e: (0 if e.get("tier") != "prop" else 1, -len(e.get("kf_ids") or ()), str(e.get("entity_id") or "")))
                 for e in ents[:16]:
                     fp = e.get("footprint_map_world")
                     if isinstance(fp, (list, tuple)) and len(fp) >= 3:
