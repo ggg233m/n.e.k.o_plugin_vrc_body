@@ -6914,7 +6914,7 @@ def test_llm_fast_loop_som_brief_events_find_and_goto_act(
     import time
     from types import SimpleNamespace
     import cv2
-    from backend.nav_grid import FREE, UNK, GridMeta, NavGrid
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
     from backend.nav_online import OnlineNavConfig, OnlineNavigator
     from tests import _bootstrap  # noqa: F401
     from neko_anyadance_body.backend.service import BackendService
@@ -6928,6 +6928,9 @@ def test_llm_fast_loop_som_brief_events_find_and_goto_act(
     g = np.full((100, 100), UNK, np.uint8)
     g[10:90, 10:90] = FREE
     ng = NavGrid(g, GridMeta(0.1, (0.0, 0.0), 1.0))
+    # 在 x=5.0, y=2.0 处立一面薄墙，遮挡其后 x=6.8 处的穿墙地标
+    rc_w = ng.to_cell((5.0, 2.0))
+    ng.grid[rc_w[0] - 3 : rc_w[0] + 4, rc_w[1] - 2 : rc_w[1] + 3] = OCC
     ng.build(0.25)
     nav.session.ng = ng
     nav.session.last = {"grid": {"observed_free_m2": 64.0}}
@@ -6944,17 +6947,22 @@ def test_llm_fast_loop_som_brief_events_find_and_goto_act(
     live_ents: list[dict[str, object]] = [
         {
             "entity_id": "ent_00001", "label": "dark door", "category": "doorway", "tier": "major",
-            "affordances": ["door", "interact"], "navigable": True, "center_map_world": [4.0, 2.0, 1.0],
+            "affordances": ["door", "interact"], "navigable": True, "center_map_world": [4.0, 2.0, -0.05],
             "kf_ids": [1], "best_kf_id": 1,
         },
         {
             "entity_id": "ent_00002", "label": "wooden stool", "category": "furniture", "tier": "major",
-            "affordances": ["sit"], "navigable": True, "center_map_world": [4.6, 3.0, 0.5],
+            "affordances": ["sit"], "navigable": True, "center_map_world": [4.2, 2.35, -0.10],
             "kf_ids": [1], "best_kf_id": 1,
         },
         {
             "entity_id": "ent_00003", "label": "rear painting", "category": "decor", "tier": "major",
-            "affordances": [], "navigable": True, "center_map_world": [0.5, 2.0, 1.2],  # 在身后，不可入镜
+            "affordances": [], "navigable": True, "center_map_world": [0.5, 2.0, 0.0],  # 在身后，不可入镜
+            "kf_ids": [1], "best_kf_id": 1,
+        },
+        {
+            "entity_id": "ent_00004", "label": "occluded painting", "category": "decor", "tier": "major",
+            "affordances": [], "navigable": True, "center_map_world": [6.8, 2.0, 0.0],  # 被 x=5.0 墙体遮挡，不可穿墙投出
             "kf_ids": [1], "best_kf_id": 1,
         },
     ]
@@ -7020,12 +7028,21 @@ def test_llm_fast_loop_som_brief_events_find_and_goto_act(
     svc.world_model = None
     svc.navmesh_memory = SimpleNamespace()
 
-    # 1) 第一人称 3D SoM 标注图：只标视野内主地标 (#1/#2)，排除身后地标，叠加玩家与三向余隙，支持 #1 导航
+    # 1) 第一人称 3D SoM 标注图：眼高系 Z 居中对齐、排除身后与墙后遮挡地标、邻近胶囊零重叠、支持 #1 导航
     som = svc.navmesh_som_frame(max_width=480)
     assert som["ok"] is True and som["available"] is True and som["image_size"][0] == 480
     assert isinstance(som.get("data_base64"), str) and len(base64.b64decode(som["data_base64"])) > 500
     mark_eids = [m["entity_id"] for m in som["marks"]]
-    assert "ent_00001" in mark_eids and "ent_00002" in mark_eids and "ent_00003" not in mark_eids
+    assert "ent_00001" in mark_eids and "ent_00002" in mark_eids
+    assert "ent_00003" not in mark_eids and "ent_00004" not in mark_eids
+    # 眼高系 ez=-0.05 应落在画面纵中附近（不再因多减 cam_h 掉到底边）
+    m_door = next(m for m in som["marks"] if m["entity_id"] == "ent_00001")
+    m_stool = next(m for m in som["marks"] if m["entity_id"] == "ent_00002")
+    assert abs(m_door["px"][1] - som["image_size"][1] * 0.5) < 25
+    # 两个邻近标点的胶囊矩形必须零重叠
+    b1x1, b1y1, b1x2, b1y2 = m_door["pill_box"]
+    b2x1, b2y1, b2x2, b2y2 = m_stool["pill_box"]
+    assert not (b1x1 < b2x2 and b1x2 > b2x1 and b1y1 < b2y2 and b1y2 > b2y1)
     assert som["clearance_m"] == [1.8, 2.4, 0.7] and len(som["players"]) == 1
     assert nav.resolve_som_mark("#1")["entity_id"] == som["marks"][0]["entity_id"]  # type: ignore[index]
     r_mk = nav.goto_landmark(entity_id="#1")
@@ -7035,7 +7052,7 @@ def test_llm_fast_loop_som_brief_events_find_and_goto_act(
     # 2) brief 一跳决策包：首调返回静文+增量+SoM，二调命中 static_rev 省去静文保 KV Cache
     b1 = svc.navmesh_brief(with_image="som", include_history=False)
     assert b1["ok"] is True and b1["static_unchanged"] is False and b1["static_text"] is not None
-    assert b1["delta"]["new_landmarks_total"] == 3 and b1["cursors"]["entity_seq"] == 3
+    assert b1["delta"]["new_landmarks_total"] == 4 and b1["cursors"]["entity_seq"] == 4
     assert "SOM_MARKS:" in b1["prompt_text"] and "DELTA:" in b1["prompt_text"]
     b2 = svc.navmesh_brief(
         since_static_rev=b1["cursors"]["static_rev"],

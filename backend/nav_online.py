@@ -6608,6 +6608,7 @@ class OnlineNavigator:
         with self._state_lock:
             snap = self._stereo_pts_snap
             clr = self._clearance
+            pose_snap = None if self._pose is None else self._pose.copy()
         if snap is not None and len(snap) >= 3 and snap[2][3] > 0 and snap[2][4] > 0 and snap[2][0] > 1.0:
             fx0, cx0, cy0, ws0, hs0 = snap[2]
             fx = float(fx0) * (W / float(ws0))
@@ -6623,9 +6624,36 @@ class OnlineNavigator:
         loc_ok = est.get("state") == "localized" and est.get("xy") is not None and est.get("theta") is not None
         here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
         theta = float(est["theta"]) if loc_ok else None
-        cam_h_w = float(self._cam_h) * float(self.cfg.world_scale)
-        if not (math.isfinite(cam_h_w) and 0.3 <= cam_h_w <= 2.6):
-            cam_h_w = float(self.cfg.semantic.default_eye_height_m)
+        # center_map_world[2] 已处于眼高为 0 的世界米系（地面约 -1.0..-1.2 m），不再重复减去 cam_h；
+        # 仅在启用了竖直追踪位移时扣减当前相机相对会话起点的 Z 偏移。
+        cam_z_w = 0.0
+        if pose_snap is not None and pose_snap.shape == (4, 4) and math.isfinite(float(pose_snap[2, 3])):
+            cam_z_w = float(pose_snap[2, 3]) * float(self.cfg.world_scale)
+
+        with self._nav_lock:
+            ng_snap = self.session.ng
+
+        def _los_clear(origin_xy: tuple[float, float], target_xy: tuple[float, float], dist_m: float) -> bool:
+            if ng_snap is None or not hasattr(ng_snap, "grid") or not hasattr(ng_snap, "to_cell") or not hasattr(ng_snap, "inside"):
+                return True
+            end_d = dist_m - 0.55
+            if end_d <= 0.40:
+                return True
+            g_arr = ng_snap.grid
+            ux = (target_xy[0] - origin_xy[0]) / max(dist_m, 1e-6)
+            uy = (target_xy[1] - origin_xy[1]) / max(dist_m, 1e-6)
+            occ_run = 0
+            d = 0.35
+            while d <= end_d:
+                rc = ng_snap.to_cell((origin_xy[0] + ux * d, origin_xy[1] + uy * d))
+                if ng_snap.inside(rc) and int(g_arr[rc[0], rc[1]]) == OCC:
+                    occ_run += 1
+                    if occ_run >= 2:
+                        return False
+                else:
+                    occ_run = 0
+                d += 0.15
+            return True
 
         marks: list[dict[str, Any]] = []
         marks_cache: dict[str, dict[str, Any]] = {}
@@ -6642,14 +6670,16 @@ class OnlineNavigator:
                 if not cw or len(cw) < 2:
                     continue
                 ex, ey = float(cw[0]), float(cw[1])
-                ez = float(cw[2]) if len(cw) >= 3 else 0.7
+                ez = float(cw[2]) if len(cw) >= 3 else -0.3
                 dx_w, dy_w = ex - here[0], ey - here[1]
                 xc = ct * dx_w + st_v * dy_w
                 yc = -st_v * dx_w + ct * dy_w
-                zc = ez - cam_h_w
-                if xc < 0.45 or xc > 10.0:
+                zc = ez - cam_z_w
+                if xc < 0.45 or xc > 7.5:
                     continue
                 dist_m = math.hypot(dx_w, dy_w)
+                if not _los_clear(here, (ex, ey), dist_m):
+                    continue
                 u = int(round(fx * (-yc / xc) + cx))
                 v = int(round(fy * (-zc / xc) + cy))
                 if 16 <= u <= (W - 16) and 18 <= v <= (H - 34):
@@ -6657,16 +6687,43 @@ class OnlineNavigator:
                     score = dist_m - 1.2 * has_aff
                     proj_cands.append((score, u, v, dist_m, e))
             proj_cands.sort(key=lambda it: (it[0], str(it[4].get("entity_id") or "")))
-            placed: list[tuple[int, int]] = []
+            placed_anchors: list[tuple[int, int]] = []
+            placed_pills: list[tuple[int, int, int, int]] = []
+
+            def _pill_hits(rect: tuple[int, int, int, int]) -> bool:
+                rx1, ry1, rx2, ry2 = rect
+                for px1, py1, px2, py2 in placed_pills:
+                    if rx1 < px2 + 3 and rx2 + 3 > px1 and ry1 < py2 + 3 and ry2 + 3 > py1:
+                        return True
+                return False
+
             for _sc, u, v, dist_m, e in proj_cands:
                 if len(marks) >= 10:
                     break
-                if any(abs(u - pu) < 62 and abs(v - pv) < 22 for pu, pv in placed):
+                if any(abs(u - pu) < 14 and abs(v - pv) < 14 for pu, pv in placed_anchors):
                     continue
-                placed.append((u, v))
                 mid = f"#{len(marks) + 1}"
                 affs = [str(a) for a in (e.get("affordances") or ())][:2]
                 lbl = " ".join(str(e.get("label") or "?").split())[:18]
+                aff_s = f"({','.join(affs)})" if affs else ""
+                tag_txt = f"{mid} {lbl} {dist_m:.1f}m{aff_s}"
+                (tw, th_t), _ = cv2.getTextSize(tag_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+                pw, ph = tw + 6, th_t + 6
+                bx1 = max(2, min(W - pw - 2, u - pw // 2))
+                cand_ys = (v - ph - 8, v + 8, v - 2 * ph - 14, v + ph + 14)
+                chosen_rect: tuple[int, int, int, int] | None = None
+                for cy1 in cand_ys:
+                    if cy1 < 2 or (cy1 + ph) > (H - 30):
+                        continue
+                    rect = (bx1, cy1, bx1 + pw, cy1 + ph)
+                    if not _pill_hits(rect):
+                        chosen_rect = rect
+                        break
+                if chosen_rect is None:
+                    continue
+                placed_anchors.append((u, v))
+                placed_pills.append(chosen_rect)
+                bx1, by1, bx2, by2 = chosen_rect
                 rec_m = {
                     "mark": mid,
                     "entity_id": str(e.get("entity_id") or ""),
@@ -6674,19 +6731,18 @@ class OnlineNavigator:
                     "dist_m": round(dist_m, 1),
                     "affordances": affs,
                     "px": [u, v],
+                    "pill_box": [bx1, by1, bx2, by2],
                 }
                 marks.append(rec_m)
                 marks_cache[mid] = rec_m
                 col = (245, 220, 60) if affs else (70, 200, 255)  # BGR: cyan-ish / amber
+                if by2 < v - 10 or by1 > v + 10:
+                    anchor_edge_y = by2 if by2 < v else by1
+                    cv2.line(img, (u, v), (max(bx1 + 4, min(bx2 - 4, u)), anchor_edge_y), col, 1, cv2.LINE_AA)
                 cv2.circle(img, (u, v), 5, (15, 15, 15), -1, cv2.LINE_AA)
                 cv2.circle(img, (u, v), 3, col, -1, cv2.LINE_AA)
-                aff_s = f"({','.join(affs)})" if affs else ""
-                tag_txt = f"{mid} {lbl} {dist_m:.1f}m{aff_s}"
-                (tw, th_t), _ = cv2.getTextSize(tag_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
-                bx1 = max(2, min(W - tw - 8, u - tw // 2))
-                by1 = max(2, v - th_t - 10)
-                cv2.rectangle(img, (bx1, by1), (bx1 + tw + 6, by1 + th_t + 6), (20, 20, 20), -1)
-                cv2.rectangle(img, (bx1, by1), (bx1 + tw + 6, by1 + th_t + 6), col, 1)
+                cv2.rectangle(img, (bx1, by1), (bx2, by2), (20, 20, 20), -1)
+                cv2.rectangle(img, (bx1, by1), (bx2, by2), col, 1)
                 cv2.putText(img, tag_txt, (bx1 + 3, by1 + th_t + 3),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
 
