@@ -1712,6 +1712,264 @@ def forward_floor_safe(
     return bool(floor_ok), floor_n, drop_n, bool(steep_drop)
 
 
+def clip_points_behind_mirrors(
+    points_base: np.ndarray,
+    origin_xy_world: tuple[float, float],
+    r_ob: np.ndarray,
+    *,
+    scale: float,
+    mirrors: Sequence[dict[str, Any]],
+    behind_margin_m: float = 0.06,
+    lateral_pad_m: float = 0.08,
+) -> tuple[np.ndarray, int]:
+    """剔除光线穿过已知镜面线段落入镜背面的双目虚像点，防止建图凿出“镜后幻影房”。
+
+    无镜面时 O(1) 零拷贝直通；对台面/洗手台上方的高位镜（``z_lo > 0.25``）按光线交点高度门控，
+    保留镜子下方真实台面点云。
+    """
+    if not mirrors or len(points_base) == 0:
+        return points_base, 0
+    ox, oy = float(origin_xy_world[0]), float(origin_xy_world[1])
+    if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(scale) and scale > 0.0):
+        return points_base, 0
+    r_arr = np.asarray(r_ob, dtype=np.float32)
+    q = np.asarray(points_base, dtype=np.float32) @ r_arr.T
+    dx = q[:, 0] * float(scale)
+    dy = q[:, 1] * float(scale)
+    dz = q[:, 2] * float(scale)
+    dist_xy = np.hypot(dx, dy)
+    clipped = np.zeros(len(points_base), dtype=bool)
+    margin = max(0.01, float(behind_margin_m))
+    for m in mirrors:
+        a = m.get("a_xy")
+        b = m.get("b_xy")
+        if not (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) >= 2 and len(b) >= 2):
+            continue
+        ax, ay = float(a[0]), float(a[1])
+        bx, by = float(b[0]), float(b[1])
+        sx, sy = bx - ax, by - ay
+        seg_len = math.hypot(sx, sy)
+        if seg_len < 0.2:
+            continue
+        cx_m, cy_m = 0.5 * (ax + bx), 0.5 * (ay + by)
+        if math.hypot(cx_m - ox, cy_m - oy) > 12.0 + 0.5 * seg_len:
+            continue
+        qx, qy = ax - ox, ay - oy
+        denom = dx * sy - dy * sx
+        valid_d = np.abs(denom) > 1e-7
+        if not bool(valid_d.any()):
+            continue
+        inv_d = np.where(valid_d, 1.0 / np.where(valid_d, denom, 1.0), 0.0)
+        t = (qx * sy - qy * sx) * inv_d
+        u = (qx * dy - qy * dx) * inv_d
+        pad_u = float(lateral_pad_m) / max(seg_len, 0.4)
+        hit = valid_d & (t > 0.0) & (u >= -pad_u) & (u <= 1.0 + pad_u) & (((1.0 - t) * dist_xy) > margin)
+        zr = m.get("z_range")
+        if bool(hit.any()) and isinstance(zr, (list, tuple)) and len(zr) >= 2:
+            z_lo, z_hi = float(zr[0]), float(zr[1])
+            if math.isfinite(z_lo) and math.isfinite(z_hi) and z_lo > 0.25:
+                z_hit = t * dz
+                hit &= (z_hit >= (z_lo - 0.15)) & (z_hit <= (z_hi + 0.20))
+        if bool(hit.any()):
+            clipped |= hit
+    n_clip = int(np.count_nonzero(clipped))
+    if n_clip == 0:
+        return points_base, 0
+    return points_base[~clipped], n_clip
+
+
+def mirror_corridor_clearance(
+    origin_xy_world: tuple[float, float],
+    yaw_rad: float,
+    mirrors: Sequence[dict[str, Any]],
+    *,
+    max_range_m: float = 2.8,
+    center_half_w_m: float = 0.35,
+    side_outer_w_m: float = 1.05,
+) -> tuple[float, float, float]:
+    """把已知镜面玻璃线段按 ``local_clearance`` 同口径投影到前向中/左/右三条走廊，防止面向镜子贴脸撞玻璃。"""
+    hi = float(max_range_m)
+    if not mirrors:
+        return hi, hi, hi
+    ox, oy = float(origin_xy_world[0]), float(origin_xy_world[1])
+    if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(yaw_rad)):
+        return hi, hi, hi
+    fx, fy = math.cos(yaw_rad), math.sin(yaw_rad)
+    side_in = max(0.18, float(center_half_w_m) - 0.04)
+    dc, dl, dr = hi, hi, hi
+    for m in mirrors:
+        a = m.get("a_xy")
+        b = m.get("b_xy")
+        if not (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) >= 2 and len(b) >= 2):
+            continue
+        ax, ay = float(a[0]), float(a[1])
+        bx, by = float(b[0]), float(b[1])
+        seg_len = math.hypot(bx - ax, by - ay)
+        if seg_len < 0.2:
+            continue
+        cx_m, cy_m = 0.5 * (ax + bx), 0.5 * (ay + by)
+        if math.hypot(cx_m - ox, cy_m - oy) > hi + 0.5 * seg_len + 0.5:
+            continue
+        n_samp = max(6, min(96, int(math.ceil(seg_len / 0.08)) + 1))
+        us = np.linspace(0.0, 1.0, n_samp, dtype=np.float32)
+        px = (ax + us * (bx - ax)) - ox
+        py = (ay + us * (by - ay)) - oy
+        along = px * fx + py * fy
+        across = -px * fy + py * fx
+        in_r = (along > 0.05) & (along < hi) & (np.abs(across) <= side_outer_w_m)
+        if not bool(in_r.any()):
+            continue
+        av, cv_a = along[in_r], across[in_r]
+        cm = np.abs(cv_a) <= center_half_w_m
+        if bool(cm.any()):
+            dc = min(dc, float(av[cm].min()))
+        lm = (cv_a > side_in) & (cv_a <= side_outer_w_m)
+        if bool(lm.any()):
+            dl = min(dl, float(av[lm].min()))
+        rm = (cv_a < -side_in) & (cv_a >= -side_outer_w_m)
+        if bool(rm.any()):
+            dr = min(dr, float(av[rm].min()))
+    return dc, dl, dr
+
+
+def mirror_view_coverage(
+    origin_xy_world: tuple[float, float],
+    yaw_rad: float,
+    mirrors: Sequence[dict[str, Any]],
+    *,
+    fov_h_deg: float = 102.45,
+    max_dist_m: float = 2.2,
+) -> tuple[float, float | None]:
+    """估计近距镜面在当前水平视场中的占比（0..1）与最近镜距，用于近贴照镜时屏蔽污染回环的反射 ORB 特征。"""
+    if not mirrors:
+        return 0.0, None
+    ox, oy = float(origin_xy_world[0]), float(origin_xy_world[1])
+    if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(yaw_rad)):
+        return 0.0, None
+    half_fov = 0.5 * math.radians(max(20.0, float(fov_h_deg)))
+    intervals: list[tuple[float, float]] = []
+    min_d: float | None = None
+    for m in mirrors:
+        a = m.get("a_xy")
+        b = m.get("b_xy")
+        if not (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) >= 2 and len(b) >= 2):
+            continue
+        ax, ay = float(a[0]), float(a[1])
+        bx, by = float(b[0]), float(b[1])
+        sx, sy = bx - ax, by - ay
+        l2 = sx * sx + sy * sy
+        if l2 < 0.04:
+            continue
+        proj = max(0.0, min(1.0, ((ox - ax) * sx + (oy - ay) * sy) / l2))
+        px, py = ax + proj * sx, ay + proj * sy
+        d_seg = math.hypot(ox - px, oy - py)
+        if d_seg > max_dist_m:
+            continue
+        # 抽样镜面线段在相机前方的水平视角区间
+        n_samp = max(5, min(33, int(math.ceil(math.sqrt(l2) / 0.15)) + 1))
+        angs: list[float] = []
+        for i in range(n_samp):
+            u = i / float(n_samp - 1)
+            mx, my = ax + u * sx, ay + u * sy
+            rel = _wrap(math.atan2(my - oy, mx - ox) - yaw_rad)
+            if abs(rel) <= half_fov:
+                angs.append(rel)
+        if len(angs) >= 2:
+            lo_a, hi_a = max(-half_fov, min(angs)), min(half_fov, max(angs))
+            if hi_a > lo_a:
+                intervals.append((lo_a, hi_a))
+                min_d = d_seg if min_d is None else min(min_d, d_seg)
+    if not intervals:
+        return 0.0, None
+    intervals.sort()
+    merged: list[list[float]] = [[intervals[0][0], intervals[0][1]]]
+    for lo_a, hi_a in intervals[1:]:
+        if lo_a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], hi_a)
+        else:
+            merged.append([lo_a, hi_a])
+    cov = sum(hi_a - lo_a for lo_a, hi_a in merged) / max(1e-6, 2.0 * half_fov)
+    return min(1.0, max(0.0, cov)), min_d
+
+
+def point_behind_mirror(
+    origin_xy_world: tuple[float, float],
+    target_xy_world: tuple[float, float],
+    mirrors: Sequence[dict[str, Any]],
+    *,
+    behind_margin_m: float = 0.08,
+    lateral_pad_m: float = 0.08,
+) -> bool:
+    """判断 2D 目标点是否位于从 ``origin_xy_world`` 望去某块镜面的背面（即镜中虚像/倒影）。"""
+    if not mirrors:
+        return False
+    ox, oy = float(origin_xy_world[0]), float(origin_xy_world[1])
+    tx, ty = float(target_xy_world[0]), float(target_xy_world[1])
+    dx, dy = tx - ox, ty - oy
+    dist = math.hypot(dx, dy)
+    if dist <= behind_margin_m or not math.isfinite(dist):
+        return False
+    for m in mirrors:
+        a = m.get("a_xy")
+        b = m.get("b_xy")
+        if not (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) >= 2 and len(b) >= 2):
+            continue
+        ax, ay = float(a[0]), float(a[1])
+        bx, by = float(b[0]), float(b[1])
+        sx, sy = bx - ax, by - ay
+        seg_len = math.hypot(sx, sy)
+        if seg_len < 0.2:
+            continue
+        denom = dx * sy - dy * sx
+        if abs(denom) <= 1e-8:
+            continue
+        qx, qy = ax - ox, ay - oy
+        t = (qx * sy - qy * sx) / denom
+        u = (qx * dy - qy * dx) / denom
+        pad_u = float(lateral_pad_m) / max(seg_len, 0.4)
+        if t > 0.0 and (-pad_u <= u <= 1.0 + pad_u) and ((1.0 - t) * dist) > behind_margin_m:
+            return True
+    return False
+
+
+def ray_hits_mirror(
+    origin_xy_world: tuple[float, float],
+    ray_yaw_rad: float,
+    mirrors: Sequence[dict[str, Any]],
+    *,
+    max_range_m: float = 6.5,
+    lateral_pad_m: float = 0.08,
+) -> tuple[dict[str, Any], float] | None:
+    """从 ``origin_xy_world`` 沿 ``ray_yaw_rad`` 发射 2D 射线，返回最近命中的镜面及距离（米）。"""
+    if not mirrors:
+        return None
+    ox, oy = float(origin_xy_world[0]), float(origin_xy_world[1])
+    dx, dy = math.cos(ray_yaw_rad), math.sin(ray_yaw_rad)
+    best: tuple[dict[str, Any], float] | None = None
+    for m in mirrors:
+        a = m.get("a_xy")
+        b = m.get("b_xy")
+        if not (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) >= 2 and len(b) >= 2):
+            continue
+        ax, ay = float(a[0]), float(a[1])
+        bx, by = float(b[0]), float(b[1])
+        sx, sy = bx - ax, by - ay
+        seg_len = math.hypot(sx, sy)
+        if seg_len < 0.2:
+            continue
+        denom = dx * sy - dy * sx
+        if abs(denom) <= 1e-8:
+            continue
+        qx, qy = ax - ox, ay - oy
+        t = (qx * sy - qy * sx) / denom
+        u = (qx * dy - qy * dx) / denom
+        pad_u = float(lateral_pad_m) / max(seg_len, 0.4)
+        if 0.05 < t <= float(max_range_m) and (-pad_u <= u <= 1.0 + pad_u):
+            if best is None or t < best[1]:
+                best = (m, float(t))
+    return best
+
+
 class OnlineNavigator:
     """三条线程：感知（位姿 20 Hz + 双目）、建图（排队的关键帧/轨迹 → 栅格化 + 重规划）、控制 10 Hz。
 
@@ -1853,6 +2111,11 @@ class OnlineNavigator:
         self._find_goal: dict[str, Any] | None = None
         self._follow_goal: dict[str, Any] | None = None
         self._som_marks: dict[str, dict[str, Any]] = {}
+        self._mirror_planes_snap: tuple[dict[str, Any], ...] = ()
+        self._mirror_pts_clipped: int = 0
+        self._mirror_kf_feats_suppressed: int = 0
+        self._mirror_wall_cells: int = 0
+        self._mirror_erased_cells: int = 0
         self._last_emitted_blocked: str | None = None
         self._explore_done_emitted_gen: int = -1
         self._blind_exit_origin: tuple[float, float] | None = None
@@ -2604,18 +2867,29 @@ class OnlineNavigator:
 
     @staticmethod
     def _semantic_hazard_fingerprint(sm: Any) -> tuple[Any, ...]:
-        """读取硬危险几何指纹；测试 stub 缺少 ``hazard_fingerprint`` 时退化为 ``hard_hazards`` 计数。"""
+        """读取硬危险与镜面防护几何指纹；无镜面时保持与纯硬危险完全一致的返回格式。"""
+        base_fp: tuple[Any, ...] = ()
         fp_fn = getattr(sm, "hazard_fingerprint", None)
         if callable(fp_fn):
             fp = fp_fn()
-            return fp if isinstance(fp, tuple) else tuple(fp)
-        st_fn = getattr(sm, "status", None)
-        if callable(st_fn):
-            st = st_fn()
-            if isinstance(st, dict):
-                cnt = int(st.get("hard_hazards") or 0)
-                return () if cnt <= 0 else (("hard_hazards_count", cnt),)
-        return ()
+            base_fp = fp if isinstance(fp, tuple) else tuple(fp)
+        else:
+            st_fn = getattr(sm, "status", None)
+            if callable(st_fn):
+                st = st_fn()
+                if isinstance(st, dict):
+                    cnt = int(st.get("hard_hazards") or 0)
+                    base_fp = () if cnt <= 0 else (("hard_hazards_count", cnt),)
+        mfp_fn = getattr(sm, "mirror_fingerprint", None)
+        if callable(mfp_fn):
+            try:
+                mfp = mfp_fn()
+                mfp_t = mfp if isinstance(mfp, tuple) else tuple(mfp)
+                if mfp_t:
+                    return base_fp + (("mirrors", mfp_t),)
+            except Exception:  # noqa: BLE001
+                pass
+        return base_fp
 
     @staticmethod
     def _submit_semantic_vlm(
@@ -2688,6 +2962,13 @@ class OnlineNavigator:
             return False
         fp = self._semantic_hazard_fingerprint(sm)
         has_hazards = bool(fp)
+        mp_fn = getattr(sm, "mirror_planes", None)
+        mirrors_snap: tuple[dict[str, Any], ...] | None = None
+        if callable(mp_fn):
+            try:
+                mirrors_snap = tuple(mp_fn() or ())
+            except Exception:  # noqa: BLE001
+                mirrors_snap = None
         with self._state_lock:
             if self._semantic is not sm:
                 return False
@@ -2695,6 +2976,8 @@ class OnlineNavigator:
                 return False
             if stop_ev is not None and stop_ev.is_set():
                 return False
+            if mirrors_snap is not None:
+                self._mirror_planes_snap = mirrors_snap
             prev = self._semantic_last_hazards
             self._semantic_last_hazards = fp
             if prev is None:
@@ -2720,6 +3003,7 @@ class OnlineNavigator:
             self._semantic_reason = reason
             self._semantic_last_hazards = None
             self._semantic_last_status = None
+            self._mirror_planes_snap = ()
         if worker is not None:
             try:
                 worker.shutdown(wait=False)
@@ -2746,6 +3030,7 @@ class OnlineNavigator:
             self._semantic_saved_rev = -1
             self._semantic_last_hazards = None
             self._semantic_last_status = None
+            self._mirror_planes_snap = ()
         self._semantic_dark_skipped = 0
         self._active_landmark = None
         self._semantic_loop_at = -math.inf
@@ -2812,6 +3097,19 @@ class OnlineNavigator:
                         w_list.append(np.asarray([cur, cur], dtype=np.float64))
                     stamped = sm.stamp_hard_hazards(ng, walked=w_list,
                                                     walked_half_m=max(0.20, float(self.cfg.radius_m)))
+                    sm_mb = getattr(sm, "stamp_mirror_barriers", None)
+                    if callable(sm_mb):
+                        kf_xy = [(float(p[0]), float(p[1])) for p in self._kf_poses_snap.values()]
+                        m_res = sm_mb(
+                            ng,
+                            walked=w_list,
+                            walked_half_m=min(0.16, max(0.10, float(self.cfg.radius_m) * 0.5)),
+                            kf_xy_world=kf_xy,
+                        )
+                        if isinstance(m_res, dict):
+                            self._mirror_wall_cells = int(m_res.get("wall_cells") or 0)
+                            self._mirror_erased_cells = int(m_res.get("erased_cells") or 0)
+                            stamped += self._mirror_wall_cells
                     self._sync_semantic_hazards(
                         sm, prev_fp=fp_before, init_is_change=False, gen=gen, sid=sm_sid,
                     )
@@ -3109,6 +3407,127 @@ class OnlineNavigator:
             return (float(wx), float(wy)), d_i
         return None
 
+    def _apply_live_mirror_guard(
+        self,
+        pts: np.ndarray,
+        T_frame: np.ndarray,
+        r_ob: np.ndarray,
+        *,
+        stop_hw: float,
+        scale: float,
+    ) -> tuple[np.ndarray, tuple[float, float, float] | None, bool]:
+        """对实时双目帧施加镜面防护：裁剪镜后虚像点、计算镜面玻璃走廊距离并判定是否近贴满屏照镜。"""
+        mirrors = self._mirror_planes_snap
+        if not mirrors:
+            return pts, None, False
+        off = self._offset
+        ox = (float(T_frame[0, 3]) + float(off[0])) * float(scale)
+        oy = (float(T_frame[1, 3]) + float(off[1])) * float(scale)
+        if not (math.isfinite(ox) and math.isfinite(oy)):
+            return pts, None, False
+        yaw_cur = math.atan2(float(r_ob[1, 0]), float(r_ob[0, 0]))
+        pts_eff, n_clip = clip_points_behind_mirrors(
+            pts, (ox, oy), r_ob, scale=scale, mirrors=mirrors,
+        )
+        if n_clip > 0:
+            self._mirror_pts_clipped += n_clip
+        m_clr = mirror_corridor_clearance(
+            (ox, oy), yaw_cur, mirrors, center_half_w_m=stop_hw,
+        )
+        fov_cov, _ = mirror_view_coverage((ox, oy), yaw_cur, mirrors)
+        return pts_eff, m_clr, bool(fov_cov >= 0.45)
+
+    def _clip_kf_points_for_mirrors(self, pts: np.ndarray, T_map: np.ndarray) -> np.ndarray:
+        """关键帧入 ``NavMapBuilder`` 前按精确回环位姿裁剪镜后双目虚像点。"""
+        mirrors = self._mirror_planes_snap
+        if not mirrors or len(pts) == 0:
+            return pts
+        s = float(self.cfg.world_scale)
+        ox, oy = float(T_map[0, 3]) * s, float(T_map[1, 3]) * s
+        if not (math.isfinite(ox) and math.isfinite(oy)):
+            return pts
+        pts_clean, n_clip = clip_points_behind_mirrors(
+            pts, (ox, oy), T_map[:3, :3], scale=s, mirrors=mirrors,
+        )
+        if n_clip > 0:
+            self._mirror_pts_clipped += n_clip
+        return pts_clean
+
+    def is_mirror_reflection(
+        self,
+        *,
+        xy_m: Sequence[float] | None = None,
+        bbox_norm: Sequence[float] | None = None,
+        bearing_deg: float | None = None,
+        range_source: str | None = None,
+        fov_h_deg: float = 102.45,
+    ) -> bool:
+        """判断视觉人形候选是否为已知镜面中的倒影（真人在镜前不误滤，倒影在镜后或已裁剪的镜框内剔除）。"""
+        mirrors = self._mirror_planes_snap
+        if not mirrors:
+            return False
+        est = self._est()
+        if est.get("state") != "localized" or est.get("xy") is None:
+            return False
+        here = (float(est["xy"][0]), float(est["xy"][1]))
+        if isinstance(xy_m, (list, tuple)) and len(xy_m) >= 2:
+            try:
+                tx, ty = float(xy_m[0]), float(xy_m[1])
+            except (TypeError, ValueError):
+                return False
+            if math.isfinite(tx) and math.isfinite(ty):
+                return point_behind_mirror(here, (tx, ty), mirrors)
+        # 无 3D 坐标（通常因为镜后虚像点已被裁剪而回落到 bbox_angle）：检查视线是否命中镜面且框落在镜面投影内
+        th_raw = est.get("theta")
+        if th_raw is None or not math.isfinite(float(th_raw)):
+            return False
+        theta = float(th_raw)
+        b_deg: float | None = None
+        if isinstance(bearing_deg, (int, float)) and math.isfinite(float(bearing_deg)):
+            b_deg = float(bearing_deg)
+        elif isinstance(bbox_norm, (list, tuple)) and len(bbox_norm) >= 4:
+            cx_n = 0.5 * (float(bbox_norm[0]) + float(bbox_norm[2]))
+            b_deg = (0.5 - cx_n) * float(fov_h_deg)
+        if b_deg is None:
+            return False
+        hit = ray_hits_mirror(here, theta + math.radians(b_deg), mirrors, max_range_m=6.5)
+        if hit is None:
+            return False
+        m, d_hit = hit
+        # 若可投影镜面 3D 角点到当前画面，进一步核对人物框中心是否真落在镜面矩形内
+        with self._state_lock:
+            snap = self._stereo_pts_snap
+        c8 = m.get("corners_8")
+        if (
+            isinstance(bbox_norm, (list, tuple)) and len(bbox_norm) >= 4
+            and isinstance(c8, list) and len(c8) >= 4
+            and snap is not None
+        ):
+            fx, cx_i, cy_i, w_i, h_i = snap[2]
+            if w_i > 0 and h_i > 0 and fx > 1.0:
+                ct, st_v = math.cos(theta), math.sin(theta)
+                us_n: list[float] = []
+                vs_n: list[float] = []
+                for pt3 in c8:
+                    if len(pt3) < 3:
+                        continue
+                    dx_w = float(pt3[0]) - here[0]
+                    dy_w = float(pt3[1]) - here[1]
+                    xc = ct * dx_w + st_v * dy_w
+                    if xc <= 0.15:
+                        continue
+                    yc = -st_v * dx_w + ct * dy_w
+                    zc = float(pt3[2])
+                    us_n.append((fx * (-yc / xc) + cx_i) / float(w_i))
+                    vs_n.append((fx * (-zc / xc) + cy_i) / float(h_i))
+                if len(us_n) >= 2:
+                    bcx = 0.5 * (float(bbox_norm[0]) + float(bbox_norm[2]))
+                    bcy = 0.5 * (float(bbox_norm[1]) + float(bbox_norm[3]))
+                    in_u = (min(us_n) - 0.05) <= bcx <= (max(us_n) + 0.05)
+                    in_v = (min(vs_n) - 0.06) <= bcy <= (max(vs_n) + 0.06)
+                    return bool(in_u and in_v)
+        return bool(d_hit <= 6.0 and range_source in (None, "bbox_angle"))
+
     def _pick_landmark_goal(
         self,
         sm: Any,
@@ -3116,7 +3535,10 @@ class OnlineNavigator:
         ng: Any,
         here: tuple[float, float] | None,
     ) -> tuple[dict[str, Any], tuple[float, float], float]:
-        """在当前栅格上为地标挑出可达观赏站位：主视点 → 其他观测 ``kf_id`` → 最近不跨墙 ``free_center`` 吸附。"""
+        """在当前栅格上为地标挑出可达观赏站位：主视点 → 其他观测 ``kf_id`` → 最近不跨墙 ``free_center`` 吸附。
+
+        对镜面地标额外保证安全观赏距离（``>= 1.85 m``），避免贴脸站立导致双目深度与回环被镜面反射占满。
+        """
         vx, vy = float(vp["view_xy_world"][0]), float(vp["view_xy_world"][1])
         if ng is None or float(getattr(ng, "radius_m", 0.0) or 0.0) <= 0.0:
             return vp, (vx, vy), 0.0
@@ -3136,6 +3558,49 @@ class OnlineNavigator:
                         cands.append(alt)
             except Exception:  # noqa: BLE001 - 备选视点查询异常时退回主视点
                 pass
+        is_mirror_lm = (
+            str(vp.get("category") or "").lower() == "mirror"
+            or "mirror" in str(vp.get("label") or "").lower()
+        )
+        exy_raw = vp.get("entity_xy_world")
+        if is_mirror_lm and isinstance(exy_raw, (list, tuple)) and len(exy_raw) >= 2:
+            ex, ey = float(exy_raw[0]), float(exy_raw[1])
+            min_mirror_d = 1.85
+            if math.hypot(vx - ex, vy - ey) < min_mirror_d:
+                # 1) 优先从历史观测站位挑一个距镜面 1.85..4.0 m 且可达的视点
+                for alt_vp in cands[1:]:
+                    axy = alt_vp.get("view_xy_world")
+                    if not (isinstance(axy, (list, tuple)) and len(axy) >= 2):
+                        continue
+                    ax_v, ay_v = float(axy[0]), float(axy[1])
+                    d_alt = math.hypot(ax_v - ex, ay_v - ey)
+                    if min_mirror_d <= d_alt <= 4.0:
+                        sn_alt = self._snap_landmark_view(ng, (ax_v, ay_v), start_lbl=start_lbl, max_m=0.65)
+                        if sn_alt is not None:
+                            gpt, sd = sn_alt
+                            if math.hypot(gpt[0] - ex, gpt[1] - ey) >= 1.65:
+                                return alt_vp, (round(gpt[0], 3), round(gpt[1], 3)), sd
+                # 2) 否则沿镜面前向法向后退至 2.05 m 安全观赏位并吸附到 FREE
+                nx_m, ny_m = 0.0, 0.0
+                for mp in self._mirror_planes_snap:
+                    if str(mp.get("entity_id") or "") == str(vp.get("entity_id") or ""):
+                        nxy = mp.get("normal_xy")
+                        if isinstance(nxy, (list, tuple)) and len(nxy) >= 2:
+                            nx_m, ny_m = float(nxy[0]), float(nxy[1])
+                            break
+                if math.hypot(nx_m, ny_m) < 0.5:
+                    dv_m = math.hypot(vx - ex, vy - ey)
+                    if dv_m > 1e-4:
+                        nx_m, ny_m = (vx - ex) / dv_m, (vy - ey) / dv_m
+                if math.hypot(nx_m, ny_m) >= 0.5:
+                    safe_pt = (ex + nx_m * 2.05, ey + ny_m * 2.05)
+                    sn_safe = self._snap_landmark_view(ng, safe_pt, start_lbl=start_lbl, max_m=0.85)
+                    if sn_safe is not None:
+                        gpt, sd = sn_safe
+                        if math.hypot(gpt[0] - ex, gpt[1] - ey) >= 1.60:
+                            safe_vp = dict(vp)
+                            safe_vp["view_xy_world"] = [round(gpt[0], 3), round(gpt[1], 3)]
+                            return safe_vp, (round(gpt[0], 3), round(gpt[1], 3)), sd
         # Pass 1：主视点直接可达且连通，零改动返回
         if self._snap_landmark_view(ng, (vx, vy), start_lbl=start_lbl, max_m=0.0) is not None:
             return vp, (vx, vy), 0.0
@@ -4072,16 +4537,24 @@ class OnlineNavigator:
                                                 baseline_m=sensors.baseline_m, disp=disp,
                                                 max_range_m=c.mapper.range_m)
                             stop_hw = min(c.radius_m, 0.26) if c.local_avoid else c.radius_m
+                            pts_eff, m_clr, mirror_suppress_orb = self._apply_live_mirror_guard(
+                                pts, T_img, r_img, stop_hw=stop_hw, scale=s,
+                            )
                             near, n = near_obstacle(
-                                pts, r_img, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
+                                pts_eff, r_img, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
                                 half_width_m=stop_hw, ground_tol_m=c.mapper.ground_tol_m,
                                 top_m=c.mapper.obst_top_m, min_pts=c.stop_min_pts)
                             clr = local_clearance(
-                                pts, r_img, cam_h=self._cam_h, scale=s,
+                                pts_eff, r_img, cam_h=self._cam_h, scale=s,
                                 ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
                                 center_half_w_m=stop_hw)
+                            if m_clr is not None:
+                                clr = (min(clr[0], m_clr[0]), min(clr[1], m_clr[1]), min(clr[2], m_clr[2]))
+                                if m_clr[0] < c.stop_ahead_m:
+                                    near = True
+                                    n = max(n, c.stop_min_pts)
                             fsafe = forward_floor_safe(
-                                pts, r_img, cam_h=self._cam_h, scale=s,
+                                pts_eff, r_img, cam_h=self._cam_h, scale=s,
                                 ground_tol_m=c.mapper.ground_tol_m)
                             yaw = math.atan2(r_img[1, 0], r_img[0, 0])
                             (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
@@ -4119,12 +4592,15 @@ class OnlineNavigator:
                                 snap_devices = self._record_devices(rec, snap_devices, tick)
                             feat = None
                             if new_kf and (self.loops is not None or mem is not None):
-                                # 同一张视差图给 ORB 点深度；只在关键帧上做，约 6 ms。
-                                if orb is None:
-                                    orb = cv2.ORB_create(nfeatures=c.loop.orb_features)
-                                feat = extract_features(pair[0], disp, fx=sensors.fx, cx=sensors.cx,
-                                                        cy=sensors.cy, baseline_m=sensors.baseline_m,
-                                                        orb=orb, max_depth_m=c.loop.max_depth_m)
+                                if mirror_suppress_orb:
+                                    self._mirror_kf_feats_suppressed += 1
+                                else:
+                                    # 同一张视差图给 ORB 点深度；只在关键帧上做，约 6 ms。
+                                    if orb is None:
+                                        orb = cv2.ORB_create(nfeatures=c.loop.orb_features)
+                                    feat = extract_features(pair[0], disp, fx=sensors.fx, cx=sensors.cx,
+                                                            cy=sensors.cy, baseline_m=sensors.baseline_m,
+                                                            orb=orb, max_depth_m=c.loop.max_depth_m)
                             near_state = (near, n, tick, (time.perf_counter() - t0) * 1000.0)
                             self._rate_stereo.mark(tick)
                             with self._state_lock:
@@ -4137,7 +4613,7 @@ class OnlineNavigator:
                                 self._stereo_ms = near_state[3]
                                 self._stereo_pts_snap = (
                                     tick,
-                                    pts[::4] if len(pts) > 4000 else pts,
+                                    pts_eff[::4] if len(pts_eff) > 4000 else pts_eff,
                                     (float(sensors.fx), float(sensors.cx), float(sensors.cy),
                                      int(pair[0].shape[1]), int(pair[0].shape[0])),
                                 )
@@ -4515,16 +4991,24 @@ class OnlineNavigator:
                                     disp=disp, max_range_m=c.mapper.range_m)
                 t2, c2 = time.perf_counter(), time.thread_time()
                 stop_hw = min(c.radius_m, 0.26) if c.local_avoid else c.radius_m
+                pts_eff, m_clr, mirror_suppress_orb = self._apply_live_mirror_guard(
+                    pts, T, r_ob, stop_hw=stop_hw, scale=s,
+                )
                 near, n = near_obstacle(
-                    pts, r_ob, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
+                    pts_eff, r_ob, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
                     half_width_m=stop_hw, ground_tol_m=c.mapper.ground_tol_m,
                     top_m=c.mapper.obst_top_m, min_pts=c.stop_min_pts)
                 clr = local_clearance(
-                    pts, r_ob, cam_h=self._cam_h, scale=s,
+                    pts_eff, r_ob, cam_h=self._cam_h, scale=s,
                     ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
                     center_half_w_m=stop_hw)
+                if m_clr is not None:
+                    clr = (min(clr[0], m_clr[0]), min(clr[1], m_clr[1]), min(clr[2], m_clr[2]))
+                    if m_clr[0] < c.stop_ahead_m:
+                        near = True
+                        n = max(n, c.stop_min_pts)
                 fsafe = forward_floor_safe(
-                    pts, r_ob, cam_h=self._cam_h, scale=s,
+                    pts_eff, r_ob, cam_h=self._cam_h, scale=s,
                     ground_tol_m=c.mapper.ground_tol_m)
                 t3, c3 = time.perf_counter(), time.thread_time()
                 stage = {"disp": t1 - t0, "points": t2 - t1, "near": t3 - t2, "total": t3 - t0,
@@ -4535,7 +5019,7 @@ class OnlineNavigator:
                 lt = getattr(matcher, "last_timing", None)
                 if lt:
                     stage.update({f"las2_{k}": v for k, v in lt.items()})
-                stage["n_pts"] = float(len(pts))
+                stage["n_pts"] = float(len(pts_eff))
                 with self._state_lock:
                     if self._is_stale(gen, stop_ev):
                         return
@@ -4547,7 +5031,7 @@ class OnlineNavigator:
                     self._stereo_stages.append(stage)
                     self._stereo_pts_snap = (
                         tick,
-                        pts[::4] if len(pts) > 4000 else pts,
+                        pts_eff[::4] if len(pts_eff) > 4000 else pts_eff,
                         (float(fx), float(cx), float(cy), int(left.shape[1]), int(left.shape[0])),
                     )
                 if kf_kind is None:
@@ -4576,11 +5060,14 @@ class OnlineNavigator:
                         continue
                 feat = None
                 if self.loops is not None or self._mem is not None:
-                    if orb is None:
-                        orb = cv2.ORB_create(nfeatures=c.loop.orb_features)
-                    feat = extract_features(left, disp, fx=fx, cx=cx, cy=cy,
-                                            baseline_m=baseline_m, orb=orb,
-                                            max_depth_m=c.loop.max_depth_m)
+                    if mirror_suppress_orb:
+                        self._mirror_kf_feats_suppressed += 1
+                    else:
+                        if orb is None:
+                            orb = cv2.ORB_create(nfeatures=c.loop.orb_features)
+                        feat = extract_features(left, disp, fx=fx, cx=cx, cy=cy,
+                                                baseline_m=baseline_m, orb=orb,
+                                                max_depth_m=c.loop.max_depth_m)
                 with self._state_lock:
                     if self._is_stale(gen, stop_ev):
                         return
@@ -4754,7 +5241,10 @@ class OnlineNavigator:
                                     found_r = self.loops.attach_relocalized(k, T, dist, feat, match)
                                     if found_r:
                                         T_snap = self.loops.pose(k)
-                                        self.mapper.add_keyframe(k, pts, T_snap, osc_dist_m=dist, t_s=t_kf)
+                                        self.mapper.add_keyframe(
+                                            k, self._clip_kf_points_for_mirrors(pts, T_snap), T_snap,
+                                            osc_dist_m=dist, t_s=t_kf,
+                                        )
                                         new_off = np.asarray(self.loops.offset(), dtype=float).copy()
                                         moved_r = self.mapper.update_poses(self.loops.poses())
                                         with self._nav_lock:
@@ -4803,7 +5293,10 @@ class OnlineNavigator:
                             if jumped:
                                 self._last_applied_jump_seq = kf_jump_seq
                             _tkf_l1 = _tkf_l0
-                            self.mapper.add_keyframe(k, pts, T, osc_dist_m=dist, t_s=t_kf)
+                            self.mapper.add_keyframe(
+                                k, self._clip_kf_points_for_mirrors(pts, T), T,
+                                osc_dist_m=dist, t_s=t_kf,
+                            )
                             _tkf_m1 = time.perf_counter()
                         else:
                             # refresh 为原地补帧、fast_turn 为快转帧（frame_timing 阈值 _FT_FAST_TURN_DPS，hmd 维持 kf_defer_dps）：
@@ -4826,7 +5319,11 @@ class OnlineNavigator:
                             found = self.loops.add_keyframe(k, T, dist, loop_feat)
                             _tkf_l1 = time.perf_counter()
                             # 关键帧按修正后的位姿入图；回环后所有关键帧整体换位姿。
-                            self.mapper.add_keyframe(k, pts, self.loops.pose(k), osc_dist_m=dist, t_s=t_kf)
+                            T_lp = self.loops.pose(k)
+                            self.mapper.add_keyframe(
+                                k, self._clip_kf_points_for_mirrors(pts, T_lp), T_lp,
+                                osc_dist_m=dist, t_s=t_kf,
+                            )
                             _tkf_m1 = time.perf_counter()
                         batch_kf += 1
                         if refresh:
@@ -8775,6 +9272,13 @@ class OnlineNavigator:
                       {"enabled": bool(self.cfg.prior.enabled),
                        "state": "no_xsession" if self._xs is None else "not_started"}),
             "semantic": self.semantic_status(),
+            "mirror_guard": {
+                "active_mirrors": len(self._mirror_planes_snap),
+                "points_clipped": int(self._mirror_pts_clipped),
+                "kf_feats_suppressed": int(self._mirror_kf_feats_suppressed),
+                "grid_wall_cells": int(self._mirror_wall_cells),
+                "grid_erased_cells": int(self._mirror_erased_cells),
+            },
             "event_seq": self.event_seq(),
             "find_goal": (
                 {k: v for k, v in self._find_goal.items() if k != "started_at"}

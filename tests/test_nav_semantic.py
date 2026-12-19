@@ -7335,3 +7335,199 @@ def test_social_follow_companion_loop_hysteresis_facing_reacquire_and_act(
     assert ctl.main(["act", "follow", "--player", "P1", "--wait-s", "0"]) == 0
     _ = json.loads(capsys.readouterr().out)
     assert posted[-1][0] == "/worldmodel/navmesh/act" and posted[-1][1]["action"] == "follow" and posted[-1][1]["player"] == "P1"
+
+
+def test_mirror_plane_guard_barrier_clipping_clearance_reflection_and_standoff() -> None:
+    """镜面防护全链路回归：镜面封墙 + 幻影房回溯抹除 + 独立镜背面保护 + walked 证伪 + 点云裁剪 + 玻璃近距防撞 + 多人房倒影过滤 + 照镜安全退距。"""
+    from types import SimpleNamespace
+    from tests import _bootstrap  # noqa: F401
+    from neko_anyadance_body.backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from neko_anyadance_body.backend.nav_online import (
+        OnlineNavConfig,
+        OnlineNavigator,
+        clip_points_behind_mirrors,
+        mirror_corridor_clearance,
+        mirror_view_coverage,
+    )
+    from neko_anyadance_body.backend.nav_semantic import IncrementalSemanticMap, SemanticConfig, SemanticEntity
+    from neko_anyadance_body.backend.service import BackendService
+
+    # 1) 构造一面位于 x=3.0, y∈[-1.5, +1.5] 的立式镜（从 (0, 0) 朝 +x 观测）
+    sm = IncrementalSemanticMap(SemanticConfig(world_scale=1.0), session_id="s_mirror")
+    T_obs = np.eye(4, dtype=np.float64)
+    T_obs[0, 3], T_obs[1, 3] = 0.0, 0.0
+    sm._poses[1] = T_obs
+    m_ent = SemanticEntity(
+        entity_id="ent_m1",
+        label="avatar mirror",
+        canonical_family="mirror",
+        category="mirror",
+        tier="major",
+        affordances=["mirror"],
+        confidence=0.92,
+        center_map_world=[3.0, 0.0, 0.0],
+        size_lwh=[3.0, 0.14, 2.2],
+        footprint_map_world=[[2.93, -1.5], [3.07, -1.5], [3.07, 1.5], [2.93, 1.5]],
+        corners_8_map_world=[
+            [2.93, -1.5, -1.1], [3.07, -1.5, -1.1], [3.07, 1.5, -1.1], [2.93, 1.5, -1.1],
+            [2.93, -1.5, 1.1], [3.07, -1.5, 1.1], [3.07, 1.5, 1.1], [2.93, 1.5, 1.1],
+        ],
+        navigable=True,
+        blocks_nav=False,
+        is_overhead=False,
+        min_height_m=-1.1,
+        hazard_level="none",
+        fit_mode="wall_plane",
+        kf_ids=[1],
+        best_kf_id=1,
+        best_obs_id="obs_m1",
+        obs_ids=["obs_m1"],
+        last_seen_t=1.0,
+    )
+    sm._entities["ent_m1"] = m_ent
+    mirrors = sm.mirror_planes()
+    assert len(mirrors) == 1
+    m0 = mirrors[0]
+    assert abs(m0["length_m"] - 3.0) < 0.05
+    assert m0["normal_xy"][0] < -0.95  # 法向朝观测者所在的 -x 侧
+    assert sm.mirror_fingerprint() != ()
+    assert sm.hazard_fingerprint() == ()  # 不破坏纯硬危险指纹契约
+
+    # 2) stamp_mirror_barriers：封墙 OCC + 回溯抹除镜后幻影 FREE -> UNK；保留镜前 FREE
+    def _make_open_grid() -> NavGrid:
+        arr = np.full((120, 140), FREE, dtype=np.uint8)
+        return NavGrid(arr, GridMeta(0.10, (-1.0, -6.0), 1.0))
+
+    g1 = _make_open_grid()
+    front_walk = [np.array([[0.0, 0.0], [2.0, 0.0]], dtype=np.float64)]
+    res1 = sm.stamp_mirror_barriers(g1, walked=front_walk)
+    assert res1["mirrors"] == 1 and res1["wall_cells"] > 10 and res1["erased_cells"] > 50
+    assert g1.grid[g1.to_cell((3.0, 0.0))] == OCC
+    assert g1.grid[g1.to_cell((4.8, 0.0))] == UNK      # 镜后幻影房被回溯清空
+    assert g1.grid[g1.to_cell((1.5, 0.0))] == FREE     # 镜前真实房间完整保留
+
+    # 2b) 独立立式镜若已有真实关键帧到过背面：保留镜面 OCC 墙，绝不抹除背面真实房间
+    g2 = _make_open_grid()
+    res2 = sm.stamp_mirror_barriers(g2, walked=front_walk, kf_xy_world=[(5.0, 0.0)])
+    assert res2["wall_cells"] > 10 and res2["erased_cells"] == 0
+    assert g2.grid[g2.to_cell((3.0, 0.0))] == OCC
+    assert g2.grid[g2.to_cell((5.0, 0.0))] == FREE
+
+    # 2c) 仅贴近镜前站立（未穿镜）不撤销防护；真实走穿镜面线段则永久证伪撤销
+    g_near = _make_open_grid()
+    res_near = sm.stamp_mirror_barriers(g_near, walked=[np.array([[1.0, 0.0], [2.75, 0.0]], dtype=np.float64)])
+    assert res_near["cleared"] == 0 and len(sm.mirror_planes()) == 1
+    g_cross = _make_open_grid()
+    res_cross = sm.stamp_mirror_barriers(g_cross, walked=[np.array([[2.0, 0.0], [4.0, 0.0]], dtype=np.float64)])
+    assert res_cross["cleared"] >= 1 and sm.mirror_planes() == []
+    # 恢复镜面供后续阶段测试
+    sm._mirror_cleared_obs.clear()
+    mirrors = sm.mirror_planes()
+    assert len(mirrors) == 1
+
+    # 3) clip_points_behind_mirrors：裁剪镜后虚像，保留镜前实物、镜框玻璃点与镜旁真实墙面
+    pts_test = np.array([
+        [1.5, 0.0, -0.5],   # 镜前实物 -> 保留
+        [3.0, 0.0, 0.0],    # 镜框平面点 -> 保留
+        [4.5, 0.2, -1.0],   # 镜后反射地面 -> 裁剪
+        [5.5, -0.3, 0.1],   # 镜后反射人像 -> 裁剪
+        [4.5, 2.5, 0.0],    # 镜旁（y=2.5 超过 1.5）真实墙面 -> 保留
+    ], dtype=np.float32)
+    pts_clean, n_clip = clip_points_behind_mirrors(
+        pts_test, (0.0, 0.0), np.eye(3, dtype=np.float32), scale=1.0, mirrors=mirrors,
+    )
+    assert n_clip == 2 and len(pts_clean) == 3
+    assert np.allclose(pts_clean[:, 0], [1.5, 3.0, 4.5]) and np.allclose(pts_clean[:, 1], [0.0, 0.0, 2.5])
+
+    # 3b) 高位洗手台镜（z_lo > 0.25）：仅裁剪镜面高度内的反射，保留镜子下方台面
+    high_mirror = [{**m0, "z_range": [0.40, 1.30]}]
+    pts_vanity = np.array([
+        [4.0, 0.0, -0.4],   # 镜下方台面 -> 保留
+        [4.0, 0.0, 0.9],    # 穿透镜面高度 -> 裁剪
+    ], dtype=np.float32)
+    pts_vc, n_vc = clip_points_behind_mirrors(
+        pts_vanity, (0.0, 0.0), np.eye(3, dtype=np.float32), scale=1.0, mirrors=high_mirror,
+    )
+    assert n_vc == 1 and len(pts_vc) == 1 and abs(float(pts_vc[0, 2]) + 0.4) < 1e-4
+
+    # 4) 近距玻璃防撞 + 满屏照镜 ORB 抑制 + _apply_live_mirror_guard
+    dc, dl, dr = mirror_corridor_clearance((2.1, 0.0), 0.0, mirrors, center_half_w_m=0.35)
+    assert abs(dc - 0.90) < 0.06 and abs(dl - 0.90) < 0.08 and abs(dr - 0.90) < 0.08
+    cov_face, d_face = mirror_view_coverage((2.1, 0.0), 0.0, mirrors)
+    cov_away, _ = mirror_view_coverage((2.1, 0.0), math.pi, mirrors)
+    assert cov_face >= 0.45 and d_face is not None and d_face < 1.0 and cov_away == 0.0
+
+    nav = OnlineNavigator(
+        motion_history=lambda: [],
+        send_move=lambda f, ms: None,
+        send_turn=lambda d: None,
+        stop_motion=lambda: None,
+        drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(world_scale=1.0),
+    )
+    nav._mirror_planes_snap = tuple(mirrors)
+    T_near = np.eye(4, dtype=np.float64)
+    T_near[0, 3], T_near[1, 3] = 2.1, 0.0
+    pts_eff, m_clr, suppress_orb = nav._apply_live_mirror_guard(
+        np.array([[3.2, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float32),
+        T_near, np.eye(3, dtype=np.float32), stop_hw=0.35, scale=1.0,
+    )
+    assert len(pts_eff) == 1 and m_clr is not None and abs(m_clr[0] - 0.90) < 0.06 and suppress_orb is True
+    assert nav.status()["mirror_guard"]["active_mirrors"] == 1
+    assert nav.status()["mirror_guard"]["points_clipped"] == 1
+
+    # 5) 多人房倒影过滤：镜前真人保留，镜后 3D 倒影与已裁剪 2D 框倒影全部剔除
+    nav._pose = np.eye(4, dtype=np.float64)
+    nav._pose_at = nav._clock()
+    nav._stereo_pts_snap = (nav._clock(), np.zeros((0, 3), dtype=np.float32), (320.0, 320.0, 240.0, 640, 480))
+    svc = BackendService.__new__(BackendService)
+    svc.navmesh = nav
+    world_ents = [
+        {"id": "vrchat:player:alice", "label": "Alice", "attributes": {"display_name": "Alice"}},
+        # 真人 Alice 站在镜前 x=1.6
+        {"id": "avatar:session:real", "label": "person", "visible": True, "confidence": 0.90,
+         "age_ms": 100.0, "bbox": [0.10, 0.25, 0.25, 0.85], "attributes": {"display_name": "RealAlice"}},
+        # 镜中 3D 倒影落在镜后 x=4.8
+        {"id": "avatar:session:refl3d", "label": "person", "visible": True, "confidence": 0.90,
+         "age_ms": 100.0, "bbox": [0.42, 0.25, 0.58, 0.85], "attributes": {"display_name": "Refl3D"}},
+        # 镜中倒影因点云被裁剪回落到 bbox_angle，框中心落在镜面 3D 投影内
+        {"id": "avatar:session:refl2d", "label": "person", "visible": True, "confidence": 0.90,
+         "age_ms": 100.0, "bbox": [0.44, 0.30, 0.56, 0.80], "attributes": {"display_name": "Refl2D"}},
+    ]
+    svc.vision = SimpleNamespace(snapshot=lambda: {"entities": world_ents})
+    svc.world_state = SimpleNamespace(snapshot=lambda: {"entities": world_ents})
+
+    def _fake_est_bbox(bx):
+        cx_b = 0.5 * (bx[0] + bx[2])
+        if cx_b < 0.30:
+            return {"dist_m": 1.6, "dir": "front-left", "bearing_deg": 25.0, "xy_m": [1.5, 0.6], "range_source": "stereo_3d"}
+        if abs(bx[0] - 0.42) < 0.01:
+            return {"dist_m": 4.8, "dir": "front", "bearing_deg": 0.0, "xy_m": [4.8, 0.1], "range_source": "stereo_3d"}
+        return {"dist_m": None, "dir": "front", "bearing_deg": 0.0, "xy_m": None, "range_source": "bbox_angle"}
+
+    nav.estimate_bbox_world = _fake_est_bbox  # type: ignore[method-assign]
+    pctx = svc._collect_players_context()
+    assert [p["tag"] for p in pctx["visible"]] == ["RealAlice"]
+    assert pctx.get("reflections_filtered") == 2
+    # _visible_person_bboxes_norm 同样只保留镜前真人框，不因镜内倒影误遮罩镜子本体
+    mask_boxes = svc._visible_person_bboxes_norm()
+    assert len(mask_boxes) == 1 and abs(mask_boxes[0][0] - 0.10) < 1e-4
+
+    # 6) _pick_landmark_goal 照镜安全站位：主视点太近（0.8 m）时自动沿前向法向退至 >= 1.85 m
+    g_stand = _make_open_grid()
+    g_stand.grid[g_stand.to_cell((3.0, 0.0))] = OCC
+    g_stand.build(radius_m=0.30, walked=[np.array([[0.0, 0.0], [2.5, 0.0]], dtype=np.float64)])
+    close_vp = {
+        "entity_id": "ent_m1",
+        "label": "avatar mirror",
+        "category": "mirror",
+        "best_kf_id": 1,
+        "view_xy_world": [2.2, 0.0],  # 仅距镜面 0.8 m，过近
+        "view_yaw_deg": 0.0,
+        "entity_xy_world": [3.0, 0.0],
+        "navigable": True,
+        "blocks_nav": False,
+    }
+    chosen_vp, (gx, gy), _sd = nav._pick_landmark_goal(sm, close_vp, g_stand, (0.5, 0.0))
+    assert math.hypot(gx - 3.0, gy - 0.0) >= 1.85 and gx < 1.2
+    assert abs(chosen_vp["view_xy_world"][0] - gx) < 0.02

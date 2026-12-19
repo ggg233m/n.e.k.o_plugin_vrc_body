@@ -41,7 +41,7 @@ from typing import Any, Iterable, Sequence
 import cv2
 import numpy as np
 
-from .nav_grid import OCC, NavGrid, TerrainClass
+from .nav_grid import FREE, OCC, UNK, NavGrid, TerrainClass
 from .nav_memory import _write_atomic
 from .nav_obb import (
     IntrinsicsLike,
@@ -535,6 +535,7 @@ class IncrementalSemanticMap:
         self._prev_eid_size: dict[str, int] = {}
         self._merged_into: dict[str, str] = {}
         self._walked_cleared_obs: set[str] = set()
+        self._mirror_cleared_obs: set[str] = set()
         self._co_exclude: set[tuple[str, str]] = set()
         self._next_eid: int = 1
         self._revision: int = 0
@@ -586,6 +587,7 @@ class IncrementalSemanticMap:
             self._prev_eid_size.clear()
             self._merged_into.clear()
             self._walked_cleared_obs.clear()
+            self._mirror_cleared_obs.clear()
             self._co_exclude.clear()
             self._vlm_landmarks_total = 0
             self._rejected_total = 0
@@ -1906,6 +1908,298 @@ class IncrementalSemanticMap:
                     self._revision += 1
         return stamped
 
+    @staticmethod
+    def _segment_2d_crosses(
+        p0: tuple[float, float],
+        p1: tuple[float, float],
+        a: tuple[float, float],
+        b: tuple[float, float],
+        *,
+        u_margin: float = 0.05,
+    ) -> bool:
+        """判断 2D 线段 ``p0->p1`` 是否穿过线段 ``a->b`` 内部（用于 walked 证伪假镜面）。"""
+        dx, dy = float(p1[0] - p0[0]), float(p1[1] - p0[1])
+        sx, sy = float(b[0] - a[0]), float(b[1] - a[1])
+        denom = dx * sy - dy * sx
+        if abs(denom) <= 1e-9:
+            return False
+        qx, qy = float(a[0] - p0[0]), float(a[1] - p0[1])
+        t = (qx * sy - qy * sx) / denom
+        u = (qx * dy - qy * dx) / denom
+        return (0.0 <= t <= 1.0) and (u_margin <= u <= 1.0 - u_margin)
+
+    def _mirror_planes_locked(self, *, min_confidence: float = 0.45) -> list[dict[str, Any]]:
+        """在持 ``self._lock`` 下提取全部有效镜面的 2D 平面线段、前向法向与垂直范围。"""
+        ws = float(self.cfg.world_scale)
+        out: list[dict[str, Any]] = []
+        for e in sorted(self._entities.values(), key=lambda x: x.entity_id):
+            if e.is_overhead:
+                continue
+            if not (e.category == "mirror" or "mirror" in e.affordances):
+                continue
+            if float(e.confidence) < float(min_confidence):
+                continue
+            if e.obs_ids and any(oid in self._mirror_cleared_obs for oid in e.obs_ids):
+                continue
+            fp = e.footprint_map_world
+            if not isinstance(fp, list) or len(fp) < 4:
+                continue
+            pts = [(float(p[0]), float(p[1])) for p in fp[:4]]
+            if not all(math.isfinite(x) and math.isfinite(y) for x, y in pts):
+                continue
+            d01 = math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+            d12 = math.hypot(pts[2][0] - pts[1][0], pts[2][1] - pts[1][1])
+            if d01 >= d12:
+                ax = 0.5 * (pts[0][0] + pts[3][0])
+                ay = 0.5 * (pts[0][1] + pts[3][1])
+                bx = 0.5 * (pts[1][0] + pts[2][0])
+                by = 0.5 * (pts[1][1] + pts[2][1])
+            else:
+                ax = 0.5 * (pts[0][0] + pts[1][0])
+                ay = 0.5 * (pts[0][1] + pts[1][1])
+                bx = 0.5 * (pts[2][0] + pts[3][0])
+                by = 0.5 * (pts[2][1] + pts[3][1])
+            length = math.hypot(bx - ax, by - ay)
+            if not (0.45 <= length <= 14.0):
+                continue
+            cx, cy = 0.5 * (ax + bx), 0.5 * (ay + by)
+            tx, ty = (bx - ax) / length, (by - ay) / length
+            nx, ny = -ty, tx
+            obs_xys: list[tuple[float, float]] = []
+            view_xy: list[float] | None = None
+            T_best = self._poses.get(int(e.best_kf_id))
+            if T_best is not None and T_best.shape == (4, 4) and np.all(np.isfinite(T_best[:2, 3])):
+                vx, vy = float(T_best[0, 3]) * ws, float(T_best[1, 3]) * ws
+                view_xy = [round(vx, 3), round(vy, 3)]
+                obs_xys.append((vx, vy))
+            for kid in e.kf_ids:
+                Tk = self._poses.get(int(kid))
+                if Tk is not None and Tk.shape == (4, 4) and np.all(np.isfinite(Tk[:2, 3])):
+                    obs_xys.append((float(Tk[0, 3]) * ws, float(Tk[1, 3]) * ws))
+            if obs_xys:
+                side_sum = sum((ox - cx) * nx + (oy - cy) * ny for ox, oy in obs_xys)
+                if side_sum < 0.0:
+                    nx, ny = -nx, -ny
+            z_lo, z_hi = -1.2, 1.2
+            if e.corners_8_map_world:
+                zs = [float(c[2]) for c in e.corners_8_map_world if len(c) >= 3 and math.isfinite(float(c[2]))]
+                if zs:
+                    z_lo, z_hi = min(zs), max(zs)
+            elif len(e.center_map_world) >= 3 and len(e.size_lwh) >= 3:
+                cz = float(e.center_map_world[2])
+                hh = 0.5 * max(0.3, float(e.size_lwh[2]))
+                z_lo, z_hi = cz - hh, cz + hh
+            out.append({
+                "entity_id": e.entity_id,
+                "label": e.label,
+                "a_xy": [round(ax, 3), round(ay, 3)],
+                "b_xy": [round(bx, 3), round(by, 3)],
+                "center_xy": [round(cx, 3), round(cy, 3)],
+                "normal_xy": [round(nx, 4), round(ny, 4)],
+                "tangent_xy": [round(tx, 4), round(ty, 4)],
+                "length_m": round(length, 3),
+                "z_range": [round(z_lo, 3), round(z_hi, 3)],
+                "view_xy": view_xy,
+                "corners_8": [list(c) for c in e.corners_8_map_world] if e.corners_8_map_world else [],
+                "confidence": round(float(e.confidence), 3),
+                "obs_ids": list(e.obs_ids),
+            })
+        return out
+
+    def mirror_planes(self, *, min_confidence: float = 0.45) -> list[dict[str, Any]]:
+        """返回已确认且未被 walked 证伪的镜面 2D 平面列表（供镜面防护墙、点云截断与倒影过滤）。"""
+        with self._lock:
+            return [
+                {k: v for k, v in m.items() if k != "obs_ids"}
+                for m in self._mirror_planes_locked(min_confidence=min_confidence)
+            ]
+
+    def mirror_fingerprint(self, *, min_confidence: float = 0.45) -> tuple[Any, ...]:
+        """返回镜面防护集合的不可变确定性指纹（用于发现新镜面或回环移动后自动触发重刷栅格）。"""
+        with self._lock:
+            return tuple(
+                (
+                    m["entity_id"],
+                    tuple(m["a_xy"]),
+                    tuple(m["b_xy"]),
+                    tuple(m["normal_xy"]),
+                    tuple(m["z_range"]),
+                )
+                for m in self._mirror_planes_locked(min_confidence=min_confidence)
+            )
+
+    def stamp_mirror_barriers(
+        self,
+        grid: NavGrid,
+        *,
+        walked: Iterable[np.ndarray] = (),
+        walked_half_m: float = 0.14,
+        kf_xy_world: Iterable[tuple[float, float]] = (),
+        erase_depth_m: float = 5.5,
+    ) -> dict[str, int]:
+        """在 ``grid.build`` 前把已识别镜面刷成实体 ``OCC`` 墙，并回溯抹除 VLM 识别前凿出的镜后幻影房。
+
+        安全护栏：
+        1. ``walked`` 轨迹若真实穿越镜面线段内部，立即永久撤销该镜面防护（防误标门洞封死）；
+        2. 仅当没有任何关键帧位姿或 ``walked`` 轨迹到过镜背面时，才把镜后反射视锥内的非 ``walked`` 栅格重置为 ``UNK``，
+           绝不误删可绕到背面的独立立式镜后真实房间。
+        """
+        with self._lock:
+            snap_sid = self._session_id
+            ws = float(self.cfg.world_scale)
+            mirrors = self._mirror_planes_locked()
+            sem_kf_xy = [
+                (float(T[0, 3]) * ws, float(T[1, 3]) * ws)
+                for T in self._poses.values()
+                if T.shape == (4, 4) and np.all(np.isfinite(T[:2, 3]))
+            ]
+        if not mirrors:
+            return {"mirrors": 0, "wall_cells": 0, "erased_cells": 0, "cleared": 0}
+
+        h, w = grid.grid.shape
+        cell_m = max(1e-4, float(grid.meta.cell_world_m))
+        w_list = [np.asarray(p, dtype=np.float64) for p in walked if len(p) >= 1]
+        wm: np.ndarray | None = None
+        if w_list:
+            w_rad = max(0.08, min(0.16, float(walked_half_m)))
+            wm = grid.walked_mask(w_list, half_m=w_rad)
+            rad_px = max(1, int(round(w_rad / cell_m)))
+            for poly_w in w_list:
+                if len(poly_w) == 1:
+                    rc = grid.to_cell(poly_w[0])
+                    if grid.inside(rc):
+                        cv2.circle(wm.view(np.uint8), (rc[1], rc[0]), rad_px, 1, -1)
+
+        all_obs_xy: list[tuple[float, float]] = list(sem_kf_xy)
+        for p in kf_xy_world:
+            if len(p) >= 2 and math.isfinite(float(p[0])) and math.isfinite(float(p[1])):
+                all_obs_xy.append((float(p[0]), float(p[1])))
+        for poly_w in w_list:
+            for pt in poly_w:
+                if len(pt) >= 2 and math.isfinite(float(pt[0])) and math.isfinite(float(pt[1])):
+                    all_obs_xy.append((float(pt[0]), float(pt[1])))
+
+        wall_total = 0
+        erased_total = 0
+        active_n = 0
+        cleared_obs: list[str] = []
+        thick_px = max(2, int(round(0.16 / cell_m)))
+        depth_m = max(1.0, float(erase_depth_m))
+
+        for m in mirrors:
+            ax, ay = float(m["a_xy"][0]), float(m["a_xy"][1])
+            bx, by = float(m["b_xy"][0]), float(m["b_xy"][1])
+            cx, cy = float(m["center_xy"][0]), float(m["center_xy"][1])
+            nx, ny = float(m["normal_xy"][0]), float(m["normal_xy"][1])
+            tx, ty = float(m["tangent_xy"][0]), float(m["tangent_xy"][1])
+            length = float(m["length_m"])
+
+            # 1) walked 穿越证伪：只有真的走穿镜面内部才撤销（贴近镜前站立绝不误撤）
+            crossed = False
+            for poly_w in w_list:
+                if len(poly_w) < 2:
+                    continue
+                for idx in range(len(poly_w) - 1):
+                    p0 = (float(poly_w[idx, 0]), float(poly_w[idx, 1]))
+                    p1 = (float(poly_w[idx + 1, 0]), float(poly_w[idx + 1, 1]))
+                    if self._segment_2d_crosses(p0, p1, (ax, ay), (bx, by), u_margin=0.05):
+                        crossed = True
+                        break
+                if crossed:
+                    break
+            if crossed:
+                cleared_obs.extend(m.get("obs_ids") or ())
+                continue
+
+            active_n += 1
+            # 2) 沿镜面线段（两端各轻扩 0.10 m 接牢邻墙）刷实墙 OCC
+            pad = 0.10
+            a_ext = (ax - tx * pad, ay - ty * pad)
+            b_ext = (bx + tx * pad, by + ty * pad)
+            ra, ca = grid.to_cell(a_ext)
+            rb, cb = grid.to_cell(b_ext)
+            wall_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.line(wall_mask, (int(ca), int(ra)), (int(cb), int(rb)), 255, thickness=thick_px)
+            wall_bool = wall_mask > 0
+            if wm is not None:
+                wall_bool &= ~wm
+            w_cnt = int(np.count_nonzero(wall_bool))
+            if w_cnt > 0:
+                grid.grid[wall_bool] = OCC
+                if grid.terrain_class is not None:
+                    grid.terrain_class[wall_bool] = int(TerrainClass.OBSTACLE)
+                    if grid.terrain_conf is not None:
+                        grid.terrain_conf[wall_bool] = max(0.90, float(m.get("confidence") or 0.9))
+                wall_total += w_cnt
+
+            # 3) 回溯抹除镜后反射视锥内的假 FREE/OCC（若从未有人到过镜背面）
+            has_back_obs = False
+            half_span = 0.5 * length + 1.2
+            for ox, oy in all_obs_xy:
+                rx, ry = ox - cx, oy - cy
+                dn = rx * nx + ry * ny
+                if -6.0 < dn < -0.25 and abs(rx * tx + ry * ty) <= half_span:
+                    has_back_obs = True
+                    break
+            if has_back_obs:
+                continue
+
+            back_off = 0.22
+            a0 = (a_ext[0] - nx * back_off, a_ext[1] - ny * back_off)
+            b0 = (b_ext[0] - nx * back_off, b_ext[1] - ny * back_off)
+            vxy = m.get("view_xy")
+            a_far = (a0[0] - nx * (depth_m - back_off), a0[1] - ny * (depth_m - back_off))
+            b_far = (b0[0] - nx * (depth_m - back_off), b0[1] - ny * (depth_m - back_off))
+            if isinstance(vxy, list) and len(vxy) >= 2:
+                vx, vy = float(vxy[0]), float(vxy[1])
+                v_dn = (vx - cx) * nx + (vy - cy) * ny
+                if v_dn >= 0.35:
+                    def _proj_far(pt0: tuple[float, float]) -> tuple[float, float]:
+                        dvx, dvy = pt0[0] - vx, pt0[1] - vy
+                        dvn = dvx * nx + dvy * ny
+                        if dvn >= -0.15:
+                            return (pt0[0] - nx * (depth_m - back_off), pt0[1] - ny * (depth_m - back_off))
+                        s_far = (-depth_m - v_dn) / dvn
+                        fx, fy = vx + s_far * dvx, vy + s_far * dvy
+                        # 限制掠射角过宽，避免横扫邻近真实走廊
+                        lat = (fx - pt0[0]) * tx + (fy - pt0[1]) * ty
+                        lat_c = max(-2.2, min(2.2, lat))
+                        return (
+                            pt0[0] + tx * lat_c - nx * (depth_m - back_off),
+                            pt0[1] + ty * lat_c - ny * (depth_m - back_off),
+                        )
+                    a_far = _proj_far(a0)
+                    b_far = _proj_far(b0)
+
+            quad_rc = [grid.to_cell(p) for p in (a0, b0, b_far, a_far)]
+            poly = np.array([[int(c), int(r)] for r, c in quad_rc], dtype=np.int32)
+            erase_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillConvexPoly(erase_mask, poly, 255)
+            erase_bool = (erase_mask > 0) & (~wall_bool) & (grid.grid != UNK)
+            if wm is not None:
+                erase_bool &= ~wm
+            e_cnt = int(np.count_nonzero(erase_bool))
+            if e_cnt > 0:
+                grid.grid[erase_bool] = UNK
+                if grid.terrain_class is not None:
+                    grid.terrain_class[erase_bool] = int(TerrainClass.UNKNOWN)
+                    if grid.terrain_conf is not None:
+                        grid.terrain_conf[erase_bool] = 0.0
+                erased_total += e_cnt
+
+        if cleared_obs:
+            with self._lock:
+                if self._session_id == snap_sid:
+                    self._mut_ver += 1
+                    self._mirror_cleared_obs.update(cleared_obs)
+                    self._revision += 1
+        return {
+            "mirrors": active_n,
+            "wall_cells": wall_total,
+            "erased_cells": erased_total,
+            "cleared": len(cleared_obs),
+        }
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             ms = list(self._rebuild_ms_hist)
@@ -1928,6 +2222,7 @@ class IncrementalSemanticMap:
                     1 for e in self._entities.values()
                     if e.blocks_nav and not e.is_overhead and len(e.hard_kf_ids) >= max(1, int(self.cfg.hazard_min_kfs))
                 ),
+                "mirrors": len(self._mirror_planes_locked()),
                 "observations": len(self._observations),
                 "poses": len(self._poses),
                 "tickets_total": len(self._tickets),

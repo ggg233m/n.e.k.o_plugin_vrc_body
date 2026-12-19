@@ -788,6 +788,8 @@ class BackendService:
         if vrchat_log_active and not has_other_player:
             return []
         person_lbls = {"person", "player", "avatar", "人物", "玩家"}
+        est_fn = getattr(self.navmesh, "estimate_bbox_world", None)
+        is_refl_fn = getattr(self.navmesh, "is_mirror_reflection", None)
         out: list[tuple[float, float, float, float]] = []
         for e in snap.get("entities") or ():
             if not isinstance(e, dict) or e.get("visible") is False:
@@ -801,6 +803,23 @@ class BackendService:
                 continue
             box = self._visual_person_ok(e, for_mask=True, has_roster=has_other_player)
             if box is not None:
+                if callable(is_refl_fn):
+                    r3d_m = None
+                    if callable(est_fn):
+                        try:
+                            r3d_m = est_fn(box)
+                        except Exception:  # noqa: BLE001
+                            r3d_m = None
+                    try:
+                        if is_refl_fn(
+                            xy_m=None if not isinstance(r3d_m, dict) else r3d_m.get("xy_m"),
+                            bbox_norm=box,
+                            bearing_deg=None if not isinstance(r3d_m, dict) else r3d_m.get("bearing_deg"),
+                            range_source=None if not isinstance(r3d_m, dict) else r3d_m.get("range_source"),
+                        ):
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
                 out.append(box)
         return out
 
@@ -812,6 +831,8 @@ class BackendService:
         visible_players: list[dict[str, Any]] = []
         person_lbls = {"person", "player", "avatar", "人物", "玩家"}
         est_fn = getattr(self.navmesh, "estimate_bbox_world", None)
+        is_refl_fn = getattr(self.navmesh, "is_mirror_reflection", None)
+        reflections_filtered = 0
         visual_raw: list[dict[str, Any]] = []
         for e in snap.get("entities") or ():
             if not isinstance(e, dict):
@@ -849,6 +870,18 @@ class BackendService:
                         r3d = est_fn(bx)
                     except Exception:  # noqa: BLE001
                         r3d = None
+                if callable(is_refl_fn):
+                    try:
+                        if is_refl_fn(
+                            xy_m=None if not isinstance(r3d, dict) else r3d.get("xy_m"),
+                            bbox_norm=bx,
+                            bearing_deg=None if not isinstance(r3d, dict) else r3d.get("bearing_deg"),
+                            range_source=None if not isinstance(r3d, dict) else r3d.get("range_source"),
+                        ):
+                            reflections_filtered += 1
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
                 short_id = eid.split(":")[-1][:14] if ":" in eid else eid[:14]
                 if eid.startswith("avatar:session:"):
                     short_id = f"av_{short_id[:8]}"
@@ -875,12 +908,15 @@ class BackendService:
             float(p.get("age_s") or 0.0),
             str(p.get("id") or ""),
         ))
-        return {
+        out_p: dict[str, Any] = {
             "in_world_count": len(roster),
             "vrchat_log_active": vrchat_log_active,
             "roster": roster[:16],
             "visible": visible_players[:6],
         }
+        if reflections_filtered > 0:
+            out_p["reflections_filtered"] = reflections_filtered
+        return out_p
 
     def navmesh_context(
         self,
