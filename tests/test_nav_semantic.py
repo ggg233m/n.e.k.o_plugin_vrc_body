@@ -5877,3 +5877,230 @@ def test_s11_isolated_pocket_context_and_legend_fit() -> None:
         txt, fface, fsc = drawn[0]
         assert 0.24 <= fsc < 0.39
         assert cv2.getTextSize(txt, fface, fsc, 1)[0][0] <= cw_px - 16
+
+
+def test_s12_avoid_clear_gate_obstacle_escape_and_clamp_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    """回归 s12 #1：avoid_clear 禁推入 OCC/大夹角/过期 pivot；start_obstacle 朝最近 center 安全脱困；clamp/goto-dir 透传 start_obstacle。"""
+    from types import SimpleNamespace
+    from backend.nav_grid import FREE, OCC, GridMeta, NavGrid
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    # 北侧 y∈[3.0, 5.0] 为 OCC（row 0..20），南侧 y∈[0.0, 3.0] 为 FREE（row 20..50）
+    meta = GridMeta(0.1, (0.0, 0.0), 1.0)
+    g = np.full((50, 60), FREE, np.uint8)
+    g[0:20, :] = OCC
+    ng = NavGrid(g, meta)
+    ng.build(radius_m=0.25)
+
+    clk = [10.0]
+    moves: list[float] = []
+    turns: list[float] = []
+    nav = OnlineNavigator(
+        motion_history=lambda: [],
+        send_move=lambda f, _ms: moves.append(float(f)),
+        send_turn=lambda d: turns.append(float(d)),
+        stop_motion=lambda: None,
+        drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0, control_hz=10.0),
+        clock=lambda: clk[0],
+    )
+    nav._reset()
+    nav.session.ng = ng
+    nav._vert_grounded = True
+    nav._vert_grounded_at = clk[0]
+    pose = {"xy": [3.0, 2.5], "theta": math.pi / 2.0}
+    nav._est = lambda offset=None: {"state": "localized", "xy": list(pose["xy"]), "theta": pose["theta"], "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav.session.mode = "goto"
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+    monkeypatch.setattr(type(nav.mapper), "__len__", lambda self: 2)
+
+    def _set_stereo(dc: float = 2.5, dl: float = 2.0, dr: float = 2.0, near: bool = False, floor_ok: bool = True) -> None:
+        nav._stereo_at = clk[0]
+        nav._near = near
+        nav._clearance = (dc, dl, dr)
+        nav._floor_safe = (floor_ok, 120 if floor_ok else 0, 0, False)
+
+    # 1a) 面朝北墙 OCC（y=2.5 -> 3.35 命中 OCC），刚从 near 释放时禁止开启 avoid_clear
+    nav._avoid_stopped = True
+    nav._avoid_pivot_used = True
+    nav._avoid_pivot_sign = 1.0
+    nav._avoid_pivot_since = clk[0] - 0.5
+    _set_stereo(dc=2.0, near=False)
+    nav.session.step = lambda est, local_stop=False: {"state": "turning", "reason": "align", "forward": 0.0, "turn_rate": -1.0}  # type: ignore[method-assign]
+    nav._control_tick(clk[0])
+    assert moves == [] and nav._avoid_clear_until == -math.inf
+
+    # 1b) 面朝南侧开阔 FREE，但 pivot 已过期（6.1 s > 2.6 s，模拟 s12 _stall_scan 后）：仍禁止 avoid_clear
+    pose["theta"] = -math.pi / 2.0
+    nav._avoid_stopped = True
+    nav._avoid_pivot_used = True
+    nav._avoid_pivot_since = clk[0] - 6.1
+    nav.session._follower_goal_err = lambda xy, th: (0.2, th + 0.2)  # type: ignore[method-assign]
+    nav._control_tick(clk[0])
+    assert moves == [] and nav._avoid_clear_until == -math.inf
+
+    # 1c) 面朝南侧开阔 FREE 且 pivot 有效，但 A* 路径在右侧 94°（> 80°）：禁止 avoid_clear
+    nav._avoid_stopped = True
+    nav._avoid_pivot_used = True
+    nav._avoid_pivot_since = clk[0] - 0.8
+    nav.session._follower_goal_err = lambda xy, th: (-math.radians(94.0), th - math.radians(94.0))  # type: ignore[method-assign]
+    nav._control_tick(clk[0])
+    assert moves == [] and nav._avoid_clear_until == -math.inf
+
+    # 1d) 面朝南侧 FREE、pivot 有效（0.8 s）、|err|=20° <= 80°：允许 avoid_clear 缓行
+    nav._avoid_stopped = True
+    nav._avoid_pivot_used = True
+    nav._avoid_pivot_since = clk[0] - 0.8
+    nav.session._follower_goal_err = lambda xy, th: (math.radians(20.0), th + math.radians(20.0))  # type: ignore[method-assign]
+    nav._control_tick(clk[0])
+    assert len(moves) == 1 and moves[0] >= 0.35 and nav._last_step.get("avoid_clear") is True
+
+    # 2) 身处 OCC 深处 (3.0, 3.35)（距 center y≈2.65 约 0.70 m > 0.5 m）
+    nav._reset_avoid()
+    nav._obs_esc_used = False
+    pose["xy"] = [3.0, 3.35]
+    pose["theta"] = math.pi / 2.0  # 面朝北墙（远离 center）
+    assert ng.snap_to_center((3.0, 3.35), 0.5) is None
+    # goto --clamp 与 goto_relative 透传真实 start_obstacle（不掩盖为 no_reachable_point_toward_goal）
+    rc = nav.goto(40.0, 40.0, clamp=True)
+    assert rc["ok"] is False and rc["reason"] == "start_obstacle" and rc["clamped"] is False
+    rr = nav.goto_relative(direction="back", dist_m=2.0)
+    assert rr["ok"] is False and rr["reason"] == "start_obstacle"
+
+    # 面朝北墙触发 start_obstacle：必须先原地转向（不前进撞墙）
+    moves.clear(); turns.clear()
+    nav.session.mode = "goto"
+    nav.session.step = lambda est, local_stop=False: {"state": "blocked", "reason": "start_obstacle", "forward": 0.0, "turn_rate": 0.0}  # type: ignore[method-assign]
+    _set_stereo(dc=0.4, near=True, floor_ok=False)
+    nav._control_tick(clk[0])
+    assert moves == [] and len(turns) == 1 and nav._last_step["reason"] == "start_obstacle_scan"
+
+    # 转回面朝南侧 FREE（指向 center），双目净空充足 -> 缓行脱困
+    pose["theta"] = -math.pi / 2.0
+    clk[0] += 1.0
+    _set_stereo(dc=2.2, dl=1.5, dr=1.5, near=False, floor_ok=True)
+    moves.clear(); turns.clear()
+    nav._control_tick(clk[0])
+    assert nav._last_step["state"] == "obstacle_escape" and moves == [0.30]
+
+    # 走到 center 附近（<= 0.35 m）后停止缓行并进入 obstacle_escape_wait_map 等待刷新
+    pose["xy"] = [3.0, 2.70]
+    clk[0] += 1.0
+    _set_stereo(dc=2.2, near=False, floor_ok=True)
+    moves.clear()
+    nav._control_tick(clk[0])
+    assert nav._last_step["reason"] == "obstacle_escape_wait_map" and moves == [] and nav._obs_esc_used is True
+
+    # 新一次 goto 重置 _obs_esc_used
+    nav.goto(3.0, 1.5)
+    assert nav._obs_esc_used is False
+
+
+def test_s12_semantic_rebuild_unlocked_and_loop_mapper_coalesce(monkeypatch: pytest.MonkeyPatch) -> None:
+    """回归 s12 #2：语义重聚类期间不阻塞 self._lock 读者；高频小回环按间隔/累计位移合并 mapper.update_poses。"""
+    import threading
+    from backend import nav_semantic as ns_mod
+    from backend.nav_semantic import IncrementalSemanticMap, LocalObservation, SemanticConfig
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    # 1) 语义 merge_map_obbs 移出 self._lock：在 rebuild 卡住期间，hazard_fingerprint 与小幅 update_poses 立即可获锁
+    sm = IncrementalSemanticMap(SemanticConfig(enabled=True, world_scale=1.0), session_id="s_lock")
+    sm._poses[0] = np.eye(4, dtype=np.float64)
+    sm._observations["obs_1"] = LocalObservation(
+        obs_id="obs_1", kf_id=0, frame_yaw_deg=0.0, pitch_up_deg=0.0, floor_z=-1.0,
+        label="wooden stool", canonical_family="stool", category="furniture",
+        fit_mode="solid_obb", hazard_level="none", blocks_nav=False, coverage=0.8,
+        quality_score=1.0, clipped=False, cam_dist_m=2.0, created_t=1.0,
+        local_corners_lvl_world=[[1.8, -0.2, -1.0], [2.2, -0.2, -1.0], [2.2, 0.2, -1.0], [1.8, 0.2, -1.0],
+                                 [1.8, -0.2, -0.5], [2.2, -0.2, -0.5], [2.2, 0.2, -0.5], [1.8, 0.2, -0.5]],
+        local_size_lwh=[0.4, 0.4, 0.5],
+        local_pts_lvl_world=[[2.0, 0.0, -0.8]],
+        local_z_lvl_range=[-1.0, -0.5],
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    real_merge = ns_mod.merge_map_obbs
+
+    def _slow_merge(*a: object, **kw: object):
+        entered.set()
+        release.wait(timeout=3.0)
+        return real_merge(*a, **kw)  # type: ignore[misc]
+
+    monkeypatch.setattr(ns_mod, "merge_map_obbs", _slow_merge)
+    th = threading.Thread(target=lambda: sm.update_poses({0: np.eye(4)}, force_rebuild=True), daemon=True)
+    th.start()
+    assert entered.wait(timeout=2.0)
+    # 锁必须未被 merge_map_obbs 占用，hazard_fingerprint 与无位移 update_poses 立即返回
+    assert sm._lock.acquire(blocking=False)
+    sm._lock.release()
+    assert isinstance(sm.hazard_fingerprint(), tuple)
+    assert sm.update_poses({99: np.eye(4)})["rebuilt"] is False
+    release.set()
+    th.join(timeout=3.0)
+    assert not th.is_alive() and len(sm.list_landmarks()) == 1
+
+    # 2) 高频小回环合并：3.0 s 内连续小修正（< 0.25 m）推迟 update_poses，超时后一次性合并同步
+    clk = [10.0]
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(
+            loop_closure=False, stereo_prewarm=False, world_scale=1.0,
+            map_min_interval_s=0.0, loop_mapper_min_interval_s=3.0, loop_mapper_immediate_shift_m=0.25,
+        ),
+        clock=lambda: clk[0],
+    )
+    nav._reset()
+    nav._mem_flushed_at = clk[0]
+    up_calls: list[float] = []
+    monkeypatch.setattr(nav.mapper, "update_poses", lambda poses: (up_calls.append(clk[0]), 0.05)[1])
+    monkeypatch.setattr(nav.session, "compute", lambda est, snap: {"ng": None, "mode": "idle", "anchor": None, "follower": None, "contract": None, "gen": snap["gen"], "info": {}})
+    monkeypatch.setattr(nav.session, "apply", lambda res: {})
+
+    class _LoopStub:
+        def __init__(self) -> None:
+            self._p: dict[int, np.ndarray] = {}
+            self._off = np.zeros(2)
+
+        def add_keyframe(self, k: int, T: np.ndarray, dist: float, feat: object):
+            self._p[int(k)] = np.asarray(T, float).copy()
+            self._off = np.array([0.05 * k, 0.0])
+            if k in (1, 2, 3):
+                return [{"a": 0, "b": k, "correction_m": 0.05}]
+            return []
+
+        def pose(self, k: int) -> np.ndarray:
+            return self._p[int(k)]
+
+        def poses(self) -> dict[int, np.ndarray]:
+            return dict(self._p)
+
+        def offset(self) -> np.ndarray:
+            return self._off
+
+        def status(self) -> dict[str, int]:
+            return {"count": 3}
+
+    nav.loops = _LoopStub()  # type: ignore[assignment]
+    pts = np.array([[2.0, 0.0, -1.0], [2.5, 0.0, -1.0]], dtype=np.float32)
+    stage = [0]
+
+    class _Ev(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            s = stage[0]; stage[0] += 1
+            if s == 0:
+                clk[0] = 10.0; nav._commit_keyframe(1, pts, np.eye(4), None, 0.0, "new", None, None, None, None, map_ev=self)
+            elif s == 1:
+                clk[0] = 10.5; nav._commit_keyframe(2, pts, np.eye(4), None, 0.5, "new", None, None, None, None, map_ev=self)
+            elif s == 2:
+                clk[0] = 11.0; nav._commit_keyframe(3, pts, np.eye(4), None, 1.0, "new", None, None, None, None, map_ev=self)
+            elif s == 3:
+                clk[0] = 13.2  # 超过 3.0 s，无新帧也应按 timeout 唤醒并合并同步
+            else:
+                nav._stop.set()
+            return True
+
+    ev = _Ev()
+    nav._mapping_loop(nav._gen, nav._stop, ev)
+    # 首回环 t=10.0 立即同步；t=10.5/11.0 均推迟合并；t=13.2 统一补同步 -> 共 2 次（而非 3 次）
+    assert up_calls == [10.0, 13.2]

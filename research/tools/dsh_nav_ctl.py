@@ -275,6 +275,7 @@ def _wait_loop(
     blocked_streak = 0
     plan_blocked_since: float | None = None
     blind_exit_moved_at: float | None = None
+    esc_moved_at: float | None = None
     seen_active = False
     last_st: dict[str, Any] = {}
 
@@ -385,8 +386,13 @@ def _wait_loop(
             blind_exit_moved_at = now
         elif step_reason == "blind_exit_wait_map" and blind_exit_moved_at is None:
             blind_exit_moved_at = now
+        elif step_state == "obstacle_escape":
+            esc_moved_at = now
+        elif step_reason == "obstacle_escape_wait_map" and esc_moved_at is None:
+            esc_moved_at = now
         elif step_state in ("following", "turning"):
             blind_exit_moved_at = None
+            esc_moved_at = None
 
         fatal_reason = (
             step_reason if (step_state == "blocked" and step_reason in _FATAL_BLOCKED_REASONS)
@@ -401,7 +407,12 @@ def _wait_loop(
             and blind_exit_moved_at is not None
             and (now - blind_exit_moved_at) < 12.0
         )
-        if blocked_s > 0 and fatal_reason and not in_blind_grace:
+        in_esc_grace = (
+            fatal_reason in ("start_obstacle", "start_too_narrow")
+            and esc_moved_at is not None
+            and (now - esc_moved_at) < 8.0
+        )
+        if blocked_s > 0 and fatal_reason and not in_blind_grace and not in_esc_grace:
             if plan_blocked_since is None:
                 plan_blocked_since = now
             elif (now - plan_blocked_since) >= float(blocked_s):
@@ -414,6 +425,8 @@ def _wait_loop(
                 }
                 if fatal_reason == "start_unknown":
                     out_blk["hint"] = "nudge_forward_to_clear_blind_spot"
+                elif fatal_reason in ("start_obstacle", "start_too_narrow"):
+                    out_blk["hint"] = "nudge_toward_open_space_to_clear_obstacle"
                 return out_blk
         else:
             plan_blocked_since = None

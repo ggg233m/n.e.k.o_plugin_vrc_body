@@ -190,6 +190,8 @@ class OnlineNavConfig:
     # 实测（`20261026_184318` 的 ``vert.jsonl``）：11 次台阶事件、每次落差 5–7 cm、净 −0.682 m。
     enable_vertical: bool = False
     map_min_interval_s: float = 0.3  # 栅格化已是增量（853 帧 ~50 ms），且不再占着导航锁
+    loop_mapper_min_interval_s: float = 3.0      # 高频小回环合并写入 mapper.update_poses 的最小间隔（秒），避免小地图连环全量 rasterize
+    loop_mapper_immediate_shift_m: float = 0.25  # 累计/单次回环修正 >= 该值（世界米）时绕过合并间隔立即同步位姿
     # 每批最多吃多少个关键帧。见 _mapping_loop 的注释：不设上限时 pending 积压会让单次
     # rasterize 变成全量重投（418 帧实测 21.9 s、610 帧约 30 s），而且积压越多越慢。
     # 2026-10-29 1→4（饱和文档 §七·②）：固定开销摊薄，610 帧规模每帧省 ≈100 ms；
@@ -224,6 +226,7 @@ class OnlineNavConfig:
     # 基于单帧双目深度（1–4 cm 精度，无全局漂移）的动态速度衰减 + 轻柔侧向避障
     local_avoid: bool = True
     cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
+    obstacle_escape: bool = True     # goto/explore 遇到 start_obstacle/start_too_narrow 时，转向最近 center 并在双目+栅格确认安全后缓行脱困
     explore_speed_scale: float = 0.7 # 探索闲逛时的速度倍率（goto 仍 1.0），更贴近玩家自然移动节奏
     explore_pause_s: float = 1.0     # 到达前沿后短暂停顿张望（秒；同时后台规划下一前沿并补帧）
     radius_m: float = 0.25
@@ -1843,6 +1846,15 @@ class OnlineNavigator:
         self._blind_exit_done_at = -math.inf
         self._blind_exit_done_updates = -1
         self._blind_exit_done_kf = -1
+        self._obs_esc_origin: tuple[float, float] | None = None
+        self._obs_esc_since = -math.inf
+        self._obs_esc_scan_since = -math.inf
+        self._obs_esc_dir = 1.0
+        self._obs_esc_req_at = 0.0
+        self._obs_esc_used = False
+        self._obs_esc_done_at = -math.inf
+        self._obs_esc_done_updates = -1
+        self._obs_esc_done_kf = -1
         self._avoid_stopped = False
         self._avoid_pivot_sign = 1.0
         self._avoid_pivot_locked = False
@@ -2974,13 +2986,17 @@ class OnlineNavigator:
         if not self._semantic_pose_dirty:
             return
         now = self._clock()
-        if self._semantic_reproj_busy or (now - self._semantic_loop_at) < 2.5:
-            return
+        with self._state_lock:
+            if self._semantic is not sm or self._semantic_reproj_busy or (now - self._semantic_loop_at) < 2.5:
+                return
         poses_copy = {int(k): np.asarray(v, dtype=np.float64).copy() for k, v in self.loops.poses().items()}
-        self._semantic_pose_dirty = False
-        self._semantic_moved_accum_m = 0.0
-        self._semantic_reproj_busy = True
-        self._semantic_loop_at = now
+        with self._state_lock:
+            if self._semantic is not sm or self._semantic_reproj_busy:
+                return
+            self._semantic_pose_dirty = False
+            self._semantic_moved_accum_m = 0.0
+            self._semantic_reproj_busy = True
+            self._semantic_loop_at = now
         sid = getattr(sm, "_session_id", None)
 
         def _run() -> None:
@@ -4220,6 +4236,13 @@ class OnlineNavigator:
         self._blind_exit_done_at = -math.inf
         self._blind_exit_done_updates = -1
         self._blind_exit_done_kf = -1
+        self._obs_esc_origin = None
+        self._obs_esc_since = -math.inf
+        self._obs_esc_scan_since = -math.inf
+        self._obs_esc_req_at = 0.0
+        self._obs_esc_done_at = -math.inf
+        self._obs_esc_done_updates = -1
+        self._obs_esc_done_kf = -1
 
     def _update_fall_state(self, tick: float, T_dr: np.ndarray) -> None:
         """检测持续自由落体（掉出地图）与落地/重生事件，避免污染既有地图并触发重定位。
@@ -4315,6 +4338,7 @@ class OnlineNavigator:
                     "state": "relocalizing" if can_reloc else "failed",
                 }
         self._blind_exit_used = False
+        self._obs_esc_used = False
         self._reset_avoid()
         self._halt()
         self._request_map_update()
@@ -4600,6 +4624,9 @@ class OnlineNavigator:
         rec = self.recorder
         pending_offset: np.ndarray | None = None
         loop_updated = False
+        loop_poses_dirty = False
+        loop_sync_at = -math.inf
+        loop_sync_accum_m = 0.0
         batch_kf = 0
         while not self._is_stale(gen, stop_ev):
             map_ev.wait(timeout=timeout)
@@ -4831,14 +4858,40 @@ class OnlineNavigator:
                                                 "ft_ts": None if kf_ft_ts is None else round(kf_ft_ts, 4)})
                         _tkf_up0 = time.perf_counter()
                         if found:
-                            moved = self.mapper.update_poses(self.loops.poses())
-                            self._last_loop = {"keyframe": k, "loops": found,
-                                               "map_shift_m": round(moved * c.world_scale, 3)}
-                            if self._prior is not None:
-                                # 回环改了全表位姿 ⇒ 会话帧内容变了，先验的 gauge 必须重估。
-                                self._prior.note_map_moved()
-                            if self._semantic is not None:
-                                self._schedule_semantic_pose_update(moved * c.world_scale)
+                            max_corr_m = 0.0
+                            for fl in found:
+                                if not isinstance(fl, dict) or fl.get("correction_m") is None:
+                                    max_corr_m = math.inf
+                                    break
+                                cv_m = abs(float(fl["correction_m"])) * c.world_scale
+                                if not math.isfinite(cv_m):
+                                    max_corr_m = math.inf
+                                    break
+                                if cv_m > max_corr_m:
+                                    max_corr_m = cv_m
+                            loop_poses_dirty = True
+                            loop_sync_accum_m = (
+                                math.inf if not math.isfinite(max_corr_m)
+                                else (loop_sync_accum_m + max_corr_m)
+                            )
+                            now_lp = self._clock()
+                            if ((now_lp - loop_sync_at) >= c.loop_mapper_min_interval_s
+                                    or loop_sync_accum_m >= c.loop_mapper_immediate_shift_m):
+                                moved = self.mapper.update_poses(self.loops.poses())
+                                self._last_loop = {"keyframe": k, "loops": found,
+                                                   "map_shift_m": round(moved * c.world_scale, 3)}
+                                if self._prior is not None:
+                                    # 回环改了全表位姿 ⇒ 会话帧内容变了，先验的 gauge 必须重估。
+                                    self._prior.note_map_moved()
+                                if self._semantic is not None:
+                                    self._schedule_semantic_pose_update(moved * c.world_scale)
+                                loop_poses_dirty = False
+                                loop_sync_accum_m = 0.0
+                                loop_sync_at = now_lp
+                            else:
+                                self._last_loop = {"keyframe": k, "loops": found,
+                                                   "map_shift_m": round(max_corr_m, 3),
+                                                   "deferred": True}
                         _tkf_sem0 = time.perf_counter()
                         with self._state_lock:
                             sm = self._semantic if not self._is_stale(gen, stop_ev) else None
@@ -4942,7 +4995,8 @@ class OnlineNavigator:
                                                    or not np.allclose(cur_off, new_off, rtol=0.0, atol=1e-9))
                                     if found or off_changed:
                                         pending_offset = new_off
-                                        loop_updated = True
+                                        if (not found) or (not loop_poses_dirty):
+                                            loop_updated = True
                         self._rate_kf.mark(self._clock())
                         self._keyframes += 1
                         if fast_turn:
@@ -5011,6 +5065,30 @@ class OnlineNavigator:
                     if xs_batch:
                         self._prior.add_constraints(xs_batch)
                         dirty = True
+                if loop_poses_dirty and self.loops is not None and not self._is_stale(gen, stop_ev):
+                    now_ls = self._clock()
+                    if ((now_ls - loop_sync_at) >= c.loop_mapper_min_interval_s
+                            or loop_sync_accum_m >= c.loop_mapper_immediate_shift_m):
+                        moved = self.mapper.update_poses(self.loops.poses())
+                        if isinstance(self._last_loop, dict):
+                            ll_new = dict(self._last_loop)
+                            ll_new["map_shift_m"] = round(moved * c.world_scale, 3)
+                            ll_new.pop("deferred", None)
+                            self._last_loop = ll_new
+                        if self._prior is not None:
+                            self._prior.note_map_moved()
+                        if self._semantic is not None:
+                            self._schedule_semantic_pose_update(moved * c.world_scale)
+                        pending_offset = np.asarray(self.loops.offset(), dtype=float).copy()
+                        loop_poses_dirty = False
+                        loop_sync_accum_m = 0.0
+                        loop_sync_at = now_ls
+                        loop_updated = True
+                        dirty = True
+                    else:
+                        rem_ls = c.loop_mapper_min_interval_s - (now_ls - loop_sync_at)
+                        if rem_ls > 0.0:
+                            timeout = min(timeout, rem_ls)
                 if dirty and len(self.mapper) and not self._is_stale(gen, stop_ev):
                     # 🔴 2026-10-29 节流自适应：**有积压就不等**。
                     #
@@ -5388,6 +5466,8 @@ class OnlineNavigator:
         dc, dl, dr = clr
         floor_ok, _floor_n, drop_n, steep_drop = fsafe
         cur_xy = (float(est["xy"][0]), float(est["xy"][1])) if est.get("xy") is not None else None
+        _th_raw = est.get("theta")
+        th_cur = float(_th_raw) if (_th_raw is not None and math.isfinite(float(_th_raw))) else None
         v_cur = float(np.hypot(*self.dr._v)) if c.local_avoid else 0.0
         # 按当前速度动态拉长急停距离（高速 ~1.6 m，低速 0.70 m），并加 0.20 m 释放滞回防停-走抖动。
         dyn_stop = max(c.stop_ahead_m, 0.45 + 0.30 * v_cur) if c.local_avoid else c.stop_ahead_m
@@ -5426,27 +5506,49 @@ class OnlineNavigator:
                 self._avoid_pivot_since = tick
                 self._avoid_pivot_used = False
             elif prev_stopped and not near_eff:
-                # 刚通过 pivot 把障碍转出检测锥：锁定 1.0 s 短暂直行切过障碍边缘，
-                # 防止 PathFollower 下一拍立刻把头转回障碍侧形成左右摆头死循环。
-                if (self._avoid_pivot_used and dc >= dyn_stop + 0.20
-                        and tick >= self._avoid_osc_cooldown_until):
-                    self._avoid_clear_until = tick + 1.0
-                    self._avoid_clear_dir = self._avoid_pivot_sign
-                    self._avoid_clear_xy = cur_xy
-                self._avoid_pivot_used = False
+                # 延后至拿到本拍 out / ng_cur / goal_err_rad 后再决定是否开启 avoid_clear。
+                pass
             elif not near_eff and self._avoid_pivot_locked and (tick - self._avoid_pivot_since) > 4.0:
                 self._avoid_pivot_locked = False
         else:
             near_eff = bool(near)
             self._reset_avoid()
+        released_near = bool(c.local_avoid and prev_stopped and not near_eff)
         with self._nav_lock:
             out = self.session.step(est, local_stop=near_eff)
+            ng_cur = self.session.ng
+            goal_err_rad: float | None = None
+            if cur_xy is not None and th_cur is not None and out.get("state") in ("following", "turning"):
+                fn_ge = getattr(self.session, "_follower_goal_err", None)
+                if callable(fn_ge):
+                    ge = fn_ge(cur_xy, th_cur)
+                    if ge is not None:
+                        goal_err_rad = float(ge[0])
             step_info = {k: out.get(k) for k in
                          ("state", "reason", "forward", "turn_rate")}
             if c.local_avoid and dc < 9.0:
                 step_info["clearance_m"] = [round(dc, 2), round(dl, 2), round(dr, 2)]
             step_avoid_gen = self._avoid_reset_gen
             self._last_step = dict(step_info)
+        if c.local_avoid:
+            if out.get("state") == "stalled_scan":
+                self._avoid_pivot_used = False
+                self._avoid_clear_until = -math.inf
+            elif released_near:
+                # 刚通过 pivot 把障碍转出检测锥：仅在 pivot 有效窗内（<= 2.6 s）、前方已建栅格无 OCC、
+                # 且朝向未与 A* 路径大角度背离（<= 80°）时，才锁定 1.0 s 短暂直行切过障碍边缘，
+                # 防止 _stall_scan 转头正对墙体后被 avoid_clear 盲推进 OCC。
+                ahead_ok = (ng_cur is None or (cur_xy is not None and th_cur is not None
+                            and self._grid_ahead_clear_of_occ(ng_cur, cur_xy, th_cur)))
+                err_ok = (goal_err_rad is None or abs(goal_err_rad) <= math.radians(80.0))
+                if (self._avoid_pivot_used and (tick - self._avoid_pivot_since) <= 2.6
+                        and dc >= dyn_stop + 0.20 and not steep_drop
+                        and tick >= self._avoid_osc_cooldown_until
+                        and ahead_ok and err_ok):
+                    self._avoid_clear_until = tick + 1.0
+                    self._avoid_clear_dir = self._avoid_pivot_sign
+                    self._avoid_clear_xy = cur_xy
+                self._avoid_pivot_used = False
         step_base_len = len(step_info)
         # 跟随器**本拍本可以**给出的前进轴（0..1）。VLA 接管时它不发，但值是真的 ——
         # 策略的「不许比跟随器差」下限（policy_executor.SafetyGate.floor_frac）要用它。
@@ -5553,6 +5655,119 @@ class OnlineNavigator:
                 self._blind_exit_done_at = -math.inf
                 self._blind_exit_done_updates = -1
                 self._blind_exit_done_kf = -1
+        esc_reasons = ("start_obstacle", "stall_start_obstacle", "start_too_narrow", "stall_start_too_narrow")
+        if (not blind_active and mode in ("goto", "explore")
+                and out.get("state") in ("blocked", "stalled_scan")
+                and out.get("reason") in esc_reasons
+                and c.obstacle_escape and not self._obs_esc_used
+                and not self._is_airborne(tick) and self._vert_grounded is not False
+                and cur_xy is not None and th_cur is not None):
+            esc_kind = "start_too_narrow" if "narrow" in str(out.get("reason") or "") else "start_obstacle"
+            esc_tgt = self._grid_escape_heading(ng_cur, cur_xy, 2.5)
+            esc_yaw = esc_tgt[0] if esc_tgt is not None else None
+            if self._obs_esc_scan_since == -math.inf:
+                self._obs_esc_scan_since = tick
+                if esc_yaw is not None:
+                    self._obs_esc_dir = 1.0 if _wrap(esc_yaw - th_cur) >= 0.0 else -1.0
+                else:
+                    self._obs_esc_dir = 1.0 if dl >= dr else -1.0
+            near_center = (ng_cur is not None and hasattr(ng_cur, "snap_to_center")
+                           and ng_cur.snap_to_center(cur_xy, 0.35) is not None)
+            yaw_ok = (esc_yaw is None or abs(_wrap(esc_yaw - th_cur)) <= math.radians(55.0))
+            grid_floor_ok_e = False
+            if (not floor_ok and drop_n == 0 and not steep_drop
+                    and not near_eff and dc >= 1.5 and min(dl, dr) >= 0.40):
+                grid_floor_ok_e = self._cold_start_grid_floor_ahead(ng_cur, cur_xy, th_cur)
+            if near_center and self._obs_esc_origin is not None:
+                self._obs_esc_used = True
+                self._obs_esc_done_at = tick
+                self._obs_esc_done_updates = int(self._map_updates)
+                with self._state_lock:
+                    self._obs_esc_done_kf = int(self._kf_next_id) - 1
+                self._request_map_update()
+            elif (not near_eff and dc >= 1.15 and min(dl, dr) >= 0.40
+                  and (floor_ok or grid_floor_ok_e) and not steep_drop
+                  and yaw_ok and self._grid_ahead_safe_for_escape(ng_cur, cur_xy, th_cur)):
+                if self._obs_esc_origin is None:
+                    self._obs_esc_origin = cur_xy
+                    self._obs_esc_since = tick
+                    self._obs_esc_req_at = 0.0
+                moved_e = math.hypot(cur_xy[0] - self._obs_esc_origin[0],
+                                     cur_xy[1] - self._obs_esc_origin[1])
+                if moved_e < 1.2 and (tick - self._obs_esc_since) <= 5.0:
+                    forward = 0.30
+                    if esc_yaw is not None:
+                        err_e = _wrap(esc_yaw - th_cur)
+                        turn_rate = float(np.clip(err_e * 1.2, -math.radians(35.0), math.radians(35.0)))
+                    else:
+                        turn_rate = 0.0
+                    if moved_e >= self._obs_esc_req_at + 0.35:
+                        self._obs_esc_req_at = moved_e
+                        self._request_map_update()
+                    step_info = {
+                        "state": "obstacle_escape",
+                        "reason": esc_kind,
+                        "forward": 0.30,
+                        "turn_rate": round(turn_rate, 3),
+                        "escape_moved_m": round(moved_e, 2),
+                    }
+                    blind_active = True
+                else:
+                    self._obs_esc_used = True
+                    self._obs_esc_done_at = tick
+                    self._obs_esc_done_updates = int(self._map_updates)
+                    with self._state_lock:
+                        self._obs_esc_done_kf = int(self._kf_next_id) - 1
+                    self._request_map_update()
+            else:
+                if (tick - self._obs_esc_scan_since) <= 12.0:
+                    scan_r = self._obs_esc_dir * math.radians(40.0)
+                    forward = 0.0
+                    turn_rate = scan_r
+                    step_info = {
+                        "state": "stalled_scan",
+                        "reason": "start_obstacle_scan",
+                        "forward": 0.0,
+                        "turn_rate": round(scan_r, 3),
+                        "obstacle_escape_scan": True,
+                    }
+                    blind_active = True
+                else:
+                    self._obs_esc_used = True
+        elif out.get("reason") not in esc_reasons:
+            self._obs_esc_origin = None
+            self._obs_esc_since = -math.inf
+            self._obs_esc_scan_since = -math.inf
+            self._obs_esc_req_at = 0.0
+            self._obs_esc_done_at = -math.inf
+            self._obs_esc_done_updates = -1
+            self._obs_esc_done_kf = -1
+            if out.get("state") in ("following", "turning"):
+                self._obs_esc_used = False
+        if (not blind_active and mode in ("goto", "explore")
+                and out.get("state") in ("blocked", "stalled_scan")
+                and out.get("reason") in esc_reasons
+                and self._obs_esc_done_at > -math.inf):
+            wait_age_e = tick - self._obs_esc_done_at
+            waiting_map_e = (
+                int(self._map_updates) <= self._obs_esc_done_updates
+                or int(self._map_published_kf) < self._obs_esc_done_kf
+            )
+            if 0.0 <= wait_age_e <= 4.0 and waiting_map_e:
+                forward = 0.0
+                turn_rate = 0.0
+                step_info = {
+                    "state": "wait_map",
+                    "reason": "obstacle_escape_wait_map",
+                    "forward": 0.0,
+                    "turn_rate": 0.0,
+                    "wait_s": round(wait_age_e, 2),
+                }
+                blind_active = True
+            else:
+                self._obs_esc_done_at = -math.inf
+                self._obs_esc_done_updates = -1
+                self._obs_esc_done_kf = -1
         if blind_active:
             with self._nav_lock:
                 if self._avoid_reset_gen == step_avoid_gen:
@@ -5562,6 +5777,14 @@ class OnlineNavigator:
                         and dc >= c.stop_ahead_m + 0.15 and self._avoid_clear_dir != 0.0)
             if in_clear and cur_xy is not None and self._avoid_clear_xy is not None:
                 if math.hypot(cur_xy[0] - self._avoid_clear_xy[0], cur_xy[1] - self._avoid_clear_xy[1]) >= 0.50:
+                    self._avoid_clear_until = -math.inf
+                    in_clear = False
+            if in_clear and out.get("state") in ("following", "turning"):
+                still_ok = (not steep_drop
+                            and (ng_cur is None or (cur_xy is not None and th_cur is not None
+                                 and self._grid_ahead_clear_of_occ(ng_cur, cur_xy, th_cur)))
+                            and (goal_err_rad is None or abs(goal_err_rad) <= math.radians(80.0)))
+                if not still_ok:
                     self._avoid_clear_until = -math.inf
                     in_clear = False
             if in_clear and out.get("state") in ("following", "turning"):
@@ -5645,6 +5868,12 @@ class OnlineNavigator:
             here = (float(est["xy"][0]), float(est["xy"][1]))
             hit = clamp_ray_to_center(ng, here, (tx, ty), stop_on_gap=False)
             if hit is None:
+                if ng.snap_to_center(here, 0.5) is None:
+                    return {
+                        "ok": False, "reason": f"start_{ng.classify(here)}",
+                        "clamped": False,
+                        "requested_xy_m": [round(tx, 3), round(ty, 3)],
+                    }
                 return {
                     "ok": False, "reason": "no_reachable_point_toward_goal",
                     "requested_xy_m": [round(tx, 3), round(ty, 3)],
@@ -5660,6 +5889,7 @@ class OnlineNavigator:
             self._active_landmark = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
+            self._obs_esc_used = False
             self._avoid_reset_gen += 1
             self.session.goto((float(tx), float(ty)))
         self._request_map_update()
@@ -5745,6 +5975,11 @@ class OnlineNavigator:
         raw_target = (here[0] + math.cos(world_ang) * req_d, here[1] + math.sin(world_ang) * req_d)
         hit = clamp_ray_to_center(ng, here, raw_target, stop_on_gap=True)
         if hit is None:
+            if ng.snap_to_center(here, 0.5) is None:
+                return {
+                    "ok": False, "reason": f"start_{ng.classify(here)}",
+                    "direction": dir_label, "requested_dist_m": round(req_d, 2),
+                }
             return {
                 "ok": False, "reason": "blocked_in_direction",
                 "direction": dir_label, "requested_dist_m": round(req_d, 2),
@@ -5772,6 +6007,7 @@ class OnlineNavigator:
             self._active_landmark = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
+            self._obs_esc_used = False
             self._avoid_reset_gen += 1
             self.session.explore()
         self._request_map_update()
@@ -5782,6 +6018,7 @@ class OnlineNavigator:
             self._active_landmark = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
+            self._obs_esc_used = False
             self._avoid_reset_gen += 1
             self.session.cancel()
         self._halt()
@@ -5931,6 +6168,7 @@ class OnlineNavigator:
             self._active_landmark = {**chosen_vp, "state": "approaching"}
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
+            self._obs_esc_used = False
             self._last_step = {}
             self._avoid_reset_gen += 1
             self.session.goto((gx, gy))
@@ -7312,6 +7550,84 @@ class OnlineNavigator:
                 self._cov_png = (seq, png)
             out["grid"]["png_base64"] = self._cov_png[1]
         return out
+
+    @staticmethod
+    def _grid_ahead_clear_of_occ(
+        ng: Any,
+        cur_xy: tuple[float, float],
+        theta: float,
+        dists: tuple[float, ...] = (0.25, 0.45, 0.65, 0.85),
+        lats: tuple[float, ...] = (-0.22, 0.0, 0.22),
+    ) -> bool:
+        """检查 ``cur_xy`` 沿 ``theta`` 前方矩形走廊内已建栅格是否无 ``OCC``（无栅格时保守返回 ``False``）。"""
+        if ng is None or not hasattr(ng, "grid") or not hasattr(ng, "to_cell") or not hasattr(ng, "inside"):
+            return False
+        g = ng.grid
+        fx, fy = math.cos(theta), math.sin(theta)
+        rx, ry = -fy, fx
+        for d in dists:
+            for lat in lats:
+                rc = ng.to_cell((float(cur_xy[0]) + fx * d + rx * lat,
+                                 float(cur_xy[1]) + fy * d + ry * lat))
+                if ng.inside(rc) and int(g[rc[0], rc[1]]) == OCC:
+                    return False
+        return True
+
+    @staticmethod
+    def _grid_escape_heading(
+        ng: Any,
+        cur_xy: tuple[float, float],
+        max_search_m: float = 2.5,
+    ) -> tuple[float, float] | None:
+        """返回从 ``cur_xy`` 指向最近可走 ``center`` 格的 ``(yaw_rad, dist_m)``；超出半径返回 ``None``。"""
+        if ng is None or not hasattr(ng, "snap_to_center") or not hasattr(ng, "to_world"):
+            return None
+        sn = ng.snap_to_center(cur_xy, max_search_m)
+        if sn is None:
+            return None
+        wx, wy = ng.to_world(sn[0])
+        dx, dy = float(wx) - float(cur_xy[0]), float(wy) - float(cur_xy[1])
+        dist = math.hypot(dx, dy)
+        if dist <= 0.05:
+            return None
+        return math.atan2(dy, dx), dist
+
+    @staticmethod
+    def _grid_ahead_safe_for_escape(ng: Any, cur_xy: tuple[float, float], theta: float) -> bool:
+        """``start_obstacle / start_too_narrow`` 脱困门控：允许从已身处 ``OCC`` 边缘向外走出，但必须朝向 ``FREE`` 且更靠近 ``center``。"""
+        if ng is None or not hasattr(ng, "grid") or not hasattr(ng, "to_cell") or not hasattr(ng, "inside"):
+            return False
+        g = ng.grid
+        fx, fy = math.cos(theta), math.sin(theta)
+        rx, ry = -fy, fx
+        seen_free = False
+        free_cnt = 0
+        for d in (0.35, 0.65, 0.95, 1.25):
+            row_occ = False
+            for lat in (-0.18, 0.0, 0.18):
+                rc = ng.to_cell((float(cur_xy[0]) + fx * d + rx * lat,
+                                 float(cur_xy[1]) + fy * d + ry * lat))
+                if not ng.inside(rc):
+                    continue
+                v = int(g[rc[0], rc[1]])
+                if v == OCC:
+                    row_occ = True
+                elif v == FREE and lat == 0.0:
+                    free_cnt += 1
+            if seen_free and row_occ:
+                return False
+            if not row_occ and free_cnt > 0:
+                seen_free = True
+        if not seen_free:
+            return False
+        if hasattr(ng, "snap_to_center"):
+            sn_now = ng.snap_to_center(cur_xy, 2.5)
+            if sn_now is not None:
+                step_xy = (float(cur_xy[0]) + fx * 0.45, float(cur_xy[1]) + fy * 0.45)
+                sn_next = ng.snap_to_center(step_xy, 2.5)
+                if sn_next is None or float(sn_next[1]) >= float(sn_now[1]) - 0.10:
+                    return False
+        return True
 
     @staticmethod
     def _cold_start_grid_floor_ahead(ng: Any, cur_xy: tuple[float, float], theta: float) -> bool:

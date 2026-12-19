@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 from collections import deque
+import copy
 from dataclasses import dataclass, field
 import json
 import math
@@ -387,6 +388,9 @@ class IncrementalSemanticMap:
     def __init__(self, cfg: SemanticConfig | None = None, *, session_id: str = "s0") -> None:
         self.cfg = cfg or SemanticConfig()
         self._lock = threading.RLock()
+        # 仅在 _lock 外获取，串行化重投影与 merge_map_obbs，严禁持 _lock 时反拿 _rebuild_lock。
+        self._rebuild_lock = threading.Lock()
+        self._mut_ver: int = 0
         self._session_id = str(session_id)
 
         self._poses: dict[int, np.ndarray] = {}
@@ -462,6 +466,7 @@ class IncrementalSemanticMap:
             self._rejected_total = 0
             self._rejected_reasons.clear()
             self._next_eid = 1
+            self._mut_ver += 1
             self._revision += 1
 
     def close_session(self) -> None:
@@ -528,6 +533,7 @@ class IncrementalSemanticMap:
     def _refit_observations_to_manhattan_locked(self, map_manh_rad: float, map_manh_conf: float) -> None:
         """用最新全局曼哈顿主轴原地重拟合已入库的局部观测，使早期单帧框自动回正。"""
         self._manhattan_refit_count += 1
+        self._mut_ver += 1
         for obs in self._observations.values():
             local_yaw = (map_manh_rad - math.radians(obs.frame_yaw_deg)) % (math.pi / 2.0)
             c8_cur = np.asarray(obs.local_corners_lvl_world, dtype=np.float64)
@@ -841,17 +847,26 @@ class IncrementalSemanticMap:
             if self._applied_manh_rad is not None and self._applied_manh_rad != g_rad and added > 0:
                 self._refit_observations_to_manhattan_locked(self._applied_manh_rad, self._applied_manh_conf)
 
-            if added > 0 or ticket.is_revisit:
-                self._rebuild_entities_locked()
+            need_rebuild = bool(added > 0 or ticket.is_revisit)
+            if need_rebuild:
+                self._mut_ver += 1
+            ent_n = len(self._entities)
+            rev_n = self._revision
 
-            return {
-                "accepted": True,
-                "kf_id": ticket.kf_id,
-                "added": added,
-                "rejected": len(rejected),
-                "entities": len(self._entities),
-                "revision": self._revision,
-            }
+        if need_rebuild:
+            self._rebuild_entities_unlocked()
+            with self._lock:
+                ent_n = len(self._entities)
+                rev_n = self._revision
+
+        return {
+            "accepted": True,
+            "kf_id": ticket.kf_id,
+            "added": added,
+            "rejected": len(rejected),
+            "entities": ent_n,
+            "revision": rev_n,
+        }
 
     def update_poses(self, poses: dict[int, np.ndarray], *, force_rebuild: bool = False) -> dict[str, Any]:
         """挂接 ``LoopCloser`` 回环回调：更新位姿表，若锚定关键帧发生位移则幂等重投影与重聚类。"""
@@ -873,21 +888,33 @@ class IncrementalSemanticMap:
 
             self._rebuild_cov_grid_locked()
             self._loop_rebuilds += 1
-            dt_ms = self._rebuild_entities_locked()
-            return {
-                "rebuilt": True,
-                "max_shift_m": round(max_shift, 4),
-                "rebuild_ms": round(dt_ms, 2),
-                "entities": len(self._entities),
-                "revision": self._revision,
-            }
+            self._mut_ver += 1
 
-    def _rebuild_entities_locked(self) -> float:
-        t0 = time.perf_counter()
-        ws = self.cfg.world_scale
+        dt_ms = self._rebuild_entities_unlocked()
+        with self._lock:
+            ent_n = len(self._entities)
+            rev_n = self._revision
+        return {
+            "rebuilt": True,
+            "max_shift_m": round(max_shift, 4),
+            "rebuild_ms": round(dt_ms, 2),
+            "entities": ent_n,
+            "revision": rev_n,
+        }
+
+    @staticmethod
+    def _project_and_merge_obbs(
+        obs_list: list[LocalObservation],
+        poses: dict[int, np.ndarray],
+        co_exclude: set[tuple[str, str]],
+        ws: float,
+        map_manh_rad: float | None,
+        map_manh_conf: float,
+    ) -> tuple[list[dict[str, Any]], set[tuple[str, str]]]:
+        """纯计算：将快照中的局部观测重投影到地图系并执行 ``merge_map_obbs``（不持有 ``self._lock``）。"""
         items: list[dict[str, Any]] = []
-        for obs in sorted(self._observations.values(), key=lambda o: (o.kf_id, o.obs_id)):
-            T = self._poses.get(obs.kf_id)
+        for obs in obs_list:
+            T = poses.get(obs.kf_id)
             if T is None:
                 continue
             c8_map = _lvl_to_map_points(
@@ -934,15 +961,62 @@ class IncrementalSemanticMap:
         active_item_ids = {it["obs_id"] for it in items}
         co_excl = {
             (oa, ob) if oa < ob else (ob, oa)
-            for oa, ob in self._co_exclude
+            for oa, ob in co_exclude
             if oa in active_item_ids and ob in active_item_ids and oa != ob
         }
         merged_raw = merge_map_obbs(
             items,
-            map_manh_rad=self._applied_manh_rad,
-            map_manh_conf=self._applied_manh_conf,
+            map_manh_rad=map_manh_rad,
+            map_manh_conf=map_manh_conf,
             co_exclude=co_excl,
         )
+        return merged_raw, co_excl
+
+    def _rebuild_entities_unlocked(self) -> float:
+        """在 ``self._lock`` 外执行重投影与 ``merge_map_obbs``，避免阻塞建图线程读/写锁。"""
+        with self._rebuild_lock:
+            for attempt in range(3):
+                t0 = time.perf_counter()
+                with self._lock:
+                    snap_sid = self._session_id
+                    snap_ver = self._mut_ver
+                    ws = self.cfg.world_scale
+                    manh_rad = self._applied_manh_rad
+                    manh_conf = self._applied_manh_conf
+                    obs_snap = [
+                        copy.copy(o)
+                        for o in sorted(self._observations.values(), key=lambda o: (o.kf_id, o.obs_id))
+                    ]
+                    poses_snap = {o.kf_id: self._poses[o.kf_id].copy() for o in obs_snap if o.kf_id in self._poses}
+                    co_snap = set(self._co_exclude)
+                merged_raw, co_excl = self._project_and_merge_obbs(
+                    obs_snap, poses_snap, co_snap, ws, manh_rad, manh_conf,
+                )
+                with self._lock:
+                    if self._session_id != snap_sid:
+                        return 0.0
+                    if self._mut_ver == snap_ver:
+                        return self._apply_merged_obbs_locked(merged_raw, co_excl, t0)
+                    if attempt == 2:
+                        return self._rebuild_entities_locked()
+            return 0.0
+
+    def _rebuild_entities_locked(self) -> float:
+        t0 = time.perf_counter()
+        obs_sorted = sorted(self._observations.values(), key=lambda o: (o.kf_id, o.obs_id))
+        merged_raw, co_excl = self._project_and_merge_obbs(
+            obs_sorted, self._poses, self._co_exclude,
+            self.cfg.world_scale, self._applied_manh_rad, self._applied_manh_conf,
+        )
+        return self._apply_merged_obbs_locked(merged_raw, co_excl, t0)
+
+    def _apply_merged_obbs_locked(
+        self,
+        merged_raw: list[dict[str, Any]],
+        co_excl: set[tuple[str, str]],
+        t0: float,
+    ) -> float:
+        ws = self.cfg.world_scale
 
         # 稳定 entity_id 继承：先按观测数降序分配，防止一个旧 ID 被两个分裂簇同时抢走
         claimed_eids: set[str] = set()
@@ -1318,7 +1392,9 @@ class IncrementalSemanticMap:
                     removed += 1
                     self._obs_carved += 1
             if removed > 0:
-                self._rebuild_entities_locked()
+                self._mut_ver += 1
+        if removed > 0:
+            self._rebuild_entities_unlocked()
         return removed
 
     def resolve_entity_id(self, entity_id: str) -> str | None:
@@ -1620,6 +1696,7 @@ class IncrementalSemanticMap:
         if cleared_eids:
             with self._lock:
                 if self._session_id == snap_sid:
+                    self._mut_ver += 1
                     for e in cleared_eids:
                         self._walked_cleared_obs.update(e.obs_ids)
                         live = self._entities.get(e.entity_id)
