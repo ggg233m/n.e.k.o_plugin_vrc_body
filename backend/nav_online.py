@@ -68,7 +68,10 @@ from .nav_prior import L_FREE, L_OCC, PriorConfig, PriorConsumer
 from .nav_semantic import IncrementalSemanticMap, SemanticConfig
 from .nav_semantic_vlm import SemanticVlmWorker, VlmCallable, is_dark_frame, resolve_vlm_config
 from .nav_xsession import XSessionConfig, XSessionTracker, align_into_auto, align_world_tree
-from .nav_mapping import KeyframeGridMapper, MapperConfig, NavSession, frontiers, major_frontiers, stereo_points
+from .nav_mapping import (
+    KeyframeGridMapper, MapperConfig, NavSession, clamp_ray_to_center,
+    frontiers, major_frontiers, open_zones, stereo_points,
+)
 from .pacing import Gate, Pacer, sleep_until
 from .stereo_backend import (StereoBusy, StereoWorkerError, close_las2, las2_prewarm,
                              las2_prewarm_status, las2_worker_status, make_stereo_backend,
@@ -1971,6 +1974,8 @@ class OnlineNavigator:
         self._frontier_bl_snap: tuple[tuple[float, float], ...] = ()
         self._frontier_choices: dict[str, dict[str, Any]] = {}
         self._frontier_rev: int = 0
+        self._zone_choices: dict[str, dict[str, Any]] = {}
+        self._zone_rev: int = 0
         # 跨会话地点检索（P0）：tracker 在 start() 里创建，后台查询线程消费，不阻塞建图线程。
         self._xs: XSessionTracker | None = None
         self._xs_reason = "not_started"
@@ -5619,11 +5624,31 @@ class OnlineNavigator:
             self._send_move(min(1.0, forward), c.move_hold_ms)
 
     # ---- 对外 API（导航系世界米）----
-    def goto(self, x: float, y: float) -> dict[str, Any]:
+    def goto(self, x: float, y: float, *, clamp: bool = False) -> dict[str, Any]:
         if not (math.isfinite(x) and math.isfinite(y)):
             return {"ok": False, "reason": "target_not_finite"}
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
+        tx, ty = float(x), float(y)
+        clamped = False
+        clamp_reason: str | None = None
+        if clamp:
+            with self._nav_lock:
+                ng = self.session.ng
+            est = self._est()
+            if ng is None or est.get("state") != "localized" or est.get("xy") is None:
+                return {
+                    "ok": False,
+                    "reason": "no_map_yet" if ng is None else str(est.get("reason") or "not_localized"),
+                }
+            here = (float(est["xy"][0]), float(est["xy"][1]))
+            hit = clamp_ray_to_center(ng, here, (tx, ty), stop_on_gap=False)
+            if hit is None:
+                return {
+                    "ok": False, "reason": "no_reachable_point_toward_goal",
+                    "requested_xy_m": [round(tx, 3), round(ty, 3)],
+                }
+            (tx, ty), _d, clamped, clamp_reason = hit
         with self._nav_lock:
             if self._respawn_reloc_pending:
                 return {"ok": False, "reason": "respawn_relocalizing"}
@@ -5635,9 +5660,105 @@ class OnlineNavigator:
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
             self._avoid_reset_gen += 1
-            self.session.goto((float(x), float(y)))
+            self.session.goto((float(tx), float(ty)))
         self._request_map_update()
-        return {"ok": True, "mode": "goto", "goal_xy_m": [float(x), float(y)]}
+        resp: dict[str, Any] = {"ok": True, "mode": "goto", "goal_xy_m": [round(tx, 3), round(ty, 3)] if clamp else [float(tx), float(ty)]}
+        if clamp:
+            resp["clamped"] = bool(clamped)
+            resp["requested_xy_m"] = [round(float(x), 3), round(float(y), 3)]
+            resp["clamp_reason"] = clamp_reason
+        return resp
+
+    _REL_DIR_DEG: dict[str, float] = {
+        "front": 0.0, "forward": 0.0, "ahead": 0.0, "f": 0.0,
+        "front-left": 45.0, "front_left": 45.0, "fl": 45.0,
+        "left": 90.0, "l": 90.0,
+        "back-left": 135.0, "back_left": 135.0, "bl": 135.0,
+        "back": 180.0, "backward": 180.0, "behind": 180.0, "b": 180.0,
+        "back-right": -135.0, "back_right": -135.0, "br": -135.0,
+        "right": -90.0, "r": -90.0,
+        "front-right": -45.0, "front_right": -45.0, "fr": -45.0,
+    }
+    _COMPASS_DIR_DEG: dict[str, float] = {
+        "e": 0.0, "east": 0.0,
+        "ne": 45.0, "northeast": 45.0,
+        "n": 90.0, "north": 90.0,
+        "nw": 135.0, "northwest": 135.0,
+        "w": 180.0, "west": 180.0,
+        "sw": -135.0, "southwest": -135.0,
+        "s": -90.0, "south": -90.0,
+        "se": -45.0, "southeast": -45.0,
+    }
+
+    def goto_relative(
+        self,
+        *,
+        direction: str | None = None,
+        bearing_deg: float | None = None,
+        dist_m: float = 3.0,
+    ) -> dict[str, Any]:
+        """沿相对自身方位（``front/left/...`` 或 ``bearing_deg``）或罗盘方位（``N/NE/...``）安全推进 ``dist_m``。
+
+        仅沿当前 ``NavGrid`` 已知连通 ``FREE`` 中心区射线前向步进，遇 ``OCC``/``UNK`` 自动停在安全边界前。
+        """
+        if not self.running:
+            return {"ok": False, "reason": "navmesh_not_running"}
+        if not math.isfinite(float(dist_m)) or float(dist_m) < 0.35:
+            return {"ok": False, "reason": "dist_m_too_small", "min_dist_m": 0.35}
+        req_d = min(30.0, float(dist_m))
+        with self._nav_lock:
+            ng = self.session.ng
+        est = self._est()
+        if ng is None or est.get("state") != "localized" or est.get("xy") is None:
+            return {
+                "ok": False,
+                "reason": "no_map_yet" if ng is None else str(est.get("reason") or "not_localized"),
+            }
+        here = (float(est["xy"][0]), float(est["xy"][1]))
+        th_raw = est.get("theta")
+        theta = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
+        world_ang: float | None = None
+        dir_label: str
+        if direction is not None and str(direction).strip():
+            key = str(direction).strip().lower()
+            if key in self._COMPASS_DIR_DEG:
+                world_ang = math.radians(self._COMPASS_DIR_DEG[key])
+                dir_label = key.upper()
+            elif key in self._REL_DIR_DEG:
+                if theta is None:
+                    return {"ok": False, "reason": "heading_unavailable"}
+                world_ang = theta + math.radians(self._REL_DIR_DEG[key])
+                dir_label = key
+            else:
+                return {"ok": False, "reason": "invalid_direction", "direction": str(direction)}
+        elif bearing_deg is not None:
+            if theta is None:
+                return {"ok": False, "reason": "heading_unavailable"}
+            if not math.isfinite(float(bearing_deg)):
+                return {"ok": False, "reason": "invalid_bearing"}
+            world_ang = theta + math.radians(float(bearing_deg))
+            dir_label = f"{float(bearing_deg):+.0f}deg"
+        else:
+            return {"ok": False, "reason": "direction_or_bearing_required"}
+        assert world_ang is not None
+        raw_target = (here[0] + math.cos(world_ang) * req_d, here[1] + math.sin(world_ang) * req_d)
+        hit = clamp_ray_to_center(ng, here, raw_target, stop_on_gap=True)
+        if hit is None:
+            return {
+                "ok": False, "reason": "blocked_in_direction",
+                "direction": dir_label, "requested_dist_m": round(req_d, 2),
+            }
+        (gx, gy), act_d, clamped, clamp_reason = hit
+        res = self.goto(gx, gy)
+        return {
+            **res,
+            "mode": "goto_relative",
+            "direction": dir_label,
+            "requested_dist_m": round(req_d, 2),
+            "actual_dist_m": round(act_d, 2),
+            "clamped": bool(clamped),
+            "clamp_reason": clamp_reason,
+        }
 
     def explore(self) -> dict[str, Any]:
         if not self.running:
@@ -5837,11 +5958,15 @@ class OnlineNavigator:
     @staticmethod
     def _pick_frontier_thumb_kf(gx: float, gy: float,
                                 kf_poses: dict[int, tuple[float, float, float]],
-                                thumb_kfs: frozenset[int]) -> int | None:
-        """选一张离前沿 0.8–8.0 m 且朝向该前沿的已存缩略图关键帧（无朝向匹配时回退最近缩略图帧）。"""
+                                thumb_kfs: frozenset[int],
+                                *, authoritative: bool = False) -> int | None:
+        """选一张离目标 0.6–8.0 m 且朝向该目标的已存缩略图关键帧（无朝向匹配时回退最近缩略图帧）。"""
         if not kf_poses:
             return None
-        pool = [(k, p) for k, p in kf_poses.items() if k in thumb_kfs] if thumb_kfs else list(kf_poses.items())
+        if authoritative:
+            pool = [(k, p) for k, p in kf_poses.items() if k in thumb_kfs]
+        else:
+            pool = [(k, p) for k, p in kf_poses.items() if k in thumb_kfs] if thumb_kfs else list(kf_poses.items())
         if not pool:
             return None
         best_k: int | None = None
@@ -5874,7 +5999,8 @@ class OnlineNavigator:
             thumb_kfs = self._thumb_kfs_snap
         mem = self._mem
         tid_fn = getattr(mem, "thumb_ids", None)
-        if callable(tid_fn):
+        thumb_auth = callable(tid_fn)
+        if thumb_auth:
             thumb_kfs = tid_fn()
         picked, total_raw, blacklisted = major_frontiers(
             ng, here, theta=theta, blacklist=bl_snap, limit=max(1, min(16, int(limit))),
@@ -5902,16 +6028,8 @@ class OnlineNavigator:
                     near_d = d
                     near_lbl = f"{e.get('label', '?')} ({d:.1f}m)"
             d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
-            tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs)
-            # 挂靠最近关键帧（水平系偏移），使 goto_frontier 在回环挪动后仍能落到新坐标。
-            anc_kf: int | None = None
-            anc_local: tuple[float, float] | None = None
-            if kf_poses:
-                anc_kf = min(kf_poses, key=lambda k: math.hypot(kf_poses[k][0] - gx, kf_poses[k][1] - gy))
-                kx, ky, kyaw = kf_poses[anc_kf]
-                ddx, ddy = gx - kx, gy - ky
-                ck, sk = math.cos(kyaw), math.sin(kyaw)
-                anc_local = (ck * ddx + sk * ddy, -sk * ddx + ck * ddy)
+            tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
+            anc_kf, anc_local = self._make_kf_anchor(gx, gy, kf_poses)
             rec = {
                 "id": fid,
                 "goal_xy_m": [round(gx, 2), round(gy, 2)],
@@ -5963,6 +6081,178 @@ class OnlineNavigator:
             "frontiers": items,
         }
 
+    @staticmethod
+    def _make_kf_anchor(
+        gx: float, gy: float, kf_poses: dict[int, tuple[float, float, float]],
+    ) -> tuple[int | None, tuple[float, float] | None]:
+        """将世界坐标挂靠到最近关键帧水平局部系，使回环挪动后仍能跟踪目标。"""
+        if not kf_poses:
+            return None, None
+        anc_kf = min(kf_poses, key=lambda k: math.hypot(kf_poses[k][0] - gx, kf_poses[k][1] - gy))
+        kx, ky, kyaw = kf_poses[anc_kf]
+        ddx, ddy = gx - kx, gy - ky
+        ck, sk = math.cos(kyaw), math.sin(kyaw)
+        return int(anc_kf), (ck * ddx + sk * ddy, -sk * ddx + ck * ddy)
+
+    @staticmethod
+    def _resolve_kf_anchor(
+        entry: dict[str, Any], kf_poses: dict[int, tuple[float, float, float]],
+    ) -> tuple[float, float]:
+        gx, gy = float(entry["goal_xy_m"][0]), float(entry["goal_xy_m"][1])
+        anc_kf = entry.get("anchor_kf")
+        anc_local = entry.get("anchor_local")
+        if anc_kf is not None and anc_local is not None and int(anc_kf) in kf_poses:
+            kx, ky, kyaw = kf_poses[int(anc_kf)]
+            lx, ly = float(anc_local[0]), float(anc_local[1])
+            ck, sk = math.cos(kyaw), math.sin(kyaw)
+            return kx + ck * lx - sk * ly, ky + sk * lx + ck * ly
+        return gx, gy
+
+    @staticmethod
+    def _normalize_zone_id(zone_id: str) -> str:
+        raw = str(zone_id or "").strip().upper()
+        if raw in ("ORIGIN", "SPAWN", "START", "ORG", "S"):
+            return "origin"
+        if raw.isdigit():
+            return f"Z{raw}"
+        return raw
+
+    def _build_zone_list(
+        self, ng: Any, here: tuple[float, float], theta: float | None, *,
+        limit: int = 6, exclude_xy: Sequence[tuple[float, float]] = (),
+    ) -> tuple[list[dict[str, Any]], int]:
+        """构建出生点 ``origin`` + 已探空旷区中心 ``Z1..Zk`` 并更新选择缓存（不依赖语义 VLM）。"""
+        with self._nav_lock:
+            kf_poses = self._kf_poses_snap
+            thumb_kfs = self._thumb_kfs_snap
+        mem = self._mem
+        tid_fn = getattr(mem, "thumb_ids", None)
+        thumb_auth = callable(tid_fn)
+        if thumb_auth:
+            thumb_kfs = tid_fn()
+        sm = self._semantic
+        ents: list[dict[str, Any]] = []
+        if sm is not None:
+            try:
+                ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
+            except Exception:  # noqa: BLE001
+                ents = []
+
+        def _nearest_landmark(gx: float, gy: float) -> str | None:
+            near_lbl: str | None = None
+            near_d = 6.0
+            for e in ents:
+                cw = e.get("center_map_world")
+                if not cw or len(cw) < 2:
+                    continue
+                d = math.hypot(float(cw[0]) - gx, float(cw[1]) - gy)
+                if d < near_d:
+                    near_d = d
+                    near_lbl = f"{e.get('label', '?')} ({d:.1f}m)"
+            return near_lbl
+
+        items: list[dict[str, Any]] = []
+        choices: dict[str, dict[str, Any]] = {}
+        excl: list[tuple[float, float]] = [(float(p[0]), float(p[1])) for p in exclude_xy]
+        if kf_poses:
+            k_orig = min(kf_poses)
+            ox, oy, _ = kf_poses[k_orig]
+            sn = ng.snap_to_center((ox, oy), 1.0)
+            gx, gy = (float(ng.to_world(sn[0])[0]), float(ng.to_world(sn[0])[1])) if sn is not None else (float(ox), float(oy))
+            cl_v = float(ng.clearance[sn[0]]) if sn is not None else 0.0
+            d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
+            tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
+            anc_kf, anc_local = self._make_kf_anchor(gx, gy, {k_orig: kf_poses[k_orig]})
+            rec = {
+                "id": "origin",
+                "kind": "origin",
+                "goal_xy_m": [round(gx, 2), round(gy, 2)],
+                "dist_m": round(math.hypot(gx - here[0], gy - here[1]), 2),
+                "dir": d_lbl,
+                "bearing_deg": b_deg,
+                "clearance_m": round(cl_v, 2),
+                "near": _nearest_landmark(gx, gy),
+                "thumb_kf": tkf,
+            }
+            items.append(rec)
+            choices["origin"] = {**rec, "anchor_kf": anc_kf, "anchor_local": anc_local}
+            excl.append((gx, gy))
+        for idx, ((gx, gy), cl_v) in enumerate(
+            open_zones(ng, here, limit=max(1, min(16, int(limit))), exclude_xy=excl), 1,
+        ):
+            zid = f"Z{idx}"
+            d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
+            tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
+            anc_kf, anc_local = self._make_kf_anchor(gx, gy, kf_poses)
+            rec = {
+                "id": zid,
+                "kind": "open_space",
+                "goal_xy_m": [round(gx, 2), round(gy, 2)],
+                "dist_m": round(math.hypot(gx - here[0], gy - here[1]), 2),
+                "dir": d_lbl,
+                "bearing_deg": b_deg,
+                "clearance_m": round(cl_v, 2),
+                "near": _nearest_landmark(gx, gy),
+                "thumb_kf": tkf,
+            }
+            items.append(rec)
+            choices[zid] = {**rec, "anchor_kf": anc_kf, "anchor_local": anc_local}
+        with self._nav_lock:
+            self._zone_rev += 1
+            rev = self._zone_rev
+            self._zone_choices = choices
+        return items, rev
+
+    def list_zones(self, limit: int = 6) -> dict[str, Any]:
+        """返回出生点 ``origin`` 与去重后的已探空旷区中心 ``Z1..Zk``（不依赖语义 VLM）。"""
+        with self._nav_lock:
+            ng = self.session.ng
+            f_xy = [tuple(e["goal_xy_m"]) for e in self._frontier_choices.values()]
+        est = self._est()
+        mem = self._mem
+        mem_st = mem.status() if mem is not None else {}
+        if ng is None or est.get("state") != "localized" or est.get("xy") is None:
+            return {
+                "available": False,
+                "reason": "no_map_yet" if ng is None else str(est.get("reason") or "not_localized"),
+                "revision": self._zone_rev,
+                "zones": [],
+            }
+        here = (float(est["xy"][0]), float(est["xy"][1]))
+        th_raw = est.get("theta")
+        theta = float(th_raw) if th_raw is not None and math.isfinite(float(th_raw)) else None
+        items, rev = self._build_zone_list(ng, here, theta, limit=limit, exclude_xy=f_xy)
+        return {
+            "available": True,
+            "revision": rev,
+            "pose": {"xy_m": [round(here[0], 2), round(here[1], 2)],
+                     "theta_rad": None if theta is None else round(theta, 3)},
+            "world": mem_st.get("world_id") or mem_st.get("world_key"),
+            "world_key": mem_st.get("world_key"),
+            "session": mem_st.get("session_id"),
+            "zones": items,
+        }
+
+    def goto_zone(self, zone_id: str) -> dict[str, Any]:
+        """导航到出生点 ``origin`` 或编号空旷区 ``Z1..Zk``（支持 ``origin/spawn/S`` 或 ``Z1/1``）。"""
+        if not self.running:
+            return {"ok": False, "reason": "navmesh_not_running"}
+        zid = self._normalize_zone_id(zone_id)
+        with self._nav_lock:
+            empty = not self._zone_choices
+        if empty:
+            self.list_zones()
+        with self._nav_lock:
+            entry = self._zone_choices.get(zid)
+            kf_poses = self._kf_poses_snap
+            avail = list(self._zone_choices.keys())
+        if entry is None:
+            return {"ok": False, "reason": "zone_not_found", "id": zid, "available_ids": avail}
+        gx, gy = self._resolve_kf_anchor(entry, kf_poses)
+        res = self.goto(gx, gy)
+        summary = {k: v for k, v in entry.items() if k not in ("anchor_kf", "anchor_local")}
+        return {**res, "mode": "goto_zone", "zone": summary}
+
     def goto_frontier(self, frontier_id: str) -> dict[str, Any]:
         """按 ``list_frontiers`` / 标注俯视图发布的编号（如 ``F1`` 或 ``1``）导航到对应大前沿。"""
         if not self.running:
@@ -5976,14 +6266,7 @@ class OnlineNavigator:
             avail = sorted(self._frontier_choices.keys())
         if entry is None:
             return {"ok": False, "reason": "frontier_not_found", "id": fid, "available_ids": avail}
-        gx, gy = float(entry["goal_xy_m"][0]), float(entry["goal_xy_m"][1])
-        anc_kf = entry.get("anchor_kf")
-        anc_local = entry.get("anchor_local")
-        if anc_kf is not None and anc_local is not None and int(anc_kf) in kf_poses:
-            kx, ky, kyaw = kf_poses[int(anc_kf)]
-            lx, ly = float(anc_local[0]), float(anc_local[1])
-            ck, sk = math.cos(kyaw), math.sin(kyaw)
-            gx, gy = kx + ck * lx - sk * ly, ky + sk * lx + ck * ly
+        gx, gy = self._resolve_kf_anchor(entry, kf_poses)
         res = self.goto(gx, gy)
         summary = {k: v for k, v in entry.items() if k not in ("anchor_kf", "anchor_local")}
         return {**res, "mode": "goto_frontier", "frontier": summary}
@@ -5994,6 +6277,7 @@ class OnlineNavigator:
         entity_id: str | None = None,
         query: str | None = None,
         frontier_id: str | None = None,
+        zone_id: str | None = None,
         x: float | None = None,
         y: float | None = None,
         kf_id: int | None = None,
@@ -6001,7 +6285,7 @@ class OnlineNavigator:
         limit: int = 3,
         require_thumb: bool = True,
     ) -> dict[str, Any]:
-        """按本场地标/文本/编号前沿/世界坐标或帧号召回 Top-K 关键帧（仅读已发布快照，不碰活 mapper）。"""
+        """按本场地标/文本/编号前沿/空旷区路点/世界坐标或帧号召回 Top-K 关键帧（仅读已发布快照，不碰活 mapper）。"""
         import urllib.parse as _up
 
         lim = max(1, min(12, int(limit)))
@@ -6010,9 +6294,11 @@ class OnlineNavigator:
             kf_poses = self._kf_poses_snap
             thumb_kfs = self._thumb_kfs_snap
             choices = self._frontier_choices
+            z_choices = self._zone_choices
         mem = self._mem
         tid_fn = getattr(mem, "thumb_ids", None)
-        if callable(tid_fn):
+        thumb_auth = callable(tid_fn)
+        if thumb_auth:
             thumb_kfs = tid_fn()
         mem_st = mem.status() if mem is not None else {}
         world_id = mem_st.get("world_id") or mem_st.get("world_key")
@@ -6025,6 +6311,8 @@ class OnlineNavigator:
         )
 
         def _thumb_ok(k: int) -> bool:
+            if thumb_auth:
+                return int(k) in thumb_kfs
             return (int(k) in thumb_kfs) if thumb_kfs else (session_id is not None and world_id is not None)
 
         def _thumb_url(k: int) -> str | None:
@@ -6188,13 +6476,7 @@ class OnlineNavigator:
                     "id": fid, "available_ids": sorted(choices.keys()),
                     "world_id": world_id, "session_id": session_id, "keyframes": [],
                 }
-            gx, gy = float(entry["goal_xy_m"][0]), float(entry["goal_xy_m"][1])
-            anc_kf, anc_local = entry.get("anchor_kf"), entry.get("anchor_local")
-            if anc_kf is not None and anc_local is not None and int(anc_kf) in kf_poses:
-                kx, ky, kyaw = kf_poses[int(anc_kf)]
-                ck, sk = math.cos(kyaw), math.sin(kyaw)
-                gx = kx + ck * float(anc_local[0]) - sk * float(anc_local[1])
-                gy = ky + sk * float(anc_local[0]) + ck * float(anc_local[1])
+            gx, gy = self._resolve_kf_anchor(entry, kf_poses)
             tkf = entry.get("thumb_kf")
             cands_f = _pose_cands(gx, gy)
             if tkf is not None and all(ki != int(tkf) for _, ki, _ in cands_f):
@@ -6203,6 +6485,30 @@ class OnlineNavigator:
                 "ok": True, "mode": "frontier", "world_id": world_id, "session_id": session_id,
                 "target": {"frontier_id": fid, "goal_xy_m": [round(gx, 2), round(gy, 2)]},
                 "keyframes": _diverse_pick(cands_f, (gx, gy), force_first=None if tkf is None else int(tkf)),
+            }
+
+        if zone_id and str(zone_id).strip():
+            zid = self._normalize_zone_id(zone_id)
+            if not z_choices:
+                self.list_zones()
+                with self._nav_lock:
+                    z_choices = self._zone_choices
+            entry_z = z_choices.get(zid)
+            if entry_z is None:
+                return {
+                    "ok": False, "mode": "zone", "reason": "zone_not_found",
+                    "id": zid, "available_ids": list(z_choices.keys()),
+                    "world_id": world_id, "session_id": session_id, "keyframes": [],
+                }
+            gx, gy = self._resolve_kf_anchor(entry_z, kf_poses)
+            tkf = entry_z.get("thumb_kf")
+            cands_z = _pose_cands(gx, gy)
+            if tkf is not None and all(ki != int(tkf) for _, ki, _ in cands_z):
+                cands_z.append((9.0, int(tkf), None))
+            return {
+                "ok": True, "mode": "zone", "world_id": world_id, "session_id": session_id,
+                "target": {"zone_id": zid, "goal_xy_m": [round(gx, 2), round(gy, 2)]},
+                "keyframes": _diverse_pick(cands_z, (gx, gy), force_first=None if tkf is None else int(tkf)),
             }
 
         if x is not None and y is not None:
@@ -6814,6 +7120,7 @@ class OnlineNavigator:
         walked_snap: tuple[np.ndarray, ...],
         frontiers_list: list[dict[str, Any]],
         rev: int,
+        zones_list: Sequence[dict[str, Any]] = (),
     ) -> tuple[np.ndarray, int]:
         """在 2D 栅格底图上放大并叠加多模态 LLM 可读标注（2 m 格网、朝向箭头、轨迹、地标、F1..Fk 前沿）。"""
         H, W = base_bgr.shape[:2]
@@ -6879,17 +7186,18 @@ class OnlineNavigator:
 
         def _draw_pill(cx: int, cy: int, text: str, bg: tuple[int, int, int],
                        fg: tuple[int, int, int] = (255, 255, 255), fscale: float = 0.42,
-                       thick: int = 1, force: bool = False) -> None:
+                       thick: int = 1, force: bool = False) -> bool:
             (tw, th), _ = cv2.getTextSize(text, font, fscale, thick)
             bx0 = max(pad_l + 1, min(cW - pad_r - tw - 7, cx - tw // 2 - 3))
             by0 = max(pad_t + 1, min(cH - pad_b - th - 7, cy - th // 2 - 3))
             box = (bx0, by0, bx0 + tw + 6, by0 + th + 6)
             if not force and _overlaps(box):
-                return
+                return False
             cv2.rectangle(canvas, (box[0], box[1]), (box[2], box[3]), bg, -1)
             cv2.rectangle(canvas, (box[0], box[1]), (box[2], box[3]), (245, 245, 245), 1)
             cv2.putText(canvas, text, (bx0 + 3, by0 + th + 2), font, fscale, fg, thick, cv2.LINE_AA)
             placed.append(box)
+            return True
 
         # 编号大前沿 F1..Fk（最高优先级，强制绘制避免被地标遮挡）
         for fr in frontiers_list:
@@ -6897,6 +7205,22 @@ class OnlineNavigator:
             cv2.circle(canvas, (px, py), 7, (0, 120, 255), -1, cv2.LINE_AA)
             cv2.circle(canvas, (px, py), 7, (255, 255, 255), 1, cv2.LINE_AA)
             _draw_pill(px, py - 16, str(fr["id"]), (0, 95, 220), (255, 255, 255), fscale=0.50, thick=1, force=True)
+
+        # 出生点 ORG 与已探空旷区中心 Z1..Zk（菱形标记；优先四向避重，绝不遮挡 F1..Fk）
+        for zn in zones_list:
+            px, py = w2px(float(zn["goal_xy_m"][0]), float(zn["goal_xy_m"][1]))
+            is_org = zn.get("kind") == "origin"
+            diam = np.array([[px, py - 7], [px + 7, py], [px, py + 7], [px - 7, py]], np.int32)
+            fill = (180, 60, 180) if is_org else (150, 145, 20)
+            cv2.fillPoly(canvas, [diam], fill, cv2.LINE_AA)
+            cv2.polylines(canvas, [diam], True, (255, 255, 255), 1, cv2.LINE_AA)
+            tag = "ORG" if is_org else str(zn["id"])
+            for ox_p, oy_p in ((0, 16), (0, -16), (26, 0), (-26, 0)):
+                if _draw_pill(px + ox_p, py + oy_p, tag, fill, (255, 255, 255), fscale=0.44, thick=1, force=False):
+                    break
+            else:
+                if is_org:
+                    _draw_pill(px, py - 16, tag, fill, (255, 255, 255), fscale=0.44, thick=1, force=True)
 
         # Top 16 地面语义地标（带标签避重）
         sm = self._semantic
@@ -6938,7 +7262,7 @@ class OnlineNavigator:
             cv2.circle(canvas, (rx, ry), 7, (255, 255, 255), 2, cv2.LINE_AA)
 
         # 底部图例（含方向与单位说明，避免与顶部 x 刻度重叠）
-        legend = f"Red+Arrow=You  Green=Goal  F1..Fk=Frontiers(rev {rev})  Cyan=Walked  Grid=2m  |  N(+y) E(+x) unit:m"
+        legend = f"Red+Arrow=You  Green=Goal  F1..Fk=Frontiers(rev {rev})  ORG/Z1..Zk=Zones  Cyan=Walked  Grid=2m  |  N(+y) E(+x) unit:m"
         cv2.putText(canvas, legend, (8, cH - 8), font, 0.39, (225, 230, 235), 1, cv2.LINE_AA)
         return canvas, scale
 
@@ -6997,10 +7321,16 @@ class OnlineNavigator:
                     frontiers_list, _, _, f_rev = self._build_frontier_list(ng, here_xy, th_v, limit=8)
                 except Exception:  # noqa: BLE001
                     frontiers_list, f_rev = [], self._frontier_rev
+                try:
+                    f_excl = [(float(fr["goal_xy_m"][0]), float(fr["goal_xy_m"][1])) for fr in frontiers_list]
+                    zones_list, z_rev = self._build_zone_list(ng, here_xy, th_v, limit=6, exclude_xy=f_excl)
+                except Exception:  # noqa: BLE001
+                    zones_list, z_rev = [], self._zone_rev
             else:
                 frontiers_list, f_rev = [], self._frontier_rev
+                zones_list, z_rev = [], self._zone_rev
             img, ann_scale = self._render_annotated_grid(
-                img, ng, est, contract, goal, walked_snap, frontiers_list, f_rev,
+                img, ng, est, contract, goal, walked_snap, frontiers_list, f_rev, zones_list=zones_list,
             )
         else:
             if contract is not None and contract.accepted and len(contract.waypoints_xy_m) >= 2:
@@ -7031,6 +7361,8 @@ class OnlineNavigator:
             out_view["image_size"] = [int(img.shape[1]), int(img.shape[0])]
             out_view["frontiers"] = frontiers_list
             out_view["frontier_revision"] = f_rev
+            out_view["zones"] = zones_list
+            out_view["zone_revision"] = z_rev
         return out_view
 
     # ---- 深度/高度相关图层（只读旁路，不参与任何判定）----

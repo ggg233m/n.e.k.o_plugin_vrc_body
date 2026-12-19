@@ -2725,7 +2725,7 @@ class NavSession:
         bl_add: list[tuple[float, float]] = []
         if mode == "explore":
             _t0 = time.perf_counter()
-            fs = frontiers(ng, here, limit=200)
+            fs = frontiers(ng, here, limit=500)
             _t("frontiers", _t0)
 
             def _is_unk_island() -> tuple[Any, bool]:
@@ -2751,7 +2751,7 @@ class NavSession:
                 _retract_blocks()
                 _t("build", _t0)
                 _t0 = time.perf_counter()
-                fs = frontiers(ng, here, limit=200)
+                fs = frontiers(ng, here, limit=500)
                 _t("frontiers", _t0)
                 sn, in_unk_island = _is_unk_island()
             if sn is None or in_unk_island:
@@ -3367,7 +3367,7 @@ def major_frontiers(
     返回 ``([(Frontier, local_unk_m2, local_edge_m, clearance_m, score), ...], total_raw, blacklisted)``。
     """
     lim = max(1, int(limit))
-    fs = frontiers(ng, start_xy, limit=200)
+    fs = frontiers(ng, start_xy, limit=500)
     total_raw = len(fs)
     if not fs:
         return [], 0, 0
@@ -3403,3 +3403,133 @@ def major_frontiers(
         if len(picked) >= lim:
             break
     return picked, total_raw, blacklisted
+
+
+def open_zones(
+    ng: NavGrid,
+    start_xy: tuple[float, float],
+    *,
+    limit: int = 6,
+    min_sep_m: float = 4.0,
+    min_clearance_m: float = 0.85,
+    exclude_xy: Sequence[tuple[float, float]] = (),
+    start_snap_m: float = 0.5,
+) -> list[tuple[tuple[float, float], float]]:
+    """基于已有 ``ng.clearance`` 提取与起点连通的已探空旷区中心 ``[(xy_world, clearance_m), ...]``。
+
+    不额外跑 ``distanceTransform``，按空间 NMS（``min_sep_m``）去重并避开 ``exclude_xy``
+    （如出生点与 ``F1..Fk`` 前沿），供无地标房间/大厅的场景导航与标注俯视图使用。
+    """
+    lim = max(1, int(limit))
+    snapped = ng.snap_to_center(start_xy, start_snap_m)
+    if snapped is None or ng.clearance is None or ng.center is None:
+        return []
+    s_rc, _ = snapped
+    lbl_s = int(ng.labels[s_rc])
+    if lbl_s <= 0:
+        return []
+    cw = max(float(ng.meta.cell_world_m), 1e-6)
+    reach = ng.center & (ng.labels == lbl_s) & (ng.grid == FREE)
+    if not bool(reach.any()):
+        return []
+    cl = np.where(reach, np.asarray(ng.clearance, np.float32), np.float32(-1.0))
+    # 局部极大值：半径 ~0.9 m 矩形核（OpenCV 可分离膨胀，~1.5 ms）
+    rad_c = max(2, int(round(0.9 / cw)))
+    ker = np.ones((2 * rad_c + 1, 2 * rad_c + 1), np.uint8)
+    local_max = cv2.dilate(cl, ker, borderType=cv2.BORDER_CONSTANT, borderValue=-1.0)
+    peaks = reach & (cl >= float(min_clearance_m)) & (cl >= local_max - 1e-6)
+    pr, pc = np.nonzero(peaks)
+    if pr.size == 0:
+        return []
+    pvals = cl[pr, pc]
+    # 按净空降序、行列升序保证确定性
+    order = np.lexsort((pc, pr, -np.round(pvals.astype(np.float64), 3)))
+    excl = [(float(ex), float(ey)) for ex, ey in exclude_xy if math.isfinite(float(ex)) and math.isfinite(float(ey))]
+    excl_r = max(1.8, float(min_sep_m) * 0.55)
+    sep = max(0.0, float(min_sep_m))
+    picked: list[tuple[tuple[float, float], float]] = []
+    for idx in order:
+        r_i, c_i = int(pr[idx]), int(pc[idx])
+        xy = ng.to_world((r_i, c_i))
+        wx, wy = float(xy[0]), float(xy[1])
+        if any(math.hypot(wx - ex, wy - ey) < excl_r for ex, ey in excl):
+            continue
+        if sep > 0.0 and any(math.hypot(wx - px, wy - py) < sep for (px, py), _ in picked):
+            continue
+        picked.append(((wx, wy), float(pvals[idx])))
+        if len(picked) >= lim:
+            break
+    return picked
+
+
+def clamp_ray_to_center(
+    ng: NavGrid,
+    start_xy: tuple[float, float],
+    target_xy: tuple[float, float],
+    *,
+    stop_on_gap: bool = True,
+    min_step_m: float = 0.35,
+    start_snap_m: float = 0.5,
+) -> tuple[tuple[float, float], float, bool, str] | None:
+    """将从 ``start_xy`` 指向 ``target_xy`` 的射线裁剪到已知连通可走中心区。
+
+    * ``stop_on_gap=True``（用于 ``goto_relative``）：从起点沿射线前向步进，遇首个非中心/``UNK``/``OCC``
+      即停在边界前最后一个安全格，绝不绕去别的房间。
+    * ``stop_on_gap=False``（用于 ``goto --clamp``）：从终点向起点回退，取射线上离终点最近的连通 ``FREE``
+      中心格，允许 A* 绕过拐角抵达目标边界。
+
+    返回 ``(clamped_xy, dist_from_start_m, clamped, reason)``；若无距起点 ``>= min_step_m`` 的安全格返回 ``None``。
+    """
+    snapped = ng.snap_to_center(start_xy, start_snap_m)
+    if snapped is None or ng.center is None:
+        return None
+    s_rc, _ = snapped
+    lbl_s = int(ng.labels[s_rc])
+    if lbl_s <= 0:
+        return None
+    sx, sy = float(ng.to_world(s_rc)[0]), float(ng.to_world(s_rc)[1])
+    tx, ty = float(target_xy[0]), float(target_xy[1])
+    if not (math.isfinite(tx) and math.isfinite(ty)):
+        return None
+    dx, dy = tx - sx, ty - sy
+    total_d = math.hypot(dx, dy)
+    t_rc = ng.to_cell((tx, ty))
+    if (not stop_on_gap) and ng.inside(t_rc) and bool(ng.center[t_rc]) and int(ng.labels[t_rc]) == lbl_s and int(ng.grid[t_rc]) == FREE:
+        return (tx, ty), total_d, False, "exact"
+    if total_d < max(1e-6, float(min_step_m)):
+        return None
+    cw = max(float(ng.meta.cell_world_m), 1e-6)
+    step = max(0.02, 0.5 * cw)
+    n_steps = max(1, int(math.ceil(total_d / step)))
+    if stop_on_gap:
+        last_xy: tuple[float, float] | None = None
+        last_d = 0.0
+        why = "exact"
+        for i in range(1, n_steps + 1):
+            frac = min(1.0, i / n_steps)
+            px, py = sx + dx * frac, sy + dy * frac
+            rc = ng.to_cell((px, py))
+            if not ng.inside(rc):
+                why = "clamped_outside"
+                break
+            v = int(ng.grid[rc])
+            if not (bool(ng.center[rc]) and int(ng.labels[rc]) == lbl_s and v == FREE):
+                why = "clamped_obstacle" if v == OCC else ("clamped_unknown" if v == UNK else "clamped_narrow")
+                break
+            last_xy = (px, py)
+            last_d = total_d * frac
+        if why == "exact":
+            return (tx, ty), total_d, False, "exact"
+        if last_xy is None or last_d < float(min_step_m):
+            return None
+        return last_xy, last_d, True, why
+    for i in range(n_steps, 0, -1):
+        frac = i / n_steps
+        d_cur = total_d * frac
+        if d_cur < float(min_step_m):
+            break
+        px, py = sx + dx * frac, sy + dy * frac
+        rc = ng.to_cell((px, py))
+        if ng.inside(rc) and bool(ng.center[rc]) and int(ng.labels[rc]) == lbl_s and int(ng.grid[rc]) == FREE:
+            return (px, py), d_cur, True, "clamped_to_known"
+    return None

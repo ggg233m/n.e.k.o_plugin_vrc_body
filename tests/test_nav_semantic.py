@@ -5557,3 +5557,119 @@ def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) ->
         assert nav._layer_snap is not None
         assert nav._layer_snap["surface"]["mean_h"].flags.writeable is False
         assert nav._layer_snap["bands"].flags.writeable is False
+
+
+def test_no_landmark_zones_goto_relative_and_clamp(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """无地标导航：open_zones(origin+Z#)、clamp_ray_to_center、goto_relative、goto --clamp、权威空 thumb_ids 与 CLI。"""
+    import importlib.util, json
+    from types import SimpleNamespace
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from backend.nav_mapping import clamp_ray_to_center, open_zones
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from neko_anyadance_body.backend.service import BackendService
+
+    # 两间由走廊连通的宽房间（左 x∈[1,6], y∈[1,6]；右 x∈[10,16], y∈[1,6]；中间 y=3..4.5 走廊，y=2.5 有隔墙）
+    g = np.full((100, 200), UNK, np.uint8)
+    g[10:90, 10:70] = FREE
+    g[10:90, 110:180] = FREE
+    g[20:40, 70:110] = FREE   # 北侧走廊连通（row 小 = y 大）
+    g[50:80, 85:90] = OCC     # 南侧中间隔墙
+    # 独立不连通岛（不应出现在 open_zones 中）
+    g[10:35, 188:198] = FREE
+    ng = NavGrid(g, GridMeta(0.1, (0.0, 0.0), 1.0))
+    ng.build(0.25)
+
+    start_xy = (3.5, 3.5)  # row=65, col=35（左房南半）
+    zs = open_zones(ng, start_xy, limit=6, min_sep_m=4.0, min_clearance_m=0.85)
+    assert len(zs) >= 2
+    assert all(xy[0] < 18.2 for xy, _ in zs)  # 排除右侧孤岛
+    for i in range(len(zs)):
+        for j in range(i + 1, len(zs)):
+            assert math.hypot(zs[i][0][0] - zs[j][0][0], zs[i][0][1] - zs[j][0][1]) >= 4.0 - 1e-6
+
+    # clamp_ray_to_center: stop_on_gap=True 即使终点在隔墙后的 FREE，也必须停在隔墙前
+    h_wall = clamp_ray_to_center(ng, (3.5, 3.5), (14.5, 3.5), stop_on_gap=True)
+    assert h_wall is not None and h_wall[2] is True and h_wall[0][0] < 7.0
+    # stop_on_gap=False（goto --clamp）从 UNK 回退到连通 FREE 边界
+    h_unk = clamp_ray_to_center(ng, (3.5, 7.0), (19.5, 7.0), stop_on_gap=False)
+    assert h_unk is not None and h_unk[2] is True and h_unk[3] == "clamped_to_known"
+    # 直线畅通返回 exact
+    h_ok = clamp_ray_to_center(ng, (3.5, 3.5), (3.5, 5.5), stop_on_gap=True)
+    assert h_ok is not None and h_ok[2] is False and h_ok[3] == "exact"
+    # 紧贴障碍/未知方向返回 None
+    assert clamp_ray_to_center(ng, (1.3, 3.5), (0.0, 3.5), stop_on_gap=True) is None
+
+    # OnlineNavigator 集成 + 权威空 thumb_ids() 不回退到无文件帧 + 回环锚点平移
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0),
+    )
+    nav._reset()
+    nav.session.ng = ng
+    nav._est = lambda offset=None: {"state": "localized", "xy": [3.5, 3.5], "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav._kf_poses_snap = {5: (2.0, 3.5, 0.0), 10: (14.0, 5.0, math.pi)}
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+    monkeypatch.setattr(type(nav.mapper), "__len__", lambda self: 2)
+    nav._mem = SimpleNamespace(
+        thumb_ids=lambda: frozenset(),
+        status=lambda: {"world_id": "wrld_z-1", "world_key": "wrld_z", "session_id": "s1"},
+    )
+    lz = nav.list_zones(limit=6)
+    assert lz["available"] is True and lz["zones"][0]["id"] == "origin"
+    assert all(z["thumb_kf"] is None for z in lz["zones"])  # 权威空集不回退伪造 thumb_kf
+    # 切到有缩略图的 mem，再验证 grid_view(annotate=True) 带 zones
+    nav._mem = SimpleNamespace(
+        thumb_ids=lambda: frozenset({5, 10}),
+        status=lambda: {"world_id": "wrld_z-1", "world_key": "wrld_z", "session_id": "s1"},
+    )
+    gv = nav.grid_view("tristate", annotate=True)
+    assert gv is not None and gv["annotated"] is True and len(gv["zones"]) >= 2 and gv["zone_revision"] >= 2
+
+    # 回环平移后 goto_zone("spawn") 跟随 origin 锚点
+    nav._kf_poses_snap = {5: (3.5, 4.5, 0.0), 10: (15.5, 6.0, math.pi)}
+    rz_ok = nav.goto_zone("spawn")
+    assert rz_ok["ok"] is True and rz_ok["mode"] == "goto_zone" and rz_ok["zone"]["id"] == "origin"
+    assert abs(rz_ok["goal_xy_m"][0] - 3.5) < 0.25 and abs(rz_ok["goal_xy_m"][1] - 4.5) < 0.25
+    assert nav.goto_zone("Z99")["reason"] == "zone_not_found"
+
+    # goto_relative（相对 + 罗盘 + bearing）与 goto --clamp
+    rr = nav.goto_relative(direction="front", dist_m=10.0)
+    assert rr["ok"] is True and rr["clamped"] is True and rr["goal_xy_m"][0] < 7.0
+    rn = nav.goto_relative(direction="N", dist_m=2.0)
+    assert rn["ok"] is True and rn["clamped"] is False and abs(rn["goal_xy_m"][1] - 5.5) < 0.1
+    assert nav.goto_relative(direction="nowhere", dist_m=2.0)["reason"] == "invalid_direction"
+    rg = nav.goto(19.5, 7.0, clamp=True)
+    assert rg["ok"] is True and rg["clamped"] is True and rg["goal_xy_m"][0] < 18.0
+    rg_raw = nav.goto(1.23456, 2.34567)
+    assert rg_raw["goal_xy_m"] == [1.23456, 2.34567]
+
+    # recall_keyframes --zone + BackendService history_skipped_reason
+    rc_z = nav.recall_keyframes(zone_id="origin", limit=2)
+    assert rc_z["ok"] is True and rc_z["mode"] == "zone" and len(rc_z["keyframes"]) >= 1
+    svc = object.__new__(BackendService)
+    svc.navmesh = nav
+    svc.navmesh_memory = SimpleNamespace()
+    svc.world_model = None
+    rc_sh = svc.navmesh_recall_keyframes(zone_id="origin", include_history=True)
+    assert rc_sh.get("history_skipped_reason") == "different_session_frames"
+
+    # dsh_nav_ctl CLI 接线
+    spec = importlib.util.spec_from_file_location("dsh_ctl_zn", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    calls: list[tuple[str, str, object]] = []
+    monkeypatch.setattr(ctl.NavClient, "get", lambda self, p, params=None, **kw: (calls.append(("GET", p, params)) or {"ok": True, "zones": []}))
+    monkeypatch.setattr(ctl.NavClient, "post", lambda self, p, body=None, **kw: (calls.append(("POST", p, body)) or {"ok": True}))
+    assert ctl.main(["zones", "--limit", "4"]) == 0
+    assert ctl.main(["goto-zone", "origin"]) == 0
+    assert ctl.main(["goto-dir", "--dir", "left", "4.5"]) == 0
+    assert ctl.main(["goto", "10", "20", "--clamp"]) == 0
+    assert ctl.main(["recall-kf", "--zone", "Z1"]) == 0
+    capsys.readouterr()
+    assert calls[0][:2] == ("GET", "/worldmodel/navmesh/zones")
+    assert calls[1] == ("POST", "/worldmodel/navmesh/goto_zone", {"id": "origin"})
+    assert calls[2] == ("POST", "/worldmodel/navmesh/goto_relative", {"dist_m": 4.5, "direction": "left"})
+    assert calls[3] == ("POST", "/worldmodel/navmesh/goto", {"x": 10.0, "y": 20.0, "clamp": True})
+    assert calls[4][1] == "/worldmodel/navmesh/recall_kf" and calls[4][2]["zone"] == "Z1"

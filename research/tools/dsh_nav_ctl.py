@@ -485,11 +485,15 @@ def _build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("frontiers", help="List deduplicated numbered major frontiers (F1..Fk)")
     sp.add_argument("--limit", type=int, default=8)
 
-    sp = sub.add_parser("recall-kf", help="Recall keyframe thumbnails by landmark, query, frontier, (x, y), or kf id")
+    sp = sub.add_parser("zones", help="List origin and deduplicated explored open-space waypoints (Z1..Zk)")
+    sp.add_argument("--limit", type=int, default=6)
+
+    sp = sub.add_parser("recall-kf", help="Recall keyframe thumbnails by landmark, query, frontier, zone, (x, y), or kf id")
     g_rc = sp.add_mutually_exclusive_group(required=True)
     g_rc.add_argument("--id", dest="entity_id", help="Exact landmark entity_id")
     g_rc.add_argument("-q", "--query", help="English landmark query string")
     g_rc.add_argument("--frontier", dest="frontier_id", help="Numbered frontier id (e.g. F1 or 1)")
+    g_rc.add_argument("--zone", dest="zone_id", help="Open-space waypoint id (e.g. origin, Z1, or 1)")
     g_rc.add_argument("--xy", nargs=2, type=float, metavar=("X", "Y"), help="World-meter coordinate (current session only)")
     g_rc.add_argument("-k", "--kf", type=int, dest="kf_id", help="Direct keyframe index")
     sp.add_argument("--limit", type=int, default=3)
@@ -532,9 +536,21 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("frontier_id", help="Frontier id returned by frontiers/overview (e.g. F1 or 1)")
     _add_wait_args(sp, 90.0, 12.0)
 
+    sp = sub.add_parser("goto-zone", help="Navigate to origin or a numbered open-space zone (e.g. origin, Z1)")
+    sp.add_argument("zone_id", help="Zone id returned by zones/overview (e.g. origin, Z1, or 1)")
+    _add_wait_args(sp, 90.0, 12.0)
+
+    sp = sub.add_parser("goto-dir", help="Safely advance along a relative or compass direction within known FREE space")
+    g_dir = sp.add_mutually_exclusive_group(required=True)
+    g_dir.add_argument("--dir", dest="direction", help="Relative (front/left/right/back/front-left/...) or compass (N/NE/E/SE/S/SW/W/NW)")
+    g_dir.add_argument("--bearing", dest="bearing_deg", type=float, help="Relative bearing in degrees (+left / -right)")
+    sp.add_argument("dist_m", type=float, nargs="?", default=3.0, help="Desired travel distance in meters (default: 3.0)")
+    _add_wait_args(sp, 60.0, 12.0)
+
     sp = sub.add_parser("goto", help="Navigate to world-meter (x, y) coordinate")
     sp.add_argument("x", type=float)
     sp.add_argument("y", type=float)
+    sp.add_argument("--clamp", action="store_true", help="If target is in UNKNOWN/OCC, clamp back along the ray to the farthest connected FREE center cell")
     _add_wait_args(sp, 90.0, 12.0)
 
     sp = sub.add_parser("explore", help="Start frontier exploration")
@@ -628,11 +644,15 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "frontiers":
         return _emit(cli.get("/worldmodel/navmesh/frontiers", {"limit": max(1, min(16, int(args.limit)))}))
 
+    if cmd == "zones":
+        return _emit(cli.get("/worldmodel/navmesh/zones", {"limit": max(1, min(16, int(args.limit)))}))
+
     if cmd == "recall-kf":
         params: dict[str, Any] = {
             "id": args.entity_id,
             "q": args.query,
             "frontier": args.frontier_id,
+            "zone": args.zone_id,
             "x": None if not args.xy else _clamp(args.xy[0], -500.0, 500.0),
             "y": None if not args.xy else _clamp(args.xy[1], -500.0, 500.0),
             "k": args.kf_id,
@@ -721,14 +741,49 @@ def main(argv: list[str] | None = None) -> int:
         )
         return _emit({**w, "frontier": res.get("frontier"), "goal_xy_m": res.get("goal_xy_m")})
 
-    if cmd == "goto":
-        res = cli.post("/worldmodel/navmesh/goto", {"x": _clamp(args.x, -500.0, 500.0), "y": _clamp(args.y, -500.0, 500.0)})
+    if cmd == "goto-zone":
+        res = cli.post("/worldmodel/navmesh/goto_zone", {"id": str(args.zone_id)})
         if not res.get("ok") or not args.wait:
             return _emit(res)
-        return _emit(_wait_loop(
+        w = _wait_loop(
             cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
             blocked_s=args.blocked_s, auto_cancel=not args.keep_goal,
-        ))
+        )
+        return _emit({**w, "zone": res.get("zone"), "goal_xy_m": res.get("goal_xy_m")})
+
+    if cmd == "goto-dir":
+        body = {"dist_m": _clamp(args.dist_m, 0.35, 30.0)}
+        if args.direction:
+            body["direction"] = str(args.direction)
+        else:
+            body["bearing_deg"] = _clamp(args.bearing_deg, -360.0, 360.0)
+        res = cli.post("/worldmodel/navmesh/goto_relative", body)
+        if not res.get("ok") or not args.wait:
+            return _emit(res)
+        w = _wait_loop(
+            cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
+            blocked_s=args.blocked_s, auto_cancel=not args.keep_goal,
+        )
+        return _emit({
+            **w, "direction": res.get("direction"), "goal_xy_m": res.get("goal_xy_m"),
+            "actual_dist_m": res.get("actual_dist_m"), "clamped": res.get("clamped"),
+            "clamp_reason": res.get("clamp_reason"),
+        })
+
+    if cmd == "goto":
+        body = {"x": _clamp(args.x, -500.0, 500.0), "y": _clamp(args.y, -500.0, 500.0)}
+        if args.clamp:
+            body["clamp"] = True
+        res = cli.post("/worldmodel/navmesh/goto", body)
+        if not res.get("ok") or not args.wait:
+            return _emit(res)
+        w = _wait_loop(
+            cli, timeout_s=args.timeout, poll_s=args.poll, stall_s=args.stall,
+            blocked_s=args.blocked_s, auto_cancel=not args.keep_goal,
+        )
+        if args.clamp:
+            w = {**w, "clamped": res.get("clamped"), "clamp_reason": res.get("clamp_reason"), "goal_xy_m": res.get("goal_xy_m")}
+        return _emit(w)
 
     if cmd == "explore":
         init_ents: int | None = None
@@ -818,6 +873,7 @@ def main(argv: list[str] | None = None) -> int:
         out_p.write_bytes(raw)
         gm = res.get("grid_meta") or {}
         flist = list(gm.get("frontiers") or ())
+        zlist = list(gm.get("zones") or ())
         mem = res.get("memory") or {}
         world_k = mem.get("world_id") or mem.get("world_key")
         sess_id = mem.get("session_id")
@@ -831,15 +887,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.thumbs_dir and world_k and sess_id:
             tdir = Path(args.thumbs_dir).resolve()
             tdir.mkdir(parents=True, exist_ok=True)
-            for fr in flist:
-                tkf = fr.get("thumb_kf")
+            for item in flist + zlist:
+                tkf = item.get("thumb_kf")
                 if tkf is None:
                     continue
                 jpg = cli.get_bytes("/worldmodel/navmesh/memory/thumb", {"world": world_k, "session": sess_id, "k": int(tkf)})
                 if jpg:
-                    tp = tdir / f"{fr['id']}_kf{int(tkf)}.jpg"
+                    tp = tdir / f"{item['id']}_kf{int(tkf)}.jpg"
                     tp.write_bytes(jpg)
-                    thumbs[str(fr["id"])] = str(tp)
+                    thumbs[str(item["id"])] = str(tp)
         lp_grid = (res.get("last_plan") or {}).get("grid") or {}
         return _emit({
             "ok": True,
@@ -849,6 +905,8 @@ def main(argv: list[str] | None = None) -> int:
             "observed_free_m2": lp_grid.get("observed_free_m2"),
             "frontier_revision": gm.get("frontier_revision"),
             "frontiers": flist,
+            "zone_revision": gm.get("zone_revision"),
+            "zones": zlist,
             "thumbs": thumbs,
             "image_size": gm.get("image_size"),
         })

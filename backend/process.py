@@ -396,12 +396,17 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             q = parse_qs(urlsplit(self.path).query)
             self._json(200, self.server.service.navmesh_frontiers(limit=q.get("limit", ["8"])[0]))
             return
+        if path == "/worldmodel/navmesh/zones":
+            q = parse_qs(urlsplit(self.path).query)
+            self._json(200, self.server.service.navmesh_zones(limit=q.get("limit", ["6"])[0]))
+            return
         if path == "/worldmodel/navmesh/recall_kf":
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             self._json(200, self.server.service.navmesh_recall_keyframes(
                 entity_id=q.get("id") or q.get("entity_id"),
                 query=q.get("q") or q.get("query"),
                 frontier_id=q.get("frontier") or q.get("frontier_id"),
+                zone_id=q.get("zone") or q.get("zone_id"),
                 x=q.get("x"),
                 y=q.get("y"),
                 kf_id=q.get("k") if "k" in q else q.get("kf"),
@@ -639,7 +644,15 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             elif self.path == "/worldmodel/navmesh/stop":
                 result = self.server.service.navmesh_stop()
             elif self.path == "/worldmodel/navmesh/goto":
-                result = self.server.service.navmesh_goto(value.get("x"), value.get("y"))
+                result = self.server.service.navmesh_goto(
+                    value.get("x"), value.get("y"), clamp=value.get("clamp") is True,
+                )
+            elif self.path == "/worldmodel/navmesh/goto_relative":
+                result = self.server.service.navmesh_goto_relative(
+                    direction=value.get("direction") or value.get("dir"),
+                    bearing_deg=value.get("bearing_deg"),
+                    dist_m=value.get("dist_m", 3.0),
+                )
             elif self.path == "/worldmodel/navmesh/goto_landmark":
                 result = self.server.service.navmesh_semantic_goto(
                     entity_id=value.get("entity_id"),
@@ -648,6 +661,10 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             elif self.path == "/worldmodel/navmesh/goto_frontier":
                 result = self.server.service.navmesh_goto_frontier(
                     value.get("id") if value.get("id") is not None else value.get("frontier_id"),
+                )
+            elif self.path == "/worldmodel/navmesh/goto_zone":
+                result = self.server.service.navmesh_goto_zone(
+                    value.get("id") if value.get("id") is not None else value.get("zone_id"),
                 )
             elif self.path == "/worldmodel/navmesh/explore":
                 result = self.server.service.navmesh_explore()

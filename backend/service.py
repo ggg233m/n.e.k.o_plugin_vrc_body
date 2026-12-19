@@ -683,12 +683,44 @@ class BackendService:
             return {"ok": False, "reason": "frontier_id_required"}
         return self.navmesh.goto_frontier(str(frontier_id))
 
+    def navmesh_zones(self, limit: Any = 6) -> dict[str, Any]:
+        try:
+            lim = max(1, min(16, int(limit)))
+        except (TypeError, ValueError):
+            lim = 6
+        return self.navmesh.list_zones(limit=lim)
+
+    def navmesh_goto_zone(self, zone_id: Any) -> dict[str, Any]:
+        if zone_id is None or not str(zone_id).strip():
+            return {"ok": False, "reason": "zone_id_required"}
+        return self.navmesh.goto_zone(str(zone_id))
+
+    def navmesh_goto_relative(
+        self,
+        direction: Any = None,
+        bearing_deg: Any = None,
+        dist_m: Any = 3.0,
+    ) -> dict[str, Any]:
+        try:
+            dm = float(dist_m)
+        except (TypeError, ValueError):
+            return {"ok": False, "reason": "dist_m_must_be_number"}
+        bd: float | None = None
+        if bearing_deg is not None and str(bearing_deg).strip() != "":
+            try:
+                bd = float(bearing_deg)
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "bearing_deg_must_be_number"}
+        dir_s = None if direction is None or not str(direction).strip() else str(direction).strip()
+        return self.navmesh.goto_relative(direction=dir_s, bearing_deg=bd, dist_m=dm)
+
     def navmesh_recall_keyframes(
         self,
         *,
         entity_id: Any = None,
         query: Any = None,
         frontier_id: Any = None,
+        zone_id: Any = None,
         x: Any = None,
         y: Any = None,
         kf_id: Any = None,
@@ -724,7 +756,8 @@ class BackendService:
         eid_s = None if entity_id is None or not str(entity_id).strip() else str(entity_id).strip()
         q_s = None if query is None or not str(query).strip() else str(query).strip()
         fid_s = None if frontier_id is None or not str(frontier_id).strip() else str(frontier_id).strip()
-        if ki is None and eid_s is None and q_s is None and fid_s is None and fx is None:
+        zid_s = None if zone_id is None or not str(zone_id).strip() else str(zone_id).strip()
+        if ki is None and eid_s is None and q_s is None and fid_s is None and zid_s is None and fx is None:
             return {"ok": False, "reason": "target_required", "keyframes": []}
 
         def _resolve_world_id(cur_wid: str | None) -> str | None:
@@ -766,7 +799,7 @@ class BackendService:
         cur_res: dict[str, Any] = {"ok": False, "keyframes": []}
         if getattr(self.navmesh, "running", False):
             cur_res = self.navmesh.recall_keyframes(
-                entity_id=eid_s, query=q_s, frontier_id=fid_s, x=fx, y=fy, kf_id=ki,
+                entity_id=eid_s, query=q_s, frontier_id=fid_s, zone_id=zid_s, x=fx, y=fy, kf_id=ki,
                 radius_m=rad, limit=lim,
             )
         items = list(cur_res.get("keyframes") or ())
@@ -786,7 +819,7 @@ class BackendService:
             out["reason"] = "navmesh_not_running"
 
         if include_history:
-            if fx is not None or fid_s is not None:
+            if fx is not None or fid_s is not None or zid_s is not None:
                 out["history_skipped_reason"] = "different_session_frames"
             elif (eid_s or q_s) and wid:
                 need = max(0, lim - len(items))
@@ -814,12 +847,12 @@ class BackendService:
     def navmesh_stop(self) -> dict[str, Any]:
         return {"ok": True, **self.navmesh.stop()}
 
-    def navmesh_goto(self, x: Any, y: Any) -> dict[str, Any]:
+    def navmesh_goto(self, x: Any, y: Any, clamp: bool = False) -> dict[str, Any]:
         try:
             fx, fy = float(x), float(y)
         except (TypeError, ValueError):
             return {"ok": False, "reason": "x_y_must_be_numbers"}
-        return self.navmesh.goto(fx, fy)
+        return self.navmesh.goto(fx, fy, clamp=bool(clamp))
 
     def navmesh_explore(self) -> dict[str, Any]:
         return self.navmesh.explore()
