@@ -227,6 +227,7 @@ class OnlineNavConfig:
     local_avoid: bool = True
     cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
     obstacle_escape: bool = True     # goto/explore 遇到 start_obstacle/start_too_narrow 时，转向最近 center 并在双目+栅格确认安全后缓行脱困
+    bump_barrier_detect: bool = True # 透明玻璃/空气墙检测：无双目障碍却持续前推零位移时，记录会话级物理碰壁障碍并触发重规划
     explore_speed_scale: float = 0.7 # 探索闲逛时的速度倍率（goto 仍 1.0），更贴近玩家自然移动节奏
     explore_pause_s: float = 1.0     # 到达前沿后短暂停顿张望（秒；同时后台规划下一前沿并补帧）
     radius_m: float = 0.25
@@ -1839,6 +1840,12 @@ class OnlineNavigator:
         self._near_pts = 0
         self._clearance: tuple[float, float, float] = (9.9, 9.9, 9.9)
         self._floor_safe: tuple[bool, int, int, bool] = (False, 0, 0, False)
+        self._stereo_pts_snap: tuple[float, np.ndarray, tuple[float, float, float, int, int]] | None = None
+        self._person_bboxes_fn: Callable[[], list[tuple[float, float, float, float]]] | None = getattr(self, "_person_bboxes_fn", None)
+        self._push_stall_origin: tuple[float, float] | None = None
+        self._push_stall_s: float = 0.0
+        self._push_stall_prev_t: float = -math.inf
+        self._push_bump_cd_until: float = -math.inf
         self._blind_exit_origin: tuple[float, float] | None = None
         self._blind_exit_since = -math.inf
         self._blind_exit_scan_since = -math.inf
@@ -2611,15 +2618,17 @@ class OnlineNavigator:
         *,
         on_committed: Callable[[dict[str, Any]], None],
         should_abort: Callable[[], bool],
+        exclude_bboxes_norm: Sequence[tuple[float, float, float, float]] = (),
     ) -> bool:
         submit_fn = worker.submit
         kwargs: dict[str, Any] = {"on_committed": on_committed}
         try:
             params = inspect.signature(submit_fn).parameters
-            if "should_abort" in params or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
+            has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "should_abort" in params or has_vk:
                 kwargs["should_abort"] = should_abort
+            if exclude_bboxes_norm and ("exclude_bboxes_norm" in params or has_vk):
+                kwargs["exclude_bboxes_norm"] = tuple(exclude_bboxes_norm)
         except (TypeError, ValueError):
             pass
         return bool(submit_fn(ticket, rgb, pts, intr, sm, **kwargs))
@@ -4110,6 +4119,12 @@ class OnlineNavigator:
                                 self._floor_safe = fsafe
                                 self._stereo_at = tick
                                 self._stereo_ms = near_state[3]
+                                self._stereo_pts_snap = (
+                                    tick,
+                                    pts[::4] if len(pts) > 4000 else pts,
+                                    (float(sensors.fx), float(sensors.cx), float(sensors.cy),
+                                     int(pair[0].shape[1]), int(pair[0].shape[0])),
+                                )
                             if new_kf:
                                 if inline_fp is not None:
                                     self._last_kf_stereo_fp = inline_fp
@@ -4243,6 +4258,9 @@ class OnlineNavigator:
         self._obs_esc_done_at = -math.inf
         self._obs_esc_done_updates = -1
         self._obs_esc_done_kf = -1
+        self._push_stall_origin = None
+        self._push_stall_s = 0.0
+        self._push_stall_prev_t = -math.inf
 
     def _update_fall_state(self, tick: float, T_dr: np.ndarray) -> None:
         """检测持续自由落体（掉出地图）与落地/重生事件，避免污染既有地图并触发重定位。
@@ -4511,6 +4529,11 @@ class OnlineNavigator:
                     self._stereo_at = tick
                     self._stereo_ms = (t3 - t0) * 1000.0
                     self._stereo_stages.append(stage)
+                    self._stereo_pts_snap = (
+                        tick,
+                        pts[::4] if len(pts) > 4000 else pts,
+                        (float(fx), float(cx), float(cy), int(left.shape[1]), int(left.shape[0])),
+                    )
                 if kf_kind is None:
                     continue
                 if self._is_stale(gen, stop_ev):
@@ -4941,9 +4964,17 @@ class OnlineNavigator:
                                                         res, sm=_sm, gen=_gen, sid=_sid, stop_ev=_stop,
                                                     )
 
+                                                excl_boxes: tuple[tuple[float, float, float, float], ...] = ()
+                                                pb_fn = getattr(self, "_person_bboxes_fn", None)
+                                                if callable(pb_fn):
+                                                    try:
+                                                        excl_boxes = tuple(pb_fn() or ())
+                                                    except Exception:  # noqa: BLE001
+                                                        excl_boxes = ()
                                                 if not self._submit_semantic_vlm(
                                                     live_worker, tk, s_rgb, pts.copy(), intr_obj, sm,
                                                     on_committed=_on_done, should_abort=_should_abort,
+                                                    exclude_bboxes_norm=excl_boxes,
                                                 ):
                                                     sm.release_ticket(tk)
                                             else:
@@ -5849,6 +5880,46 @@ class OnlineNavigator:
                 with self._nav_lock:
                     if self._avoid_reset_gen == step_avoid_gen:
                         self._last_step = dict(step_info)
+        # 透明玻璃 / 空气墙碰壁闭环：双目前方无障碍（dc >= 1.2 m）且持续下发前进（>= 0.25）超过 1.8 s，
+        # 但 VRChat OSC 实测速度近零且位移 < 0.12 m -> 判定正撞在透明碰撞体上，记入会话级物理障碍并立刻重规划。
+        if (c.bump_barrier_detect and not blind_active and forward >= 0.25
+                and not near_eff and dc >= 1.2 and out.get("state") == "following"
+                and cur_xy is not None and th_cur is not None and ng_cur is not None
+                and v_cur < 0.08 and tick >= self._push_bump_cd_until):
+            if self._push_stall_origin is None:
+                self._push_stall_origin = cur_xy
+                self._push_stall_s = 0.0
+                self._push_stall_prev_t = tick
+            elif math.hypot(cur_xy[0] - self._push_stall_origin[0], cur_xy[1] - self._push_stall_origin[1]) >= 0.12:
+                self._push_stall_origin = cur_xy
+                self._push_stall_s = 0.0
+                self._push_stall_prev_t = tick
+            else:
+                dt_p = tick - self._push_stall_prev_t
+                if 0.0 < dt_p <= 0.5:
+                    self._push_stall_s += dt_p
+                self._push_stall_prev_t = tick
+                if self._push_stall_s >= 1.8:
+                    bump_r = 0.35
+                    bump_off = bump_r + float(getattr(self.session, "radius_m", 0.25)) + 0.15
+                    bx_w = cur_xy[0] + math.cos(th_cur) * bump_off
+                    by_w = cur_xy[1] + math.sin(th_cur) * bump_off
+                    with self._nav_lock:
+                        note_fn = getattr(self.session, "note_physical_bump", None)
+                        if callable(note_fn):
+                            note_fn(bx_w, by_w, radius_m=bump_r, promote_hits=1)
+                        step_info["bump_barrier_added"] = [round(bx_w, 2), round(by_w, 2)]
+                        if self._avoid_reset_gen == step_avoid_gen:
+                            self._last_step = dict(step_info)
+                    self._push_stall_origin = None
+                    self._push_stall_s = 0.0
+                    self._push_stall_prev_t = -math.inf
+                    self._push_bump_cd_until = tick + 2.5
+                    self._request_map_update()
+        else:
+            self._push_stall_origin = None
+            self._push_stall_s = 0.0
+            self._push_stall_prev_t = -math.inf
         if forward <= 0.0 and turn_rate == 0.0:
             self._halt()
             return
@@ -6076,6 +6147,7 @@ class OnlineNavigator:
         include_neighbors: bool = True,
         include_overhead: bool = False,
         include_props: bool = True,
+        affordance: str | None = None,
     ) -> dict[str, Any]:
         sm = self._semantic
         if sm is None:
@@ -6090,6 +6162,7 @@ class OnlineNavigator:
         est = self._est()
         here = tuple(est["xy"]) if est.get("state") == "localized" else None
         has_q = bool(query and str(query).strip())
+        aff_q = None if affordance is None or not str(affordance).strip() else str(affordance).strip().lower()
         if has_q:
             ents = sm.query_landmark(
                 str(query),
@@ -6102,6 +6175,8 @@ class OnlineNavigator:
                 ents = [e for e in ents if e.get("category") == category]
             if not include_props:
                 ents = [e for e in ents if e.get("tier") != "prop"]
+            if aff_q is not None:
+                ents = [e for e in ents if aff_q in (e.get("affordances") or ())]
         else:
             list_kw: dict[str, Any] = {
                 "navigable_only": navigable_only,
@@ -6109,16 +6184,20 @@ class OnlineNavigator:
                 "include_neighbors": include_neighbors,
                 "include_overhead": include_overhead,
             }
-            if not include_props:
-                try:
-                    lp = inspect.signature(sm.list_landmarks).parameters
-                    if "include_props" in lp or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in lp.values()):
-                        list_kw["include_props"] = False
-                except (TypeError, ValueError):
-                    pass
+            try:
+                lp = inspect.signature(sm.list_landmarks).parameters
+                has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in lp.values())
+                if not include_props and ("include_props" in lp or has_vk):
+                    list_kw["include_props"] = False
+                if aff_q is not None and ("affordance" in lp or has_vk):
+                    list_kw["affordance"] = aff_q
+            except (TypeError, ValueError):
+                pass
             ents = sm.list_landmarks(**list_kw)
             if not include_props:
                 ents = [e for e in ents if e.get("tier") != "prop"]
+            if aff_q is not None:
+                ents = [e for e in ents if aff_q in (e.get("affordances") or ())]
         if here is not None:
             for e in ents:
                 e["dist_m"] = round(math.hypot(e["center_map_world"][0] - here[0],
@@ -6386,6 +6465,86 @@ class OnlineNavigator:
             return f"Z{raw}"
         return raw
 
+    def estimate_bbox_world(
+        self,
+        bbox_norm: Sequence[float],
+        *,
+        max_age_s: float = 2.0,
+        fov_h_deg: float = 102.45,
+    ) -> dict[str, Any] | None:
+        """结合最新双目点云与当前位姿，为归一化 2D 框（``[x1, y1, x2, y2] ∈ 0..1``）估计 3D 距离、方位与地图系坐标。
+
+        双目不可用或框内有效点不足时，优雅回退为仅水平方位角（``range_source="bbox_angle"``）。
+        """
+        if not isinstance(bbox_norm, (list, tuple)) or len(bbox_norm) < 4:
+            return None
+        try:
+            x1, y1, x2, y2 = (float(bbox_norm[i]) for i in range(4))
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+            return None
+        x1, x2 = max(0.0, min(1.0, min(x1, x2))), max(0.0, min(1.0, max(x1, x2)))
+        y1, y2 = max(0.0, min(1.0, min(y1, y2))), max(0.0, min(1.0, max(y1, y2)))
+        bw, bh = x2 - x1, y2 - y1
+        if bw <= 1e-4 or bh <= 1e-4:
+            return None
+        with self._state_lock:
+            snap = self._stereo_pts_snap
+        est = self._est()
+        loc_ok = est.get("state") == "localized" and est.get("xy") is not None
+        here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
+        th_raw = est.get("theta") if loc_ok else None
+        theta = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
+
+        now = self._clock()
+        if snap is not None and (now - snap[0]) <= float(max_age_s):
+            _ts, pts_tr, (fx, cx, cy, w_i, h_i) = snap
+            if len(pts_tr) >= 12 and w_i > 0 and h_i > 0 and fx > 1.0:
+                pts_w = np.asarray(pts_tr, dtype=np.float32) * float(self.cfg.world_scale)
+                x_f = pts_w[:, 0]
+                ok_d = (x_f >= 0.35) & (x_f <= 12.0)
+                if np.any(ok_d):
+                    sub = pts_w[ok_d]
+                    u = fx * (-sub[:, 1] / sub[:, 0]) + cx
+                    v = fx * (-sub[:, 2] / sub[:, 0]) + cy
+                    u_lo, u_hi = (x1 + 0.20 * bw) * w_i, (x2 - 0.20 * bw) * w_i
+                    v_lo, v_hi = (y1 + 0.15 * bh) * h_i, (y2 - 0.15 * bh) * h_i
+                    in_b = (u >= u_lo) & (u <= u_hi) & (v >= v_lo) & (v <= v_hi)
+                    if int(np.count_nonzero(in_b)) >= 12:
+                        sel = sub[in_b]
+                        # 35 分位前向距离抗人物肩后背景穿透，中位横向偏移稳方位
+                        dx_c = float(np.percentile(sel[:, 0], 35.0))
+                        dy_c = float(np.median(sel[:, 1]))
+                        dist_m = math.hypot(dx_c, dy_c)
+                        b_deg = int(round(math.degrees(math.atan2(dy_c, dx_c))))
+                        d_lbl = self._bearing_label((0.0, 0.0), 0.0, (dx_c, dy_c))[0]
+                        xy_w: list[float] | None = None
+                        if here is not None and theta is not None:
+                            ct, st_v = math.cos(theta), math.sin(theta)
+                            wx = here[0] + ct * dx_c - st_v * dy_c
+                            wy = here[1] + st_v * dx_c + ct * dy_c
+                            xy_w = [round(wx, 2), round(wy, 2)]
+                        return {
+                            "dist_m": round(dist_m, 2),
+                            "dir": d_lbl,
+                            "bearing_deg": b_deg,
+                            "xy_m": xy_w,
+                            "range_source": "stereo_3d",
+                        }
+        # 兜底：无有效双目点时按归一化水平中心角给方位
+        cx_n = 0.5 * (x1 + x2)
+        b_deg = int(round((0.5 - cx_n) * float(fov_h_deg)))
+        b_rad = math.radians(b_deg)
+        d_lbl = self._bearing_label((0.0, 0.0), 0.0, (math.cos(b_rad), math.sin(b_rad)))[0]
+        return {
+            "dist_m": None,
+            "dir": d_lbl,
+            "bearing_deg": b_deg,
+            "xy_m": None,
+            "range_source": "bbox_angle",
+        }
+
     def _build_zone_list(
         self, ng: Any, here: tuple[float, float], theta: float | None, *,
         limit: int = 6, exclude_xy: Sequence[tuple[float, float]] = (),
@@ -6402,6 +6561,7 @@ class OnlineNavigator:
         sm = self._semantic
         ents: list[dict[str, Any]] = []
         kf_sums: dict[int, str] = {}
+        kf_rzs: dict[int, str] = {}
         if sm is not None:
             try:
                 ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
@@ -6413,8 +6573,32 @@ class OnlineNavigator:
                     kf_sums = dict(ks_fn() or {})
                 except Exception:  # noqa: BLE001
                     kf_sums = {}
+            rz_fn = getattr(sm, "keyframe_room_zones", None)
+            if callable(rz_fn):
+                try:
+                    kf_rzs = dict(rz_fn() or {})
+                except Exception:  # noqa: BLE001
+                    kf_rzs = {}
 
-        def _zone_semantics(gx: float, gy: float, tkf: int | None) -> tuple[str | None, list[str], str | None]:
+        def _pick_nearest_kf_val(tbl: dict[int, str], gx: float, gy: float, tkf: int | None, max_len: int) -> str | None:
+            if not tbl:
+                return None
+            val: str | None = None
+            if tkf is not None and int(tkf) in tbl:
+                val = tbl[int(tkf)]
+            else:
+                best_d = 5.0
+                for k_s, txt_s in tbl.items():
+                    kp = kf_poses.get(int(k_s))
+                    if kp is None or not txt_s:
+                        continue
+                    dk = math.hypot(float(kp[0]) - gx, float(kp[1]) - gy)
+                    if dk < best_d:
+                        best_d = dk
+                        val = txt_s
+            return " ".join(str(val).strip().split())[:max_len] if val else None
+
+        def _zone_semantics(gx: float, gy: float, tkf: int | None) -> tuple[str | None, list[str], str | None, str | None]:
             maj: list[tuple[float, int, str, str]] = []
             prp: list[tuple[float, int, str, str]] = []
             for e in ents:
@@ -6443,23 +6627,9 @@ class OnlineNavigator:
                     top_lbls.append(lb.strip())
                     if len(top_lbls) >= 3:
                         break
-            z_sum: str | None = None
-            if kf_sums:
-                if tkf is not None and int(tkf) in kf_sums:
-                    z_sum = kf_sums[int(tkf)]
-                else:
-                    best_d = 5.0
-                    for k_s, txt_s in kf_sums.items():
-                        kp = kf_poses.get(int(k_s))
-                        if kp is None or not txt_s:
-                            continue
-                        dk = math.hypot(float(kp[0]) - gx, float(kp[1]) - gy)
-                        if dk < best_d:
-                            best_d = dk
-                            z_sum = txt_s
-                if z_sum:
-                    z_sum = " ".join(str(z_sum).strip().split())[:100]
-            return near_lbl, top_lbls, z_sum
+            z_sum = _pick_nearest_kf_val(kf_sums, gx, gy, tkf, 100)
+            z_rz = _pick_nearest_kf_val(kf_rzs, gx, gy, tkf, 32)
+            return near_lbl, top_lbls, z_sum, z_rz
 
         items: list[dict[str, Any]] = []
         choices: dict[str, dict[str, Any]] = {}
@@ -6473,7 +6643,7 @@ class OnlineNavigator:
             d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
             tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
             anc_kf, anc_local = self._make_kf_anchor(gx, gy, {k_orig: kf_poses[k_orig]})
-            z_near, z_lms, z_sum = _zone_semantics(gx, gy, tkf)
+            z_near, z_lms, z_sum, z_rz = _zone_semantics(gx, gy, tkf)
             rec = {
                 "id": "origin",
                 "kind": "origin",
@@ -6483,6 +6653,7 @@ class OnlineNavigator:
                 "bearing_deg": b_deg,
                 "clearance_m": round(cl_v, 2),
                 "near": z_near,
+                "room_zone": z_rz,
                 "landmarks": z_lms,
                 "summary": z_sum,
                 "thumb_kf": tkf,
@@ -6497,7 +6668,7 @@ class OnlineNavigator:
             d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
             tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
             anc_kf, anc_local = self._make_kf_anchor(gx, gy, kf_poses)
-            z_near, z_lms, z_sum = _zone_semantics(gx, gy, tkf)
+            z_near, z_lms, z_sum, z_rz = _zone_semantics(gx, gy, tkf)
             rec = {
                 "id": zid,
                 "kind": "open_space",
@@ -6507,6 +6678,7 @@ class OnlineNavigator:
                 "bearing_deg": b_deg,
                 "clearance_m": round(cl_v, 2),
                 "near": z_near,
+                "room_zone": z_rz,
                 "landmarks": z_lms,
                 "summary": z_sum,
                 "thumb_kf": tkf,
@@ -6935,6 +7107,8 @@ class OnlineNavigator:
         seen_scene: set[str] = set()
         for z in z_ordered:
             zid = "ORG" if z.get("kind") == "origin" else str(z.get("id") or "?")
+            z_rz_s = _clean_lbl(z.get("room_zone"), 22)
+            z_head = f"{zid}[{z_rz_s}]" if z_rz_s else zid
             z_lms = [lb for lb in (_clean_lbl(x, 22) for x in (z.get("landmarks") or ())) if lb][:3]
             if z_lms:
                 z_desc = ", ".join(z_lms)[:48].rstrip(", ")
@@ -6942,7 +7116,7 @@ class OnlineNavigator:
                 near_raw = z.get("near")
                 near_base = re.sub(r"\s*\(\d+(?:\.\d+)?m\)\s*$", "", str(near_raw)).strip() if near_raw else ""
                 z_desc = (_clean_lbl(near_base, 24) if near_base else "") or ("start" if zid == "ORG" else "open")
-            z_static_parts.append(f"{zid}({z_desc})")
+            z_static_parts.append(f"{z_head}({z_desc})")
             z_sum_s = _clean_lbl(z.get("summary"), 72)
             if z_sum_s and z_sum_s.lower() not in seen_scene and len(scene_parts) < 2:
                 seen_scene.add(z_sum_s.lower())
@@ -6952,12 +7126,33 @@ class OnlineNavigator:
             latest_s = _clean_lbl(kf_sums_ctx.get(latest_k), 96)
             if latest_s:
                 scene_parts.append(latest_s)
+        _aff_pri = {"portal": 0, "mirror": 1, "door": 2, "screen": 3, "sit": 4, "interact": 5}
+        inter_cands = [
+            e for e in ents
+            if e.get("tier") != "prop" and isinstance(e.get("affordances"), (list, tuple)) and len(e["affordances"]) > 0
+        ]
+        inter_cands.sort(key=lambda e: (
+            min((_aff_pri.get(str(a), 9) for a in (e.get("affordances") or ())), default=9),
+            -len(e.get("kf_ids") or ()),
+            str(e.get("entity_id") or ""),
+        ))
+        interact_parts: list[str] = []
+        interact_items: list[dict[str, Any]] = []
+        for e in inter_cands[:8]:
+            lbl_i = _clean_lbl(e.get("label"), 20) or "?"
+            eid_i = str(e.get("entity_id") or "")
+            affs_i = [str(a) for a in (e.get("affordances") or ()) if str(a)][:2]
+            if affs_i:
+                interact_parts.append(f"{lbl_i}[{','.join(affs_i)}]({eid_i})")
+                interact_items.append({"id": eid_i, "label": lbl_i, "affordances": affs_i})
         past_clean = sorted({lb for lb in (_clean_lbl(x, 24).lower() for x in past_labels) if lb})[:16]
         static_lines = [
             f"[MAP world={_clean_lbl(world_key, 32)} free~={free_bucket}m2 {ent_tag}]",
         ]
         if z_static_parts:
             static_lines.append("ZONES: " + " | ".join(z_static_parts))
+        if interact_parts:
+            static_lines.append("INTERACT: " + " | ".join(interact_parts))
         if scene_parts:
             static_lines.append("SCENE: " + " | ".join(scene_parts))
         if past_clean:
@@ -6989,6 +7184,7 @@ class OnlineNavigator:
                 "goal_xy_m": [round(gx, 2), round(gy, 2)],
                 "dist_m": d_m, "dir": d_lbl, "bearing_deg": b_deg,
                 "near": z.get("near"),
+                "room_zone": z.get("room_zone"),
                 "landmarks": list(z.get("landmarks") or ()),
                 "summary": z.get("summary"),
             })
@@ -7081,6 +7277,7 @@ class OnlineNavigator:
                     matched_lm.append({
                         "id": e.get("entity_id"), "label": _clean_lbl(e.get("label"), 24),
                         "tier": str(e.get("tier") or "major"),
+                        "affordances": list(e.get("affordances") or ()),
                         "note": _clean_lbl(e.get("note"), 48) or None,
                         "dist_m": d_m, "dir": d_lbl, "best_kf": e.get("best_kf_id"),
                     })
@@ -7110,6 +7307,7 @@ class OnlineNavigator:
             "observed_free_m2": round(free_m2, 1),
             "near_landmarks": near_items,
             "near_props_omitted": near_props_omitted,
+            "interactive_landmarks": interact_items,
             "zones": zones_rel,
             "frontiers": frontiers_rel,
             "matched_landmarks": matched_lm,

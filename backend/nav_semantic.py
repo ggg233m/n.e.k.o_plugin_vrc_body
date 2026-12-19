@@ -278,6 +278,7 @@ class LocalObservation:
     miss_kfs: list[int] = field(default_factory=list)
     roll_ccw_deg: float = 0.0
     note: str = ""
+    affordances: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -303,6 +304,7 @@ class LocalObservation:
             "local_pts_lvl_world": self.local_pts_lvl_world,
             "local_z_lvl_range": self.local_z_lvl_range,
             "note": self.note,
+            "affordances": list(self.affordances),
         }
 
     @classmethod
@@ -330,10 +332,80 @@ class LocalObservation:
             local_z_lvl_range=[float(v) for v in d.get("local_z_lvl_range") or [-1.0, 0.0]],
             roll_ccw_deg=float(d.get("roll_ccw_deg") or 0.0),
             note=str(d.get("note") or "").strip()[:160],
+            affordances=normalize_affordances(
+                d.get("affordances"), label=str(d["label"]), category=str(d["category"]),
+            ),
         )
 
 
 _MAJOR_ENTITY_CATEGORIES = frozenset({"furniture", "mirror", "doorway", "portal", "hazard_zone"})
+VALID_AFFORDANCES: tuple[str, ...] = ("sit", "mirror", "portal", "door", "screen", "interact")
+_VALID_AFFORDANCE_SET = frozenset(VALID_AFFORDANCES)
+_SIT_LABEL_RE = re.compile(r"\b(sofa|couch|chair|stool|bench|ottoman|armchair|seat|beanbag|loveseat|recliner|cushion)\b", re.IGNORECASE)
+_DOOR_LABEL_RE = re.compile(r"\b(door|doorway|gate|archway|entrance|exit)\b", re.IGNORECASE)
+_SCREEN_LABEL_RE = re.compile(r"\b(tv|television|screen|monitor|video player|projector|whiteboard|display board)\b", re.IGNORECASE)
+
+
+def normalize_affordances(
+    raw: Any = None,
+    *,
+    label: str = "",
+    category: str = "",
+) -> list[str]:
+    """规范化 VLM 交互属性标签，并对显而易见的家具/镜子/门/传送门/屏幕补齐保守兜底推断。"""
+    found: set[str] = set()
+    if isinstance(raw, str):
+        raw_items: Iterable[Any] = [raw]
+    elif isinstance(raw, (list, tuple, set)):
+        raw_items = raw
+    else:
+        raw_items = ()
+    for item in raw_items:
+        tok = str(item or "").strip().lower()
+        if tok in _VALID_AFFORDANCE_SET:
+            found.add(tok)
+    cat_l = str(category or "").strip().lower()
+    lbl_l = str(label or "").strip().lower()
+    if cat_l == "mirror" or "mirror" in lbl_l:
+        found.add("mirror")
+    if cat_l == "portal" or "portal" in lbl_l:
+        found.add("portal")
+    if cat_l == "doorway" or _DOOR_LABEL_RE.search(lbl_l):
+        found.add("door")
+    if _SIT_LABEL_RE.search(lbl_l):
+        found.add("sit")
+    if _SCREEN_LABEL_RE.search(lbl_l):
+        found.add("screen")
+    return [a for a in VALID_AFFORDANCES if a in found]
+
+
+def _bbox_overlaps_excluded(box_1000: Sequence[float], excluded_norm: Sequence[Sequence[float]]) -> bool:
+    """判断 0..1000 语义框是否与任意 0..1 动态人物框高度重叠（避免把静止玩家建成静态家具）。"""
+    if not excluded_norm or len(box_1000) < 4:
+        return False
+    x1, y1, x2, y2 = (float(box_1000[i]) / 1000.0 for i in range(4))
+    if x2 <= x1 or y2 <= y1:
+        return False
+    area_b = (x2 - x1) * (y2 - y1)
+    cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+    for eb in excluded_norm:
+        if not isinstance(eb, (list, tuple)) or len(eb) < 4:
+            continue
+        ex1, ey1, ex2, ey2 = (float(eb[i]) for i in range(4))
+        if ex2 <= ex1 or ey2 <= ey1:
+            continue
+        ix1, iy1 = max(x1, ex1), max(y1, ey1)
+        ix2, iy2 = min(x2, ex2), min(y2, ey2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        inter = (ix2 - ix1) * (iy2 - iy1)
+        area_e = (ex2 - ex1) * (ey2 - ey1)
+        iou = inter / max(1e-9, area_b + area_e - inter)
+        if iou >= 0.45:
+            return True
+        if (ex1 <= cx <= ex2 and ey1 <= cy <= ey2) and (inter / max(1e-9, area_b)) >= 0.50:
+            return True
+    return False
 
 
 def classify_entity_tier(
@@ -389,6 +461,7 @@ class SemanticEntity:
     hard_kf_ids: list[int] = field(default_factory=list)
     tier: str = "major"
     note: str = ""
+    affordances: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -398,6 +471,7 @@ class SemanticEntity:
             "category": self.category,
             "tier": self.tier,
             "note": self.note,
+            "affordances": list(self.affordances),
             "hazard_level": self.hazard_level,
             "blocks_nav": self.blocks_nav,
             "navigable": self.navigable,
@@ -444,6 +518,7 @@ class IncrementalSemanticMap:
         self._observations: dict[str, LocalObservation] = {}
         self._obs_seq: int = 0
         self._kf_summaries: dict[int, str] = {}
+        self._kf_room_zones: dict[int, str] = {}
         self._entities: dict[str, SemanticEntity] = {}
         self._prev_obs_to_eid: dict[str, str] = {}
         self._prev_eid_size: dict[str, int] = {}
@@ -494,6 +569,7 @@ class IncrementalSemanticMap:
             self._applied_manh_conf = 0.0
             self._observations.clear()
             self._kf_summaries.clear()
+            self._kf_room_zones.clear()
             self._entities.clear()
             self._prev_obs_to_eid.clear()
             self._prev_eid_size.clear()
@@ -788,6 +864,8 @@ class IncrementalSemanticMap:
         *,
         now_s: float | None = None,
         scene_summary: str | None = None,
+        room_zone: str | None = None,
+        exclude_bboxes_norm: Sequence[Sequence[float]] = (),
     ) -> dict[str, Any]:
         """提交异步云端 VLM 返回的 2D 框：使用拍摄快照提取局部 3D OBB，并懒绑定此刻最新 ``T_map[kf_id]``。"""
         t_now = time.monotonic() if now_s is None else float(now_s)
@@ -808,9 +886,20 @@ class IncrementalSemanticMap:
             if g_rad is not None
             else None
         )
+        filtered_lms: list[dict[str, Any]] = []
+        masked_rej: list[dict[str, Any]] = []
+        if exclude_bboxes_norm:
+            for lm_item in landmarks:
+                bx = lm_item.get("bbox_2d") if isinstance(lm_item, dict) else None
+                if isinstance(bx, (list, tuple)) and _bbox_overlaps_excluded(bx, exclude_bboxes_norm):
+                    masked_rej.append({"label": str(lm_item.get("label") or ""), "reason": "dynamic_person_mask"})
+                else:
+                    filtered_lms.append(lm_item)
+        else:
+            filtered_lms = list(landmarks)
         # 在锁外做重几何计算（RANSAC / minAreaRect），避免阻塞主建图线程读取实体
         accepted, rejected, fmeta = extract_frame_obbs(
-            landmarks,
+            filtered_lms,
             pts_cam_track_snapshot,
             intrinsics,
             world_scale=c.world_scale,
@@ -821,6 +910,8 @@ class IncrementalSemanticMap:
             global_manhattan_yaw_rad=g_local_yaw,
             global_manhattan_conf=g_conf,
         )
+        if masked_rej:
+            rejected = list(rejected) + masked_rej
 
         with self._lock:
             if ticket.session_id != self._session_id:
@@ -840,6 +931,10 @@ class IncrementalSemanticMap:
                 sum_s = " ".join(str(scene_summary).strip().split())[:200]
                 if sum_s:
                     self._kf_summaries[int(ticket.kf_id)] = sum_s
+            if room_zone is not None:
+                rz_s = " ".join(str(room_zone).strip().lower().split())[:32]
+                if rz_s:
+                    self._kf_room_zones[int(ticket.kf_id)] = rz_s
             for rj in rejected:
                 self._rejected_total += 1
                 r_raw = str((rj.get("reason") if isinstance(rj, dict) else rj) or "unknown")
@@ -884,6 +979,7 @@ class IncrementalSemanticMap:
                     local_z_lvl_range=[round(float(min(zs)), 4), round(float(max(zs)), 4)],
                     roll_ccw_deg=ticket.roll_ccw_deg,
                     note=" ".join(str(lm.get("note") or "").strip().split())[:160],
+                    affordances=normalize_affordances(lm.get("affordances"), label=lbl, category=cat),
                 )
                 added += 1
 
@@ -1176,6 +1272,17 @@ class IncrementalSemanticMap:
                         note_str = str(ob_n.note).strip()
                         break
 
+            aff_counts: dict[str, int] = {}
+            best_affs: set[str] = set(best_o.affordances) if best_o is not None else set()
+            for oid in oids:
+                ob_a = self._observations.get(oid)
+                if ob_a is None:
+                    continue
+                for af in ob_a.affordances:
+                    aff_counts[af] = aff_counts.get(af, 0) + 1
+            voted_affs = [a for a in VALID_AFFORDANCES if aff_counts.get(a, 0) >= 2 or a in best_affs]
+            aff_list = normalize_affordances(voted_affs, label=lbl_str, category=cat_str)
+
             ent = SemanticEntity(
                 entity_id=chosen_eid,
                 label=lbl_str,
@@ -1200,6 +1307,7 @@ class IncrementalSemanticMap:
                 hard_kf_ids=hard_kf_ids,
                 tier=tier_str,
                 note=note_str,
+                affordances=aff_list,
             )
             ci = len(cluster_meta)
             cluster_meta.append((best_oid, oids, str(m["canonical_family"]), str(m["category"])))
@@ -1591,6 +1699,11 @@ class IncrementalSemanticMap:
         with self._lock:
             return dict(self._kf_summaries)
 
+    def keyframe_room_zones(self) -> dict[int, str]:
+        """返回已入库关键帧的房间/功能分区短名（只读快照）。"""
+        with self._lock:
+            return dict(self._kf_room_zones)
+
     def list_landmarks(
         self,
         *,
@@ -1599,8 +1712,10 @@ class IncrementalSemanticMap:
         include_neighbors: bool = False,
         include_overhead: bool = False,
         include_props: bool = True,
+        affordance: str | None = None,
     ) -> list[dict[str, Any]]:
-        """返回供高层 LLM 浏览的当前语义地标清单（默认过滤头顶/天花板吊饰 ``is_overhead``；``include_props=False`` 仅返主地标）。"""
+        """返回供高层 LLM 浏览的当前语义地标清单（默认过滤头顶/天花板吊饰 ``is_overhead``；支持 ``include_props=False`` 与 ``affordance`` 过滤）。"""
+        aff_q = None if affordance is None or not str(affordance).strip() else str(affordance).strip().lower()
         with self._lock:
             out = []
             for e in self._entities.values():
@@ -1611,6 +1726,8 @@ class IncrementalSemanticMap:
                 if navigable_only and not e.navigable:
                     continue
                 if category is not None and e.category != category:
+                    continue
+                if aff_q is not None and aff_q not in e.affordances:
                     continue
                 out.append(e.to_dict())
             out.sort(key=lambda d: (-len(d["kf_ids"]), d["entity_id"]))
@@ -1627,7 +1744,7 @@ class IncrementalSemanticMap:
         include_neighbors: bool = False,
         include_overhead: bool = False,
     ) -> list[dict[str, Any]]:
-        """按标签关键词、语义族或观察备注检索候选地标（若提供 ``ref_xy_world`` 则按距离升序，默认排除高空吊饰）。"""
+        """按标签关键词、语义族、交互属性或观察备注检索候选地标（若提供 ``ref_xy_world`` 则按距离升序，默认排除高空吊饰）。"""
         q_low = query.lower().strip()
         if not q_low:
             return []
@@ -1641,10 +1758,11 @@ class IncrementalSemanticMap:
                     continue
                 exact = (e.label == q_low) or (q_low in e.label)
                 fam_hit = (e.canonical_family == q_fam)
+                aff_hit = (q_low in e.affordances)
                 note_hit = bool(len(q_low) >= 3 and e.note and q_low in e.note.lower())
-                if not (exact or fam_hit or note_hit):
+                if not (exact or fam_hit or aff_hit or note_hit):
                     continue
-                pri = 0 if exact else (1 if fam_hit else 2)
+                pri = 0 if exact else (1 if (fam_hit or aff_hit) else 2)
                 dist = (
                     math.hypot(e.center_map_world[0] - ref_xy_world[0], e.center_map_world[1] - ref_xy_world[1])
                     if ref_xy_world is not None
@@ -1790,8 +1908,10 @@ class IncrementalSemanticMap:
                 "entities_ground": sum(1 for e in self._entities.values() if not e.is_overhead),
                 "entities_major": sum(1 for e in self._entities.values() if not e.is_overhead and e.tier != "prop"),
                 "entities_prop": sum(1 for e in self._entities.values() if not e.is_overhead and e.tier == "prop"),
+                "entities_interactive": sum(1 for e in self._entities.values() if not e.is_overhead and bool(e.affordances)),
                 "entities_overhead": sum(1 for e in self._entities.values() if e.is_overhead),
                 "kf_summaries": len(self._kf_summaries),
+                "kf_room_zones": len(self._kf_room_zones),
                 "multi_view_fused": sum(1 for e in self._entities.values() if len(e.kf_ids) >= 2),
                 "hard_hazards": sum(
                     1 for e in self._entities.values()
@@ -1862,6 +1982,7 @@ class IncrementalSemanticMap:
                 ],
                 "poses": {str(k): self._poses[k].tolist() for k in sorted(anchored_kfs) if k in self._poses},
                 "kf_summaries": {str(k): v for k, v in sorted(self._kf_summaries.items()) if v},
+                "kf_room_zones": {str(k): v for k, v in sorted(self._kf_room_zones.items()) if v},
                 "observations": [o.to_dict() for o in self._observations.values()],
                 "entities": [e.to_dict() for e in self._entities.values()],
             }
@@ -1899,6 +2020,11 @@ class IncrementalSemanticMap:
         sm._kf_summaries = {
             int(k): " ".join(str(v).strip().split())[:200]
             for k, v in (data.get("kf_summaries") or {}).items()
+            if str(v or "").strip()
+        }
+        sm._kf_room_zones = {
+            int(k): " ".join(str(v).strip().lower().split())[:32]
+            for k, v in (data.get("kf_room_zones") or {}).items()
             if str(v or "").strip()
         }
         for td in data.get("completed_tickets") or []:

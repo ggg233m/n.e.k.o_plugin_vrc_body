@@ -2414,6 +2414,9 @@ class NavSession:
         self.hazard_stamper: Callable[[NavGrid], int] | None = None
         # 跌落/悬崖记录：[(x_world, y_world, radius_m), ...]，本会话内持久刷为 OCC 且不随临时块撤回，防再次掉同一处。
         self._fall_hazards: list[tuple[float, float, float]] = []
+        # 物理碰壁/玻璃墙/空气墙记忆：[(x_world, y_world, radius_m, hits), ...]。
+        # hits >= 2 时在本会话内持久刷为 OCC（不随临时块撤回）；若身体实际穿过去则自动清除。
+        self._bump_barriers: list[tuple[float, float, float, int]] = []
         # 已到访/无进展/不可达前沿冷却表（explore_lite 风格黑名单）：[(anchor_or_None, fallback_xy, expires_at), ...]。
         # 挂关键帧锚点以便随回环平移，且跨连续 explore() 调用保留，防止在封不死的角落反复画圈。
         self._frontier_bl: list[tuple[Any, tuple[float, float], float]] = []
@@ -2638,6 +2641,83 @@ class NavSession:
                         painted += 1
         return painted
 
+    def note_physical_bump(
+        self,
+        x_world: float,
+        y_world: float,
+        *,
+        radius_m: float = 0.35,
+        promote_hits: int = 2,
+    ) -> bool:
+        """记录物理碰壁点（空气墙/玻璃/细栏杆）；同位置累计命中或 promote_hits<=1 时升级为会话级持久 OCC。
+
+        返回当前该碰壁点是否已激活（``hits >= 2``）。上限 24 个。
+        """
+        if not (math.isfinite(x_world) and math.isfinite(y_world)
+                and math.isfinite(radius_m) and radius_m > 0.05):
+            return False
+        x, y = float(x_world), float(y_world)
+        r = min(max(float(radius_m), 0.15), 0.85)
+        immediate = int(promote_hits) <= 1
+        for i, (ox, oy, orad, hits) in enumerate(self._bump_barriers):
+            if math.hypot(ox - x, oy - y) <= 0.45:
+                nhits = max(int(hits) + 1, 2 if immediate else int(hits) + 1)
+                self._bump_barriers[i] = (ox, oy, max(float(orad), r), min(nhits, 8))
+                return nhits >= 2
+        init_hits = 2 if immediate else 1
+        self._bump_barriers.append((x, y, r, init_hits))
+        if len(self._bump_barriers) > 24:
+            self._bump_barriers = self._bump_barriers[-24:]
+        return init_hits >= 2
+
+    def _stamp_bump_barriers(
+        self,
+        ng: NavGrid,
+        here: tuple[float, float] | None,
+        barriers: Sequence[tuple[float, float, float, int]],
+        cleared_coords: list[tuple[float, float]] | None = None,
+    ) -> tuple[int, int]:
+        """将已激活（``hits >= 2``）的物理碰壁障碍刷为 OCC；若身体已穿过其核心则记入 ``cleared_coords``。
+
+        返回 ``(active_count, painted_cells)``。不覆盖 ``here`` 脚下安全半径内格子以免自锁。
+        """
+        if not barriers:
+            return 0, 0
+        cw = ng.meta.cell_world_m
+        hx_cur = float(here[0]) if here is not None else 0.0
+        hy_cur = float(here[1]) if here is not None else 0.0
+        safe_r = float(self.radius_m) + 0.05
+        active = 0
+        painted = 0
+        for x, y, r, hits in barriers:
+            if int(hits) < 2:
+                continue
+            # 身体实际走入该碰壁圆心核心区 -> 证伪（门开了/误判），交由 apply() 清除
+            if here is not None and math.hypot(x - hx_cur, y - hy_cur) <= max(0.22, float(r) * 0.8):
+                if cleared_coords is not None:
+                    cleared_coords.append((float(x), float(y)))
+                continue
+            active += 1
+            rc = ng.to_cell((x, y))
+            if not ng.inside(rc):
+                continue
+            k = max(1, int(math.ceil(r / max(cw, 1e-6))))
+            r0, c0 = max(0, rc[0] - k), max(0, rc[1] - k)
+            r1 = min(ng.grid.shape[0], rc[0] + k + 1)
+            c1 = min(ng.grid.shape[1], rc[1] + k + 1)
+            for rr in range(r0, r1):
+                for cc in range(c0, c1):
+                    if ng.grid[rr, cc] == OCC:
+                        continue
+                    wx, wy = ng.to_world((rr, cc))
+                    if math.hypot(wx - x, wy - y) > r:
+                        continue
+                    if here is not None and math.hypot(wx - hx_cur, wy - hy_cur) <= safe_r:
+                        continue
+                    ng.grid[rr, cc] = OCC
+                    painted += 1
+        return active, painted
+
     def snapshot(self) -> dict[str, Any]:
         """``compute`` 需要的会话意图。调用方在锁里取，``compute`` 在锁外跑。"""
         self._sync_block_ids()
@@ -2650,6 +2730,7 @@ class NavSession:
             "blocks": [b for _, b in self._block_meta],
             "block_ids": [bid for bid, _ in self._block_meta],
             "fall_hazards": list(self._fall_hazards),
+            "bump_barriers": list(self._bump_barriers),
             "frontier_blacklist": self._resolved_frontier_bl(now),
             "exp_now": now,
             "exp_target_since": self._exp_target_since,
@@ -2708,6 +2789,10 @@ class NavSession:
         fall_hz = snap.get("fall_hazards") or ()
         if fall_hz:
             self._stamp_fall_hazards(ng, here, fall_hz)
+        bump_cleared: list[tuple[float, float]] = []
+        bump_active, _bump_cells = self._stamp_bump_barriers(
+            ng, here, snap.get("bump_barriers") or (), cleared_coords=bump_cleared
+        )
         # 临时障碍在锁外仅操作 snap 副本，不直接改写 self._blocks；删块由 apply() 在锁内按 gen+ID 合并。
         # 若当前位姿已走进某个临时障碍（或膨胀圈），说明该块已被身体证伪，标记待删避免自锁。
         snap_blocks: list[tuple[float, float, float]] = list(snap.get("blocks") or ())
@@ -2725,9 +2810,12 @@ class NavSession:
             "blocks_removed": frozenset(removed_ids),
             "blocks_painted": len(saved),
             "blocks_retracted": False,
+            "bump_barriers_cleared": tuple(bump_cleared),
         }
         info: dict[str, Any] = {"mode": mode, "grid": stats,
                                 "blocks": len(snap_blocks) - len(removed_idx)}
+        if bump_active > 0:
+            info["bump_barriers"] = bump_active
         if prior_info is not None:
             info["prior"] = prior_info
         if haz_n > 0:
@@ -3003,6 +3091,12 @@ class NavSession:
             self._blocks_painted = int(res["blocks_painted"])
         if res.get("blocks_retracted"):
             self._blocks_dropped = int(getattr(self, "_blocks_dropped", 0)) + 1
+        cleared_bumps = res.get("bump_barriers_cleared")
+        if cleared_bumps and self._bump_barriers:
+            self._bump_barriers = [
+                b for b in self._bump_barriers
+                if not any(math.hypot(b[0] - cx, b[1] - cy) <= 0.15 for cx, cy in cleared_bumps)
+            ]
         bl_add = res.get("frontier_blacklist_add")
         if bl_add:
             now_bl = float(self._clock())
@@ -3235,9 +3329,18 @@ class NavSession:
         self._block_marked_for = key
         self._stuck_xy = here
         if use_fwd is not None and math.hypot(use_fwd[0], use_fwd[1]) > 1e-6:
+            fn = math.hypot(use_fwd[0], use_fwd[1])
+            fx, fy = float(use_fwd[0]) / fn, float(use_fwd[1]) / fn
             self._blocked_fwd = (float(use_fwd[0]), float(use_fwd[1]))
             self._blocked_xy = (float(here[0]), float(here[1]))
             self._blocked_until = now + self.BLOCK_TTL_S
+            off = self.BLOCK_R_M + self.radius_m + 0.15
+            self.note_physical_bump(
+                float(here[0]) + fx * off,
+                float(here[1]) + fy * off,
+                radius_m=self.BLOCK_R_M,
+                promote_hits=2,
+            )
 
     def _stall_scan(self, est: dict[str, Any], state: str, reason: str,
                     idle: dict[str, float]) -> dict[str, Any] | None:

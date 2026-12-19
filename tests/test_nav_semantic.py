@@ -6404,3 +6404,339 @@ def test_scene_understanding_step1_summaries_tiers_and_zone_semantics(
     out_cli = __import__("json").loads(capsys.readouterr().out)
     assert got_p[0][1]["include_props"] == "0"
     assert out_cli["entities"][0]["tier"] == "major" and out_cli["entities"][0]["note"] == "large canvas"
+
+
+def test_scene_understanding_step2_players_and_step3_v4_affordances_bumps(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """场景理解第 2+3 步：双目 3D 玩家测距桥接与动态过滤、v4 room_zone/affordances/INTERACT 与物理碰壁记忆。"""
+    import importlib.util
+    import json
+    import math
+    import threading
+    from types import SimpleNamespace
+    from backend import nav_semantic_vlm
+    from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession
+    from backend.nav_obb import PinholeIntrinsics
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from backend.nav_semantic import IncrementalSemanticMap, SemanticConfig, normalize_affordances
+    from backend.nav_semantic_vlm import (
+        SemanticVlmWorker, build_semantic_system_prompt, query_cloud_vlm_landmarks,
+    )
+    from tests import _bootstrap  # noqa: F401
+    from neko_anyadance_body.backend.service import BackendService
+
+    # 1) Step 2A: estimate_bbox_world 双目 3D 测距（35 分位抗背景穿透）+ 陈旧回退 bbox_angle
+    clk = [10.0]
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0),
+        clock=lambda: clk[0],
+    )
+    nav._reset()
+    pose_xy = [1.0, 2.0]
+    pose_th = [math.pi / 2.0]
+    nav._est = lambda offset=None: {  # type: ignore[method-assign]
+        "state": "localized", "xy": list(pose_xy), "theta": pose_th[0], "sigma_m": 0.1,
+    }
+    intr = PinholeIntrinsics(width=720, height=405, fx=360.0, fy=360.0, cx=360.0, cy=202.5)
+    rng = np.random.default_rng(19)
+    # 目标人物在前方 x=2.5 m、左侧 y=0.6 m（60 点），肩后远景墙 x=6.0 m（30 点）
+    fg_pts = np.column_stack([
+        rng.uniform(2.45, 2.55, 60), rng.uniform(0.55, 0.65, 60), rng.uniform(-0.2, 0.2, 60),
+    ])
+    bg_pts = np.column_stack([
+        rng.uniform(5.9, 6.1, 30), rng.uniform(1.35, 1.55, 30), rng.uniform(-0.3, 0.3, 30),
+    ])
+    snap_pts = np.vstack([fg_pts, bg_pts]).astype(np.float32)
+    u_fg = intr.fx * (-fg_pts[:, 1] / fg_pts[:, 0]) + intr.cx
+    v_fg = intr.fy * (-fg_pts[:, 2] / fg_pts[:, 0]) + intr.cy
+    p_bbox_norm = [
+        max(0.0, float(u_fg.min() / intr.width) - 0.08),
+        max(0.0, float(v_fg.min() / intr.height) - 0.12),
+        min(1.0, float(u_fg.max() / intr.width) + 0.08),
+        min(1.0, float(v_fg.max() / intr.height) + 0.12),
+    ]
+    nav._stereo_pts_snap = (clk[0], snap_pts, (intr.fx, intr.cx, intr.cy, intr.width, intr.height))
+    r3d = nav.estimate_bbox_world(p_bbox_norm)
+    assert r3d is not None and r3d["range_source"] == "stereo_3d"
+    assert abs(float(r3d["dist_m"]) - math.hypot(2.5, 0.6)) < 0.25
+    assert r3d["bearing_deg"] > 0 and r3d["dir"] in ("front", "front-left", "left")
+    # theta=pi/2 时前向 +y、左侧 -x -> wx ≈ 1.0 - 0.6 = 0.4, wy ≈ 2.0 + 2.5 = 4.5
+    assert r3d["xy_m"] is not None and abs(r3d["xy_m"][0] - 0.4) < 0.25 and abs(r3d["xy_m"][1] - 4.5) < 0.25
+
+    # 双目超时回退 bbox_angle
+    clk[0] = 20.0
+    r_fb = nav.estimate_bbox_world(p_bbox_norm, max_age_s=2.0)
+    assert r_fb is not None and r_fb["range_source"] == "bbox_angle" and r_fb["dist_m"] is None and r_fb["bearing_deg"] > 0
+    clk[0] = 10.5
+
+    # 2) Step 2B: BackendService.navmesh_context() 玩家/头像桥接仅进 dynamic_text，不破坏 static_rev
+    g = np.full((100, 100), UNK, np.uint8)
+    g[10:90, 10:90] = FREE
+    ng = NavGrid(g, GridMeta(0.1, (0.0, 0.0), 1.0))
+    ng.build(0.25)
+    nav.session.ng = ng
+    nav.session.last = {"grid": {"observed_free_m2": 64.0}}
+    nav._kf_poses_snap = {1: (1.0, 2.0, math.pi / 2.0)}
+    nav._mem = SimpleNamespace(
+        thumb_ids=lambda: frozenset({1}),
+        status=lambda: {"world_id": "wrld_s23", "world_key": "wrld_s23", "session_id": "s23"},
+    )
+    fake_ents = [
+        {
+            "entity_id": "ent_b1", "label": "wooden bench", "category": "furniture", "tier": "major",
+            "affordances": ["sit"], "note": "near wall", "center_map_world": [2.5, 2.0, 0.4],
+            "kf_ids": [1, 2], "best_kf_id": 1,
+        },
+        {
+            "entity_id": "ent_m1", "label": "avatar mirror", "category": "mirror", "tier": "major",
+            "affordances": ["mirror"], "note": "", "center_map_world": [3.5, 2.0, 1.0],
+            "kf_ids": [1], "best_kf_id": 1,
+        },
+    ]
+    nav._semantic = SimpleNamespace(
+        revision=5,
+        list_landmarks=lambda include_props=True, affordance=None, **kw: [
+            e for e in fake_ents
+            if (include_props or e["tier"] != "prop")
+            and (not affordance or str(affordance).lower() in (e.get("affordances") or ()))
+        ],
+        query_landmark=lambda q, **kw: [
+            e for e in fake_ents
+            if q.lower() in e["label"].lower() or q.lower() in (e.get("affordances") or ())
+        ],
+        keyframe_summaries=lambda: {1: "Bright art studio with mirror and bench"},
+        keyframe_room_zones=lambda: {1: "art studio"},
+    )
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+
+    vision_ents: list[dict[str, object]] = [
+        {"id": "vrchat:player:usr_self", "label": "Me", "attributes": {"is_local": True, "display_name": "Me"}},
+        {"id": "vrchat:player:usr_alice", "label": "Alice", "attributes": {"display_name": "Alice"}},
+        {"id": "vrchat:player:usr_bob", "label": "Bob", "attributes": {"display_name": "Bob"}},
+        {
+            "id": "avatar:session:trk_99", "label": "avatar", "visible": True,
+            "bbox": p_bbox_norm, "state": "idle", "age_ms": 200.0, "attributes": {},
+        },
+        {
+            "id": "avatar:session:trk_old", "label": "avatar", "visible": False,
+            "bbox": [0.1, 0.1, 0.2, 0.2], "state": "gone", "age_ms": 5000.0, "attributes": {},
+        },
+    ]
+    svc = BackendService.__new__(BackendService)
+    svc.navmesh = nav
+    svc.vision = SimpleNamespace(snapshot=lambda: {"entities": list(vision_ents)})
+    svc.world_state = SimpleNamespace(snapshot=lambda: {"entities": []})
+    svc.autonomy = SimpleNamespace(snapshot=lambda: {"armed": True, "armed_left_s": 120.0})
+    svc.world_model = None
+    svc.navmesh_memory = SimpleNamespace()
+
+    # _visible_person_bboxes_norm 仅返回可见人物框
+    vis_boxes = svc._visible_person_bboxes_norm()
+    assert len(vis_boxes) == 1 and abs(vis_boxes[0][0] - p_bbox_norm[0]) < 1e-6
+
+    ctx_svc1 = svc.navmesh_context(include_history=False)
+    assert ctx_svc1["players"]["in_world_count"] == 2
+    assert ctx_svc1["players"]["roster"] == ["Alice", "Bob"]
+    assert len(ctx_svc1["players"]["visible"]) == 1
+    assert ctx_svc1["players"]["visible"][0]["range_source"] == "stereo_3d"
+    assert "PLAYERS(in_world=2, visible=1):" in ctx_svc1["dynamic_text"]
+    assert "roster: Alice, Bob" in ctx_svc1["dynamic_text"]
+    assert "PLAYERS(" not in ctx_svc1["static_text"]
+    # Step 3: ZONES 带 room_zone、INTERACT 索引落入 static_text
+    assert "ORG[art studio](" in ctx_svc1["static_text"]
+    assert "INTERACT:" in ctx_svc1["static_text"]
+    assert "avatar mirror[mirror](ent_m1)" in ctx_svc1["static_text"]
+    assert "wooden bench[sit](ent_b1)" in ctx_svc1["static_text"]
+    assert len(ctx_svc1["interactive_landmarks"]) == 2
+
+    # 玩家进出与位移不改动 static_rev（保 KV cache）
+    vision_ents.append({"id": "vrchat:player:usr_carol", "label": "Carol", "attributes": {"display_name": "Carol"}})
+    pose_xy[0] = 1.4
+    ctx_svc2 = svc.navmesh_context(include_history=False)
+    assert ctx_svc2["static_rev"] == ctx_svc1["static_rev"]
+    assert ctx_svc2["players"]["in_world_count"] == 3
+
+    # 3) Step 2C + Step 3A: v4 提示词、动态人物标签过滤（保留雕像）、exclude_bboxes_norm、room_zone & affordances 持久化
+    prompt_v4 = build_semantic_system_prompt()
+    assert "room_zone" in prompt_v4 and "affordances" in prompt_v4 and "OTHER PLAYERS" in prompt_v4
+    assert normalize_affordances(["SIT", "bogus", "mirror"], label="couch", category="furniture") == ["sit", "mirror"]
+    assert normalize_affordances([], label="wooden chair", category="furniture") == ["sit"]
+
+    fake_vlm_reply = {
+        "choices": [{
+            "message": {
+                "content": json.dumps({
+                    "room_zone": "Art Studio",
+                    "scene_summary": "Bright art studio with bench and statue",
+                    "landmarks": [
+                        {"label": "person standing", "category": "prop", "bbox_2d": [100, 100, 300, 800]},
+                        {"label": "marble statue", "category": "decor", "bbox_2d": [120, 150, 260, 700]},
+                        {"label": "wooden bench", "category": "furniture", "bbox_2d": [400, 500, 700, 850], "affordances": ["sit", "invalid_x"]},
+                    ],
+                })
+            }
+        }],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+    }
+    monkeypatch.setattr(nav_semantic_vlm, "_post_json", lambda *a, **kw: fake_vlm_reply)
+    rgb = np.full((64, 64, 3), 120, np.uint8)
+    s_txt, v_lms, u_meta = query_cloud_vlm_landmarks(rgb, base_url="http://stub", api_key="k", model="m")
+    assert s_txt == "Bright art studio with bench and statue"
+    assert u_meta.get("room_zone") == "art studio"
+    got_labels = [lm["label"] for lm in v_lms]
+    assert "person standing" not in got_labels
+    assert "marble statue" in got_labels and "wooden bench" in got_labels
+    bench_lm = next(lm for lm in v_lms if lm["label"] == "wooden bench")
+    assert bench_lm["affordances"] == ["sit"]
+
+    # SemanticVlmWorker 透传 room_zone 与 exclude_bboxes_norm（屏蔽与人物框重叠的误标物体）
+    floor = np.column_stack([rng.uniform(0.8, 3.8, 600), rng.uniform(-1.5, 1.5, 600), np.full(600, -1.2)])
+    bench_pts = np.column_stack([rng.uniform(2.0, 2.8, 400), rng.uniform(0.4, 1.1, 400), rng.uniform(-1.15, -0.55, 400)])
+    ghost_pts = np.column_stack([rng.uniform(2.0, 2.5, 350), rng.uniform(-0.9, -0.4, 350), rng.uniform(-1.15, -0.20, 350)])
+    pts_all = np.vstack([floor, bench_pts, ghost_pts]).astype(np.float32)
+
+    def _bbox_1000(p: np.ndarray) -> list[int]:
+        u = intr.fx * (-p[:, 1] / p[:, 0]) + intr.cx
+        v = intr.fy * (-p[:, 2] / p[:, 0]) + intr.cy
+        return [
+            max(0, int(round(u.min() / intr.width * 1000.0)) - 10),
+            max(0, int(round(v.min() / intr.height * 1000.0)) - 10),
+            min(1000, int(round(u.max() / intr.width * 1000.0)) + 10),
+            min(1000, int(round(v.max() / intr.height * 1000.0)) + 10),
+        ]
+
+    b_bench = _bbox_1000(bench_pts)
+    b_ghost = _bbox_1000(ghost_pts)
+    ghost_norm = (b_ghost[0] / 1000.0, b_ghost[1] / 1000.0, b_ghost[2] / 1000.0, b_ghost[3] / 1000.0)
+
+    sm = IncrementalSemanticMap(
+        SemanticConfig(enabled=True, world_scale=1.0, default_eye_height_m=1.2, min_points_for_vlm=200),
+        session_id="s_u23",
+    )
+    tk = sm.try_reserve_keyframe(1, pts_all, np.eye(4, dtype=np.float64), now_s=1.0, skip_novelty_gate=True)
+    assert tk is not None
+    commit_out: list[dict[str, object]] = []
+    done_ev = threading.Event()
+    worker = SemanticVlmWorker(
+        base_url="", api_key="", model="stub", max_workers=1, dim_far=False,
+        vlm_fn=lambda img, **kw: (
+            "Art studio corner",
+            [
+                {"label": "wooden bench", "category": "furniture", "bbox_2d": b_bench, "affordances": ["sit"]},
+                {"label": "blue coat rack", "category": "furniture", "bbox_2d": b_ghost},
+            ],
+            {"room_zone": "art studio"},
+        ),
+    )
+    assert worker.submit(
+        tk, rgb, pts_all, intr, sm,
+        exclude_bboxes_norm=[ghost_norm],
+        on_committed=lambda r: (commit_out.append(r) or done_ev.set()),
+    )
+    assert done_ev.wait(timeout=3.0)
+    worker.shutdown(wait=True)
+
+    assert commit_out and commit_out[0]["rejected"] == 1
+    assert sm.keyframe_room_zones() == {1: "art studio"}
+    st_sm = sm.status()
+    assert st_sm["rejected_reasons"].get("dynamic_person_mask") == 1
+    assert st_sm["entities_interactive"] == 1 and st_sm["kf_room_zones"] == 1
+    sit_lms = sm.list_landmarks(affordance="sit")
+    assert len(sit_lms) == 1 and sit_lms[0]["label"] == "wooden bench" and sit_lms[0]["affordances"] == ["sit"]
+    assert len(sm.list_landmarks(affordance="portal")) == 0
+    assert len(sm.query_landmark("sit")) == 1
+
+    # save / load 往返保留 room_zone 与 affordances
+    p_json = tmp_path / "semantic_v4.json"
+    sm.save(p_json)
+    sm_loaded = IncrementalSemanticMap.load(p_json)
+    assert sm_loaded.keyframe_room_zones() == {1: "art studio"}
+    sit_loaded = sm_loaded.list_landmarks(affordance="sit")
+    assert len(sit_loaded) == 1 and sit_loaded[0]["affordances"] == ["sit"]
+
+    # CLI landmarks -a sit 透传 affordance 并输出 aff
+    spec = importlib.util.spec_from_file_location("dsh_ctl_s23", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    got_p: list[object] = []
+    monkeypatch.setattr(
+        ctl.NavClient, "get",
+        lambda self, p, params=None, **kw: (got_p.append((p, params)) or {
+            "available": True, "revision": 5, "entities": fake_ents[:1], "frontiers": [], "active_landmark": None,
+        }),
+    )
+    assert ctl.main(["landmarks", "-a", "sit"]) == 0
+    out_cli = json.loads(capsys.readouterr().out)
+    assert got_p[0][1]["affordance"] == "sit"
+    assert out_cli["entities"][0]["aff"] == ["sit"]
+
+    # 4) Step 3B: NavSession 物理碰壁升级、刷写 OCC 与穿行证伪自清
+    m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
+    # 注入一个平地关键帧使 rasterize 有可用 FREE 区域
+    g_pts = np.column_stack([
+        rng.uniform(0.5, 4.5, 2500), rng.uniform(-2.0, 2.0, 2500), np.full(2500, -1.2),
+    ]).astype(np.float32)
+    m.add_keyframe(0, g_pts, np.eye(4, dtype=np.float64))
+    sess = NavSession(m, radius_m=0.25, clock=lambda: clk[0])
+    # 首次碰壁（promote_hits=2）仅候选不激活；第二次命中升级激活
+    assert sess.note_physical_bump(2.5, 0.0, radius_m=0.35, promote_hits=2) is False
+    res0 = sess.compute({"state": "localized", "xy": (1.0, 0.0), "theta": 0.0}, sess.snapshot())
+    assert res0["info"].get("bump_barriers", 0) == 0
+    rc_b = res0["ng"].to_cell((2.5, 0.0))
+    assert int(res0["ng"].grid[rc_b[0], rc_b[1]]) != OCC
+
+    assert sess.note_physical_bump(2.55, 0.05, radius_m=0.35, promote_hits=2) is True
+    res1 = sess.compute({"state": "localized", "xy": (1.0, 0.0), "theta": 0.0}, sess.snapshot())
+    sess.apply(res1)
+    assert res1["info"].get("bump_barriers") == 1
+    rc_b1 = res1["ng"].to_cell((2.5, 0.0))
+    assert int(res1["ng"].grid[rc_b1[0], rc_b1[1]]) == OCC
+
+    # 身体实际走过 (2.5, 0.0) -> 自动清除
+    res2 = sess.compute({"state": "localized", "xy": (2.5, 0.0), "theta": 0.0}, sess.snapshot())
+    sess.apply(res2)
+    assert len(sess._bump_barriers) == 0
+    assert res2["info"].get("bump_barriers", 0) == 0
+
+    # 5) Step 3B: OnlineNavigator._control_tick 透明玻璃/空气墙推墙失速检测
+    nav_b = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0, bump_barrier_detect=True),
+        clock=lambda: clk[0],
+    )
+    nav_b._reset()
+    nav_b.session.ng = ng
+    nav_b.session.mode = "goto"
+    nav_b._stereo_at = clk[0]
+    nav_b._near = False
+    nav_b._clearance = (3.0, 3.0, 3.0)
+    nav_b._floor_safe = (True, 200, 0, False)
+    nav_b._est = lambda offset=None: {  # type: ignore[method-assign]
+        "state": "localized", "xy": (3.0, 3.0), "theta": 0.0, "sigma_m": 0.1,
+    }
+    monkeypatch.setattr(
+        nav_b.session, "step",
+        lambda _est, local_stop=False: {"state": "following", "forward": 0.55, "turn_rate": 0.0},
+    )
+    req_cnt = [0]
+    monkeypatch.setattr(nav_b, "_request_map_update", lambda: req_cnt.__setitem__(0, req_cnt[0] + 1))
+
+    t0 = 100.0
+    seen_added: list[object] = []
+    for i in range(12):  # 0.0..2.2s（每步 0.2s），第 10 步达到 1.8s，后续处于 2.5s 冷却不重复添加
+        clk[0] = t0 + i * 0.2
+        nav_b._stereo_at = clk[0]
+        nav_b._control_tick(clk[0])
+        if nav_b._last_step.get("bump_barrier_added") is not None:
+            seen_added.append(nav_b._last_step["bump_barrier_added"])
+    assert len(nav_b.session._bump_barriers) == 1
+    bx, by, br, bhits = nav_b.session._bump_barriers[0]
+    assert bhits >= 2 and abs(bx - 3.75) < 0.05 and abs(by - 3.0) < 0.05 and abs(br - 0.35) < 1e-6
+    assert seen_added == [[3.75, 3.0]]
+    assert req_cnt[0] >= 1

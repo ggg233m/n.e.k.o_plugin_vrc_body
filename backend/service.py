@@ -535,6 +535,8 @@ class BackendService:
             memory=self.navmesh_memory,
             world_identity=self.world_model.identity,
         )
+        # 供语义建图剔除视野内动态玩家，不阻塞 SLAM 线程
+        self.navmesh._person_bboxes_fn = self._visible_person_bboxes_norm
         # policy 头要左目 RGB 才让感知循环多采一路彩色。必须在 navmesh 会话 start 之前
         # 设置（need_rgb 在感知循环入口算一次）。
         self.navmesh.policy_frames = self._policy_enabled()
@@ -660,10 +662,11 @@ class BackendService:
 
     def navmesh_semantic_landmarks(self, query: str | None = None, category: str | None = None,
                                    navigable_only: bool = False, include_overhead: bool = False,
-                                   include_props: bool = True) -> dict[str, Any]:
+                                   include_props: bool = True, affordance: str | None = None) -> dict[str, Any]:
         return self.navmesh.semantic_landmarks(
             query=query, category=category, navigable_only=bool(navigable_only),
             include_overhead=bool(include_overhead), include_props=bool(include_props),
+            affordance=affordance,
         )
 
     def navmesh_semantic_goto(self, entity_id: Any = None, query: Any = None) -> dict[str, Any]:
@@ -690,6 +693,112 @@ class BackendService:
         except (TypeError, ValueError):
             lim = 6
         return self.navmesh.list_zones(limit=lim)
+
+    def _visible_person_bboxes_norm(self, max_age_ms: float = 1500.0) -> list[tuple[float, float, float, float]]:
+        """读取世界状态中近期可见人物/Avatar 的归一化 2D 框，供语义建图屏蔽动态玩家。"""
+        snap: dict[str, Any] = {}
+        vis = getattr(self, "vision", None)
+        ws_store = getattr(self, "world_state", None)
+        try:
+            if vis is not None and callable(getattr(vis, "snapshot", None)):
+                snap = vis.snapshot() or {}
+            elif ws_store is not None and callable(getattr(ws_store, "snapshot", None)):
+                snap = ws_store.snapshot() or {}
+        except Exception:  # noqa: BLE001
+            return []
+        person_lbls = {"person", "player", "avatar", "人物", "玩家"}
+        out: list[tuple[float, float, float, float]] = []
+        for e in snap.get("entities") or ():
+            if not isinstance(e, dict) or e.get("visible") is False:
+                continue
+            eid = str(e.get("id") or "")
+            lbl = str(e.get("label") or "").strip().lower()
+            if not (eid.startswith("avatar:session:") or lbl in person_lbls):
+                continue
+            age = e.get("age_ms")
+            if isinstance(age, (int, float)) and float(age) > float(max_age_ms):
+                continue
+            bx = e.get("bbox")
+            if isinstance(bx, (list, tuple)) and len(bx) >= 4:
+                try:
+                    out.append((float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])))
+                except (TypeError, ValueError):
+                    pass
+        return out
+
+    def _collect_players_context(self) -> dict[str, Any]:
+        """桥接已有 VRChat 日志玩家名单与本地视觉人形/ReID 轨迹，并用双目点云融合 3D 测距。"""
+        snap: dict[str, Any] = {}
+        vis = getattr(self, "vision", None)
+        ws_store = getattr(self, "world_state", None)
+        try:
+            if vis is not None and callable(getattr(vis, "snapshot", None)):
+                snap = vis.snapshot() or {}
+            elif ws_store is not None and callable(getattr(ws_store, "snapshot", None)):
+                snap = ws_store.snapshot() or {}
+        except Exception:  # noqa: BLE001
+            snap = {}
+        roster: list[str] = []
+        roster_seen: set[str] = set()
+        visible_players: list[dict[str, Any]] = []
+        person_lbls = {"person", "player", "avatar", "人物", "玩家"}
+        est_fn = getattr(self.navmesh, "estimate_bbox_world", None)
+        for e in snap.get("entities") or ():
+            if not isinstance(e, dict):
+                continue
+            eid = str(e.get("id") or "")
+            lbl = str(e.get("label") or "").strip()
+            attrs = e.get("attributes") if isinstance(e.get("attributes"), dict) else {}
+            if eid.startswith("vrchat:player:"):
+                if attrs.get("is_local") or attrs.get("is_self"):
+                    continue
+                name = str(attrs.get("display_name") or attrs.get("name") or lbl or eid.rsplit(":", 1)[-1]).strip()
+                name = "".join(ch for ch in " ".join(name.split()) if 32 <= ord(ch) < 127)[:24].strip()
+                if name and name.lower() not in roster_seen:
+                    roster_seen.add(name.lower())
+                    roster.append(name)
+                continue
+            if not (eid.startswith("avatar:session:") or lbl.lower() in person_lbls):
+                continue
+            if e.get("visible") is False:
+                continue
+            bx = e.get("bbox")
+            if not (isinstance(bx, (list, tuple)) and len(bx) >= 4):
+                continue
+            r3d = None
+            if callable(est_fn):
+                try:
+                    r3d = est_fn(bx)
+                except Exception:  # noqa: BLE001
+                    r3d = None
+            short_id = eid.split(":")[-1][:14] if ":" in eid else eid[:14]
+            if eid.startswith("avatar:session:"):
+                short_id = f"av_{short_id[:8]}"
+            disp = str(attrs.get("display_name") or "").strip()
+            disp = "".join(ch for ch in " ".join(disp.split()) if 32 <= ord(ch) < 127)[:20].strip()
+            age_ms = float(e.get("age_ms") or 0.0)
+            st_s = str(e.get("state") or "")
+            visible_players.append({
+                "id": eid,
+                "tag": disp or short_id,
+                "dist_m": None if not isinstance(r3d, dict) else r3d.get("dist_m"),
+                "dir": None if not isinstance(r3d, dict) else r3d.get("dir"),
+                "bearing_deg": None if not isinstance(r3d, dict) else r3d.get("bearing_deg"),
+                "xy_m": None if not isinstance(r3d, dict) else r3d.get("xy_m"),
+                "range_source": None if not isinstance(r3d, dict) else r3d.get("range_source"),
+                "state": None if st_s in ("", "unknown") else st_s[:16],
+                "age_s": round(max(0.0, age_ms / 1000.0), 1),
+            })
+        visible_players.sort(key=lambda p: (
+            float("inf") if p.get("dist_m") is None else float(p["dist_m"]),
+            float(p.get("age_s") or 0.0),
+            str(p.get("id") or ""),
+        ))
+        return {
+            "in_world_count": len(roster),
+            "roster": roster[:16],
+            "visible": visible_players[:6],
+        }
 
     def navmesh_context(
         self,
@@ -760,8 +869,28 @@ class BackendService:
             except Exception:  # noqa: BLE001
                 matched_hist = []
 
+        players_info = self._collect_players_context()
+        p_vis = players_info.get("visible") or []
+        p_ros = players_info.get("roster") or []
+        if p_vis or p_ros:
+            p_parts: list[str] = []
+            for vp in p_vis:
+                d_s = f"{vp['dist_m']:.1f}m" if isinstance(vp.get("dist_m"), (int, float)) else "?m"
+                dir_s = vp.get("dir") or ""
+                st_tag = f",{vp['state']}" if vp.get("state") else ""
+                p_parts.append(f"{vp['tag']} {d_s} {dir_s}({vp['age_s']:.1f}s{st_tag})".strip())
+            p_seg: list[str] = []
+            if p_parts:
+                p_seg.append(", ".join(p_parts))
+            if p_ros:
+                p_seg.append("roster: " + ", ".join(p_ros[:8]))
+            dyn_lines.append(
+                f"PLAYERS(in_world={players_info['in_world_count']}, visible={len(p_vis)}): " + " | ".join(p_seg)
+            )
+
         ctx["armed"] = armed
         ctx["armed_left_s"] = None if left_s is None else round(float(left_s), 1)
+        ctx["players"] = players_info
         ctx["matched_history"] = matched_hist
         ctx["dynamic_text"] = "\n".join(dyn_lines)
         ctx["text"] = f"{ctx['static_text']}\n{ctx['dynamic_text']}"

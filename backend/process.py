@@ -441,6 +441,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 navigable_only=nav_only,
                 include_overhead=inc_ov,
                 include_props=inc_pr,
+                affordance=q.get("affordance"),
             ))
             return
         if path.startswith("/worldmodel/navmesh/memory"):

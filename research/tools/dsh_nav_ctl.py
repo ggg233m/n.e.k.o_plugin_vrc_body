@@ -219,6 +219,8 @@ def _compact_landmarks(res: dict[str, Any], limit: int) -> dict[str, Any]:
             "ov": bool(e.get("is_overhead", False)),
             "blk": bool(e.get("blocks_nav", False)),
         }
+        if e.get("affordances"):
+            rec_e["aff"] = list(e["affordances"])
         if e.get("note"):
             rec_e["note"] = str(e["note"])[:60]
         short.append(rec_e)
@@ -499,6 +501,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--navigable-only", action="store_true")
     sp.add_argument("--include-overhead", action="store_true")
     sp.add_argument("--major-only", action="store_true", help="Exclude small props and list only major landmarks")
+    sp.add_argument("-a", "--affordance", default=None, help="Filter by affordance (sit/mirror/portal/door/screen/interact)")
     sp.add_argument("--limit", type=int, default=60)
     sp.add_argument("--raw", action="store_true")
 
@@ -662,6 +665,7 @@ def main(argv: list[str] | None = None) -> int:
             "navigable_only": "1" if args.navigable_only else "0",
             "include_overhead": "1" if args.include_overhead else "0",
             "include_props": "0" if args.major_only else "1",
+            "affordance": args.affordance,
         }
         res = cli.get("/worldmodel/navmesh/landmarks", params)
         if res.get("ok") is False:

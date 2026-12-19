@@ -29,7 +29,10 @@ import cv2
 import numpy as np
 
 from .nav_obb import PinholeIntrinsics
-from .nav_semantic import CoverageTicket, IncrementalSemanticMap
+from .nav_semantic import CoverageTicket, IncrementalSemanticMap, VALID_AFFORDANCES
+
+_DYNAMIC_PERSON_RE = re.compile(r"\b(person|people|player|avatar|human|character|user|someone|man|woman|girl|boy)\b", re.IGNORECASE)
+_STATIC_FIGURE_RE = re.compile(r"\b(statue|mannequin|figurine|poster|painting|portrait|picture|mirror|cutout|doll|plush|plushie|sculpture)\b", re.IGNORECASE)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
@@ -188,7 +191,7 @@ def is_dark_frame(rgb: np.ndarray, *, min_mean_luma: float = 10.0) -> bool:
 
 
 def build_semantic_system_prompt(max_landmarks: int = 15, *, dimmed_far: bool = True) -> str:
-    """构造字节级恒定的 v3 语义建图系统提示词（最大化 OpenAI/兼容端前缀缓存命中）。"""
+    """构造字节级恒定的 v4 语义建图系统提示词（带 room_zone 与 affordances，最大化前缀缓存命中）。"""
     dim_rule = (
         "6. Distant pixels beyond ~3.8m are softly darkened in the image. Focus on objects inside the BRIGHT "
         "near/mid-range region (~0.6 to 3.8m) and avoid spending quota on the darkened distant background.\n"
@@ -198,16 +201,17 @@ def build_semantic_system_prompt(max_landmarks: int = 15, *, dimmed_far: bool = 
     return (
         "You are an embodied navigation 3D semantic mapper for VRChat worlds.\n"
         "Given a single first-person RGB image from a VR camera, detect EVERY distinct, clearly visible "
-        "STATIC object, furniture piece, architectural fixture (door, window, mirror, portal), wall decor "
-        "(individual framed painting/poster), tabletop prop cluster (e.g. stack of books, potted plant, box, "
-        "lamp), stool/chair, easel, shelf, and hazardous/non-walkable floor zone (e.g. glowing teleport pool, "
-        "water, cliff edge, indoor grass patch, overgrown floor).\n\n"
+        "STATIC object, furniture piece, architectural fixture (door, window, mirror, portal, video screen), "
+        "wall decor (individual framed painting/poster), notable tabletop prop cluster (e.g. stack of books, "
+        "potted plant, crate, lamp), stool/chair, easel, shelf, and hazardous/non-walkable floor zone "
+        "(e.g. glowing teleport pool, water, cliff edge, indoor grass patch, overgrown floor).\n\n"
         "Rules:\n"
         "1. Do NOT label generic walkable plain floors, dark wooden floors, shadows, flat rugs/inlays, "
-        "ceilings, sky, empty bare walls, self-avatar parts, HUD overlays, tiny scattered paper scraps, "
+        "ceilings, sky, empty bare walls, self-avatar parts, OTHER PLAYERS / AVATARS / PEOPLE / MOVING CHARACTERS, "
+        "HUD overlays, tiny scattered paper scraps / single small bottles / cups / pens, "
         "or OVERHEAD/CEILING decorations (string lights, fairy lights, hanging icicles, ceiling beams, "
         "overhead trusses, ceiling light fixtures, palm fronds/tree canopies, hanging banners). "
-        "Only label ground-level or eye-level landmarks that a walking player interacts with or walks around.\n"
+        "Only label ground-level or eye-level STATIC landmarks that a walking player interacts with or walks around.\n"
         "2. Do NOT detect reflections inside mirrors as real objects (label the mirror panel itself as "
         '"avatar mirror" or "mirror").\n'
         "3. Prioritize objects within ~0.6 to 3.8 meters (close/medium distance). Do NOT detect very far "
@@ -225,14 +229,20 @@ def build_semantic_system_prompt(max_landmarks: int = 15, *, dimmed_far: bool = 
         "cliffs, voids, lava, glass barriers, dense overgrown grass). NEVER label flat dark wood floor, shadows, "
         "or color-contrasted flat flooring as `hazard_zone`. Set `navigable`: true for reachable destinations "
         "(furniture, doors, mirrors, paintings, props); false ONLY for impassable hazards.\n"
-        "9. Output STRICT JSON only (no markdown fences):\n"
+        "9. Set top-level `room_zone` to a concise 1-3 word lowercase functional zone name (e.g. "
+        '"art studio", "lounge", "mirror corner", "hallway", "entrance", "balcony", "bedroom"). '
+        "For each landmark, optionally include `affordances` using ONLY tags from "
+        '["sit","mirror","portal","door","screen","interact"] when clearly applicable (omit or [] if none).\n'
+        "10. Output STRICT JSON only (no markdown fences):\n"
         "{\n"
+        '  "room_zone": "short 1-3 word zone name",\n'
         '  "scene_summary": "short 1-sentence description",\n'
         '  "landmarks": [\n'
         "    {\n"
         '      "label": "canonical English label",\n'
         '      "category": "furniture|mirror|doorway|portal|prop|hazard_zone|decor",\n'
         '      "navigable": true,\n'
+        '      "affordances": ["sit"],\n'
         '      "bbox_2d": [x1, y1, x2, y2],\n'
         '      "note": "brief cue"\n'
         "    }\n"
@@ -379,9 +389,9 @@ def query_cloud_vlm_landmarks(
             "type": "text",
             "text": (
                 f"Identify up to {int(max_landmarks)} distinct, clearly visible static objects, furniture, "
-                f"doors/windows, paintings, props, and hazard zones{range_hint} (skip plain walkable floors, "
-                "ceilings, sky, and bare walls). Output strict JSON with scene_summary and "
-                "landmarks[].bbox_2d (0-1000 integers)."
+                f"doors/windows/mirrors/portals, paintings, notable prop clusters, and hazard zones{range_hint} "
+                "(skip plain walkable floors, ceilings, sky, bare walls, players/avatars, and tiny stray clutter). "
+                "Output strict JSON with room_zone, scene_summary, and landmarks[].bbox_2d (0-1000 integers)."
             ),
         },
     ]
@@ -463,6 +473,10 @@ def query_cloud_vlm_landmarks(
     usage = resp.get("usage") or {}
     data = json.loads(_strip_fence(content))
     summary = str(data.get("scene_summary") or "").strip()
+    room_zone = " ".join(str(data.get("room_zone") or "").strip().lower().split())[:32]
+    if room_zone and isinstance(usage, dict):
+        usage = {**usage, "room_zone": room_zone}
+    valid_aff_set = frozenset(VALID_AFFORDANCES)
     valid_lms: list[dict[str, Any]] = []
     for item in data.get("landmarks") or []:
         if not isinstance(item, dict):
@@ -485,11 +499,21 @@ def query_cloud_vlm_landmarks(
         label = str(item.get("label") or "").strip().lower()
         if not label:
             continue
+        if _DYNAMIC_PERSON_RE.search(label) and not _STATIC_FIGURE_RE.search(label):
+            continue
+        raw_aff = item.get("affordances")
+        affs: list[str] = []
+        if isinstance(raw_aff, (list, tuple)):
+            for a_it in raw_aff:
+                a_s = str(a_it or "").strip().lower()
+                if a_s in valid_aff_set and a_s not in affs:
+                    affs.append(a_s)
         valid_lms.append(
             {
                 "label": label,
                 "category": str(item.get("category") or "prop").strip().lower(),
                 "navigable": bool(item.get("navigable", True)),
+                "affordances": affs,
                 "bbox_2d": [x1, y1, x2, y2],
                 "note": str(item.get("note") or "").strip(),
             }
@@ -608,6 +632,7 @@ class SemanticVlmWorker:
         *,
         on_committed: Callable[[dict[str, Any]], None] | None = None,
         should_abort: Callable[[], bool] | None = None,
+        exclude_bboxes_norm: tuple[tuple[float, float, float, float], ...] = (),
     ) -> bool:
         with self._cond:
             if self._closed or self._in_flight >= self._max_workers:
@@ -625,6 +650,7 @@ class SemanticVlmWorker:
                     semantic_map,
                     on_committed,
                     should_abort,
+                    tuple(exclude_bboxes_norm or ()),
                 )
             )
             if self._idle_workers == 0 and len(self._threads) < self._max_workers:
@@ -647,6 +673,7 @@ class SemanticVlmWorker:
         semantic_map: IncrementalSemanticMap,
         on_committed: Callable[[dict[str, Any]], None] | None,
         should_abort: Callable[[], bool] | None,
+        exclude_bboxes_norm: tuple[tuple[float, float, float, float], ...] = (),
     ) -> None:
         t0 = time.perf_counter()
 
@@ -714,12 +741,16 @@ class SemanticVlmWorker:
             dt = time.perf_counter() - t0
             p_tok, cached, c_tok, cost = _estimate_cost_rmb(usage or {})
             commit_kw: dict[str, Any] = {}
+            room_zone_v = (usage or {}).get("room_zone") if isinstance(usage, dict) else None
             try:
                 c_params = inspect.signature(semantic_map.commit_vlm_result).parameters
-                if "scene_summary" in c_params or any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD for p in c_params.values()
-                ):
+                has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in c_params.values())
+                if "scene_summary" in c_params or has_vk:
                     commit_kw["scene_summary"] = summary
+                if room_zone_v and ("room_zone" in c_params or has_vk):
+                    commit_kw["room_zone"] = room_zone_v
+                if exclude_bboxes_norm and ("exclude_bboxes_norm" in c_params or has_vk):
+                    commit_kw["exclude_bboxes_norm"] = exclude_bboxes_norm
             except (TypeError, ValueError):
                 pass
             res = semantic_map.commit_vlm_result(ticket, lms, pts_snapshot, intrinsics, **commit_kw)
@@ -774,7 +805,7 @@ class SemanticVlmWorker:
             threads = list(self._threads)
         # 在锁外释放被取消队列任务的票据，避免与 semantic_map._lock 交叉加锁
         for task in cancelled:
-            ticket, _, _, _, semantic_map, _, _ = task
+            ticket, semantic_map = task[0], task[4]
             try:
                 semantic_map.release_ticket(ticket)
             except Exception:  # noqa: BLE001
