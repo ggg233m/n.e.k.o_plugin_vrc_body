@@ -7683,7 +7683,7 @@ def test_backend_vrchat_log_watcher_solo_gate_both_images_and_thin_shell(tmp_pat
 
     assert br_both["with_image"] == "both"
     prompt_txt = build_semantic_system_prompt()
-    assert "FRAMELESS wall mirrors" in prompt_txt and 'category="mirror"' in prompt_txt
+    assert "frameless" in prompt_txt.lower() and 'category="mirror"' in prompt_txt
 
     # 构造 200x200 图像：四周边界有远景留空，中间有一圈 2.0 m 近墙围住一个 6.0 m 镜面空洞
     intr_d = PinholeIntrinsics(fx=100.0, fy=100.0, cx=100.0, cy=100.0, width=200, height=200)

@@ -212,11 +212,10 @@ def build_semantic_system_prompt(max_landmarks: int = 15, *, dimmed_far: bool = 
         "or OVERHEAD/CEILING decorations (string lights, fairy lights, hanging icicles, ceiling beams, "
         "overhead trusses, ceiling light fixtures, palm fronds/tree canopies, hanging banners). "
         "Only label ground-level or eye-level STATIC landmarks that a walking player interacts with or walks around.\n"
-        "2. VRChat worlds often have FRAMELESS wall mirrors (flush on brick/plaster walls, frequently next to "
-        "a wall clock or mirror toggle UI such as 'Mirror'/'ミラー', showing a sharp-edged rectangular reflection "
-        "of the SAME room's windows, curtains, furniture, or your avatar). Always label such reflective panels "
-        'as "avatar mirror" (category="mirror", affordances=["mirror"]) — NEVER mistake a frameless wall mirror '
-        'for a "dark doorway" or "window", and do NOT detect reflected objects inside the mirror as real objects.\n'
+        "2. Mirrors in VRChat can be framed OR frameless flat rectangular reflective panels flush on a wall, "
+        "showing a mirror-image reflection of the same room or your own avatar. Label the mirror panel itself "
+        'as "avatar mirror" or "mirror" (category="mirror", affordances=["mirror"]) — do NOT mistake a '
+        'frameless mirror for a "doorway" or "window", and do NOT detect reflections inside mirrors as real objects.\n'
         "3. Prioritize objects within ~0.6 to 3.8 meters (close/medium distance). Do NOT detect very far "
         "background objects (> 3.8m) unless they are major portals/hazards.\n"
         '4. Use short, consistent lowercase English canonical labels (e.g. "wooden worktable", '
