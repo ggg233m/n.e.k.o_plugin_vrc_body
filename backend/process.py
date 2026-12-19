@@ -717,6 +717,14 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                     category=value.get("category"),
                     auto_explore=value.get("auto_explore", True) is not False,
                 )
+            elif self.path == "/worldmodel/navmesh/follow":
+                result = self.server.service.navmesh_follow_player(
+                    target=value.get("target") or value.get("player"),
+                    stop_dist_m=value.get("stop_dist_m", 1.6),
+                    resume_dist_m=value.get("resume_dist_m"),
+                    max_lost_s=value.get("max_lost_s", 12.0),
+                    approach_once=value.get("approach_once") is True,
+                )
             elif self.path == "/worldmodel/navmesh/act":
                 result = self.server.service.navmesh_act(value)
             elif self.path == "/worldmodel/navmesh/cancel":

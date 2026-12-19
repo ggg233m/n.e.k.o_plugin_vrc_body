@@ -617,9 +617,24 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ov-out", default=None, help="With --wait, save arrival overview PNG to path")
     sp.add_argument("--keep-goal", action="store_true")
 
-    sp = sub.add_parser("act", help="Unified coarse-grained high-level nav facade (goto/find_and_goto/explore/cancel)")
-    sp.add_argument("intent", choices=["goto", "find_and_goto", "explore", "cancel"])
+    sp = sub.add_parser("follow", help="Social follow (10 Hz local loop keeping comfortable distance, facing, and corner reacquire)")
+    sp.add_argument("target", nargs="?", default=None, help="Player name, P1/P2, track id, or omit for nearest")
+    sp.add_argument("--stop-dist", dest="stop_dist", type=float, default=1.6, help="Social comfort stop distance in meters (default: 1.6)")
+    sp.add_argument("--resume-dist", dest="resume_dist", type=float, default=None, help="Distance to resume chasing after holding (default: stop+0.6)")
+    sp.add_argument("--max-lost", dest="max_lost", type=float, default=12.0, help="Seconds before emitting player_lost (default: 12)")
+    sp.add_argument("--once", action="store_true", help="Approach player once, face them, then stop instead of continuous follow")
+    sp.add_argument("--wait-s", dest="wait_s", type=float, default=0.0, help="0=async immediate; >0=wait for player_reached/arrived/player_lost")
+    sp.add_argument("--som-out", default=None, help="With --wait-s>0, save 3D SoM JPEG to path")
+    sp.add_argument("--keep-goal", action="store_true")
+
+    sp = sub.add_parser("act", help="Unified coarse-grained high-level nav facade (goto/find_and_goto/follow/approach_player/explore/cancel)")
+    sp.add_argument("intent", choices=["goto", "find_and_goto", "follow", "approach_player", "explore", "cancel"])
     sp.add_argument("--mark", default=None, help="3D SoM mark (e.g. #1)")
+    sp.add_argument("--player", default=None, help="Player name, P1/P2, or id (for follow/approach_player/goto)")
+    sp.add_argument("--stop-dist", dest="stop_dist", type=float, default=1.6)
+    sp.add_argument("--resume-dist", dest="resume_dist", type=float, default=None)
+    sp.add_argument("--max-lost", dest="max_lost", type=float, default=12.0)
+    sp.add_argument("--once", action="store_true")
     sp.add_argument("--id", dest="entity_id", default=None, help="Exact entity_id")
     sp.add_argument("-q", "--query", default=None)
     sp.add_argument("-a", "--affordance", default=None)
@@ -818,12 +833,44 @@ def main(argv: list[str] | None = None) -> int:
             "auto_explore": not args.no_explore,
         }))
 
+    if cmd == "follow":
+        ws = _clamp(float(args.wait_s), 0.0, 90.0)
+        if ws > 0.0:
+            img_mode = "som" if args.som_out else "none"
+            body_fl: dict[str, Any] = {
+                "action": "approach_player" if args.once else "follow",
+                "player": args.target,
+                "stop_dist_m": args.stop_dist,
+                "resume_dist_m": args.resume_dist,
+                "max_lost_s": args.max_lost,
+                "approach_once": bool(args.once),
+                "wait_s": ws,
+                "with_image": img_mode,
+                "auto_cancel": not args.keep_goal,
+            }
+            res = cli.post("/worldmodel/navmesh/act", body_fl, timeout_s=max(args.http_timeout, ws + 15.0))
+            if isinstance(res.get("receipt"), dict):
+                _save_embedded_images(res["receipt"], args.som_out, None)
+            return _emit(res)
+        return _emit(cli.post("/worldmodel/navmesh/follow", {
+            "target": args.target,
+            "stop_dist_m": args.stop_dist,
+            "resume_dist_m": args.resume_dist,
+            "max_lost_s": args.max_lost,
+            "approach_once": bool(args.once),
+        }))
+
     if cmd == "act":
         img_mode = "som" if args.som_out else ("overview" if args.ov_out else "none")
         ws = _clamp(float(args.wait_s), 0.0, 90.0)
         body_a: dict[str, Any] = {
             "action": args.intent,
             "mark": args.mark,
+            "player": args.player,
+            "stop_dist_m": args.stop_dist,
+            "resume_dist_m": args.resume_dist,
+            "max_lost_s": args.max_lost,
+            "approach_once": bool(args.once),
             "entity_id": args.entity_id,
             "query": args.query,
             "affordance": args.affordance,

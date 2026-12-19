@@ -7166,3 +7166,172 @@ def test_llm_fast_loop_som_brief_events_find_and_goto_act(
     assert ctl.main(["find-goto", "-a", "mirror", "--wait", "--som-out", str(som_p4)]) == 0
     j4 = json.loads(capsys.readouterr().out)
     assert som_p4.exists() and j4["done_reason"] == "landmark_arrived"
+
+
+def test_social_follow_companion_loop_hysteresis_facing_reacquire_and_act(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """社交跟随 10 Hz 闭环：空房拒收、社交距离滞回防抖、停驻自动面向、拐角追寻与离屏方向扫视找回、超时丢失与 approach_once。"""
+    import importlib.util
+    import json
+    import math
+    import threading
+    import time
+    from types import SimpleNamespace
+    from backend.nav_grid import FREE, UNK, GridMeta, NavGrid
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from tests import _bootstrap  # noqa: F401
+    from neko_anyadance_body.backend.service import BackendService
+
+    clk = [100.0]
+    turns: list[float] = []
+    moves: list[float] = []
+    nav = OnlineNavigator(
+        motion_history=lambda: [],
+        send_move=lambda f, _ms: moves.append(float(f)),
+        send_turn=lambda deg: turns.append(float(deg)),
+        stop_motion=lambda: None,
+        drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0),
+        clock=lambda: clk[0],
+    )
+    nav._reset()
+    g = np.full((120, 120), UNK, np.uint8)
+    g[5:115, 5:115] = FREE
+    ng = NavGrid(g, GridMeta(0.1, (0.0, 0.0), 1.0))
+    ng.build(0.25)
+    nav.session.ng = ng
+    nav.session.last = {"grid": {"observed_free_m2": 100.0}}
+    nav.mapper.add_keyframe(0, np.array([[2.0, 0.0, -1.2]], np.float32), np.eye(4, dtype=np.float64))
+    pose_xy = [2.0, 2.0]
+    pose_th = [0.0]
+    nav._est = lambda offset=None: {  # type: ignore[method-assign]
+        "state": "localized", "xy": list(pose_xy), "theta": pose_th[0], "sigma_m": 0.1,
+    }
+    nav._stereo_at = clk[0]
+    nav._clearance = (3.0, 3.0, 3.0)
+    nav._mem = SimpleNamespace(
+        thumb_ids=lambda: frozenset(),
+        status=lambda: {"world_id": "wrld_flw", "world_key": "wrld_flw", "session_id": "s_flw"},
+    )
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+
+    players_state: dict[str, object] = {
+        "in_world_count": 0, "vrchat_log_active": True, "roster": [], "visible": [],
+    }
+    nav._players_provider = lambda: dict(players_state)
+
+    # 1) 权威空房拒收
+    r_empty = nav.follow_player(target="Alice")
+    assert r_empty["ok"] is False and r_empty["reason"] == "no_other_players_in_world"
+
+    # 2) 追近（standoff=1.6 m）、舒适区滞回（resume=2.2 m）、停驻自动面向与动态上下文显示
+    players_state.update({
+        "in_world_count": 1, "roster": ["Alice"],
+        "visible": [{"id": "avatar:session:1", "tag": "Alice", "dist_m": 4.0, "bearing_deg": 0.0, "xy_m": [6.0, 2.0]}],
+    })
+    r_fl = nav.follow_player(target="Alice", stop_dist_m=1.6, resume_dist_m=2.2, max_lost_s=10.0)
+    assert r_fl["ok"] is True and r_fl["state"] == "chasing" and r_fl["locked_id"] == "avatar:session:1"
+    g_xy = nav.session.goal_xy()
+    assert g_xy is not None and abs(g_xy[0] - 4.4) < 0.15 and abs(g_xy[1] - 2.0) < 0.15
+
+    # 走到 (4.35, 2.0)，距 Alice 1.65 m -> 自动进入 holding、停掉 session 并发射 player_reached
+    ev0 = nav.event_seq()
+    pose_xy[:] = [4.35, 2.0]
+    clk[0] = 102.0; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert nav._follow_goal is not None and nav._follow_goal["state"] == "holding"
+    assert nav.session.mode == "idle"
+    assert any(e["kind"] == "player_reached" for e in nav.wait_events(since=ev0, wait_s=0.0)["events"])
+    ctx_fl = nav.spatial_context(refresh_lists=False)
+    assert "follow->Alice(holding)" in ctx_fl["dynamic_text"]
+
+    # 玩家小幅挪到 1.95 m（仍 < resume_dist=2.2 m）-> 保持 holding，不抖动追步
+    players_state["visible"] = [{"id": "avatar:session:1", "tag": "Alice", "dist_m": 1.95, "bearing_deg": 0.0, "xy_m": [6.3, 2.0]}]
+    clk[0] = 102.5; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert nav._follow_goal["state"] == "holding" and nav.session.mode == "idle"
+
+    # 玩家绕到左前方（bearing +45°、仍在舒适区内）-> 原地左转面向玩家（turns > 0，零前进）
+    turns.clear(); moves.clear()
+    players_state["visible"] = [{"id": "avatar:session:1", "tag": "Alice", "dist_m": 1.6, "bearing_deg": 45.0, "xy_m": [5.48, 3.13]}]
+    clk[0] = 103.0; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert nav._follow_goal["state"] == "holding" and nav._last_step["state"] == "follow_facing"
+    assert len(turns) == 1 and turns[0] > 0.0 and moves == []
+
+    # 玩家走远到 3.5 m（>= resume_dist 2.2 m）-> 切回 chasing 并发 player_resumed，下发 standoff 目标
+    ev1 = nav.event_seq()
+    players_state["visible"] = [{"id": "avatar:session:1", "tag": "Alice", "dist_m": 3.5, "bearing_deg": -30.0, "xy_m": [7.85, 2.0]}]
+    clk[0] = 104.0; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert nav._follow_goal["state"] == "chasing" and nav.session.mode == "goto"
+    assert any(e["kind"] == "player_resumed" for e in nav.wait_events(since=ev1, wait_s=0.0)["events"])
+
+    # 3) 玩家拐弯出视野（最后离屏方向 -30° 右侧）-> 先追最后已知 3D 点，到达后优先向右扫视找回，重见发 player_reacquired，超时发 player_lost
+    players_state["visible"] = []
+    nav.session.cancel()  # 模拟当前段结束，触发 seeking_last_known 重新朝 last_xy 下发 goto
+    clk[0] = 105.0; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert nav._follow_goal["state"] == "seeking_last_known" and nav.session.mode == "goto"
+
+    # 走到最后已知点附近 -> 转入 scanning 且优先向右（scan_dir < 0 -> turns < 0）
+    turns.clear()
+    pose_xy[:] = [7.4, 2.0]
+    clk[0] = 106.0; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert nav._follow_goal["state"] == "scanning" and nav._last_step["state"] == "follow_scanning"
+    assert len(turns) == 1 and turns[0] < 0.0
+
+    # 扫视中找到玩家 -> 发射 player_reacquired
+    ev2 = nav.event_seq()
+    players_state["visible"] = [{"id": "avatar:session:1", "tag": "Alice", "dist_m": 1.5, "bearing_deg": 0.0, "xy_m": [8.9, 2.0]}]
+    clk[0] = 106.5; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert nav._follow_goal["state"] == "holding"
+    assert any(e["kind"] == "player_reacquired" for e in nav.wait_events(since=ev2, wait_s=0.0)["events"])
+
+    # 再次丢失超过 max_lost_s (10s) -> 发射 player_lost 并清空 _follow_goal
+    ev3 = nav.event_seq()
+    players_state["visible"] = []
+    clk[0] = 117.5; nav._stereo_at = clk[0]
+    nav._control_tick(clk[0])
+    assert nav._follow_goal is None and nav._last_step["state"] == "player_lost"
+    assert any(e["kind"] == "player_lost" for e in nav.wait_events(since=ev3, wait_s=0.0)["events"])
+
+    # 4) approach_once=True + BackendService.navmesh_act("approach_player") 到达即停并带回执
+    svc = BackendService.__new__(BackendService)
+    svc.navmesh = nav
+    svc.vision = SimpleNamespace(snapshot=lambda: {"entities": []})
+    svc.world_state = SimpleNamespace(snapshot=lambda: {"entities": []})
+    svc.autonomy = SimpleNamespace(snapshot=lambda: {"armed": True, "armed_left_s": 120.0})
+    svc.world_model = None
+    svc.navmesh_memory = SimpleNamespace()
+    players_state["visible"] = [{"id": "avatar:session:1", "tag": "Alice", "dist_m": 1.4, "bearing_deg": 5.0, "xy_m": [8.8, 2.0]}]
+    pose_xy[:] = [7.4, 2.0]; pose_th[0] = 0.0
+
+    def _tick_once_bg() -> None:
+        time.sleep(0.06)
+        clk[0] = 118.0; nav._stereo_at = clk[0]
+        nav._control_tick(clk[0])
+
+    th_ap = threading.Thread(target=_tick_once_bg, daemon=True)
+    th_ap.start()
+    r_ap = svc.navmesh_act({"action": "approach_player", "player": "Alice", "wait_s": 3.0})
+    th_ap.join(timeout=2.0)
+    assert r_ap["ok"] is True and r_ap["done_reason"] == "player_approached"
+    assert nav._follow_goal is None and "receipt" in r_ap
+
+    # 5) CLI follow 与 act follow 路由校验
+    spec = importlib.util.spec_from_file_location("dsh_ctl_flw", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    posted: list[tuple[str, object]] = []
+    monkeypatch.setattr(ctl.NavClient, "post", lambda self, p, body=None, **kw: (posted.append((p, body)) or {"ok": True, "mode": "follow_player"}))
+    assert ctl.main(["follow", "Alice", "--stop-dist", "1.8"]) == 0
+    _ = json.loads(capsys.readouterr().out)
+    assert posted[-1][0] == "/worldmodel/navmesh/follow" and posted[-1][1]["target"] == "Alice"
+    assert ctl.main(["act", "follow", "--player", "P1", "--wait-s", "0"]) == 0
+    _ = json.loads(capsys.readouterr().out)
+    assert posted[-1][0] == "/worldmodel/navmesh/act" and posted[-1][1]["action"] == "follow" and posted[-1][1]["player"] == "P1"

@@ -535,8 +535,9 @@ class BackendService:
             memory=self.navmesh_memory,
             world_identity=self.world_model.identity,
         )
-        # 供语义建图剔除视野内动态玩家，不阻塞 SLAM 线程
+        # 供语义建图剔除视野内动态玩家，以及社交跟随 10 Hz 读取实时玩家 3D 方位
         self.navmesh._person_bboxes_fn = self._visible_person_bboxes_norm
+        self.navmesh._players_provider = self._collect_players_context
         # policy 头要左目 RGB 才让感知循环多采一路彩色。必须在 navmesh 会话 start 之前
         # 设置（need_rgb 在感知循环入口算一次）。
         self.navmesh.policy_frames = self._policy_enabled()
@@ -1016,6 +1017,36 @@ class BackendService:
             query=q_s, affordance=aff_s, category=cat_s, auto_explore=bool(auto_explore),
         )
 
+    def navmesh_follow_player(
+        self,
+        *,
+        target: Any = None,
+        stop_dist_m: Any = 1.6,
+        resume_dist_m: Any = None,
+        max_lost_s: Any = 12.0,
+        approach_once: bool = False,
+    ) -> dict[str, Any]:
+        """启动 10 Hz 社交跟随（或单次走近玩家 ``approach_once=True``）。"""
+        t_s = None if target is None or not str(target).strip() else str(target).strip()
+        try:
+            sd = float(stop_dist_m)
+        except (TypeError, ValueError):
+            sd = 1.6
+        rd: float | None = None
+        if resume_dist_m is not None and str(resume_dist_m).strip() != "":
+            try:
+                rd = float(resume_dist_m)
+            except (TypeError, ValueError):
+                rd = None
+        try:
+            ml = float(max_lost_s)
+        except (TypeError, ValueError):
+            ml = 12.0
+        return self.navmesh.follow_player(
+            target=t_s, stop_dist_m=sd, resume_dist_m=rd,
+            max_lost_s=ml, approach_once=bool(approach_once),
+        )
+
     def navmesh_som_frame(
         self,
         *,
@@ -1196,6 +1227,15 @@ class BackendService:
 
         if action == "explore":
             res = self.navmesh.explore()
+        elif action in ("follow", "follow_player", "approach_player"):
+            once_flag = (action == "approach_player") or (data.get("approach_once") is True)
+            res = self.navmesh_follow_player(
+                target=data.get("player") or data.get("target") or data.get("query") or data.get("q"),
+                stop_dist_m=data.get("stop_dist_m", 1.6),
+                resume_dist_m=data.get("resume_dist_m"),
+                max_lost_s=data.get("max_lost_s", 12.0),
+                approach_once=once_flag,
+            )
         elif action == "find_and_goto":
             res = self.navmesh_find_and_goto(
                 query=data.get("query") or data.get("q"),
@@ -1204,6 +1244,7 @@ class BackendService:
                 auto_explore=data.get("auto_explore", True) is not False,
             )
         elif action == "goto":
+            player_tgt = data.get("player")
             mark = data.get("mark")
             eid = data.get("entity_id") or data.get("id")
             q_s = data.get("query") or data.get("q")
@@ -1212,7 +1253,15 @@ class BackendService:
             frontier = data.get("frontier") or data.get("frontier_id")
             direction = data.get("direction") or data.get("dir")
             bearing = data.get("bearing_deg")
-            if mark:
+            if player_tgt:
+                res = self.navmesh_follow_player(
+                    target=player_tgt,
+                    stop_dist_m=data.get("stop_dist_m", 1.6),
+                    resume_dist_m=data.get("resume_dist_m"),
+                    max_lost_s=data.get("max_lost_s", 12.0),
+                    approach_once=True,
+                )
+            elif mark:
                 res = self.navmesh.goto_landmark(entity_id=str(mark))
             elif eid:
                 res = self.navmesh.goto_landmark(entity_id=str(eid))
@@ -1263,7 +1312,12 @@ class BackendService:
         deadline = t0 + wait_s
         done_ok = False
         done_reason = "timeout"
-        term_kinds = {"arrived", "arrived_view", "aborted", "explore_done", "target_not_found", "cancelled", "session_stopped"}
+        term_kinds = {
+            "arrived", "arrived_view", "aborted", "explore_done",
+            "target_not_found", "player_lost", "cancelled", "session_stopped",
+        }
+        if action in ("follow", "follow_player") and not (data.get("approach_once") is True):
+            term_kinds.add("player_reached")
         blocked_since: float | None = None
         while True:
             st = self.navmesh.status()
@@ -1275,6 +1329,8 @@ class BackendService:
             act_st = str(act_lm.get("state") or "") if isinstance(act_lm, dict) else ""
             fg = st.get("find_goal") if isinstance(st.get("find_goal"), dict) else None
             fg_st = str(fg.get("state") or "") if fg else ""
+            fl = st.get("follow_goal") if isinstance(st.get("follow_goal"), dict) else None
+            fl_st = str(fl.get("state") or "") if fl else ""
             if st.get("drive_block"):
                 done_ok = False
                 done_reason = f"drive_blocked:{st['drive_block']}"
@@ -1283,7 +1339,12 @@ class BackendService:
                 done_ok = False
                 done_reason = "target_not_found"
                 break
-            still_align = step_st in ("align_landmark", "relocalizing") or (act_st == "approaching" and step_st == "arrived")
+            follow_active = bool(fl is not None and fl_st in ("chasing", "holding", "seeking_last_known", "scanning"))
+            still_align = (
+                follow_active
+                or step_st in ("align_landmark", "relocalizing")
+                or (act_st == "approaching" and step_st == "arrived")
+            )
             if mode in ("idle", "done") and not still_align and (time.monotonic() - t0) >= 0.15:
                 if act_st == "aborted":
                     done_ok, done_reason = False, f"aborted:{step_st or 'unknown'}"
@@ -1293,6 +1354,8 @@ class BackendService:
                     plan_r = str((st.get("last_plan") or {}).get("reason") or step_rs or "no_frontier")
                     done_ok = (fg_st != "not_found")
                     done_reason = plan_r
+                elif step_st == "player_lost":
+                    done_ok, done_reason = False, "player_lost"
                 elif step_st in ("arrived", "done", "", "idle"):
                     done_ok, done_reason = True, "arrived"
                 else:
@@ -1315,11 +1378,11 @@ class BackendService:
             hit_term = next((e for e in (ev_res.get("events") or ()) if str(e.get("kind")) in term_kinds), None)
             if hit_term is not None:
                 k_ev = str(hit_term.get("kind"))
-                if k_ev in ("arrived", "arrived_view", "explore_done"):
+                if k_ev in ("arrived", "arrived_view", "explore_done", "player_reached"):
                     done_ok = True
                     done_reason = str(hit_term.get("reason") or k_ev)
                     break
-                if k_ev in ("aborted", "target_not_found", "cancelled", "session_stopped"):
+                if k_ev in ("aborted", "target_not_found", "player_lost", "cancelled", "session_stopped"):
                     done_ok = False
                     done_reason = k_ev if k_ev != "aborted" else f"aborted:{hit_term.get('reason') or 'unknown'}"
                     break

@@ -1845,11 +1845,13 @@ class OnlineNavigator:
         self._floor_safe: tuple[bool, int, int, bool] = (False, 0, 0, False)
         self._stereo_pts_snap: tuple[float, np.ndarray, tuple[float, float, float, int, int]] | None = None
         self._person_bboxes_fn: Callable[[], list[tuple[float, float, float, float]]] | None = getattr(self, "_person_bboxes_fn", None)
+        self._players_provider: Callable[[], dict[str, Any]] | None = getattr(self, "_players_provider", None)
         self._push_stall_origin: tuple[float, float] | None = None
         self._push_stall_s: float = 0.0
         self._push_stall_prev_t: float = -math.inf
         self._push_bump_cd_until: float = -math.inf
         self._find_goal: dict[str, Any] | None = None
+        self._follow_goal: dict[str, Any] | None = None
         self._som_marks: dict[str, dict[str, Any]] = {}
         self._last_emitted_blocked: str | None = None
         self._explore_done_emitted_gen: int = -1
@@ -5439,6 +5441,11 @@ class OnlineNavigator:
             self._reset_avoid()
             self._halt()
             return
+        if self._follow_goal is not None:
+            if self._tick_follow_player(tick):
+                return
+            with self._nav_lock:
+                mode = self.session.mode
         if mode in ("idle", "done"):
             # goto 到达后 NavSession 会切回 "idle"（"done" 仅用于 explore 无 frontier）；
             # 用 _last_step["state"] 区分真到达 vs goal_anchor_lost（后者同样回 idle）。
@@ -6037,6 +6044,7 @@ class OnlineNavigator:
                 return {"ok": False, "reason": "no_keyframes_yet"}
             self._active_landmark = None
             self._find_goal = None
+            self._follow_goal = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
             self._obs_esc_used = False
@@ -6161,6 +6169,7 @@ class OnlineNavigator:
                 return {"ok": False, "reason": "respawn_reloc_failed"}
             self._active_landmark = None
             self._find_goal = None
+            self._follow_goal = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
             self._obs_esc_used = False
@@ -6175,6 +6184,9 @@ class OnlineNavigator:
             if self._find_goal is not None and self._find_goal.get("state") in ("searching", "found_approaching"):
                 self._find_goal["state"] = "cancelled"
             self._find_goal = None
+            if self._follow_goal is not None and self._follow_goal.get("state") not in ("arrived", "lost", "cancelled"):
+                self._follow_goal["state"] = "cancelled"
+            self._follow_goal = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
             self._obs_esc_used = False
@@ -6363,6 +6375,7 @@ class OnlineNavigator:
             self._active_landmark = {**chosen_vp, "state": "approaching"}
             if not _from_find:
                 self._find_goal = None
+            self._follow_goal = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
             self._obs_esc_used = False
@@ -6543,6 +6556,486 @@ class OnlineNavigator:
             "category": cat,
             "event_seq": int(ev["seq"]),
         }
+
+    # ---- 社交跟随（10 Hz 本地闭环：保持社交距离、停驻面向、拐角追寻与原方向扫视找回）----
+    @staticmethod
+    def _select_follow_candidate(
+        visible: Sequence[dict[str, Any]],
+        *,
+        target: str | None = None,
+        locked_id: str | None = None,
+        last_xy: tuple[float, float] | None = None,
+    ) -> dict[str, Any] | None:
+        cands = [p for p in visible if isinstance(p, dict)]
+        if not cands:
+            return None
+        if locked_id:
+            for p in cands:
+                if str(p.get("id") or "") == locked_id:
+                    return p
+        t_raw = str(target or "").strip()
+        t_low = t_raw.lower()
+        if t_low and t_low not in ("nearest", "auto", "any"):
+            if len(t_low) >= 2 and t_low[0] == "p" and t_low[1:].isdigit():
+                idx = int(t_low[1:]) - 1
+                if 0 <= idx < len(cands):
+                    return cands[idx]
+            for p in cands:
+                if str(p.get("id") or "").lower() == t_low or str(p.get("tag") or "").lower() == t_low:
+                    return p
+            for p in cands:
+                if t_low in str(p.get("tag") or "").lower() or t_low in str(p.get("id") or "").lower():
+                    return p
+            # 已锁定过且 ReID 换号时，仅允许在旧位置 2.5 m 内按空间连续性重锁，避免跳锁到完全无关的人
+            if last_xy is not None:
+                near_c = [
+                    p for p in cands
+                    if isinstance(p.get("xy_m"), (list, tuple)) and len(p["xy_m"]) >= 2
+                    and math.hypot(float(p["xy_m"][0]) - last_xy[0], float(p["xy_m"][1]) - last_xy[1]) <= 2.5
+                ]
+                if near_c:
+                    return min(near_c, key=lambda p: math.hypot(float(p["xy_m"][0]) - last_xy[0], float(p["xy_m"][1]) - last_xy[1]))
+            return None
+        if last_xy is not None:
+            near_c = [
+                p for p in cands
+                if isinstance(p.get("xy_m"), (list, tuple)) and len(p["xy_m"]) >= 2
+                and math.hypot(float(p["xy_m"][0]) - last_xy[0], float(p["xy_m"][1]) - last_xy[1]) <= 2.5
+            ]
+            if near_c:
+                return min(near_c, key=lambda p: math.hypot(float(p["xy_m"][0]) - last_xy[0], float(p["xy_m"][1]) - last_xy[1]))
+        return min(
+            cands,
+            key=lambda p: (
+                float(p["dist_m"]) if isinstance(p.get("dist_m"), (int, float)) else 999.0,
+                abs(float(p.get("bearing_deg") or 0.0)),
+            ),
+        )
+
+    @staticmethod
+    def _standoff_goal_for_player(
+        here: tuple[float, float],
+        player_xy: tuple[float, float],
+        stop_dist_m: float,
+        ng: Any,
+    ) -> tuple[float, float]:
+        dx, dy = here[0] - player_xy[0], here[1] - player_xy[1]
+        d = math.hypot(dx, dy)
+        if d <= 1e-4:
+            return here
+        ux, uy = dx / d, dy / d
+        gx = player_xy[0] + ux * stop_dist_m
+        gy = player_xy[1] + uy * stop_dist_m
+        if ng is not None and hasattr(ng, "classify") and hasattr(ng, "snap_to_center"):
+            if ng.classify((gx, gy)) != "free":
+                sn = ng.snap_to_center((gx, gy), 1.0)
+                if sn is not None and hasattr(ng, "to_world"):
+                    wx, wy = ng.to_world(sn[0])
+                    return float(wx), float(wy)
+        return float(gx), float(gy)
+
+    def follow_player(
+        self,
+        *,
+        target: str | None = None,
+        stop_dist_m: float = 1.6,
+        resume_dist_m: float | None = None,
+        max_lost_s: float = 12.0,
+        approach_once: bool = False,
+    ) -> dict[str, Any]:
+        """启动 10 Hz 社交跟随（或 ``approach_once=True`` 单次走近玩家）。
+
+        保持 ``stop_dist_m`` 社交距离，停驻时自动面向对方；玩家远离超过 ``resume_dist_m`` 时再跟上，
+        拐弯出视野时先走到最后 3D 位置并沿其离屏方向扫视找回，超时发射 ``player_lost`` 事件。
+        """
+        if not self.running:
+            return {"ok": False, "reason": "navmesh_not_running"}
+        prov = self._players_provider
+        if not callable(prov):
+            return {"ok": False, "reason": "players_provider_unavailable"}
+        sd = max(0.9, min(4.0, float(stop_dist_m)))
+        rd_raw = (sd + 0.6) if resume_dist_m is None else float(resume_dist_m)
+        rd = max(sd + 0.35, min(6.0, rd_raw))
+        ml = max(4.0, min(45.0, float(max_lost_s)))
+        t_clean = None if target is None or not str(target).strip() else str(target).strip()
+
+        try:
+            pinfo = prov() or {}
+        except Exception:  # noqa: BLE001
+            pinfo = {}
+        visible = list(pinfo.get("visible") or ())
+        pick = self._select_follow_candidate(visible, target=t_clean)
+        now = self._clock()
+        init_xy: list[float] | None = None
+        init_dist: float | None = None
+        init_bearing: float | None = None
+        locked_id: str | None = None
+        locked_tag: str | None = None
+        if pick is not None:
+            locked_id = str(pick.get("id") or "") or None
+            locked_tag = str(pick.get("tag") or locked_id or "player")
+            if isinstance(pick.get("xy_m"), (list, tuple)) and len(pick["xy_m"]) >= 2:
+                init_xy = [float(pick["xy_m"][0]), float(pick["xy_m"][1])]
+            if isinstance(pick.get("dist_m"), (int, float)):
+                init_dist = float(pick["dist_m"])
+            if isinstance(pick.get("bearing_deg"), (int, float)):
+                init_bearing = float(pick["bearing_deg"])
+        elif not visible:
+            # 视野里暂时没人，但若房内有玩家则允许直接进入短时扫视找人；确认空房则直接拒收。
+            if pinfo.get("vrchat_log_active") and int(pinfo.get("in_world_count") or 0) == 0:
+                return {"ok": False, "reason": "no_other_players_in_world"}
+        init_state = "chasing" if pick is not None else "scanning"
+        if pick is not None and init_dist is not None and init_dist <= sd + 0.15:
+            init_state = "holding"
+
+        with self._nav_lock:
+            if self._respawn_reloc_pending:
+                return {"ok": False, "reason": "respawn_relocalizing"}
+            if self._respawn_reloc_failed:
+                return {"ok": False, "reason": "respawn_reloc_failed"}
+            self._active_landmark = None
+            self._find_goal = None
+            self._landmark_fallback_tried = False
+            self._blind_exit_used = False
+            self._obs_esc_used = False
+            self._avoid_reset_gen += 1
+            self.session.cancel()
+            fg: dict[str, Any] = {
+                "target": t_clean,
+                "locked_id": locked_id,
+                "tag": locked_tag or t_clean or "nearest",
+                "state": init_state,
+                "approach_once": bool(approach_once),
+                "stop_dist_m": round(sd, 2),
+                "resume_dist_m": round(rd, 2),
+                "max_lost_s": round(ml, 1),
+                "started_at": now,
+                "last_seen_at": now,
+                "last_xy_m": init_xy,
+                "last_dist_m": None if init_dist is None else round(init_dist, 2),
+                "last_bearing_deg": init_bearing,
+                "last_goal_xy": None,
+                "last_goal_at": -math.inf,
+                "scan_dir": 1.0 if (init_bearing is None or init_bearing >= 0.0) else -1.0,
+                "scan_accum_deg": 0.0,
+                "reached_emitted": False,
+            }
+            self._follow_goal = fg
+            if init_state == "chasing" and init_xy is not None:
+                est = self._est()
+                if est.get("state") == "localized" and est.get("xy") is not None:
+                    here = (float(est["xy"][0]), float(est["xy"][1]))
+                    sxy = self._standoff_goal_for_player(here, (init_xy[0], init_xy[1]), sd, self.session.ng)
+                    self.session.goto(sxy)
+                    fg["last_goal_xy"] = [round(sxy[0], 3), round(sxy[1], 3)]
+                    fg["last_goal_at"] = now
+                    self._request_map_update()
+        ev = self._emit_nav_event("follow_started", {
+            "target": fg["tag"],
+            "state": init_state,
+            "approach_once": bool(approach_once),
+            "dist_m": fg["last_dist_m"],
+        })
+        eta_s = None if init_dist is None else round(max(0.8, max(0.0, init_dist - sd) / 1.1 + 0.8), 1)
+        return {
+            "ok": True,
+            "mode": "approach_player" if approach_once else "follow_player",
+            "state": init_state,
+            "target": fg["tag"],
+            "locked_id": locked_id,
+            "stop_dist_m": round(sd, 2),
+            "resume_dist_m": round(rd, 2),
+            "est_dist_m": None if init_dist is None else round(max(0.0, init_dist - sd), 2),
+            "est_eta_s": eta_s,
+            "event_seq": int(ev["seq"]),
+        }
+
+    def _tick_follow_player(self, tick: float) -> bool:
+        """社交跟随 10 Hz 步进：返回 ``True`` 表示本拍控制已完全处理；返回 ``False`` 表示交由下方 A* + 避障推进。"""
+        with self._nav_lock:
+            fg = self._follow_goal
+        if not isinstance(fg, dict):
+            return False
+        st = str(fg.get("state") or "")
+        if st in ("arrived", "lost", "cancelled"):
+            return False
+
+        c = self._cfg_eff
+        block = self._drive_block_reason()
+        with self._state_lock:
+            stereo_at, clr = self._stereo_at, self._clearance
+        if block is None and self._dashboard_visible:
+            block = "dashboard_visible"
+        if block is None and (stereo_at is None or max(0.0, tick - stereo_at) > c.stereo_stale_s):
+            block = "stereo_stale"
+        if block is not None:
+            self._drive_block = block
+            self._reset_avoid()
+            self._halt()
+            return True
+        self._drive_block = None
+
+        est = self._est()
+        loc_ok = est.get("state") == "localized" and est.get("xy") is not None and est.get("theta") is not None
+        here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
+        theta = float(est["theta"]) if loc_ok else None
+
+        prov = self._players_provider
+        visible: list[dict[str, Any]] = []
+        if callable(prov):
+            try:
+                pinfo = prov() or {}
+                visible = list(pinfo.get("visible") or ())
+            except Exception:  # noqa: BLE001
+                visible = []
+
+        last_xy_raw = fg.get("last_xy_m")
+        last_xy = (float(last_xy_raw[0]), float(last_xy_raw[1])) if (isinstance(last_xy_raw, list) and len(last_xy_raw) >= 2) else None
+        pick = self._select_follow_candidate(
+            visible, target=fg.get("target"), locked_id=fg.get("locked_id"), last_xy=last_xy,
+        )
+        sd = float(fg["stop_dist_m"])
+        rd = float(fg["resume_dist_m"])
+        ml = float(fg["max_lost_s"])
+        once = bool(fg.get("approach_once"))
+
+        if pick is not None:
+            was_missing = st in ("seeking_last_known", "scanning")
+            fg["locked_id"] = str(pick.get("id") or "") or fg.get("locked_id")
+            if pick.get("tag"):
+                fg["tag"] = str(pick["tag"])
+            fg["last_seen_at"] = tick
+            fg["scan_accum_deg"] = 0.0
+            b_deg = float(pick["bearing_deg"]) if isinstance(pick.get("bearing_deg"), (int, float)) else None
+            if b_deg is not None and math.isfinite(b_deg):
+                fg["last_bearing_deg"] = b_deg
+                fg["scan_dir"] = 1.0 if b_deg >= 0.0 else -1.0
+
+            pxy_raw = pick.get("xy_m")
+            dist_raw = pick.get("dist_m")
+            pxy: tuple[float, float] | None = None
+            dist_m: float | None = float(dist_raw) if isinstance(dist_raw, (int, float)) and math.isfinite(float(dist_raw)) else None
+            if isinstance(pxy_raw, (list, tuple)) and len(pxy_raw) >= 2:
+                nx, ny = float(pxy_raw[0]), float(pxy_raw[1])
+                if math.isfinite(nx) and math.isfinite(ny):
+                    if last_xy is not None and math.hypot(nx - last_xy[0], ny - last_xy[1]) <= 2.5:
+                        alpha = 0.45
+                        pxy = (alpha * nx + (1.0 - alpha) * last_xy[0], alpha * ny + (1.0 - alpha) * last_xy[1])
+                    else:
+                        pxy = (nx, ny)
+                    fg["last_xy_m"] = [round(pxy[0], 3), round(pxy[1], 3)]
+                    if here is not None:
+                        dist_m = math.hypot(pxy[0] - here[0], pxy[1] - here[1])
+            if dist_m is not None:
+                fg["last_dist_m"] = round(dist_m, 2)
+
+            if was_missing:
+                self._emit_nav_event("player_reacquired", {"target": fg["tag"], "dist_m": fg["last_dist_m"]})
+
+            # 判断是否已在社交舒适距离内
+            in_comfort = (dist_m is not None and dist_m <= (sd + 0.15 if st != "holding" else rd))
+            if in_comfort:
+                if st != "holding":
+                    fg["state"] = "holding"
+                    with self._nav_lock:
+                        if self.session.mode != "idle":
+                            self.session.cancel()
+                if not fg.get("reached_emitted"):
+                    fg["reached_emitted"] = True
+                    if not once:
+                        self._emit_nav_event("player_reached", {
+                            "target": fg["tag"], "dist_m": fg["last_dist_m"],
+                        })
+                # 停驻时自动平稳转向面向玩家
+                err_deg: float | None = None
+                if here is not None and theta is not None and pxy is not None:
+                    tgt_yaw = math.atan2(pxy[1] - here[1], pxy[0] - here[0])
+                    err_deg = math.degrees(_wrap(tgt_yaw - theta))
+                elif b_deg is not None:
+                    err_deg = b_deg
+                if err_deg is not None and abs(err_deg) > 12.0:
+                    step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
+                    self._moving = True
+                    self._send_turn(step_deg)
+                    with self._nav_lock:
+                        self._last_step = {
+                            "state": "follow_facing",
+                            "reason": str(fg["tag"]),
+                            "forward": 0.0,
+                            "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
+                            "dist_m": fg["last_dist_m"],
+                        }
+                    return True
+                self._halt()
+                if once:
+                    fg["state"] = "arrived"
+                    with self._nav_lock:
+                        self._last_step = {
+                            "state": "arrived",
+                            "reason": f"player_approached:{fg['tag']}",
+                            "forward": 0.0,
+                            "turn_rate": 0.0,
+                            "dist_m": fg["last_dist_m"],
+                        }
+                        self._follow_goal = None
+                    self._emit_nav_event("arrived", {
+                        "reason": "player_approached",
+                        "target": fg["tag"],
+                        "dist_m": fg["last_dist_m"],
+                    })
+                    return True
+                with self._nav_lock:
+                    self._last_step = {
+                        "state": "follow_holding",
+                        "reason": str(fg["tag"]),
+                        "forward": 0.0,
+                        "turn_rate": 0.0,
+                        "dist_m": fg["last_dist_m"],
+                    }
+                return True
+
+            # 需要追近（dist > stop_dist 或从 holding 越过 resume_dist）
+            if st == "holding":
+                self._emit_nav_event("player_resumed", {"target": fg["tag"], "dist_m": fg["last_dist_m"]})
+            fg["state"] = "chasing"
+            if pxy is not None and here is not None:
+                with self._nav_lock:
+                    sxy = self._standoff_goal_for_player(here, pxy, sd, self.session.ng)
+                    lg = fg.get("last_goal_xy")
+                    goal_age = tick - float(fg.get("last_goal_at") or -math.inf)
+                    moved_far = (lg is None) or (
+                        math.hypot(sxy[0] - float(lg[0]), sxy[1] - float(lg[1])) >= 0.55
+                    )
+                    need_replan = (
+                        lg is None
+                        or (self.session.mode != "goto" and (st != "chasing" or moved_far or goal_age >= 0.8))
+                        or (moved_far and goal_age >= 0.8)
+                    )
+                    if need_replan:
+                        self.session.goto(sxy)
+                        fg["last_goal_xy"] = [round(sxy[0], 3), round(sxy[1], 3)]
+                        fg["last_goal_at"] = tick
+                        self._request_map_update()
+                    in_goto = (self.session.mode == "goto")
+                if in_goto:
+                    return False  # 交给下方 A* + local_avoid 执行安全绕障移动
+                # 目标暂不可达冷却期：避免 10 Hz 刷重规划，原地转向面向玩家等待重规划窗口
+                if theta is not None:
+                    err_deg = math.degrees(_wrap(math.atan2(pxy[1] - here[1], pxy[0] - here[0]) - theta))
+                    if abs(err_deg) > 12.0:
+                        step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
+                        self._moving = True
+                        self._send_turn(step_deg)
+                        with self._nav_lock:
+                            self._last_step = {
+                                "state": "follow_facing",
+                                "reason": f"{fg['tag']}:replan_wait",
+                                "forward": 0.0,
+                                "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
+                                "dist_m": fg["last_dist_m"],
+                            }
+                        return True
+                self._halt()
+                return True
+            # 无双目 3D 点兜底：仅按 2D 方位角转向，正对且前方空旷时缓行半步
+            if b_deg is not None and abs(b_deg) > 15.0:
+                step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, b_deg))
+                self._moving = True
+                self._send_turn(step_deg)
+                with self._nav_lock:
+                    self._last_step = {
+                        "state": "follow_facing",
+                        "reason": f"{fg['tag']}:bbox_angle",
+                        "forward": 0.0,
+                        "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
+                    }
+                return True
+            dc = float(clr[0])
+            if dc >= sd + 0.5 and dc < 9.0:
+                self._moving = True
+                self._send_move(0.35, c.move_hold_ms)
+                with self._nav_lock:
+                    self._last_step = {
+                        "state": "follow_creep",
+                        "reason": f"{fg['tag']}:bbox_angle",
+                        "forward": 0.35,
+                        "turn_rate": 0.0,
+                    }
+                return True
+            self._halt()
+            return True
+
+        # ---- 视野里暂时看不到目标：先追到最后已知 3D 点，再沿离屏方向扫视找回 ----
+        lost_for = max(0.0, tick - float(fg.get("last_seen_at") or tick))
+        if lost_for >= ml:
+            fg["state"] = "lost"
+            with self._nav_lock:
+                self.session.cancel()
+                self._last_step = {
+                    "state": "player_lost",
+                    "reason": "lost_timeout",
+                    "forward": 0.0,
+                    "turn_rate": 0.0,
+                }
+                self._follow_goal = None
+            self._halt()
+            self._emit_nav_event("player_lost", {
+                "target": fg["tag"], "reason": "lost_timeout", "lost_s": round(lost_for, 1),
+            })
+            return True
+
+        if st != "scanning" and last_xy is not None and here is not None:
+            d_last = math.hypot(last_xy[0] - here[0], last_xy[1] - here[1])
+            if d_last > 1.0:
+                if st != "seeking_last_known":
+                    fg["state"] = "seeking_last_known"
+                    with self._nav_lock:
+                        sxy = self._standoff_goal_for_player(here, last_xy, 0.7, self.session.ng)
+                        self.session.goto(sxy)
+                        fg["last_goal_xy"] = [round(sxy[0], 3), round(sxy[1], 3)]
+                        fg["last_goal_at"] = tick
+                        self._request_map_update()
+                    return False  # 用 A* 走到玩家拐弯消失处
+                with self._nav_lock:
+                    still_seeking = (self.session.mode == "goto")
+                if still_seeking:
+                    return False
+                # 已到吸边拐角或 A* 判定不可达：直接切入扫视找回，避免反复派发同一拐点死循环
+
+        # 已到最后位置或无已知坐标：原地沿玩家离屏方向扫视找回（最多 360°）
+        fg["state"] = "scanning"
+        with self._nav_lock:
+            if self.session.mode != "idle":
+                self.session.cancel()
+        accum = float(fg.get("scan_accum_deg") or 0.0)
+        if accum >= 360.0:
+            fg["state"] = "lost"
+            with self._nav_lock:
+                self._last_step = {
+                    "state": "player_lost",
+                    "reason": "scan_exhausted",
+                    "forward": 0.0,
+                    "turn_rate": 0.0,
+                }
+                self._follow_goal = None
+            self._halt()
+            self._emit_nav_event("player_lost", {
+                "target": fg["tag"], "reason": "scan_exhausted", "lost_s": round(lost_for, 1),
+            })
+            return True
+        step_deg = float(fg.get("scan_dir") or 1.0) * (40.0 / c.control_hz)
+        fg["scan_accum_deg"] = accum + abs(step_deg)
+        self._moving = True
+        self._send_turn(step_deg)
+        with self._nav_lock:
+            self._last_step = {
+                "state": "follow_scanning",
+                "reason": str(fg["tag"]),
+                "forward": 0.0,
+                "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
+                "lost_s": round(lost_for, 1),
+            }
+        return True
 
     def _check_find_goal_match(self, sm: IncrementalSemanticMap, *, gen: int | None = None) -> None:
         with self._nav_lock:
@@ -7657,6 +8150,7 @@ class OnlineNavigator:
             f_choices = dict(self._frontier_choices)
             z_choices = dict(self._zone_choices)
             active_lm = dict(self._active_landmark) if isinstance(self._active_landmark, dict) else None
+            follow_g = dict(self._follow_goal) if isinstance(self._follow_goal, dict) else None
         mem = self._mem
         mem_st = mem.status() if mem is not None else {}
         world_id = mem_st.get("world_id") or mem_st.get("world_key")
@@ -7806,7 +8300,9 @@ class OnlineNavigator:
             return f"{names[int(math.floor((deg + 22.5) / 45.0)) % 8]}({int(round(math.degrees(rad)))}deg)"
 
         mode_s = mode
-        if mode == "goto" and active_lm and active_lm.get("label"):
+        if follow_g is not None and follow_g.get("state") not in ("arrived", "lost", "cancelled"):
+            mode_s = f"follow->{_clean_lbl(follow_g.get('tag'), 18)}({follow_g.get('state')})"
+        elif mode == "goto" and active_lm and active_lm.get("label"):
             mode_s = f"goto->{_clean_lbl(active_lm.get('label'), 20)}"
         pose_s = f"({here[0]:.1f},{here[1]:.1f}) facing={_compass_of(theta)}" if here is not None else "unlocalized"
 
@@ -8283,6 +8779,10 @@ class OnlineNavigator:
             "find_goal": (
                 {k: v for k, v in self._find_goal.items() if k != "started_at"}
                 if isinstance(self._find_goal, dict) else None
+            ),
+            "follow_goal": (
+                {k: v for k, v in self._follow_goal.items() if k not in ("started_at", "last_seen_at", "last_goal_at")}
+                if isinstance(self._follow_goal, dict) else None
             ),
             # P0.3b 会话末自动采纳：None=还没跑到，running=后台线程在算，其余为结果/跳过原因
             "xsession_align": ({"state": "running"} if align_out is None and align_thread is not None
