@@ -1954,11 +1954,15 @@ class OnlineNavigator:
         self._mem_flushed_at = -math.inf
         # 覆盖可视化快照（mapping 线程整 dict 原子替换，HTTP 线程只读引用）+ 惰性 PNG 编码缓存。
         self._cov: dict[str, Any] | None = None
+        self._cov_at = -math.inf
         self._cov_hist: deque = deque(maxlen=c.cov_hist_len)
         self._cov_png: tuple[int, str | None] | None = None
         # 高度分带/表面层快照（mapping 线程在 _nav_lock 内随 session.apply 原子发布，HTTP 线程只读引用）。
         self._band_snap: dict[str, Any] | None = None
         self._layer_snap: dict[str, Any] | None = None
+        self._layer_snap_at = -math.inf
+        self._layer_view_at = -math.inf
+        self._last_trail_pt: tuple[int, float, float] | None = None
         # 多模态标注俯视图与编号大前沿快照（mapping 线程发布，HTTP 线程只读引用，绝不碰活 mapper）。
         self._walked_snap: tuple[np.ndarray, ...] = ()
         self._kf_poses_snap: dict[int, tuple[float, float, float]] = {}
@@ -4946,6 +4950,17 @@ class OnlineNavigator:
                             rec.line("events", {"kind": "trail", "k": k, "t": t_tr, "dist_m": dist, "T_dr": T})
                         if self._fall_active or self._respawn_reloc_pending or self._respawn_reloc_failed:
                             continue
+                        T_arr = np.asarray(T, dtype=np.float64)
+                        tx, ty = float(T_arr[0, 3]), float(T_arr[1, 3])
+                        lt = self._last_trail_pt
+                        # 在线过滤同关键帧 < 2 cm 的静置重复点（实测占 10 Hz trail 约 90%），
+                        # 避免击穿 mapper._walked_cache 并让 build() 随挂机时长线性膨胀；录制日志保持原样。
+                        if (lt is not None and lt[0] == k
+                                and math.isfinite(tx) and math.isfinite(ty)
+                                and math.hypot(tx - lt[1], ty - lt[2]) < 0.02):
+                            continue
+                        if math.isfinite(tx) and math.isfinite(ty):
+                            self._last_trail_pt = (int(k), tx, ty)
                         if self.loops is not None and k in self.loops:
                             # trail 存成相对关键帧的位姿，用该关键帧的修正量换系即可。
                             T = self.loops.correct_at(k, T)
@@ -5032,13 +5047,34 @@ class OnlineNavigator:
                         t_comp = time.perf_counter()
                         if self._is_stale(gen, stop_ev):
                             return
+                        now_snap = self._clock()
+                        ng_cur = res.get("ng") if isinstance(res, dict) else None
+                        cur_shape = None if ng_cur is None else getattr(getattr(ng_cur, "grid", None), "shape", None)
+                        prev_bg = None if self._layer_snap is None else self._layer_snap.get("bands")
+                        shape_changed = bool(
+                            cur_shape is not None and prev_bg is not None
+                            and getattr(prev_bg, "ndim", 0) == 3 and prev_bg.shape[1:] != cur_shape
+                        )
+                        need_layers = (
+                            self._layer_snap is None
+                            or loop_updated
+                            or (shape_changed and (now_snap - self._layer_view_at) <= 10.0)
+                            or (not backlogged and (now_snap - self._layer_snap_at) >= 1.5)
+                        )
+                        update_layers = False
+                        band_snap = self._band_snap
+                        layer_snap = self._layer_snap
+                        if need_layers:
+                            try:
+                                band_snap, layer_snap = self._snapshot_height_layers()
+                                self._layer_snap_at = now_snap
+                                update_layers = True
+                            except Exception as exc:  # noqa: BLE001 - 旁路显示快照不得阻断主图发布
+                                self._fail_if_current("height_layers", exc, gen, stop_ev)
+                                band_snap, layer_snap = None, None
+                                update_layers = True
                         try:
-                            band_snap, layer_snap = self._snapshot_height_layers()
-                        except Exception as exc:  # noqa: BLE001 - 旁路显示快照不得阻断主图发布
-                            self._fail_if_current("height_layers", exc, gen, stop_ev)
-                            band_snap, layer_snap = None, None
-                        try:
-                            walked_snap = tuple(np.asarray(p, np.float64).copy() for p in self.mapper.walked())
+                            walked_snap = tuple(self.mapper.walked())
                             ws_snap = float(self.mapper.cfg.world_scale)
                             kf_poses_snap = {
                                 int(k_id): (
@@ -5059,8 +5095,9 @@ class OnlineNavigator:
                             if self._is_stale(gen, stop_ev):
                                 return
                             self.session.apply(res)
-                            self._band_snap = band_snap
-                            self._layer_snap = layer_snap
+                            if update_layers:
+                                self._band_snap = band_snap
+                                self._layer_snap = layer_snap
                             self._walked_snap = walked_snap
                             self._kf_poses_snap = kf_poses_snap
                             self._thumb_kfs_snap = thumb_kfs_snap
@@ -5141,7 +5178,13 @@ class OnlineNavigator:
                             self._map_backlog_seen = backlog
                         if backlog > 0:
                             map_ev.set()
-                        self._update_coverage(res)
+                        cov_hull = 0
+                        if isinstance(self._cov, dict) and self._cov.get("available"):
+                            cov_hull = int((self._cov.get("metrics") or {}).get("hull_cells") or 0)
+                        if (self._cov is None or not self._cov.get("available") or cov_hull == 0
+                                or (backlog == 0 and (was_loop_updated or (last_update - self._cov_at) >= 2.0))):
+                            self._update_coverage(res)
+                            self._cov_at = last_update
                 elif not self._is_stale(gen, stop_ev):
                     with self._state_lock:
                         if not self._is_stale(gen, stop_ev):
@@ -6557,16 +6600,19 @@ class OnlineNavigator:
             occ_c = pool((g[::-1] == OCC).astype(np.float64))[::-1] > 0.5
             # hull = 走过折线（OSC 门控，walked() 按 _ver 缓存）按 cov_hull_m 半径膨胀的粗格掩码。
             cw = c.cov_coarse_m * s           # 粗格世界米
-            hull = np.zeros((Hc, Wc), np.uint8)
-            thick = max(1, int(round(2 * c.cov_hull_m / cw)))
+            ox, oy = m.origin_xy_m[0], m.origin_xy_m[1]
+            cov_polys: list[np.ndarray] = []
             for poly in self.mapper.walked():
                 p = np.asarray(poly, float)
-                cols = np.floor((p[:, 0] / s - m.origin_xy_m[0]) / c.cov_coarse_m).astype(np.int32)
-                rows = (Hc - 1
-                        - np.floor((p[:, 1] / s - m.origin_xy_m[1]) / c.cov_coarse_m).astype(np.int32))
-                pts = np.column_stack([cols, rows]).astype(np.int32)
-                if len(pts) >= 2:
-                    cv2.polylines(hull, [pts.reshape(-1, 1, 2)], False, 1, thick)
+                if p.ndim != 2 or len(p) < 2 or p.shape[1] < 2:
+                    continue
+                cols = np.floor((p[:, 0] / s - ox) / c.cov_coarse_m).astype(np.int32)
+                rows = (Hc - 1 - np.floor((p[:, 1] / s - oy) / c.cov_coarse_m).astype(np.int32))
+                cov_polys.append(np.column_stack((cols, rows)).reshape(-1, 1, 2))
+            hull = np.zeros((Hc, Wc), np.uint8)
+            thick = max(1, int(round(2 * c.cov_hull_m / cw)))
+            if cov_polys:
+                cv2.polylines(hull, cov_polys, False, 1, thick)
             hullb = hull > 0
             total_c = near_c + far_c
             cls = np.zeros((Hc, Wc), np.uint8)
@@ -6590,14 +6636,8 @@ class OnlineNavigator:
                 img[cls == v] = col
             img[occ_c] = (0, 0, 0)
             # 走过中心线（浅蓝）+ 当前位姿（红）+ 目标（绿），与 grid_view 同色约定。
-            for poly in self.mapper.walked():
-                p = np.asarray(poly, float)
-                cols = np.floor((p[:, 0] / s - m.origin_xy_m[0]) / c.cov_coarse_m).astype(np.int32)
-                rows = (Hc - 1
-                        - np.floor((p[:, 1] / s - m.origin_xy_m[1]) / c.cov_coarse_m).astype(np.int32))
-                pts = np.column_stack([cols, rows]).astype(np.int32)
-                if len(pts) >= 2:
-                    cv2.polylines(img, [pts.reshape(-1, 1, 2)], False, (255, 190, 120), 1)
+            if cov_polys:
+                cv2.polylines(img, cov_polys, False, (255, 190, 120), 1)
             est = self._est()
             if est.get("state") == "localized":
                 cc_r, cc_c = self._world_to_cov_cell(est["xy"], m, c.cov_coarse_m, Hc)
@@ -6661,18 +6701,35 @@ class OnlineNavigator:
                 "bands": bands,
                 "obst_top_m": obst_top_m,
             }
-        sg = self.mapper.surface_grid()
         surface_entry: dict[str, np.ndarray] | None = None
-        if sg is not None:
-            mean_h = np.array(sg["mean_h"], copy=True)
-            n = np.array(sg["n"], copy=True)
-            mean_h.setflags(write=False)
-            n.setflags(write=False)
-            surface_entry = {"mean_h": mean_h, "n": n}
+        sc_fn = getattr(self.mapper, "surface_counts", None)
+        cut_fn = getattr(self.mapper, "_cut_acc", None)
+        if callable(sc_fn) and callable(cut_fn):
+            sc = sc_fn()
+            if sc is not None:
+                # 仅裁 n / sum_h 并算 mean_h，跳过 surface_grid 多余的 sum_h2 与 sd_h sqrt 及额外拷贝。
+                n = cut_fn(sc["n"])
+                sum_h = cut_fn(sc["sum_h"])
+                nz = n > 0.5
+                mean_h = np.where(nz, sum_h / np.where(nz, n, 1.0), np.nan)
+                mean_h.setflags(write=False)
+                n.setflags(write=False)
+                surface_entry = {"mean_h": mean_h, "n": n}
+        else:
+            sg = self.mapper.surface_grid()
+            if sg is not None:
+                mean_h = np.array(sg["mean_h"], copy=True)
+                n = np.array(sg["n"], copy=True)
+                mean_h.setflags(write=False)
+                n.setflags(write=False)
+                surface_entry = {"mean_h": mean_h, "n": n}
         bg = self.mapper.band_grid()
         bands_arr: np.ndarray | None = None
         if bg is not None:
-            bands_arr = np.asarray(bg).copy() if isinstance(bg, np.ndarray) else np.stack(bg)
+            if isinstance(bg, np.ndarray):
+                bands_arr = bg if (bg.base is None and bg.flags.writeable) else bg.copy()
+            else:
+                bands_arr = np.stack(bg)
             bands_arr.setflags(write=False)
         layer_snap = {
             "surface": surface_entry,
@@ -7020,6 +7077,7 @@ class OnlineNavigator:
     def _surface_layer(self, ng, g) -> tuple[np.ndarray, dict[str, Any]]:
         """头顶那张**面**的离地高（仅读建图线程发布的快照）。用 ``surface_grid`` 的均值 —— 注意它系统性偏高约 0.1 m
         （见 ``Docs/建图实测能力边界（2026-10-05）.md` §二），**只用于肉眼找结构，不当米制**。"""
+        self._layer_view_at = self._clock()
         snap = self._layer_snap
         sg = None if snap is None else snap.get("surface")
         if sg is None:
@@ -7040,6 +7098,7 @@ class OnlineNavigator:
     def _band_layer(self, ng, g) -> tuple[np.ndarray, dict[str, Any]]:
         """四条高度带里点数最多的那条（仅读建图线程发布的快照）。**不替上层下"这是障碍还是楼板"的结论** ——
         那个要带内高度聚类（``surface_counts`` docstring 原话），尚未做。"""
+        self._layer_view_at = self._clock()
         snap = self._layer_snap
         bg = None if snap is None else snap.get("bands")
         if bg is None:

@@ -105,6 +105,53 @@ class PathContract:
                 "start_snapped_m": round(self.start_snapped_m, 3)}
 
 
+_SQRT2 = math.sqrt(2.0)
+_DIRS8_SORTED: tuple[tuple[int, int, float], ...] = (
+    (-1, -1, _SQRT2), (-1, 0, 1.0), (-1, 1, _SQRT2),
+    (0, -1, 1.0), (0, 1, 1.0),
+    (1, -1, _SQRT2), (1, 0, 1.0), (1, 1, _SQRT2),
+)
+_DIRS8_WEIGHTS = np.array([d[2] for d in _DIRS8_SORTED], dtype=np.float64)
+
+
+def build_grid_csr_topology(
+    mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """为二维布尔掩码直接构建行内升序的 8 邻域 CSR 拓扑（免去 COO→CSR 排序）。
+
+    返回 ``(rr, cc, idx_pad, indptr, indices, w_base)``，其中 ``idx_pad`` 外扩 1 圈 ``-1`` 哨兵
+    （原格 ``(r, c)`` 对应 ``idx_pad[r + 1, c + 1]``）。因 ``np.nonzero`` 按行主序编号且
+    ``_DIRS8_SORTED`` 按行主序排列，每行 ``indices`` 天然严格递增，可直接置
+    ``has_sorted_indices = has_canonical_format = True``。
+    """
+    h, w = mask.shape
+    rr, cc = np.nonzero(mask)
+    n = int(rr.size)
+    pw = w + 2
+    idx_pad = np.full((h + 2, pw), -1, np.int32)
+    if n == 0:
+        return (
+            rr, cc, idx_pad,
+            np.zeros(1, np.int32), np.zeros(0, np.int32), np.zeros(0, np.float64),
+        )
+    idx_pad[rr + 1, cc + 1] = np.arange(n, dtype=np.int32)
+    if n == 1:
+        return (
+            rr, cc, idx_pad,
+            np.zeros(2, np.int32), np.zeros(0, np.int32), np.zeros(0, np.float64),
+        )
+    u_flat = (rr + 1).astype(np.intp) * pw + (cc + 1).astype(np.intp)
+    offsets = np.array([dr * pw + dc for dr, dc, _w in _DIRS8_SORTED], dtype=np.intp)
+    nbs = idx_pad.ravel()[u_flat[:, None] + offsets[None, :]]
+    ok = nbs >= 0
+    indptr = np.empty(n + 1, np.int32)
+    indptr[0] = 0
+    np.cumsum(ok.sum(axis=1, dtype=np.int32), out=indptr[1:])
+    indices = nbs[ok]
+    w_base = np.broadcast_to(_DIRS8_WEIGHTS, (n, 8))[ok]
+    return rr, cc, idx_pad, indptr, indices, w_base
+
+
 class NavGrid:
     def __init__(self, grid: np.ndarray, meta: GridMeta) -> None:
         g = np.asarray(grid, np.uint8)
@@ -132,11 +179,15 @@ class NavGrid:
         self._cost_cache: tuple[tuple[Any, ...], tuple[Any, ...], np.ndarray] | None = None
         self._passable_cache: tuple[tuple[Any, ...], tuple[Any, ...], np.ndarray] | None = None
         self._graph_cache: tuple[tuple[int, int], int, Any, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._topo_cache: tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._comp_graph_cache: tuple[int, tuple[int, int], int, Any, np.ndarray, np.ndarray, np.ndarray] | None = None
 
     def _invalidate_cache(self) -> None:
         self._cost_cache = None
         self._passable_cache = None
         self._graph_cache = None
+        self._topo_cache = None
+        self._comp_graph_cache = None
 
     @property
     def has_terrain(self) -> bool:
@@ -239,6 +290,22 @@ class NavGrid:
         return 0 <= rc[0] < self.grid.shape[0] and 0 <= rc[1] < self.grid.shape[1]
 
     # ---- 建可走区 ----
+    def _walked_polylines(self, walked: Iterable[np.ndarray]) -> list[np.ndarray]:
+        """将世界米折线列表向量化为 OpenCV 像素坐标（与逐点 ``to_cell`` 逐位等价）。"""
+        m, s, h = self.meta, self.meta.world_scale, self.grid.shape[0]
+        ox, oy, res = m.origin_xy_m[0], m.origin_xy_m[1], m.resolution_m
+        polys: list[np.ndarray] = []
+        for poly in walked:
+            qa = np.asarray(poly, float)
+            if qa.ndim != 2 or len(qa) < 2 or qa.shape[1] < 2:
+                continue
+            if not bool(np.all(np.isfinite(qa[:, :2]))):
+                continue
+            c = np.floor((qa[:, 0] / s - ox) / res).astype(np.int32)
+            r = (h - 1) - np.floor((qa[:, 1] / s - oy) / res).astype(np.int32)
+            polys.append(np.column_stack((c, r)).reshape(-1, 1, 2))
+        return polys
+
     def walked_mask(self, walked: Iterable[np.ndarray], half_m: float = 0.20) -> np.ndarray:
         """走过走廊的**格掩码**（``walked``：导航系世界米折线，与 ``build`` 同口径加粗）。
 
@@ -247,10 +314,9 @@ class NavGrid:
         """
         m = np.zeros(self.grid.shape, np.uint8)
         thick = max(1, int(round(2 * half_m / self.meta.cell_world_m)))
-        for poly in walked:
-            pts = np.array([self.to_cell(p)[::-1] for p in np.asarray(poly, float)], np.int32)
-            if len(pts) >= 2:
-                cv2.polylines(m, [pts.reshape(-1, 1, 2)], False, 1, thick)
+        polys = self._walked_polylines(walked)
+        if polys:
+            cv2.polylines(m, polys, False, 1, thick)
         return m > 0
 
     def build(self, radius_m: float = 0.25, walked: Iterable[np.ndarray] = (),
@@ -258,13 +324,13 @@ class NavGrid:
         """``walked``：导航系世界米的折线列表，**调用方已用 OSC 门控切掉位姿跳变**。"""
         g, cw = self.grid, self.meta.cell_world_m
         occ, free_obs = g == OCC, g == FREE
-        walked = list(walked)          # 下面要走两遍（掩码 + 中心线），生成器只许消费一次
-        walked_mask = self.walked_mask(walked, walked_half_m).astype(np.uint8)
+        polys = self._walked_polylines(walked)   # 一次向量化，掩码与中心线共用
+        walked_mask = np.zeros(g.shape, np.uint8)
         line = np.zeros(g.shape, np.uint8)
-        for poly in walked:
-            pts = np.array([self.to_cell(p)[::-1] for p in np.asarray(poly, float)], np.int32)
-            if len(pts) >= 2:
-                cv2.polylines(line, [pts.reshape(-1, 1, 2)], False, 1, 1)
+        if polys:
+            thick = max(1, int(round(2 * walked_half_m / cw)))
+            cv2.polylines(walked_mask, polys, False, 1, thick)
+            cv2.polylines(line, polys, False, 1, 1)
         passable = (free_obs | (walked_mask > 0)) & ~occ
         # pad 一圈 0：图外与未知、障碍一样算"非可走"。
         dt = cv2.distanceTransform(np.pad(passable, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1] * cw
@@ -504,8 +570,20 @@ class NavGrid:
                     heapq.heappush(pq, (ng + math.hypot(nr - t[0], nc - t[1]), ni))
         return None
 
+    def component_topology(
+        self, label_id: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """构建并缓存指定连通分量的 8 邻域有序 CSR 拓扑，供 ``frontiers`` 与 ``plan`` 共享。"""
+        lbl = int(label_id)
+        cached = self._topo_cache
+        if cached is not None and cached[0] == lbl:
+            return cached[1:]
+        topo = build_grid_csr_topology(self.center & (self.labels == lbl))
+        self._topo_cache = (lbl, *topo)
+        return topo
+
     def _astar_scipy(self, s: tuple[int, int], t: tuple[int, int],
-                     cost_2d: np.ndarray) -> list[tuple[int, int]] | None:
+                     cost_2d: np.ndarray, *, _center_cost: bool = False) -> list[tuple[int, int]] | None:
         """基于 scipy 有向 CSR Dijkstra 的等代价最短路（C/Cython 释放 GIL，大图实测 ~16× 提速）。"""
         from scipy.sparse import csr_matrix
         from scipy.sparse.csgraph import dijkstra
@@ -518,11 +596,38 @@ class NavGrid:
         use_cache = math.isfinite(float(cost_2d[sr, sc]))
         graph = idx = rr = cc = None
         crc = 0
+        # 无地形层且来自 _cost() 时，s/t 同属一个 center 连通分量：直接复用 component_topology
+        # 的已排序 8 邻域 CSR 拓扑（与 frontiers() 共享，跳过重复建图与 COO→CSR 排序）。
+        comp_lbl = 0
+        if (_center_cost and use_cache and self.terrain_class is None
+                and self.center[sr, sc] and self.center[tr, tc]):
+            lbl_s = int(self.labels[sr, sc])
+            if lbl_s > 0 and int(self.labels[tr, tc]) == lbl_s:
+                comp_lbl = lbl_s
         if use_cache:
             crc = self._array_crc(cost_2d)
-            cached = self._graph_cache
-            if cached is not None and cached[0] == (h, w) and cached[1] == crc:
-                _, _, graph, idx, rr, cc = cached
+            if comp_lbl > 0:
+                ccached = self._comp_graph_cache
+                if ccached is not None and ccached[0] == comp_lbl and ccached[1] == (h, w) and ccached[2] == crc:
+                    _, _, _, graph, idx, rr, cc = ccached
+            else:
+                cached = self._graph_cache
+                if cached is not None and cached[0] == (h, w) and cached[1] == crc:
+                    _, _, graph, idx, rr, cc = cached
+        if graph is None and comp_lbl > 0:
+            rr, cc, idx_pad, indptr, indices, w_base = self.component_topology(comp_lbl)
+            n = int(rr.size)
+            if n <= 1 or indices.size == 0:
+                return None
+            cvals = cost_2d[rr, cc].astype(np.float64, copy=False)
+            if bool(np.all(np.isfinite(cvals) & (cvals > 0.0))):
+                graph = csr_matrix((w_base * cvals[indices], indices, indptr), shape=(n, n), copy=False)
+                graph.has_sorted_indices = True
+                graph.has_canonical_format = True
+                idx = idx_pad[1:-1, 1:-1]
+                self._comp_graph_cache = (comp_lbl, (h, w), crc, graph, idx, rr, cc)
+            else:
+                comp_lbl = 0
         if graph is None:
             fin = np.isfinite(cost_2d)
             start_forced = not bool(fin[sr, sc])
@@ -592,7 +697,7 @@ class NavGrid:
         cost_2d = self._cost()
         if self.grid.size > 4096 or math.hypot(s[0] - t[0], s[1] - t[1]) > 20.0:
             try:
-                return self._astar_scipy(s, t, cost_2d)
+                return self._astar_scipy(s, t, cost_2d, _center_cost=(self.terrain_class is None))
             except ImportError:
                 pass
         return self._astar_heapq(s, t, cost_2d)

@@ -5421,3 +5421,139 @@ def test_recall_keyframes_landmark_frontier_xy_and_history(tmp_path: Path, capsy
     assert ctl.main(["recall-kf", "-q", "christmas tree", "--history", "--out-dir", str(odir)]) == 0
     out_j = json.loads(capsys.readouterr().out)
     assert out_j["ok"] is True and Path(out_j["keyframes"][0]["path"]).exists()
+
+
+def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """批次 A+B1/B2 零损性能回归：walked 向量化、erode 前沿、CSR 拓扑复用、trail 静置去重与旁路快照节流。"""
+    import cv2
+    from unittest import mock
+    import neko_anyadance_body.backend.nav_grid as ng_mod
+    from neko_anyadance_body.backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from neko_anyadance_body.backend.nav_mapping import MapperConfig, frontiers
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    # 1) NavGrid.walked_mask 向量化与逐点 to_cell 逐位一致（含负坐标、空/单点段与非有限值跳过）
+    g = np.full((60, 70), UNK, np.uint8)
+    g[10:50, 10:60] = FREE
+    g[25:30, 32:37] = OCC
+    meta = GridMeta(0.1, (-3.0, -2.5), 0.6474)
+    ng = NavGrid(g, meta)
+    valid_walked = [
+        np.array([[-1.2, -1.0], [-0.4, -0.3], [0.8, 0.5], [1.9, 1.1]]),
+        np.array([[1.5, -1.2], [0.0, 0.9]]),
+    ]
+    ref_m = np.zeros(g.shape, np.uint8)
+    thick = max(1, int(round(0.40 / meta.cell_world_m)))
+    for poly in valid_walked:
+        pts = np.array([ng.to_cell(p)[::-1] for p in poly], np.int32)
+        cv2.polylines(ref_m, [pts.reshape(-1, 1, 2)], False, 1, thick)
+    got_m = ng.walked_mask(valid_walked + [np.zeros((0, 2)), np.array([[0.1, 0.2]]), np.array([[0.0, np.nan], [0.5, 0.5]])], 0.20)
+    assert np.array_equal(got_m, ref_m > 0)
+
+    # 2) frontiers() B1 erode 与原始 dilate 逐位一致（含 k > min(H, W) 极小图与共享 CSR 拓扑复用）
+    ng_tiny = NavGrid(np.array([[FREE, FREE, UNK], [FREE, FREE, UNK]], np.uint8), GridMeta(0.1, (0.0, 0.0), 1.0))
+    ng_tiny.build(0.05)
+    assert isinstance(frontiers(ng_tiny, ng_tiny.to_world((0, 0)), reach_m=2.0, min_size_m=0.1, limit=8), list)
+
+    g2 = np.full((90, 100), UNK, np.uint8)
+    rng = np.random.default_rng(123)
+    g2[15:75, 15:85] = FREE
+    for _ in range(12):
+        cy, cx = int(rng.integers(22, 68)), int(rng.integers(22, 78))
+        g2[cy - 3:cy + 3, cx - 3:cx + 3] = UNK if rng.random() < 0.6 else OCC
+    g2[40:50, 25:35] = FREE
+    ng2 = NavGrid(g2, GridMeta(0.1, (0.0, 0.0), 0.7))
+    ng2.build(0.20)
+    s_rc = (45, 30)
+    s_xy = ng2.to_world(s_rc)
+    with mock.patch.object(ng_mod, "build_grid_csr_topology", wraps=ng_mod.build_grid_csr_topology) as spy_topo:
+        fs = frontiers(ng2, s_xy, limit=100)
+        assert spy_topo.call_count == 1
+        assert ng2._topo_cache is not None
+        assert len(fs) > 0
+        c_plan = ng2.plan(s_xy, fs[-1].goal_xy_m)
+        assert c_plan.accepted
+        # plan() 复用 frontiers() 已缓存的同连通分量 CSR 拓扑，不重复构建
+        assert spy_topo.call_count == 1
+        # 与全图 _astar_scipy(_center_cost=False) 代价逐位一致
+        t_rc = ng2.to_cell(fs[-1].goal_xy_m)
+        cost_2d = ng2._cost()
+        p_comp = ng2._astar_scipy(s_rc, t_rc, cost_2d, _center_cost=True)
+        p_full = ng2._astar_scipy(s_rc, t_rc, cost_2d, _center_cost=False)
+        assert p_comp is not None and p_full is not None
+        def _pcost(path: list[tuple[int, int]]) -> float:
+            return sum(math.hypot(b[0] - a[0], b[1] - a[1]) * float(cost_2d[b]) for a, b in zip(path, path[1:]))
+        assert math.isclose(_pcost(p_comp), _pcost(p_full), rel_tol=0.0, abs_tol=1e-9)
+    ng2._invalidate_cache()
+    assert ng2._topo_cache is None and ng2._comp_graph_cache is None
+
+    # 3) OnlineNavigator A2 静置 trail 去重（录制仍保留，mapper.add_trail 跳过 < 2 cm）+ A3/A4 节流与免 sd_h
+    import threading, time
+    now = [10.0]
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: "test",
+        cfg=OnlineNavConfig(map_min_interval_s=0.0, loop_closure=False, stereo_prewarm=False,
+                            stereo_backend="sgbm", mapper=MapperConfig(hi_bands=True, world_scale=1.0)),
+        clock=lambda: now[0],
+    )
+    nav._reset()
+    nav._started_at = 10.0
+    rec_trails: list[dict[str, object]] = []
+    class _Rec:
+        images = False
+        img_max_w = 0
+        def keyframe(self, *a, **kw): pass
+        def line(self, name, payload):
+            if name == "events" and payload.get("kind") == "trail":
+                rec_trails.append(payload)
+        def flush(self): pass
+    nav.recorder = _Rec()  # type: ignore[assignment]
+    def _tp(x: float, y: float) -> np.ndarray:
+        T = np.eye(4); T[0, 3] = x; T[1, 3] = y; return T
+    pts = np.array([[2.0, 0.0, -1.6], [2.1, 0.1, -1.6], [2.2, -0.1, -1.6], [2.0, 0.0, 0.8]], np.float32)
+    nav._commit_keyframe(0, pts, _tp(0.0, 0.0), None, 0.0, "new", None, None, None, None)
+    # 同帧 0：0.00 -> 0.005（跳过）-> 0.015（仍 < 0.02 跳过）-> 0.05（入图）
+    for dx, d in ((0.0, 0.0), (0.005, 0.0), (0.015, 0.0), (0.05, 0.05)):
+        nav._pending.append(("trail", (0, _tp(dx, 0.0), d, 10.1)))
+    orig_cov = nav._update_coverage
+    cov_calls = [0]
+    def _spy_cov(res):
+        cov_calls[0] += 1
+        return orig_cov(res)
+    monkeypatch.setattr(nav, "_update_coverage", _spy_cov)
+    monkeypatch.setattr(nav.mapper, "surface_grid", mock.Mock(side_effect=AssertionError("should skip sd_h")))
+    def _wait_until(pred, timeout_s: float = 3.0) -> None:
+        dl = time.monotonic() + timeout_s
+        while not pred() and time.monotonic() < dl:
+            time.sleep(0.005)
+        assert pred()
+    with mock.patch.object(nav.mapper, "add_trail", wraps=nav.mapper.add_trail) as spy_at, \
+         mock.patch.object(nav, "_snapshot_height_layers", wraps=nav._snapshot_height_layers) as spy_hl:
+        th = threading.Thread(target=nav._mapping_loop, daemon=True)
+        th.start()
+        try:
+            _wait_until(lambda: nav._map_updates >= 1 and cov_calls[0] >= 1)
+            # 第 2 轮在 1.5s / 2.0s 节流窗内 -> 复用分带与覆盖率快照
+            now[0] = 10.5
+            nav._pending.append(("kick", None))
+            nav._map_event.set()
+            _wait_until(lambda: nav._map_updates >= 2)
+            time.sleep(0.02)
+            assert spy_hl.call_count == 1
+            assert cov_calls[0] == 1
+            # 第 3 轮跨过 2.0s 节流窗 -> 两者均刷新
+            now[0] = 13.0
+            nav._pending.append(("kick", None))
+            nav._map_event.set()
+            _wait_until(lambda: nav._map_updates >= 3 and cov_calls[0] >= 2)
+            assert spy_hl.call_count == 2
+        finally:
+            nav._stop.set()
+            nav._map_event.set()
+            th.join(timeout=3.0)
+        assert len(rec_trails) == 4
+        assert spy_at.call_count == 2  # 0.00 与 0.05，中间 2 条 <2cm 被跳过
+        assert nav._layer_snap is not None
+        assert nav._layer_snap["surface"]["mean_h"].flags.writeable is False
+        assert nav._layer_snap["bands"].flags.writeable is False

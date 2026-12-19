@@ -38,7 +38,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
-from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, build_grid_csr_topology
 
 
 @dataclass
@@ -2195,49 +2195,42 @@ def _geodesic_heapq(mask: np.ndarray, start: tuple[int, int]) -> np.ndarray:
     return dist
 
 
-def _geodesic(mask: np.ndarray, start: tuple[int, int]) -> np.ndarray:
+def _geodesic(
+    mask: np.ndarray,
+    start: tuple[int, int],
+    *,
+    _topo: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
     """中心区上的 8 邻域 Dijkstra（格为单位）；不可达为 inf。"""
     H, W = mask.shape
     sr, sc = start
-    if mask[sr, sc]:
-        m = mask
-    else:
-        # 与 heapq 回退语义一致：即使 mask[start] 为 False，仍从 start 向 8 邻域展开，
-        # 且 dist[start] == 0 为全局最小，回流经过 start 不会改变任何最短路。
-        m = mask.copy()
-        m[sr, sc] = True
-    rr, cc = np.nonzero(m)
-    n = int(rr.size)
-    if n <= 1:
-        dist = np.full((H, W), np.inf, np.float32)
-        dist[sr, sc] = 0.0
-        return dist
     try:
         from scipy.sparse import csr_matrix
         from scipy.sparse.csgraph import dijkstra
     except ImportError:
         return _geodesic_heapq(mask, start)
-    idx = np.full((H, W), -1, np.int32)
-    idx[rr, cc] = np.arange(n, dtype=np.int32)
-    sid = int(idx[sr, sc])
-    s2 = math.sqrt(2.0)
-    rows: list[np.ndarray] = []
-    cols: list[np.ndarray] = []
-    vals: list[np.ndarray] = []
-    for dr, dc, w in ((0, 1, 1.0), (1, 0, 1.0), (1, 1, s2), (1, -1, s2)):
-        c0 = 0 if dc >= 0 else -dc
-        c1 = W if dc <= 0 else W - dc
-        a = idx[:H - dr, c0:c1]
-        b = idx[dr:, c0 + dc:c1 + dc]
-        ok = (a >= 0) & (b >= 0)
-        if ok.any():
-            u = a[ok]
-            rows.append(u)
-            cols.append(b[ok])
-            vals.append(np.full(u.size, w, np.float64))
-    if rows:
-        g = csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n))
-        d = dijkstra(g, directed=False, indices=sid, return_predecessors=False)
+    if _topo is not None and mask[sr, sc]:
+        rr, cc, idx_pad, indptr, indices, w_base = _topo
+    else:
+        if mask[sr, sc]:
+            m = mask
+        else:
+            # 与 heapq 回退语义一致：即使 mask[start] 为 False，仍从 start 向 8 邻域展开，
+            # 且 dist[start] == 0 为全局最小，回流经过 start 不会改变任何最短路。
+            m = mask.copy()
+            m[sr, sc] = True
+        rr, cc, idx_pad, indptr, indices, w_base = build_grid_csr_topology(m)
+    n = int(rr.size)
+    if n <= 1:
+        dist = np.full((H, W), np.inf, np.float32)
+        dist[sr, sc] = 0.0
+        return dist
+    sid = int(idx_pad[sr + 1, sc + 1])
+    if indices.size:
+        g = csr_matrix((w_base, indices, indptr), shape=(n, n), copy=False)
+        g.has_sorted_indices = True
+        g.has_canonical_format = True
+        d = dijkstra(g, directed=True, indices=sid, return_predecessors=False)
     else:
         d = np.full(n, np.inf, np.float64)
         d[sid] = 0.0
@@ -2268,13 +2261,20 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     rr_e, cc_e = np.nonzero(lab > 0)
     if rr_e.size == 0:
         return []
-    reach = ng.center & (ng.labels == ng.labels[s])
+    lbl_s = int(ng.labels[s])
+    reach = ng.center & (ng.labels == lbl_s)
     if not bool((reach & (g == FREE)).any()):
         return []
-    geo = _geodesic(reach, s)
-    fin_geo = np.isfinite(geo)
+    topo = ng.component_topology(lbl_s) if (lbl_s > 0 and ng.center[s]) else None
+    geo = _geodesic(reach, s, _topo=topo)
     k = max(1, int(math.ceil(reach_m / cw)))
     ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+    # 单次整图 erode 替代 ~200 次分段 dilate：MORPH_ELLIPSE 对称，min_{p in disk(E)} geo_f[p]
+    # == min_{e in E} erode(geo_f)[e]；命中最小值的边缘格再在局部 (2k+1)^2 内取字典序最小格，逐位等价。
+    big = np.float32(np.finfo(np.float32).max)
+    geo_f = np.where(np.isfinite(geo) & (g == FREE), geo, big)
+    eroded = cv2.erode(geo_f, ker, borderType=cv2.BORDER_CONSTANT, borderValue=float(big))
+    ker_bool = ker > 0
     sizes = np.bincount(lab.ravel(), minlength=n)
     # 段 = (分量, 方块)；太碎的段（方块切角剩下的几格）并不单独出目标。
     blk = max(1, int(round(chunk_m / cw)))
@@ -2292,20 +2292,24 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
             continue
         rs = rr_s[st:st + cnt]
         cs = cc_s[st:st + cnt]
-        # 仅在当前分段外扩 k 格的紧致 ROI 上膨胀（与整图 uint8 膨胀逐位等价，避免大地图上 ~90 次整图复制）。
-        r_lo = max(0, int(rs.min()) - k)
-        r_hi = min(H, int(rs.max()) + k + 1)
-        c_lo = max(0, int(cs.min()) - k)
-        c_hi = min(W, int(cs.max()) + k + 1)
-        m = np.zeros((r_hi - r_lo, c_hi - c_lo), np.uint8)
-        m[rs - r_lo, cs - c_lo] = 1
-        cand = (cv2.dilate(m, ker) > 0) & fin_geo[r_lo:r_hi, c_lo:c_hi] & (g[r_lo:r_hi, c_lo:c_hi] == FREE)
-        if not cand.any():
+        ev = eroded[rs, cs]
+        d_min = ev.min()
+        if d_min >= big:
             continue
-        rr, cc = np.nonzero(cand)
-        sub_geo = geo[r_lo:r_hi, c_lo:c_hi]
-        j = int(np.argmin(sub_geo[rr, cc]))
-        rc = (int(rr[j]) + r_lo, int(cc[j]) + c_lo)
+        best_rc: tuple[int, int] | None = None
+        for hi in np.flatnonzero(ev == d_min):
+            er, ec = int(rs[hi]), int(cs[hi])
+            r_lo, r_hi = max(0, er - k), min(H, er + k + 1)
+            c_lo, c_hi = max(0, ec - k), min(W, ec + k + 1)
+            km = ker_bool[r_lo - (er - k):r_hi - (er - k), c_lo - (ec - k):c_hi - (ec - k)]
+            pr, pc = np.nonzero(km & (geo_f[r_lo:r_hi, c_lo:c_hi] == d_min))
+            if pr.size:
+                rc_cand = (int(pr[0]) + r_lo, int(pc[0]) + c_lo)
+                if best_rc is None or rc_cand < best_rc:
+                    best_rc = rc_cand
+        if best_rc is None:
+            continue
+        rc = best_rc
         f = Frontier(ng.to_world(rc), float(geo[rc]) * cw, float(cnt) * cw)
         if rc not in best or f.size_m > best[rc].size_m:     # 两段落到同一个目标格只留一个
             best[rc] = f
