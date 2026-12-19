@@ -178,6 +178,26 @@ def test_chained_expressive_spin_and_drift_never_snaps_anchor():
         assert _quat_angle_deg(f1[-1].devices[dev].rotation, f2[0].devices[dev].rotation) < 1e-3, dev
 
 
+def test_expressive_roomscale_allows_075m_stepping_with_aligned_hmd():
+    """Stepping 0.60 m in expressive mode keeps HMD riding cleanly above hips instead of pulling neck back."""
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdg = _rest_pose(frames=3)
+    # Frame 0 at origin; Frame 1 steps 0.60 m left (+X in ARDY -> -X in AnyaDance); Frame 2 tries 1.40 m (clamped to 0.75 m)
+    roots[1, 0] = 0.60
+    roots[2, 0] = 1.40
+    frames = retargeter.retarget_arrays(rots, roots, hdg, stabilize_mode="expressive", preserve_relative_yaw=True)
+    # At 0.60 m raw step (~0.50 m scaled), HMD and hip both travel together cleanly (no 0.18 m neck-yank!)
+    hip_x1 = frames[1].devices["hip"].position[0]
+    hmd_x1 = frames[1].devices["hmd"].position[0]
+    assert abs(hip_x1) > 0.45
+    assert abs(hmd_x1 - hip_x1) < 0.03
+    # At 1.40 m raw step, still safely bounded within ~0.75 m room-scale radius
+    assert abs(frames[2].devices["hip"].position[0]) < 0.70
+    assert abs(frames[2].devices["hmd"].position[0]) < 0.75
+    for f in frames:
+        validate_frame(f, SafetyConfig())
+
+
 def test_root_lock_invariance_under_world_translation_and_heading():
     retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig())
     rots0, roots0, headings0 = _rest_pose(frames=1, heading_deg=0.0, root_xz=(0.0, 0.0))

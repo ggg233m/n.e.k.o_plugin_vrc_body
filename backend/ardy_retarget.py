@@ -153,6 +153,7 @@ _CANONICAL_HEIGHT_M = 1.50
 _DEFAULT_HAND_REACH_SCALE = 1.50
 _DEFAULT_HAND_SHOULDER_DROP_M = 0.055
 _DEFAULT_HEAD_MOUNT_UP_M = 0.10
+_EXPRESSIVE_ROOMSCALE_RADIUS_M = 0.75
 _FBT_TRACKER_IDS: tuple[str, ...] = ("hip", "left_foot", "right_foot")
 _CANONICAL_FBT_POSITIONS: dict[str, np.ndarray] = {
     name: np.asarray(neutral_frame().devices[name].position, dtype=np.float64)
@@ -221,7 +222,7 @@ HMD_STABILIZE_MODES: dict[str, HmdStabilizeEnvelope] = {
         max_yaw_deg=35.0,
         max_pitch_deg=20.0,
         max_roll_deg=6.0,
-        max_horiz_m=0.18,
+        max_horiz_m=0.85,
         vertical_gain=0.75,
     ),
 }
@@ -564,6 +565,7 @@ class ArdyRetargeter:
         *,
         body_rel_yaw_deg: float = 0.0,
         preserve_relative_yaw: bool = False,
+        hip_horiz_xz: tuple[float, float] | None = None,
     ) -> tuple[np.ndarray, Quat]:
         if not self.hmd_stabilize or mode == "off":
             return hmd_pos, rotmat_to_quat_xyzw(hmd_rot_mat)
@@ -580,8 +582,21 @@ class ArdyRetargeter:
         q_clamped = euler_rotation(pitch_deg=pitch_c, yaw_deg=yaw_c, roll_deg=roll_c)
 
         ref = self._hmd_ref
-        dx = float(hmd_pos[0] - ref[0])
-        dz = float(hmd_pos[2] - ref[2])
+        hx = float(hmd_pos[0])
+        hz = float(hmd_pos[2])
+        if preserve_relative_yaw and hip_horiz_xz is not None:
+            # Keep HMD riding naturally above the stepping pelvis across room-scale dance/footwork
+            # instead of yanking the head back toward playspace (0, 0).
+            rel_x = hx - hip_horiz_xz[0]
+            rel_z = hz - hip_horiz_xz[1]
+            rel_r = math.hypot(rel_x, rel_z)
+            max_head_over_hip = 0.28
+            if rel_r > max_head_over_hip and rel_r > 1e-9:
+                s = _soft_clamp(rel_r, max_head_over_hip) / rel_r
+                hx = hip_horiz_xz[0] + rel_x * s
+                hz = hip_horiz_xz[1] + rel_z * s
+        dx = hx - float(ref[0])
+        dz = hz - float(ref[2])
         horiz = math.hypot(dx, dz)
         if horiz > env.max_horiz_m and horiz > 1e-9:
             ratio = _soft_clamp(horiz, env.max_horiz_m) / horiz
@@ -626,10 +641,10 @@ class ArdyRetargeter:
         # toward frame 0's centered pose across the chunk if the avatar drifted far during a spin/dance.
         start_theta = float(anchor_heading_rad) if (anchor_heading_rad is not None and preserve_relative_yaw) else frame0_theta
         yaw_err = ((frame0_theta - start_theta + math.pi) % (2.0 * math.pi)) - math.pi
-        # Only recenter yaw when drifted beyond ±25 deg, capped at 50 deg per 2 s chunk (smooth, imperceptible).
+        # Only recenter yaw when drifted beyond ±25 deg, capped at 80 deg per 2 s chunk (smooth 40 deg/s).
         yaw_recenter = 0.0
         if preserve_relative_yaw and abs(yaw_err) > math.radians(25.0):
-            yaw_recenter = max(-math.radians(50.0), min(math.radians(50.0), yaw_err))
+            yaw_recenter = max(-math.radians(80.0), min(math.radians(80.0), yaw_err))
 
         if anchor_origin_xz is not None and preserve_relative_yaw:
             start_origin_xz = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
@@ -637,9 +652,9 @@ class ArdyRetargeter:
             start_origin_xz = frame0_xz.copy()
         origin_err = frame0_xz - start_origin_xz
         origin_err_dist = math.hypot(float(origin_err[0]), float(origin_err[2]))
-        if preserve_relative_yaw and origin_err_dist > 0.15:
-            # Glide back toward frame0_xz by at most 0.25 m over the 2 s chunk (<= 0.125 m/s).
-            glide_frac = min(1.0, 0.25 / origin_err_dist)
+        if preserve_relative_yaw and origin_err_dist > 0.45:
+            # Allow genuine ±0.45-0.75 m room-scale dance/footwork before gently gliding back (<= 0.15 m/s).
+            glide_frac = min(1.0, 0.30 / origin_err_dist)
             origin_recenter = origin_err * glide_frac
         else:
             origin_recenter = np.zeros(3, dtype=np.float64)
@@ -664,8 +679,8 @@ class ArdyRetargeter:
                 dx_w = float(root_positions[t, 0] - base_origin_t[0])
                 dz_w = float(root_positions[t, 2] - base_origin_t[2])
                 dist_w = math.hypot(dx_w, dz_w)
-                if dist_w > 0.35:
-                    excess = (dist_w - 0.35) / dist_w
+                if dist_w > _EXPRESSIVE_ROOMSCALE_RADIUS_M:
+                    excess = (dist_w - _EXPRESSIVE_ROOMSCALE_RADIUS_M) / dist_w
                     root_xz_origin = np.asarray(
                         (base_origin_t[0] + dx_w * excess, 0.0, base_origin_t[2] + dz_w * excess),
                         dtype=np.float64,
@@ -682,6 +697,8 @@ class ArdyRetargeter:
             r_align = _r_align_matrix(align_theta)
 
             anchors = self._extract_device_anchors_single(posed_joints[t])
+            hip_play_pos = (r_align @ (anchors["hip"] - root_xz_origin)) * self._scale
+            hip_horiz_xz = (float(hip_play_pos[0]), float(hip_play_pos[2]))
             devices: dict[str, DeviceState] = {}
             for dev in DEVICE_IDS:
                 j_idx = _DEVICE_JOINT_INDEX[dev]
@@ -696,6 +713,7 @@ class ArdyRetargeter:
                         stabilize_mode,
                         body_rel_yaw_deg=body_rel_yaw_deg,
                         preserve_relative_yaw=preserve_relative_yaw,
+                        hip_horiz_xz=hip_horiz_xz,
                     )
                 else:
                     if dev in CONTROLLER_IDS and self._hand_drop_y != 0.0:
