@@ -144,6 +144,40 @@ def test_preserve_relative_yaw_allows_in_place_spin_without_owl_neck():
     assert abs(hmd_yaw_1 - 90.0) < 1.0  # HMD turns smoothly with body instead of twisting neck 90 deg
 
 
+def test_chained_expressive_spin_and_drift_never_snaps_anchor():
+    """Passing previous chunk's branch-frame anchor guarantees 0-cm / 0-deg seam even past 0.35m and 55deg."""
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    # Chunk 1: walks/sways 0.50m sideways and spins +90 deg
+    rots1, roots1, hdg1 = _rest_pose(frames=10)
+    for t in range(10):
+        u = t / 9.0
+        roots1[t, 0] = 0.50 * u
+        rots1[t, 0] = _ry(90.0 * u)
+        hdg1[t] = math.radians(90.0 * u)
+    anchors1: list[tuple[float, tuple[float, float]]] = []
+    f1 = retargeter.retarget_arrays(
+        rots1, roots1, hdg1, stabilize_mode="expressive", preserve_relative_yaw=True, out_anchors=anchors1
+    )
+
+    # Chunk 2 continues from Chunk 1's exact final pose (0.50m, +90deg -> well past old 0.35m / 55deg cliff!)
+    rots2, roots2, hdg2 = _rest_pose(frames=10)
+    rots2[:, 0] = rots1[-1, 0]
+    roots2[:, :] = roots1[-1, :]
+    hdg2[:] = hdg1[-1]
+    end_hdg, end_org = anchors1[-1]
+    f2 = retargeter.retarget_arrays(
+        rots2, roots2, hdg2,
+        stabilize_mode="expressive",
+        preserve_relative_yaw=True,
+        anchor_heading_rad=end_hdg,
+        anchor_origin_xz=end_org,
+    )
+    # Seam frame f1[-1] -> f2[0] must be IDENTICAL (0.0 cm / 0.0 deg snap!)
+    for dev in DEVICE_IDS:
+        assert np.allclose(f1[-1].devices[dev].position, f2[0].devices[dev].position, atol=1e-5), dev
+        assert _quat_angle_deg(f1[-1].devices[dev].rotation, f2[0].devices[dev].rotation) < 1e-3, dev
+
+
 def test_root_lock_invariance_under_world_translation_and_heading():
     retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig())
     rots0, roots0, headings0 = _rest_pose(frames=1, heading_deg=0.0, root_xz=(0.0, 0.0))

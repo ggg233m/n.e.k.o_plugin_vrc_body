@@ -85,8 +85,7 @@ class _MotionChunk:
     reanchored: bool = False
     seamless_seam: bool = False
     cutover_at_elapsed_s: float | None = None
-    anchor_heading_rad: float | None = None
-    anchor_origin_xz: tuple[float, float] | None = None
+    frame_anchors: list[tuple[float, tuple[float, float]]] | None = None
 
     @property
     def duration_s(self) -> float:
@@ -342,8 +341,23 @@ class ArdyMotionBridge:
         if chunk.reanchored:
             blend_ms = max(self.settings.crossfade_ms, self.settings.reanchor_crossfade_ms)
         elif chunk.seamless_seam:
-            # True ARDY 4-frame neural branch cutover: pose & velocity already match, only micro-polish 80 ms.
-            blend_ms = min(self.settings.crossfade_ms, self.settings.seamless_seam_ms)
+            # Safety net: only use 80 ms micro-seam polish when hip/feet actually match cleanly;
+            # if a rare diffusion or heading jump > 10 cm occurred, automatically widen to crossfade_ms.
+            seam_gap_m = 0.0
+            if self._last_sampled_frame is not None and chunk.frames:
+                f_prev = self._last_sampled_frame
+                f_next = chunk.frames[0]
+                for dev in ("hmd", "hip", "left_foot", "right_foot"):
+                    pa = f_prev.devices[dev].position
+                    pb = f_next.devices[dev].position
+                    d = math.sqrt((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2 + (pa[2] - pb[2]) ** 2)
+                    if d > seam_gap_m:
+                        seam_gap_m = d
+            blend_ms = (
+                min(self.settings.crossfade_ms, self.settings.seamless_seam_ms)
+                if seam_gap_m <= 0.10
+                else self.settings.crossfade_ms
+            )
         else:
             blend_ms = self.settings.crossfade_ms
         if self._last_sampled_frame is not None and blend_ms > 0:
@@ -588,16 +602,22 @@ class ArdyMotionBridge:
 
         fps = float(resp.get("fps") or 20.0)
         pose_dict = resp["pose"]
-        inherited_heading = (
-            cur.anchor_heading_rad
-            if (cur is not None and not do_reset and expressive_stationary)
-            else None
-        )
-        inherited_origin = (
-            cur.anchor_origin_xz
-            if (cur is not None and not do_reset and expressive_stationary)
-            else None
-        )
+        used_bf = resp.get("branch_frame")
+        if used_bf is None and branch_frame is not None and not do_reset:
+            # Fake clients in tests may omit branch_frame echo; honor requested branch_frame if still on same chunk.
+            used_bf = branch_frame
+
+        inherited_heading: float | None = None
+        inherited_origin: tuple[float, float] | None = None
+        if cur is not None and not do_reset and expressive_stationary and cur.frame_anchors:
+            anchor_idx = (
+                min(len(cur.frame_anchors) - 1, max(0, int(used_bf) - 1))
+                if isinstance(used_bf, int)
+                else len(cur.frame_anchors) - 1
+            )
+            inherited_heading, inherited_origin = cur.frame_anchors[anchor_idx]
+
+        frame_anchors: list[tuple[float, tuple[float, float]]] = []
         frames = self.retargeter.retarget_pose_dict(
             pose_dict,
             stabilize_mode=stab_mode,
@@ -605,22 +625,7 @@ class ArdyMotionBridge:
             preserve_relative_yaw=expressive_stationary,
             anchor_heading_rad=inherited_heading,
             anchor_origin_xz=inherited_origin,
-        )
-        raw_hdg = pose_dict.get("root_heading")
-        raw_rpos = pose_dict.get("root_positions")
-        chunk_heading = (
-            float(inherited_heading)
-            if inherited_heading is not None
-            else (float(raw_hdg[0]) if isinstance(raw_hdg, list) and raw_hdg else None)
-        )
-        chunk_origin = (
-            inherited_origin
-            if inherited_origin is not None
-            else (
-                (float(raw_rpos[0][0]), float(raw_rpos[0][2]))
-                if isinstance(raw_rpos, list) and raw_rpos and len(raw_rpos[0]) >= 3
-                else None
-            )
+            out_anchors=frame_anchors,
         )
         healthy, reject_reason, _health_metrics = assess_chunk_health(
             frames,
@@ -637,10 +642,6 @@ class ArdyMotionBridge:
                 self._next_chunk = None
             return True
 
-        used_bf = resp.get("branch_frame")
-        if used_bf is None and branch_frame is not None and not do_reset:
-            # Fake clients in tests may omit branch_frame echo; honor requested branch_frame if still on same chunk.
-            used_bf = branch_frame
         chunk = _MotionChunk(
             seq=int(resp.get("seq") or 0),
             prompt=prompt,
@@ -651,8 +652,7 @@ class ArdyMotionBridge:
             explicit=bool(explicit),
             # 只有待机周期性静默重锚才走 800ms 慢淡入；真神经分支走 80ms 微抛光；迟到或重锚兜底走 300ms。
             reanchored=periodic_reanchor,
-            anchor_heading_rad=chunk_heading,
-            anchor_origin_xz=chunk_origin,
+            frame_anchors=frame_anchors,
         )
         gen_ms = resp.get("generation_ms")
         now_done = self._clock()

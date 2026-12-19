@@ -602,6 +602,7 @@ class ArdyRetargeter:
         preserve_relative_yaw: bool = False,
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
+        out_anchors: list[tuple[float, tuple[float, float]]] | None = None,
     ) -> list[FrameState]:
         """Convert ARDY Core27 numpy arrays into a list of Root-Locked FrameStates."""
         global_rots, posed_joints = fk_core27(local_rot_mats, root_positions)
@@ -617,46 +618,68 @@ class ArdyRetargeter:
             if headings is not None
             else _infer_heading_from_hips(global_rots[0, _IDX_HIPS])
         )
-        if anchor_heading_rad is not None and preserve_relative_yaw:
-            # Inherit previous chunk's playspace yaw anchor across seamless branches unless
-            # the avatar turned far away (>55 deg), keeping branch seams 0-deg continuous.
-            diff_deg = abs(((math.degrees(frame0_theta - anchor_heading_rad) + 180.0) % 360.0) - 180.0)
-            base_theta = float(anchor_heading_rad) if diff_deg <= 55.0 else frame0_theta
+        frame0_xz = np.asarray((float(root_positions[0, 0]), 0.0, float(root_positions[0, 2])), dtype=np.float64)
+
+        # Continuous smooth-recentering anchor:
+        # Always start frame 0 from the EXACT inherited (anchor_heading_rad, anchor_origin_xz)
+        # of the previous chunk's branch frame (0.0 deg / 0.0 cm cliff!), then gently glide
+        # toward frame 0's centered pose across the chunk if the avatar drifted far during a spin/dance.
+        start_theta = float(anchor_heading_rad) if (anchor_heading_rad is not None and preserve_relative_yaw) else frame0_theta
+        yaw_err = ((frame0_theta - start_theta + math.pi) % (2.0 * math.pi)) - math.pi
+        # Only recenter yaw when drifted beyond ±25 deg, capped at 50 deg per 2 s chunk (smooth, imperceptible).
+        yaw_recenter = 0.0
+        if preserve_relative_yaw and abs(yaw_err) > math.radians(25.0):
+            yaw_recenter = max(-math.radians(50.0), min(math.radians(50.0), yaw_err))
+
+        if anchor_origin_xz is not None and preserve_relative_yaw:
+            start_origin_xz = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
         else:
-            base_theta = frame0_theta
-        # During stationary expressive motions (dance/spin), anchor horizontal root to frame 0
-        # (or inherited seamless branch anchor within leash) so hip sway stays smooth within ±0.35 m.
-        if (
-            anchor_origin_xz is not None
-            and preserve_relative_yaw
-            and math.hypot(float(root_positions[0, 0]) - anchor_origin_xz[0], float(root_positions[0, 2]) - anchor_origin_xz[1]) <= 0.35
-        ):
-            base_origin_xz = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
+            start_origin_xz = frame0_xz.copy()
+        origin_err = frame0_xz - start_origin_xz
+        origin_err_dist = math.hypot(float(origin_err[0]), float(origin_err[2]))
+        if preserve_relative_yaw and origin_err_dist > 0.15:
+            # Glide back toward frame0_xz by at most 0.25 m over the 2 s chunk (<= 0.125 m/s).
+            glide_frac = min(1.0, 0.25 / origin_err_dist)
+            origin_recenter = origin_err * glide_frac
         else:
-            base_origin_xz = np.asarray((float(root_positions[0, 0]), 0.0, float(root_positions[0, 2])), dtype=np.float64)
+            origin_recenter = np.zeros(3, dtype=np.float64)
+
+        if out_anchors is not None:
+            out_anchors.clear()
 
         frames: list[FrameState] = []
+        denom = float(max(1, t_len - 1))
         for t in range(t_len):
+            u = smoothstep(t / denom)
             frame_theta = (
                 float(headings[t])
                 if headings is not None
                 else _infer_heading_from_hips(global_rots[t, _IDX_HIPS])
             )
-            align_theta = base_theta if preserve_relative_yaw else frame_theta
-            body_rel_yaw_deg = math.degrees(frame_theta - base_theta) if preserve_relative_yaw else 0.0
-            r_align = _r_align_matrix(align_theta)
             if preserve_relative_yaw:
-                # Keep expressive hip sway bounded inside a gentle ±0.35 m leash around start spot.
-                dx_w = float(root_positions[t, 0] - base_origin_xz[0])
-                dz_w = float(root_positions[t, 2] - base_origin_xz[2])
+                base_theta_t = start_theta + yaw_recenter * u
+                align_theta = base_theta_t
+                body_rel_yaw_deg = math.degrees(((frame_theta - base_theta_t + math.pi) % (2.0 * math.pi)) - math.pi)
+                base_origin_t = start_origin_xz + origin_recenter * u
+                dx_w = float(root_positions[t, 0] - base_origin_t[0])
+                dz_w = float(root_positions[t, 2] - base_origin_t[2])
                 dist_w = math.hypot(dx_w, dz_w)
                 if dist_w > 0.35:
                     excess = (dist_w - 0.35) / dist_w
-                    root_xz_origin = np.asarray((base_origin_xz[0] + dx_w * excess, 0.0, base_origin_xz[2] + dz_w * excess), dtype=np.float64)
+                    root_xz_origin = np.asarray(
+                        (base_origin_t[0] + dx_w * excess, 0.0, base_origin_t[2] + dz_w * excess),
+                        dtype=np.float64,
+                    )
                 else:
-                    root_xz_origin = base_origin_xz
+                    root_xz_origin = base_origin_t
             else:
+                align_theta = frame_theta
+                body_rel_yaw_deg = 0.0
                 root_xz_origin = np.asarray((float(root_positions[t, 0]), 0.0, float(root_positions[t, 2])), dtype=np.float64)
+
+            if out_anchors is not None:
+                out_anchors.append((align_theta, (float(root_xz_origin[0]), float(root_xz_origin[2]))))
+            r_align = _r_align_matrix(align_theta)
 
             anchors = self._extract_device_anchors_single(posed_joints[t])
             devices: dict[str, DeviceState] = {}
@@ -713,6 +736,7 @@ class ArdyRetargeter:
         preserve_relative_yaw: bool = False,
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
+        out_anchors: list[tuple[float, tuple[float, float]]] | None = None,
     ) -> list[FrameState]:
         """Convert a ``/pcvr/step`` JSON ``pose`` dictionary into FrameStates."""
         local_rots = np.asarray(pose["local_rot_mats"], dtype=np.float64)
@@ -728,4 +752,5 @@ class ArdyRetargeter:
             preserve_relative_yaw=preserve_relative_yaw,
             anchor_heading_rad=anchor_heading_rad,
             anchor_origin_xz=anchor_origin_xz,
+            out_anchors=out_anchors,
         )
