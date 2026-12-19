@@ -6901,3 +6901,251 @@ def test_s13_fixes_player_fp_gate_interact_trim_backswing_and_hard_sat(
     sess._exp_sat_dist_m = 62.0; sess._exp_sat_s = 72.0
     info_sat = sess.on_map_update(est_s)
     assert sess.mode == "done" and info_sat["reason"] == "explore_saturated"
+
+
+def test_llm_fast_loop_som_brief_events_find_and_goto_act(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """高层 LLM 低延迟闭环：第一人称 3D SoM 标注与 #1 导航、brief 一跳包与 KV Cache、事件流长轮询、find_and_goto 无缝衔接与 navmesh_act 回执。"""
+    import base64
+    import importlib.util
+    import json
+    import threading
+    import time
+    from types import SimpleNamespace
+    import cv2
+    from backend.nav_grid import FREE, UNK, GridMeta, NavGrid
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+    from tests import _bootstrap  # noqa: F401
+    from neko_anyadance_body.backend.service import BackendService
+
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+        stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0),
+    )
+    nav._reset()
+    g = np.full((100, 100), UNK, np.uint8)
+    g[10:90, 10:90] = FREE
+    ng = NavGrid(g, GridMeta(0.1, (0.0, 0.0), 1.0))
+    ng.build(0.25)
+    nav.session.ng = ng
+    nav.session.last = {"grid": {"observed_free_m2": 64.0}}
+    nav.mapper.add_keyframe(0, np.array([[2.0, 0.0, -1.2]], np.float32), np.eye(4, dtype=np.float64))
+    nav._est = lambda offset=None: {"state": "localized", "xy": [2.0, 2.0], "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    nav._clearance = (1.8, 2.4, 0.7)
+    nav._kf_poses_snap = {1: (2.0, 2.0, 0.0)}
+    nav._mem = SimpleNamespace(
+        thumb_ids=lambda: frozenset({1}),
+        status=lambda: {"world_id": "wrld_fast", "world_key": "wrld_fast", "session_id": "s_fast"},
+    )
+    monkeypatch.setattr(OnlineNavigator, "running", property(lambda self: True))
+
+    live_ents: list[dict[str, object]] = [
+        {
+            "entity_id": "ent_00001", "label": "dark door", "category": "doorway", "tier": "major",
+            "affordances": ["door", "interact"], "navigable": True, "center_map_world": [4.0, 2.0, 1.0],
+            "kf_ids": [1], "best_kf_id": 1,
+        },
+        {
+            "entity_id": "ent_00002", "label": "wooden stool", "category": "furniture", "tier": "major",
+            "affordances": ["sit"], "navigable": True, "center_map_world": [4.6, 3.0, 0.5],
+            "kf_ids": [1], "best_kf_id": 1,
+        },
+        {
+            "entity_id": "ent_00003", "label": "rear painting", "category": "decor", "tier": "major",
+            "affordances": [], "navigable": True, "center_map_world": [0.5, 2.0, 1.2],  # 在身后，不可入镜
+            "kf_ids": [1], "best_kf_id": 1,
+        },
+    ]
+
+    class _FakeSem:
+        revision = 5
+        session_id = "s_fast"
+        def status(self):
+            return {"active": True, "entities": len(live_ents), "revision": self.revision}
+        def list_landmarks(self, include_props=True, affordance=None, category=None, navigable_only=False, **kw):
+            out = []
+            for e in live_ents:
+                if not include_props and e.get("tier") == "prop":
+                    continue
+                if category and str(e.get("category")).lower() != str(category).lower():
+                    continue
+                if affordance and str(affordance).lower() not in (e.get("affordances") or ()):
+                    continue
+                if navigable_only and not e.get("navigable", True):
+                    continue
+                out.append(e)
+            return out
+        def query_landmark(self, q, **kw):
+            ql = str(q).lower()
+            return [e for e in live_ents if ql in str(e["label"]).lower() or ql in (e.get("affordances") or ())]
+        def viewing_pose_world(self, eid):
+            for e in live_ents:
+                if e["entity_id"] == eid:
+                    cx, cy = e["center_map_world"][:2]
+                    return {
+                        "entity_id": eid, "label": e["label"], "category": e["category"],
+                        "best_kf_id": 1, "view_xy_world": [max(1.5, float(cx) - 1.0), float(cy)],
+                        "view_yaw_deg": 0.0, "entity_xy_world": [float(cx), float(cy)],
+                        "navigable": True, "blocks_nav": False,
+                    }
+            return None
+        def keyframe_summaries(self):
+            return {1: "Art studio with dark door and wooden stool"}
+        def keyframe_room_zones(self):
+            return {1: "art studio"}
+
+    nav._semantic = _FakeSem()  # type: ignore[assignment]
+
+    # 准备合成第一人称 JPEG 帧与可见真人
+    raw_bgr = np.full((405, 720, 3), 90, np.uint8)
+    ok_j, raw_buf = cv2.imencode(".jpg", raw_bgr)
+    assert ok_j
+    raw_jpg = raw_buf.tobytes()
+
+    svc = BackendService.__new__(BackendService)
+    svc.navmesh = nav
+    svc.vision = SimpleNamespace(
+        latest_frame=lambda max_age_ms=3000, overlay=False: {"available": True, "data": raw_jpg, "frame_id": "f1", "age_ms": 50.0},
+        snapshot=lambda: {
+            "entities": [
+                {"id": "vrchat:player:usr_alice", "label": "Alice", "source": ["vrchat_log"], "attributes": {"display_name": "Alice"}},
+                {"id": "avatar:session:1", "label": "person", "visible": True, "confidence": 0.88, "bbox": [0.65, 0.25, 0.82, 0.80], "age_ms": 80.0},
+            ],
+        },
+    )
+    svc.world_state = SimpleNamespace(snapshot=lambda: {"entities": []})
+    svc.autonomy = SimpleNamespace(snapshot=lambda: {"armed": True, "armed_left_s": 200.0})
+    svc.world_model = None
+    svc.navmesh_memory = SimpleNamespace()
+
+    # 1) 第一人称 3D SoM 标注图：只标视野内主地标 (#1/#2)，排除身后地标，叠加玩家与三向余隙，支持 #1 导航
+    som = svc.navmesh_som_frame(max_width=480)
+    assert som["ok"] is True and som["available"] is True and som["image_size"][0] == 480
+    assert isinstance(som.get("data_base64"), str) and len(base64.b64decode(som["data_base64"])) > 500
+    mark_eids = [m["entity_id"] for m in som["marks"]]
+    assert "ent_00001" in mark_eids and "ent_00002" in mark_eids and "ent_00003" not in mark_eids
+    assert som["clearance_m"] == [1.8, 2.4, 0.7] and len(som["players"]) == 1
+    assert nav.resolve_som_mark("#1")["entity_id"] == som["marks"][0]["entity_id"]  # type: ignore[index]
+    r_mk = nav.goto_landmark(entity_id="#1")
+    assert r_mk["ok"] is True and r_mk["landmark"]["entity_id"] == som["marks"][0]["entity_id"]
+    assert r_mk["est_dist_m"] is not None and r_mk["est_eta_s"] is not None
+
+    # 2) brief 一跳决策包：首调返回静文+增量+SoM，二调命中 static_rev 省去静文保 KV Cache
+    b1 = svc.navmesh_brief(with_image="som", include_history=False)
+    assert b1["ok"] is True and b1["static_unchanged"] is False and b1["static_text"] is not None
+    assert b1["delta"]["new_landmarks_total"] == 3 and b1["cursors"]["entity_seq"] == 3
+    assert "SOM_MARKS:" in b1["prompt_text"] and "DELTA:" in b1["prompt_text"]
+    b2 = svc.navmesh_brief(
+        since_static_rev=b1["cursors"]["static_rev"],
+        since_entity_seq=b1["cursors"]["entity_seq"],
+        since_event_seq=b1["cursors"]["event_seq"],
+        include_history=False,
+    )
+    assert b2["static_unchanged"] is True and b2["static_text"] is None
+    assert b2["delta"]["new_landmarks"] == [] and "[MAP world=" not in b2["prompt_text"]
+
+    # 3) 事件流长轮询：后台等待并在事件发射后即时唤醒（远小于 3.0 s 超时）
+    ev_seq0 = nav.event_seq()
+    ev_box: list[dict[str, object]] = []
+    t_wait0 = time.monotonic()
+    th_ev = threading.Thread(
+        target=lambda: ev_box.append(svc.navmesh_events(since=ev_seq0, wait_s=3.0, kinds="arrived")),
+        daemon=True,
+    )
+    th_ev.start()
+    time.sleep(0.05)
+    nav._emit_nav_event("arrived", {"reason": "test_wake"})
+    th_ev.join(timeout=2.0)
+    assert (time.monotonic() - t_wait0) < 1.2
+    assert ev_box and ev_box[0]["timed_out"] is False and ev_box[0]["events"][0]["reason"] == "test_wake"  # type: ignore[index]
+
+    # 4) 复合技能 find_and_goto：已有直达 + 未有自动探索并在 VLM 认出后毫秒级无缝转导航 + 探完未找到
+    fg_hit = svc.navmesh_find_and_goto(affordance="door")
+    assert fg_hit["ok"] is True and fg_hit["phase"] == "approaching" and fg_hit["found_immediately"] is True
+    assert fg_hit["landmark"]["entity_id"] == "ent_00001"
+
+    ev_before_find = nav.event_seq()
+    fg_miss = svc.navmesh_find_and_goto(query="avatar mirror", auto_explore=True)
+    assert fg_miss["ok"] is True and fg_miss["phase"] == "searching" and fg_miss["found_immediately"] is False
+    assert nav.session.mode == "explore" and nav._find_goal is not None and nav._find_goal["state"] == "searching"
+    # 模拟后台 VLM 提交新发现的 avatar mirror -> 自动切到 goto_landmark 并发 target_found 事件
+    live_ents.append({
+        "entity_id": "ent_00010", "label": "avatar mirror", "category": "mirror", "tier": "major",
+        "affordances": ["mirror"], "navigable": True, "center_map_world": [5.0, 2.0, 1.1],
+        "kf_ids": [1], "best_kf_id": 1,
+    })
+    nav._semantic.revision = 6  # type: ignore[union-attr]
+    nav._on_semantic_committed({"accepted": True, "added": 1, "entities": 4, "revision": 6})
+    assert nav.session.mode == "goto"
+    assert nav._active_landmark is not None and nav._active_landmark["entity_id"] == "ent_00010"
+    assert nav._find_goal is not None and nav._find_goal["state"] == "found_approaching"
+    ev_after = nav.wait_events(since=ev_before_find, wait_s=0.0)["events"]
+    assert any(e["kind"] == "target_found" and e["landmark"]["entity_id"] == "ent_00010" for e in ev_after)
+
+    # 探完仍未找到 -> target_not_found
+    fg_nf = svc.navmesh_find_and_goto(query="invisible unicorn", auto_explore=True)
+    assert fg_nf["ok"] is True and fg_nf["phase"] == "searching"
+    ev_nf0 = nav.event_seq()
+    nav.session.mode = "done"
+    nav.session.last = {"reason": "explore_saturated"}
+    nav._control_tick(nav._clock())
+    assert nav._find_goal is not None and nav._find_goal["state"] == "not_found"
+    assert any(e["kind"] == "target_not_found" for e in nav.wait_events(since=ev_nf0, wait_s=0.0)["events"])
+
+    # 5) 统一高层动作门面 navmesh_act：异步快返 + 服务端事件等待附完整终态回执 + 失败附带 recovery_options
+    act_async = svc.navmesh_act({"action": "goto", "mark": "#1", "wait_s": 0})
+    assert act_async["ok"] is True and act_async["async"] is True and act_async["est_dist_m"] is not None
+
+    act_fail = svc.navmesh_act({"action": "goto", "query": "nonexistent_object_xyz"})
+    assert act_fail["ok"] is False and len(act_fail["recovery_options"]) >= 1
+
+    # 事件驱动等待：50 ms 后发射 arrived，act 在 <1.2 s 内携完整 receipt + som_frame 返回
+    def _fire_arrive() -> None:
+        time.sleep(0.06)
+        nav._emit_nav_event("arrived", {"reason": "landmark_arrived"})
+
+    th_arr = threading.Thread(target=_fire_arrive, daemon=True)
+    th_arr.start()
+    t_a0 = time.monotonic()
+    act_sync = svc.navmesh_act({"action": "goto", "mark": "#1", "wait_s": 4.0, "with_image": "som"})
+    th_arr.join(timeout=2.0)
+    assert (time.monotonic() - t_a0) < 1.5
+    assert act_sync["ok"] is True and act_sync["async"] is False and act_sync["done_reason"] == "landmark_arrived"
+    assert "receipt" in act_sync and act_sync["receipt"]["som_frame"]["available"] is True
+
+    # 6) CLI 新子命令（snap --annotate / brief / act / find-goto）落盘图片不泄 base64
+    spec = importlib.util.spec_from_file_location("dsh_ctl_fast", Path("research/tools/dsh_nav_ctl.py"))
+    assert spec and spec.loader
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    som_b64 = som["data_base64"]
+    monkeypatch.setattr(ctl.NavClient, "get", lambda self, p, params=None, **kw: (
+        {"ok": True, "available": True, "data_base64": som_b64, "marks": som["marks"]}
+        if p == "/worldmodel/navmesh/som"
+        else {"ok": True, "static_rev": "abc", "prompt_text": "P", "som_frame": {"available": True, "data_base64": som_b64, "marks": som["marks"]}}
+    ))
+    monkeypatch.setattr(ctl.NavClient, "post", lambda self, p, body=None, **kw: {
+        "ok": True, "done_reason": "landmark_arrived",
+        "receipt": {"som_frame": {"available": True, "data_base64": som_b64, "marks": som["marks"]}},
+    })
+    som_p1 = tmp_path / "som1.jpg"
+    assert ctl.main(["snap", "--annotate", "--out", str(som_p1)]) == 0
+    j1 = json.loads(capsys.readouterr().out)
+    assert som_p1.exists() and "data_base64" not in j1 and j1["marks"][0]["mark"] == "#1"
+
+    som_p2 = tmp_path / "som2.jpg"
+    assert ctl.main(["brief", "--since-rev", "abc", "--som-out", str(som_p2)]) == 0
+    j2 = json.loads(capsys.readouterr().out)
+    assert som_p2.exists() and "data_base64" not in j2["som_frame"]
+
+    som_p3 = tmp_path / "som3.jpg"
+    assert ctl.main(["act", "goto", "--mark", "#1", "--wait-s", "5", "--som-out", str(som_p3)]) == 0
+    j3 = json.loads(capsys.readouterr().out)
+    assert som_p3.exists() and "data_base64" not in j3["receipt"]["som_frame"]
+
+    som_p4 = tmp_path / "som4.jpg"
+    assert ctl.main(["find-goto", "-a", "mirror", "--wait", "--som-out", str(som_p4)]) == 0
+    j4 = json.loads(capsys.readouterr().out)
+    assert som_p4.exists() and j4["done_reason"] == "landmark_arrived"

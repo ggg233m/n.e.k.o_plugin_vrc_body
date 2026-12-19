@@ -410,6 +410,35 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 near_limit=q.get("near_limit", "8"),
             ))
             return
+        if path == "/worldmodel/navmesh/events":
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            self._json(200, self.server.service.navmesh_events(
+                since=q.get("since", "0"),
+                wait_s=q.get("wait_s", "0"),
+                kinds=q.get("kinds"),
+            ))
+            return
+        if path == "/worldmodel/navmesh/som":
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            self._json(200, self.server.service.navmesh_som_frame(
+                max_width=q.get("max_width", "640"),
+                max_age_ms=q.get("max_age_ms", "3000"),
+                jpeg_quality=q.get("quality", "82"),
+            ))
+            return
+        if path == "/worldmodel/navmesh/brief":
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            self._json(200, self.server.service.navmesh_brief(
+                since_static_rev=q.get("since_static_rev") or q.get("since_rev"),
+                since_entity_seq=q.get("since_entity_seq", "0"),
+                since_event_seq=q.get("since_event_seq", "0"),
+                with_image=q.get("with_image", "none"),
+                query=q.get("q") or q.get("query"),
+                refresh=str(q.get("refresh", "0")).lower() in {"1", "true", "yes"},
+                include_history=str(q.get("history", "1")).lower() not in {"0", "false", "no"},
+                max_width=q.get("max_width", "640"),
+            ))
+            return
         if path == "/worldmodel/navmesh/recall_kf":
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             self._json(200, self.server.service.navmesh_recall_keyframes(
@@ -681,6 +710,15 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 )
             elif self.path == "/worldmodel/navmesh/explore":
                 result = self.server.service.navmesh_explore()
+            elif self.path == "/worldmodel/navmesh/find_and_goto":
+                result = self.server.service.navmesh_find_and_goto(
+                    query=value.get("query") or value.get("q"),
+                    affordance=value.get("affordance"),
+                    category=value.get("category"),
+                    auto_explore=value.get("auto_explore", True) is not False,
+                )
+            elif self.path == "/worldmodel/navmesh/act":
+                result = self.server.service.navmesh_act(value)
             elif self.path == "/worldmodel/navmesh/cancel":
                 result = self.server.service.navmesh_cancel()
             elif self.path == "/worldmodel/navmesh/memory/update":

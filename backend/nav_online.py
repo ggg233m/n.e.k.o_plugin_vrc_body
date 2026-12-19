@@ -1789,6 +1789,9 @@ class OnlineNavigator:
         self._clock = clock
         self._state_lock = threading.Lock()
         self._nav_lock = threading.RLock()
+        self._event_cond = threading.Condition()
+        self._events: deque[dict[str, Any]] = deque(maxlen=64)
+        self._event_seq: int = 0
         self._stop = threading.Event()
         self._map_event = threading.Event()
         # 会话代号：start 时 +1。stop 只等线程 2 s，LAS2 首次编译（70–330 s）会超时，
@@ -1846,6 +1849,10 @@ class OnlineNavigator:
         self._push_stall_s: float = 0.0
         self._push_stall_prev_t: float = -math.inf
         self._push_bump_cd_until: float = -math.inf
+        self._find_goal: dict[str, Any] | None = None
+        self._som_marks: dict[str, dict[str, Any]] = {}
+        self._last_emitted_blocked: str | None = None
+        self._explore_done_emitted_gen: int = -1
         self._blind_exit_origin: tuple[float, float] | None = None
         self._blind_exit_since = -math.inf
         self._blind_exit_scan_since = -math.inf
@@ -2370,6 +2377,7 @@ class OnlineNavigator:
             threads = list(self._threads)
         stop_ev.set()
         map_ev.set()
+        self._emit_nav_event("session_stopped")
         for t in threads:
             if t is not threading.current_thread():
                 t.join(timeout=timeout_s)
@@ -2833,6 +2841,12 @@ class OnlineNavigator:
             return
         if int(res.get("added") or 0) > 0:
             self._refresh_landmark_goal(sm=target, gen=gen)
+            self._emit_nav_event("landmarks_updated", {
+                "added": int(res.get("added") or 0),
+                "entities": int(res.get("entities") or 0),
+                "revision": int(res.get("revision") or 0),
+            })
+            self._check_find_goal_match(target, gen=gen)
         self._sync_semantic_hazards(target, force_if_any=False, gen=gen, sid=sid, stop_ev=stop_ev)
 
     def _save_semantic(
@@ -5437,6 +5451,12 @@ class OnlineNavigator:
                         last_st = str((self._last_step or {}).get("state") or "")
                         if last_st not in ("arrived", "align_landmark"):
                             act["state"] = "aborted"
+                            if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
+                                self._find_goal["state"] = "aborted"
+                            self._emit_nav_event("aborted", {
+                                "reason": str(last_st or "aborted"),
+                                "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
+                            })
                         else:
                             block = self._drive_block_reason()
                             est = self._est()
@@ -5450,12 +5470,19 @@ class OnlineNavigator:
                                 err_deg = math.degrees(_wrap(tgt_yaw - float(est["theta"])))
                                 if abs(err_deg) <= 12.0:
                                     act["state"] = "arrived"
+                                    if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
+                                        self._find_goal["state"] = "arrived"
                                     self._last_step = {
                                         "state": "arrived",
                                         "reason": str(act["label"]),
                                         "forward": 0.0,
                                         "turn_rate": 0.0,
                                     }
+                                    self._emit_nav_event("arrived", {
+                                        "reason": "landmark_arrived",
+                                        "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
+                                        "xy_m": [round(px, 2), round(py, 2)],
+                                    })
                                 else:
                                     step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
                                     self._send_turn(step_deg)
@@ -5465,12 +5492,33 @@ class OnlineNavigator:
                                     return
                             elif block is not None:
                                 act["state"] = "arrived_view"
+                                if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
+                                    self._find_goal["state"] = "arrived"
                                 self._last_step = {
                                     "state": "arrived_view",
                                     "reason": str(act["label"]),
                                     "forward": 0.0,
                                     "turn_rate": 0.0,
                                 }
+                                self._emit_nav_event("arrived_view", {
+                                    "reason": str(block),
+                                    "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
+                                })
+            if mode == "done":
+                with self._nav_lock:
+                    cur_sgen = int(getattr(self.session, "_gen", 0))
+                    if self._explore_done_emitted_gen != cur_sgen:
+                        self._explore_done_emitted_gen = cur_sgen
+                        done_why = str((self.session.last or {}).get("reason") or "no_frontier")
+                        if self._find_goal is not None and self._find_goal.get("state") == "searching":
+                            self._find_goal["state"] = "not_found"
+                            self._emit_nav_event("target_not_found", {
+                                "reason": done_why,
+                                "query": self._find_goal.get("query"),
+                                "affordance": self._find_goal.get("affordance"),
+                                "category": self._find_goal.get("category"),
+                            })
+                        self._emit_nav_event("explore_done", {"reason": done_why})
             self._drive_block = None
             self._reset_avoid()
             self._halt()
@@ -5561,6 +5609,23 @@ class OnlineNavigator:
                 step_info["clearance_m"] = [round(dc, 2), round(dl, 2), round(dr, 2)]
             step_avoid_gen = self._avoid_reset_gen
             self._last_step = dict(step_info)
+        st_out = str(out.get("state") or "")
+        if st_out == "arrived" and act_snap is None:
+            self._last_emitted_blocked = None
+            self._emit_nav_event("arrived", {
+                "reason": str(out.get("reason") or "goal_reached"),
+                "xy_m": None if cur_xy is None else [round(cur_xy[0], 2), round(cur_xy[1], 2)],
+            })
+        elif st_out == "blocked":
+            blk_r = str(out.get("reason") or "blocked")
+            if blk_r != self._last_emitted_blocked:
+                self._last_emitted_blocked = blk_r
+                self._emit_nav_event("blocked", {
+                    "reason": blk_r,
+                    "xy_m": None if cur_xy is None else [round(cur_xy[0], 2), round(cur_xy[1], 2)],
+                })
+        elif st_out in ("following", "turning"):
+            self._last_emitted_blocked = None
         if c.local_avoid:
             if out.get("state") == "stalled_scan":
                 self._avoid_pivot_used = False
@@ -5915,6 +5980,7 @@ class OnlineNavigator:
                     self._push_stall_s = 0.0
                     self._push_stall_prev_t = -math.inf
                     self._push_bump_cd_until = tick + 2.5
+                    self._emit_nav_event("bump_barrier", {"xy_m": [round(bx_w, 2), round(by_w, 2)]})
                     self._request_map_update()
         else:
             self._push_stall_origin = None
@@ -5970,13 +6036,19 @@ class OnlineNavigator:
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
             self._active_landmark = None
+            self._find_goal = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
             self._obs_esc_used = False
             self._avoid_reset_gen += 1
             self.session.goto((float(tx), float(ty)))
         self._request_map_update()
-        resp: dict[str, Any] = {"ok": True, "mode": "goto", "goal_xy_m": [round(tx, 3), round(ty, 3)] if clamp else [float(tx), float(ty)]}
+        eta = self._estimate_goal_eta(float(tx), float(ty))
+        resp: dict[str, Any] = {
+            "ok": True, "mode": "goto",
+            "goal_xy_m": [round(tx, 3), round(ty, 3)] if clamp else [float(tx), float(ty)],
+            **eta,
+        }
         if clamp:
             resp["clamped"] = bool(clamped)
             resp["requested_xy_m"] = [round(float(x), 3), round(float(y), 3)]
@@ -6088,24 +6160,29 @@ class OnlineNavigator:
             if self._respawn_reloc_failed:
                 return {"ok": False, "reason": "respawn_reloc_failed"}
             self._active_landmark = None
+            self._find_goal = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
             self._obs_esc_used = False
             self._avoid_reset_gen += 1
             self.session.explore()
         self._request_map_update()
-        return {"ok": True, "mode": "explore"}
+        return {"ok": True, "mode": "explore", "event_seq": self.event_seq()}
 
     def cancel(self) -> dict[str, Any]:
         with self._nav_lock:
             self._active_landmark = None
+            if self._find_goal is not None and self._find_goal.get("state") in ("searching", "found_approaching"):
+                self._find_goal["state"] = "cancelled"
+            self._find_goal = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
             self._obs_esc_used = False
             self._avoid_reset_gen += 1
             self.session.cancel()
         self._halt()
-        return {"ok": True, "mode": "idle"}
+        self._emit_nav_event("cancelled")
+        return {"ok": True, "mode": "idle", "event_seq": self.event_seq()}
 
     # ---- 语义地标对外 API（供高层 LLM 与 /navmesh UI）----
     def semantic_status(self) -> dict[str, Any]:
@@ -6236,14 +6313,28 @@ class OnlineNavigator:
             "active_landmark": act,
         }
 
-    def goto_landmark(self, entity_id: str | None = None, query: str | None = None) -> dict[str, Any]:
-        """导航到语义地标的观赏站位点（``best_kf_id`` 的 ``FREE`` 位置），回环自动刷新终点，到达后转向地标。"""
+    def goto_landmark(
+        self,
+        entity_id: str | None = None,
+        query: str | None = None,
+        *,
+        _from_find: bool = False,
+    ) -> dict[str, Any]:
+        """导航到语义地标的观赏站位点（``best_kf_id`` 的 ``FREE`` 位置），回环自动刷新终点，到达后转向地标。
+
+        ``entity_id`` 同时兼容第一人称 3D SoM 编号（如 ``#1`` / ``M1``）。
+        """
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
         sm = self._semantic
         if sm is None:
             return {"ok": False, "reason": f"semantic_inactive:{self._semantic_reason}"}
         target_eid = str(entity_id).strip() if entity_id else ""
+        if target_eid and (target_eid.startswith("#") or (len(target_eid) >= 2 and target_eid[0] in ("M", "m") and target_eid[1:].isdigit())):
+            resolved_mark = self.resolve_som_mark(target_eid)
+            if resolved_mark is None:
+                return {"ok": False, "reason": "som_mark_not_found", "mark": target_eid}
+            target_eid = str(resolved_mark["entity_id"])
         if not target_eid:
             q = str(query or "").strip()
             if not q:
@@ -6270,6 +6361,8 @@ class OnlineNavigator:
             if self._respawn_reloc_failed:
                 return {"ok": False, "reason": "respawn_reloc_failed"}
             self._active_landmark = {**chosen_vp, "state": "approaching"}
+            if not _from_find:
+                self._find_goal = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False
             self._obs_esc_used = False
@@ -6277,10 +6370,475 @@ class OnlineNavigator:
             self._avoid_reset_gen += 1
             self.session.goto((gx, gy))
         self._request_map_update()
-        resp: dict[str, Any] = {"ok": True, "mode": "goto_landmark", "landmark": dict(chosen_vp), "goal_xy_m": [gx, gy]}
+        eta = self._estimate_goal_eta(gx, gy)
+        resp: dict[str, Any] = {
+            "ok": True, "mode": "goto_landmark",
+            "landmark": dict(chosen_vp), "goal_xy_m": [gx, gy],
+            **eta,
+        }
         if snap_d > 0.0:
             resp["goal_snapped_m"] = round(snap_d, 3)
         return resp
+
+    # ---- 事件流、复合搜索技能（find_and_goto）、3D SoM 标注与增量/恢复建议 ----
+    def event_seq(self) -> int:
+        with self._event_cond:
+            return int(self._event_seq)
+
+    def _emit_nav_event(self, kind: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+        now = self._clock()
+        t_s = 0.0 if self._started_at is None else round(max(0.0, now - self._started_at), 2)
+        with self._event_cond:
+            self._event_seq += 1
+            ev: dict[str, Any] = {"seq": int(self._event_seq), "t_s": t_s, "kind": str(kind)}
+            if data:
+                ev.update(data)
+            self._events.append(ev)
+            self._event_cond.notify_all()
+            return ev
+
+    def wait_events(
+        self,
+        *,
+        since: int = 0,
+        wait_s: float = 0.0,
+        kinds: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """长轮询导航事件流（``seq > since``），消除高层 LLM 高频轮询并支持异步唤醒。"""
+        since_i = max(0, int(since))
+        w_s = max(0.0, min(30.0, float(wait_s)))
+        kind_set = {str(k).strip().lower() for k in (kinds or ()) if str(k).strip()} or None
+        deadline = time.monotonic() + w_s
+
+        def _collect() -> list[dict[str, Any]]:
+            out_ev: list[dict[str, Any]] = []
+            for ev in self._events:
+                if int(ev["seq"]) <= since_i:
+                    continue
+                if kind_set is not None and str(ev.get("kind") or "").lower() not in kind_set:
+                    continue
+                out_ev.append(dict(ev))
+            return out_ev
+
+        with self._event_cond:
+            matched = _collect()
+            while not matched and w_s > 0.0:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                self._event_cond.wait(timeout=min(rem, 1.0))
+                matched = _collect()
+                if any(ev.get("kind") == "session_stopped" for ev in self._events if int(ev["seq"]) > since_i):
+                    break
+            cur_seq = int(self._event_seq)
+        return {
+            "ok": True,
+            "seq": cur_seq,
+            "events": matched,
+            "timed_out": bool(w_s > 0.0 and not matched),
+        }
+
+    def _estimate_goal_eta(self, gx: float, gy: float) -> dict[str, Any]:
+        est = self._est()
+        dist_m: float | None = None
+        eta_s: float | None = None
+        if est.get("state") == "localized" and est.get("xy") is not None:
+            d = math.hypot(float(gx) - float(est["xy"][0]), float(gy) - float(est["xy"][1]))
+            if math.isfinite(d):
+                dist_m = round(d, 2)
+                eta_s = round(max(0.8, d / 1.1 + 0.8), 1)
+        return {"est_dist_m": dist_m, "est_eta_s": eta_s, "event_seq": self.event_seq()}
+
+    @staticmethod
+    def _match_find_goal(
+        sm: IncrementalSemanticMap,
+        *,
+        query: str | None = None,
+        affordance: str | None = None,
+        category: str | None = None,
+        here: tuple[float, float] | None = None,
+    ) -> dict[str, Any] | None:
+        q = str(query or "").strip()
+        aff = str(affordance or "").strip().lower() or None
+        cat = str(category or "").strip().lower() or None
+        hits: list[dict[str, Any]] = []
+        if q:
+            raw = list(sm.query_landmark(q, ref_xy_world=here, navigable_only=True, include_neighbors=False) or ())
+            for h in raw:
+                if cat and str(h.get("category") or "").lower() != cat:
+                    continue
+                if aff and aff not in [str(a).lower() for a in (h.get("affordances") or ())]:
+                    continue
+                hits.append(h)
+        elif aff or cat:
+            hits = list(sm.list_landmarks(
+                category=cat, affordance=aff, navigable_only=True,
+                include_neighbors=False, include_overhead=False,
+            ) or ())
+            if here is not None:
+                hits.sort(key=lambda e: (
+                    0 if e.get("tier") != "prop" else 1,
+                    math.hypot(float(e["center_map_world"][0]) - here[0], float(e["center_map_world"][1]) - here[1])
+                    if e.get("center_map_world") else 999.0,
+                ))
+        return hits[0] if hits else None
+
+    def find_and_goto(
+        self,
+        *,
+        query: str | None = None,
+        affordance: str | None = None,
+        category: str | None = None,
+        auto_explore: bool = True,
+    ) -> dict[str, Any]:
+        """复合技能「找并去」：先查语义图直达，未找到则自动探索并在 VLM 认出后毫秒级无缝转导航。"""
+        if not self.running:
+            return {"ok": False, "reason": "navmesh_not_running"}
+        q = str(query or "").strip() or None
+        aff = str(affordance or "").strip().lower() or None
+        cat = str(category or "").strip().lower() or None
+        if not (q or aff or cat):
+            return {"ok": False, "reason": "query_affordance_or_category_required"}
+        sm = self._semantic
+        if sm is None:
+            return {"ok": False, "reason": f"semantic_inactive:{self._semantic_reason}"}
+        est = self._est()
+        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
+        hit = self._match_find_goal(sm, query=q, affordance=aff, category=cat, here=here)
+        if hit is not None:
+            fg = {
+                "query": q, "affordance": aff, "category": cat,
+                "state": "found_approaching",
+                "started_at": self._clock(),
+                "matched_entity": {"entity_id": hit.get("entity_id"), "label": hit.get("label")},
+            }
+            with self._nav_lock:
+                self._find_goal = fg
+            res = self.goto_landmark(entity_id=str(hit["entity_id"]), _from_find=True)
+            if not res.get("ok"):
+                with self._nav_lock:
+                    self._find_goal = None
+                return res
+            return {**res, "mode": "find_and_goto", "phase": "approaching", "found_immediately": True}
+        if not auto_explore:
+            return {"ok": False, "reason": "landmark_not_found", "query": q, "affordance": aff, "category": cat}
+        exp_res = self.explore()
+        if not exp_res.get("ok"):
+            return exp_res
+        with self._nav_lock:
+            self._find_goal = {
+                "query": q, "affordance": aff, "category": cat,
+                "state": "searching",
+                "started_at": self._clock(),
+                "matched_entity": None,
+            }
+        ev = self._emit_nav_event("find_started", {"query": q, "affordance": aff, "category": cat})
+        return {
+            "ok": True,
+            "mode": "find_and_goto",
+            "phase": "searching",
+            "found_immediately": False,
+            "query": q,
+            "affordance": aff,
+            "category": cat,
+            "event_seq": int(ev["seq"]),
+        }
+
+    def _check_find_goal_match(self, sm: IncrementalSemanticMap, *, gen: int | None = None) -> None:
+        with self._nav_lock:
+            fg = dict(self._find_goal) if isinstance(self._find_goal, dict) else None
+        if fg is None or fg.get("state") != "searching":
+            return
+        if gen is not None and gen != self._gen:
+            return
+        est = self._est()
+        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
+        hit = self._match_find_goal(
+            sm,
+            query=fg.get("query"),
+            affordance=fg.get("affordance"),
+            category=fg.get("category"),
+            here=here,
+        )
+        if hit is None:
+            return
+        with self._nav_lock:
+            if self._find_goal is None or self._find_goal.get("state") != "searching":
+                return
+            self._find_goal["state"] = "found_approaching"
+            self._find_goal["matched_entity"] = {"entity_id": hit.get("entity_id"), "label": hit.get("label")}
+        res = self.goto_landmark(entity_id=str(hit["entity_id"]), _from_find=True)
+        if res.get("ok"):
+            self._emit_nav_event("target_found", {
+                "landmark": {"entity_id": hit.get("entity_id"), "label": hit.get("label")},
+                "goal_xy_m": res.get("goal_xy_m"),
+                "est_dist_m": res.get("est_dist_m"),
+            })
+
+    def resolve_som_mark(self, mark: str) -> dict[str, Any] | None:
+        raw = str(mark or "").strip().upper()
+        if raw.startswith("M") and raw[1:].isdigit():
+            raw = f"#{raw[1:]}"
+        elif raw.isdigit():
+            raw = f"#{raw}"
+        with self._nav_lock:
+            entry = self._som_marks.get(raw)
+            return dict(entry) if isinstance(entry, dict) else None
+
+    def annotate_first_person_som(
+        self,
+        bgr_img: np.ndarray,
+        *,
+        players: Sequence[dict[str, Any]] = (),
+        max_width: int = 640,
+        jpeg_quality: int = 82,
+    ) -> dict[str, Any]:
+        """将视野内 3D 主地标、可见玩家与三向走廊余隙以 Set-of-Mark（``#1..#k``）叠加到第一人称画面。"""
+        if bgr_img is None or bgr_img.ndim != 3 or bgr_img.shape[0] < 32 or bgr_img.shape[1] < 32:
+            return {"ok": False, "available": False, "reason": "invalid_image"}
+        h0, w0 = int(bgr_img.shape[0]), int(bgr_img.shape[1])
+        mw = max(240, min(1280, int(max_width)))
+        if w0 > mw:
+            scale = mw / float(w0)
+            img = cv2.resize(bgr_img, (mw, max(32, int(round(h0 * scale)))), interpolation=cv2.INTER_AREA)
+        else:
+            img = bgr_img.copy()
+        H, W = int(img.shape[0]), int(img.shape[1])
+
+        with self._state_lock:
+            snap = self._stereo_pts_snap
+            clr = self._clearance
+        if snap is not None and len(snap) >= 3 and snap[2][3] > 0 and snap[2][4] > 0 and snap[2][0] > 1.0:
+            fx0, cx0, cy0, ws0, hs0 = snap[2]
+            fx = float(fx0) * (W / float(ws0))
+            fy = float(fx0) * (H / float(hs0))
+            cx = float(cx0) * (W / float(ws0))
+            cy = float(cy0) * (H / float(hs0))
+        else:
+            fx = (W * 0.5) / math.tan(math.radians(102.45 * 0.5))
+            fy = fx
+            cx, cy = W * 0.5, H * 0.5
+
+        est = self._est()
+        loc_ok = est.get("state") == "localized" and est.get("xy") is not None and est.get("theta") is not None
+        here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
+        theta = float(est["theta"]) if loc_ok else None
+        cam_h_w = float(self._cam_h) * float(self.cfg.world_scale)
+        if not (math.isfinite(cam_h_w) and 0.3 <= cam_h_w <= 2.6):
+            cam_h_w = float(self.cfg.semantic.default_eye_height_m)
+
+        marks: list[dict[str, Any]] = []
+        marks_cache: dict[str, dict[str, Any]] = {}
+        sm = self._semantic
+        if sm is not None and here is not None and theta is not None:
+            try:
+                ents = list(sm.list_landmarks(include_props=False, include_neighbors=False, include_overhead=False) or ())
+            except Exception:  # noqa: BLE001
+                ents = []
+            ct, st_v = math.cos(theta), math.sin(theta)
+            proj_cands: list[tuple[float, int, int, float, dict[str, Any]]] = []
+            for e in ents:
+                cw = e.get("center_map_world")
+                if not cw or len(cw) < 2:
+                    continue
+                ex, ey = float(cw[0]), float(cw[1])
+                ez = float(cw[2]) if len(cw) >= 3 else 0.7
+                dx_w, dy_w = ex - here[0], ey - here[1]
+                xc = ct * dx_w + st_v * dy_w
+                yc = -st_v * dx_w + ct * dy_w
+                zc = ez - cam_h_w
+                if xc < 0.45 or xc > 10.0:
+                    continue
+                dist_m = math.hypot(dx_w, dy_w)
+                u = int(round(fx * (-yc / xc) + cx))
+                v = int(round(fy * (-zc / xc) + cy))
+                if 16 <= u <= (W - 16) and 18 <= v <= (H - 34):
+                    has_aff = 1 if (e.get("affordances") or ()) else 0
+                    score = dist_m - 1.2 * has_aff
+                    proj_cands.append((score, u, v, dist_m, e))
+            proj_cands.sort(key=lambda it: (it[0], str(it[4].get("entity_id") or "")))
+            placed: list[tuple[int, int]] = []
+            for _sc, u, v, dist_m, e in proj_cands:
+                if len(marks) >= 10:
+                    break
+                if any(abs(u - pu) < 62 and abs(v - pv) < 22 for pu, pv in placed):
+                    continue
+                placed.append((u, v))
+                mid = f"#{len(marks) + 1}"
+                affs = [str(a) for a in (e.get("affordances") or ())][:2]
+                lbl = " ".join(str(e.get("label") or "?").split())[:18]
+                rec_m = {
+                    "mark": mid,
+                    "entity_id": str(e.get("entity_id") or ""),
+                    "label": lbl,
+                    "dist_m": round(dist_m, 1),
+                    "affordances": affs,
+                    "px": [u, v],
+                }
+                marks.append(rec_m)
+                marks_cache[mid] = rec_m
+                col = (245, 220, 60) if affs else (70, 200, 255)  # BGR: cyan-ish / amber
+                cv2.circle(img, (u, v), 5, (15, 15, 15), -1, cv2.LINE_AA)
+                cv2.circle(img, (u, v), 3, col, -1, cv2.LINE_AA)
+                aff_s = f"({','.join(affs)})" if affs else ""
+                tag_txt = f"{mid} {lbl} {dist_m:.1f}m{aff_s}"
+                (tw, th_t), _ = cv2.getTextSize(tag_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+                bx1 = max(2, min(W - tw - 8, u - tw // 2))
+                by1 = max(2, v - th_t - 10)
+                cv2.rectangle(img, (bx1, by1), (bx1 + tw + 6, by1 + th_t + 6), (20, 20, 20), -1)
+                cv2.rectangle(img, (bx1, by1), (bx1 + tw + 6, by1 + th_t + 6), col, 1)
+                cv2.putText(img, tag_txt, (bx1 + 3, by1 + th_t + 3),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
+
+        with self._nav_lock:
+            self._som_marks = marks_cache
+            f_choices = dict(self._frontier_choices)
+            kf_poses = self._kf_poses_snap
+            mode_s = str(self.session.mode)
+
+        # 叠加可见真人框（绿框）
+        vis_p_out: list[dict[str, Any]] = []
+        for idx_p, p in enumerate(players or (), 1):
+            if not isinstance(p, dict):
+                continue
+            bx = p.get("bbox")
+            if isinstance(bx, (list, tuple)) and len(bx) >= 4:
+                x1 = max(0, min(W - 1, int(round(float(bx[0]) * W))))
+                y1 = max(0, min(H - 1, int(round(float(bx[1]) * H))))
+                x2 = max(x1 + 1, min(W - 1, int(round(float(bx[2]) * W))))
+                y2 = max(y1 + 1, min(H - 1, int(round(float(bx[3]) * H))))
+                cv2.rectangle(img, (x1, y1), (x2, y2), (80, 235, 110), 2)
+                d_s = f" {p['dist_m']:.1f}m" if isinstance(p.get("dist_m"), (int, float)) else ""
+                ptxt = f"P{idx_p} {str(p.get('tag') or 'player')[:14]}{d_s}"
+                (tw, th_t), _ = cv2.getTextSize(ptxt, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+                ty1 = max(2, y1 - th_t - 6)
+                cv2.rectangle(img, (x1, ty1), (min(W - 1, x1 + tw + 6), ty1 + th_t + 5), (20, 45, 25), -1)
+                cv2.putText(img, ptxt, (x1 + 3, ty1 + th_t + 2),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (120, 255, 140), 1, cv2.LINE_AA)
+            vis_p_out.append({k: v for k, v in p.items() if k != "bbox"})
+
+        # 底栏 26px 3D 余隙与最近前沿方向 HUD
+        bar_h = 26
+        cv2.rectangle(img, (0, H - bar_h), (W, H), (18, 20, 24), -1)
+        dc, dl, dr = (float(clr[0]), float(clr[1]), float(clr[2]))
+        c_txt = f"L:{dl:.1f}m  C:{dc:.1f}m  R:{dr:.1f}m" if dc < 9.0 else "L:?  C:?  R:?"
+        c_col = (90, 230, 120) if dc >= 1.4 else ((80, 200, 255) if dc >= 0.85 else (80, 95, 255))
+        cv2.putText(img, c_txt, (8, H - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.44, c_col, 1, cv2.LINE_AA)
+        right_parts = [f"mode={mode_s}"]
+        if here is not None and theta is not None and f_choices:
+            best_f = None
+            best_d = 999.0
+            for fid, fr in f_choices.items():
+                gx, gy = self._resolve_kf_anchor(fr, kf_poses)
+                dd = math.hypot(gx - here[0], gy - here[1])
+                if dd < best_d:
+                    best_d = dd
+                    d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
+                    best_f = f"{fid}:{dd:.1f}m {d_lbl or ''}({b_deg}d)"
+            if best_f:
+                right_parts.append(best_f)
+        r_txt = " | ".join(right_parts)
+        (rw, _), _ = cv2.getTextSize(r_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+        cv2.putText(img, r_txt, (max(190, W - rw - 8), H - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (215, 220, 230), 1, cv2.LINE_AA)
+
+        ok_enc, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), max(50, min(95, int(jpeg_quality)))])
+        if not ok_enc:
+            return {"ok": False, "available": False, "reason": "jpeg_encode_failed"}
+        return {
+            "ok": True,
+            "available": True,
+            "image_size": [W, H],
+            "jpeg_bytes": buf.tobytes(),
+            "marks": marks,
+            "players": vis_p_out,
+            "clearance_m": [round(dc, 2), round(dl, 2), round(dr, 2)] if dc < 9.0 else None,
+        }
+
+    @staticmethod
+    def _entity_seq_num(entity_id: Any) -> int:
+        s = str(entity_id or "")
+        m = re.search(r"(\d+)$", s)
+        return int(m.group(1)) if m else 0
+
+    def spatial_delta(self, *, since_entity_seq: int = 0, since_event_seq: int = 0) -> dict[str, Any]:
+        """返回自上次游标以来新发现的 3D 地标与导航事件增量，供高层 LLM 快速感知变化。"""
+        s_ent = max(0, int(since_entity_seq))
+        s_ev = max(0, int(since_event_seq))
+        sm = self._semantic
+        new_lms: list[dict[str, Any]] = []
+        latest_ent = s_ent
+        if sm is not None:
+            try:
+                ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
+            except Exception:  # noqa: BLE001
+                ents = []
+            for e in ents:
+                seq_n = self._entity_seq_num(e.get("entity_id"))
+                if seq_n > latest_ent:
+                    latest_ent = seq_n
+                if seq_n > s_ent:
+                    new_lms.append({
+                        "id": str(e.get("entity_id") or ""),
+                        "label": str(e.get("label") or "?"),
+                        "tier": str(e.get("tier") or "major"),
+                        "affordances": list(e.get("affordances") or ()),
+                    })
+        new_lms.sort(key=lambda x: self._entity_seq_num(x["id"]))
+        ev_res = self.wait_events(since=s_ev, wait_s=0.0)
+        return {
+            "latest_entity_seq": latest_ent,
+            "new_landmarks": new_lms[:12],
+            "new_landmarks_total": len(new_lms),
+            "event_seq": int(ev_res["seq"]),
+            "events": list(ev_res["events"])[-12:],
+        }
+
+    def recovery_options(self) -> list[dict[str, Any]]:
+        """生成 2–4 条可直接执行的脱困/备选动作建议（卡住/失败时随回执附带，省去 LLM 再查一轮）。"""
+        with self._state_lock:
+            dc, dl, dr = self._clearance
+        with self._nav_lock:
+            z_choices = dict(self._zone_choices)
+            f_choices = dict(self._frontier_choices)
+            kf_poses = self._kf_poses_snap
+        est = self._est()
+        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
+        opts: list[dict[str, Any]] = []
+        # 1) 双目实时最空旷方向短步脱离
+        if dc < 9.0:
+            best_dir, best_c = max((("front", dc), ("left", dl), ("right", dr)), key=lambda it: it[1])
+            if best_c >= 1.1:
+                opts.append({
+                    "action": "goto",
+                    "direction": best_dir,
+                    "dist_m": round(min(2.0, max(0.8, best_c - 0.5)), 1),
+                    "reason": f"clear_{best_dir}_{best_c:.1f}m",
+                })
+        # 2) 最近已探安全区 Z# / origin
+        if here is not None and z_choices:
+            z_list = []
+            for zid, z in z_choices.items():
+                gx, gy = self._resolve_kf_anchor(z, kf_poses)
+                dd = math.hypot(gx - here[0], gy - here[1])
+                if dd >= 1.0:
+                    z_list.append((dd, zid, z.get("room_zone")))
+            if z_list:
+                z_list.sort()
+                dd, zid, rz = z_list[0]
+                opts.append({"action": "goto", "zone": zid, "dist_m": round(dd, 1), "reason": f"nearest_zone:{rz or zid}"})
+        # 3) 最近前沿 F#
+        if here is not None and f_choices:
+            f_list = []
+            for fid, fr in f_choices.items():
+                gx, gy = self._resolve_kf_anchor(fr, kf_poses)
+                f_list.append((math.hypot(gx - here[0], gy - here[1]), fid))
+            if f_list:
+                f_list.sort()
+                opts.append({"action": "goto", "frontier": f_list[0][1], "dist_m": round(f_list[0][0], 1), "reason": "nearest_frontier"})
+        if not opts:
+            opts.append({"action": "explore", "reason": "resume_frontier_exploration"})
+        return opts[:4]
 
     @staticmethod
     def _bearing_label(here: tuple[float, float], theta: float | None,
@@ -7665,6 +8223,11 @@ class OnlineNavigator:
                       {"enabled": bool(self.cfg.prior.enabled),
                        "state": "no_xsession" if self._xs is None else "not_started"}),
             "semantic": self.semantic_status(),
+            "event_seq": self.event_seq(),
+            "find_goal": (
+                {k: v for k, v in self._find_goal.items() if k != "started_at"}
+                if isinstance(self._find_goal, dict) else None
+            ),
             # P0.3b 会话末自动采纳：None=还没跑到，running=后台线程在算，其余为结果/跳过原因
             "xsession_align": ({"state": "running"} if align_out is None and align_thread is not None
                                and align_thread.is_alive() else

@@ -520,6 +520,23 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--near-m", type=float, default=8.0, help="Near landmark radius in world meters (default: 8.0)")
     sp.add_argument("--text", action="store_true", help="Print combined plain text digest instead of JSON")
 
+    sp = sub.add_parser("brief", help="One-hop decision packet (KV-cache static_rev, delta, recovery options, optional 3D SoM/overview)")
+    sp.add_argument("--since-rev", dest="since_rev", default=None, help="Last static_rev; omits static_text if unchanged")
+    sp.add_argument("--since-entity", dest="since_entity", type=int, default=0, help="Last entity_seq cursor for new_landmarks delta")
+    sp.add_argument("--since-event", dest="since_event", type=int, default=0, help="Last event_seq cursor for nav events delta")
+    sp.add_argument("-q", "--query", default=None, help="Optional query string for landmark RAG")
+    sp.add_argument("--refresh", action="store_true")
+    sp.add_argument("--no-history", action="store_true")
+    sp.add_argument("--som-out", default=None, help="Include 3D SoM first-person JPEG and save to path")
+    sp.add_argument("--ov-out", default=None, help="Include annotated overview PNG and save to path")
+    sp.add_argument("--max-width", type=int, default=640)
+    sp.add_argument("--text", action="store_true", help="Print prompt_text instead of JSON")
+
+    sp = sub.add_parser("events", help="Long-poll navigation event stream (zero-polling async wakeup)")
+    sp.add_argument("--since", type=int, default=0, help="Return events with seq > since")
+    sp.add_argument("--wait-s", dest="wait_s", type=float, default=0.0, help="Long-poll wait seconds (0..30)")
+    sp.add_argument("--kinds", default=None, help="Comma-separated event kinds filter")
+
     sp = sub.add_parser("recall-kf", help="Recall keyframe thumbnails by landmark, query, frontier, zone, (x, y), or kf id")
     g_rc = sp.add_mutually_exclusive_group(required=True)
     g_rc.add_argument("--id", dest="entity_id", help="Exact landmark entity_id")
@@ -589,6 +606,38 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_wait_args(sp, 60.0, 15.0)
     sp.add_argument("--stop-on-landmark", action="store_true", help="Return once semantic entity count increases")
 
+    sp = sub.add_parser("find-goto", help="Composite skill: go directly if landmark known, else explore and switch seamlessly on discovery")
+    sp.add_argument("-q", "--query", default=None, help="English landmark query")
+    sp.add_argument("-a", "--affordance", default=None, help="Affordance filter (sit/mirror/portal/door/screen/interact)")
+    sp.add_argument("-c", "--category", default=None, help="Category filter")
+    sp.add_argument("--no-explore", action="store_true", help="Fail immediately if not yet in semantic map")
+    sp.add_argument("--wait", action="store_true", help="Server-side event-driven wait with full arrival receipt")
+    sp.add_argument("--timeout", type=float, default=75.0)
+    sp.add_argument("--som-out", default=None, help="With --wait, save arrival 3D SoM JPEG to path")
+    sp.add_argument("--ov-out", default=None, help="With --wait, save arrival overview PNG to path")
+    sp.add_argument("--keep-goal", action="store_true")
+
+    sp = sub.add_parser("act", help="Unified coarse-grained high-level nav facade (goto/find_and_goto/explore/cancel)")
+    sp.add_argument("intent", choices=["goto", "find_and_goto", "explore", "cancel"])
+    sp.add_argument("--mark", default=None, help="3D SoM mark (e.g. #1)")
+    sp.add_argument("--id", dest="entity_id", default=None, help="Exact entity_id")
+    sp.add_argument("-q", "--query", default=None)
+    sp.add_argument("-a", "--affordance", default=None)
+    sp.add_argument("-c", "--category", default=None)
+    sp.add_argument("--zone", default=None)
+    sp.add_argument("--frontier", default=None)
+    sp.add_argument("--dir", dest="direction", default=None)
+    sp.add_argument("--bearing", dest="bearing_deg", type=float, default=None)
+    sp.add_argument("--dist", dest="dist_m", type=float, default=3.0)
+    sp.add_argument("--xy", nargs=2, type=float, metavar=("X", "Y"), default=None)
+    sp.add_argument("--clamp", action="store_true")
+    sp.add_argument("--no-explore", action="store_true")
+    sp.add_argument("--wait-s", dest="wait_s", type=float, default=0.0, help="0=async immediate (<50ms); >0=server event wait + receipt")
+    sp.add_argument("--since-rev", dest="since_rev", default=None)
+    sp.add_argument("--som-out", default=None, help="Save receipt 3D SoM JPEG to path")
+    sp.add_argument("--ov-out", default=None, help="Save receipt overview PNG to path")
+    sp.add_argument("--keep-goal", action="store_true")
+
     sp = sub.add_parser("wait", help="Wait for current navigation goal to finish")
     sp.add_argument("--timeout", type=float, default=60.0)
     sp.add_argument("--poll", type=float, default=1.0)
@@ -610,9 +659,11 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--strafe", type=float, default=0.0)
     sp.add_argument("--ms", type=int, default=500)
 
-    sp = sub.add_parser("snap", help="Save latest vision JPEG frame")
+    sp = sub.add_parser("snap", help="Save latest vision JPEG frame (use --annotate for 3D Set-of-Mark overlay)")
     sp.add_argument("--out", default=".tmp/dsh_snap.jpg")
     sp.add_argument("--overlay", action="store_true")
+    sp.add_argument("--annotate", "--som", dest="annotate", action="store_true", help="Overlay 3D landmarks (#1..#k), distances, players, and clearances")
+    sp.add_argument("--max-width", type=int, default=640)
     sp.add_argument("--max-age-ms", type=int, default=3000)
 
     sp = sub.add_parser("grid", help="Save latest 2D NavGrid PNG")
@@ -691,6 +742,110 @@ def main(argv: list[str] | None = None) -> int:
         if args.text and isinstance(res.get("text"), str):
             print(res["text"])
             return 0
+        return _emit(res)
+
+    def _save_embedded_images(pkt: dict[str, Any], som_out: str | None, ov_out: str | None) -> None:
+        sf = pkt.get("som_frame")
+        if isinstance(sf, dict):
+            b64 = sf.pop("data_base64", None)
+            if isinstance(b64, str) and b64 and som_out:
+                raw = base64.b64decode(b64)
+                op = Path(som_out).resolve()
+                op.parent.mkdir(parents=True, exist_ok=True)
+                op.write_bytes(raw)
+                sf["path"] = str(op)
+                sf["bytes"] = len(raw)
+        ov = pkt.get("overview")
+        if isinstance(ov, dict):
+            b64 = ov.pop("png_base64", None)
+            if isinstance(b64, str) and b64 and ov_out:
+                raw = base64.b64decode(b64)
+                op = Path(ov_out).resolve()
+                op.parent.mkdir(parents=True, exist_ok=True)
+                op.write_bytes(raw)
+                ov["path"] = str(op)
+                ov["bytes"] = len(raw)
+
+    if cmd == "brief":
+        img_mode = "som" if args.som_out else ("overview" if args.ov_out else "none")
+        res = cli.get("/worldmodel/navmesh/brief", {
+            "since_static_rev": args.since_rev,
+            "since_entity_seq": max(0, int(args.since_entity)),
+            "since_event_seq": max(0, int(args.since_event)),
+            "with_image": img_mode,
+            "q": args.query,
+            "refresh": "1" if args.refresh else None,
+            "history": "0" if args.no_history else "1",
+            "max_width": max(240, min(1280, int(args.max_width))),
+        })
+        _save_embedded_images(res, args.som_out, args.ov_out)
+        if args.text and isinstance(res.get("prompt_text"), str):
+            print(res["prompt_text"])
+            return 0
+        return _emit(res)
+
+    if cmd == "events":
+        ws = _clamp(float(args.wait_s), 0.0, 30.0)
+        res = cli.get(
+            "/worldmodel/navmesh/events",
+            {"since": max(0, int(args.since)), "wait_s": ws, "kinds": args.kinds},
+            timeout_s=max(args.http_timeout, ws + 10.0),
+        )
+        return _emit(res)
+
+    if cmd == "find-goto":
+        img_mode = "som" if args.som_out else ("overview" if args.ov_out else "none")
+        if args.wait:
+            ws = _clamp(float(args.timeout), 1.0, 90.0)
+            body_fg: dict[str, Any] = {
+                "action": "find_and_goto",
+                "query": args.query,
+                "affordance": args.affordance,
+                "category": args.category,
+                "auto_explore": not args.no_explore,
+                "wait_s": ws,
+                "with_image": img_mode,
+                "auto_cancel": not args.keep_goal,
+            }
+            res = cli.post("/worldmodel/navmesh/act", body_fg, timeout_s=max(args.http_timeout, ws + 15.0))
+            if isinstance(res.get("receipt"), dict):
+                _save_embedded_images(res["receipt"], args.som_out, args.ov_out)
+            return _emit(res)
+        return _emit(cli.post("/worldmodel/navmesh/find_and_goto", {
+            "query": args.query,
+            "affordance": args.affordance,
+            "category": args.category,
+            "auto_explore": not args.no_explore,
+        }))
+
+    if cmd == "act":
+        img_mode = "som" if args.som_out else ("overview" if args.ov_out else "none")
+        ws = _clamp(float(args.wait_s), 0.0, 90.0)
+        body_a: dict[str, Any] = {
+            "action": args.intent,
+            "mark": args.mark,
+            "entity_id": args.entity_id,
+            "query": args.query,
+            "affordance": args.affordance,
+            "category": args.category,
+            "zone": args.zone,
+            "frontier": args.frontier,
+            "direction": args.direction,
+            "bearing_deg": args.bearing_deg,
+            "dist_m": args.dist_m,
+            "clamp": bool(args.clamp),
+            "auto_explore": not args.no_explore,
+            "wait_s": ws,
+            "with_image": img_mode,
+            "since_static_rev": args.since_rev,
+            "auto_cancel": not args.keep_goal,
+        }
+        if args.xy is not None:
+            body_a["x"] = _clamp(args.xy[0], -500.0, 500.0)
+            body_a["y"] = _clamp(args.xy[1], -500.0, 500.0)
+        res = cli.post("/worldmodel/navmesh/act", body_a, timeout_s=max(args.http_timeout, ws + 15.0))
+        if isinstance(res.get("receipt"), dict):
+            _save_embedded_images(res["receipt"], args.som_out, args.ov_out)
         return _emit(res)
 
     if cmd == "recall-kf":
@@ -878,10 +1033,16 @@ def main(argv: list[str] | None = None) -> int:
         }))
 
     if cmd == "snap":
-        res = cli.get("/vision/frame", {
-            "max_age_ms": int(_clamp(float(args.max_age_ms), 250.0, 30000.0)),
-            "overlay": "1" if args.overlay else "0",
-        })
+        if args.annotate:
+            res = cli.get("/worldmodel/navmesh/som", {
+                "max_width": max(240, min(1280, int(args.max_width))),
+                "max_age_ms": int(_clamp(float(args.max_age_ms), 250.0, 30000.0)),
+            })
+        else:
+            res = cli.get("/vision/frame", {
+                "max_age_ms": int(_clamp(float(args.max_age_ms), 250.0, 30000.0)),
+                "overlay": "1" if args.overlay else "0",
+            })
         b64 = res.pop("data_base64", None)
         if not res.get("available") or not isinstance(b64, str):
             return _emit({"ok": False, **res})

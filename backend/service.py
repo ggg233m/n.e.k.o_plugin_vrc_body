@@ -803,7 +803,7 @@ class BackendService:
                 out.append(box)
         return out
 
-    def _collect_players_context(self) -> dict[str, Any]:
+    def _collect_players_context(self, *, include_bbox: bool = False) -> dict[str, Any]:
         """桥接已有 VRChat 日志玩家名单与本地视觉人形/ReID 轨迹，并用双目点云融合 3D 测距。"""
         snap, vrchat_log_active = self._snapshot_world_for_players()
         roster: list[str] = []
@@ -855,7 +855,7 @@ class BackendService:
                 disp = "".join(ch for ch in " ".join(disp.split()) if 32 <= ord(ch) < 127)[:20].strip()
                 age_ms = float(e.get("age_ms") or 0.0)
                 st_s = str(e.get("state") or "")
-                visible_players.append({
+                rec_p: dict[str, Any] = {
                     "id": eid,
                     "tag": disp or short_id,
                     "dist_m": None if not isinstance(r3d, dict) else r3d.get("dist_m"),
@@ -865,7 +865,10 @@ class BackendService:
                     "range_source": None if not isinstance(r3d, dict) else r3d.get("range_source"),
                     "state": None if st_s in ("", "unknown") else st_s[:16],
                     "age_s": round(max(0.0, age_ms / 1000.0), 1),
-                })
+                }
+                if include_bbox:
+                    rec_p["bbox"] = [round(v, 4) for v in bx]
+                visible_players.append(rec_p)
         visible_players.sort(key=lambda p: (
             float("inf") if p.get("dist_m") is None else float(p["dist_m"]),
             float(p.get("age_s") or 0.0),
@@ -973,6 +976,381 @@ class BackendService:
         ctx["dynamic_text"] = "\n".join(dyn_lines)
         ctx["text"] = f"{ctx['static_text']}\n{ctx['dynamic_text']}"
         return ctx
+
+    def navmesh_events(
+        self,
+        *,
+        since: Any = 0,
+        wait_s: Any = 0.0,
+        kinds: Any = None,
+    ) -> dict[str, Any]:
+        """长轮询导航事件流（``seq > since``），用于高层 LLM 异步唤醒与零轮询等待。"""
+        try:
+            since_i = max(0, int(since))
+        except (TypeError, ValueError):
+            since_i = 0
+        try:
+            w_s = max(0.0, min(30.0, float(wait_s)))
+        except (TypeError, ValueError):
+            w_s = 0.0
+        k_list: list[str] | None = None
+        if isinstance(kinds, str) and kinds.strip():
+            k_list = [s.strip() for s in kinds.split(",") if s.strip()]
+        elif isinstance(kinds, (list, tuple)):
+            k_list = [str(s).strip() for s in kinds if str(s).strip()]
+        return self.navmesh.wait_events(since=since_i, wait_s=w_s, kinds=k_list)
+
+    def navmesh_find_and_goto(
+        self,
+        *,
+        query: Any = None,
+        affordance: Any = None,
+        category: Any = None,
+        auto_explore: bool = True,
+    ) -> dict[str, Any]:
+        """复合技能「找并去」：先查已有语义地标直达，否则自动探索并在 VLM 认出后立即转导航。"""
+        q_s = None if query is None or not str(query).strip() else str(query).strip()
+        aff_s = None if affordance is None or not str(affordance).strip() else str(affordance).strip()
+        cat_s = None if category is None or not str(category).strip() else str(category).strip()
+        return self.navmesh.find_and_goto(
+            query=q_s, affordance=aff_s, category=cat_s, auto_explore=bool(auto_explore),
+        )
+
+    def navmesh_som_frame(
+        self,
+        *,
+        max_width: Any = 640,
+        max_age_ms: Any = 3000,
+        jpeg_quality: Any = 82,
+    ) -> dict[str, Any]:
+        """获取第一人称 3D Set-of-Mark 标注图（叠加视野内主地标 ``#1..#k``、距离、可见真人与三向走廊余隙）。"""
+        import base64
+        import cv2
+        import numpy as np
+
+        try:
+            mw = max(240, min(1280, int(max_width)))
+        except (TypeError, ValueError):
+            mw = 640
+        try:
+            limit_ms = max(250, min(30000, int(max_age_ms)))
+        except (TypeError, ValueError):
+            limit_ms = 3000
+        try:
+            jq = max(50, min(95, int(jpeg_quality)))
+        except (TypeError, ValueError):
+            jq = 82
+
+        bgr: Any = None
+        frame_meta: dict[str, Any] = {}
+        vis = getattr(self, "vision", None)
+        if vis is not None and callable(getattr(vis, "latest_frame", None)):
+            try:
+                fr = dict(vis.latest_frame(max_age_ms=limit_ms, overlay=False) or {})
+                raw_bytes = fr.get("data")
+                if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+                    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    frame_meta = {
+                        "frame_id": fr.get("frame_id"),
+                        "age_ms": fr.get("age_ms"),
+                    }
+            except Exception:  # noqa: BLE001
+                bgr = None
+        if bgr is None:
+            hist = getattr(self.navmesh, "_policy_hist", None)
+            if hist:
+                try:
+                    _ts, rgb = hist[-1]
+                    if isinstance(rgb, np.ndarray) and rgb.ndim == 3:
+                        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                except Exception:  # noqa: BLE001
+                    bgr = None
+        if bgr is None:
+            return {"ok": False, "available": False, "reason": "no_recent_frame"}
+        players = self._collect_players_context(include_bbox=True).get("visible") or []
+        out = self.navmesh.annotate_first_person_som(
+            bgr, players=players, max_width=mw, jpeg_quality=jq,
+        )
+        jpg = out.pop("jpeg_bytes", None)
+        if isinstance(jpg, (bytes, bytearray)):
+            out["data_base64"] = base64.b64encode(bytes(jpg)).decode("ascii")
+            out["bytes"] = len(jpg)
+        out.update(frame_meta)
+        return out
+
+    def navmesh_brief(
+        self,
+        *,
+        since_static_rev: Any = None,
+        since_entity_seq: Any = 0,
+        since_event_seq: Any = 0,
+        with_image: Any = "none",
+        query: Any = None,
+        refresh: bool = False,
+        include_history: bool = True,
+        max_width: Any = 640,
+    ) -> dict[str, Any]:
+        """一跳决策包：聚合静态/动态上下文（命中 ``since_static_rev`` 时省去重复静文保 KV Cache）、增量 delta、恢复建议与可选 3D SoM/俯视图。"""
+        try:
+            s_ent = max(0, int(since_entity_seq))
+        except (TypeError, ValueError):
+            s_ent = 0
+        try:
+            s_ev = max(0, int(since_event_seq))
+        except (TypeError, ValueError):
+            s_ev = 0
+        img_mode = str(with_image or "none").strip().lower()
+        if img_mode not in ("none", "som", "overview"):
+            img_mode = "none"
+
+        ctx = self.navmesh_context(
+            query=query, include_history=bool(include_history), refresh=bool(refresh),
+        )
+        delta = self.navmesh.spatial_delta(since_entity_seq=s_ent, since_event_seq=s_ev)
+        rev = str(ctx.get("static_rev") or "")
+        since_rev_s = str(since_static_rev or "").strip()
+        static_unchanged = bool(since_rev_s and rev and since_rev_s == rev)
+        rec_opts = self.navmesh.recovery_options()
+
+        prompt_parts: list[str] = []
+        if not static_unchanged and ctx.get("static_text"):
+            prompt_parts.append(str(ctx["static_text"]))
+        if ctx.get("dynamic_text"):
+            prompt_parts.append(str(ctx["dynamic_text"]))
+        d_segs: list[str] = []
+        if delta["new_landmarks"]:
+            nl_s = ", ".join(f"{x['label']}({x['id']})" for x in delta["new_landmarks"][:6])
+            d_segs.append(f"+{delta['new_landmarks_total']}lm: {nl_s}")
+        if delta["events"]:
+            ev_s = ", ".join(f"{e['kind']}:{e.get('reason', '')}".rstrip(":") for e in delta["events"][-4:])
+            d_segs.append(f"events: {ev_s}")
+        if d_segs:
+            prompt_parts.append("DELTA: " + " | ".join(d_segs))
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "available": bool(ctx.get("available")),
+            "running": bool(ctx.get("running")),
+            "mode": ctx.get("mode"),
+            "world": ctx.get("world"),
+            "session": ctx.get("session"),
+            "static_rev": rev,
+            "static_unchanged": static_unchanged,
+            "static_text": None if static_unchanged else ctx.get("static_text"),
+            "dynamic_text": ctx.get("dynamic_text"),
+            "delta": delta,
+            "cursors": {
+                "static_rev": rev,
+                "entity_seq": int(delta["latest_entity_seq"]),
+                "event_seq": int(delta["event_seq"]),
+            },
+            "armed": ctx.get("armed"),
+            "players": ctx.get("players"),
+            "interactive_landmarks": ctx.get("interactive_landmarks"),
+            "matched_landmarks": ctx.get("matched_landmarks"),
+            "matched_history": ctx.get("matched_history"),
+            "recovery_options": rec_opts,
+        }
+        if img_mode == "som":
+            som = self.navmesh_som_frame(max_width=max_width)
+            out["som_frame"] = som
+            if som.get("marks"):
+                m_s = " | ".join(
+                    f"{m['mark']} {m['label']} {m['dist_m']}m" + (f"[{','.join(m['affordances'])}]" if m.get("affordances") else "")
+                    for m in som["marks"][:8]
+                )
+                prompt_parts.append(f"SOM_MARKS: {m_s}")
+        elif img_mode == "overview":
+            out["overview"] = self.navmesh.grid_view(layer="tristate", annotate=True)
+        out["prompt_text"] = "\n".join(prompt_parts)
+        return out
+
+    def navmesh_act(self, payload: Mapping[str, Any] | None) -> dict[str, Any]:
+        """统一高层导航入口（``goto`` / ``find_and_goto`` / ``explore`` / ``cancel``）。
+
+        支持 ``wait_s=0`` 异步快返（<50 ms，附带估算距离/耗时与 ``event_seq``），以及 ``wait_s>0``
+        服务端事件驱动等待并在终态直接附带最新 ``dynamic_text``、``delta``、失败 ``recovery_options`` 与可选 SoM 图。
+        """
+        data = dict(payload) if isinstance(payload, Mapping) else {}
+        action = str(data.get("action") or data.get("intent") or "goto").strip().lower()
+        with_image = str(data.get("with_image") or "none").strip().lower()
+        if with_image not in ("none", "som", "overview"):
+            with_image = "none"
+        try:
+            wait_s = max(0.0, min(90.0, float(data.get("wait_s") or 0.0)))
+        except (TypeError, ValueError):
+            wait_s = 0.0
+        auto_cancel = data.get("auto_cancel", True) is not False
+
+        st0 = self.navmesh.status()
+        pose0 = st0.get("pose") if isinstance(st0.get("pose"), dict) else None
+        xy0 = pose0.get("xy_m") if (pose0 and isinstance(pose0.get("xy_m"), list) and len(pose0["xy_m"]) >= 2) else None
+        ev_start = self.navmesh.event_seq()
+        ent_start = self.navmesh.spatial_delta()["latest_entity_seq"]
+        t0 = time.monotonic()
+
+        if action in ("cancel", "stop"):
+            res = self.navmesh.cancel()
+            return {"ok": bool(res.get("ok")), "action": "cancel", "result": res, "event_seq": self.navmesh.event_seq()}
+
+        if action == "explore":
+            res = self.navmesh.explore()
+        elif action == "find_and_goto":
+            res = self.navmesh_find_and_goto(
+                query=data.get("query") or data.get("q"),
+                affordance=data.get("affordance"),
+                category=data.get("category"),
+                auto_explore=data.get("auto_explore", True) is not False,
+            )
+        elif action == "goto":
+            mark = data.get("mark")
+            eid = data.get("entity_id") or data.get("id")
+            q_s = data.get("query") or data.get("q")
+            aff = data.get("affordance")
+            zone = data.get("zone") or data.get("zone_id")
+            frontier = data.get("frontier") or data.get("frontier_id")
+            direction = data.get("direction") or data.get("dir")
+            bearing = data.get("bearing_deg")
+            if mark:
+                res = self.navmesh.goto_landmark(entity_id=str(mark))
+            elif eid:
+                res = self.navmesh.goto_landmark(entity_id=str(eid))
+            elif zone:
+                res = self.navmesh_goto_zone(zone)
+            elif frontier:
+                res = self.navmesh_goto_frontier(frontier)
+            elif direction is not None or bearing is not None:
+                res = self.navmesh_goto_relative(
+                    direction=direction, bearing_deg=bearing, dist_m=data.get("dist_m", 3.0),
+                )
+            elif data.get("x") is not None and data.get("y") is not None:
+                res = self.navmesh_goto(data.get("x"), data.get("y"), clamp=data.get("clamp") is True)
+            elif aff and not q_s:
+                res = self.navmesh_find_and_goto(
+                    affordance=aff, category=data.get("category"),
+                    auto_explore=data.get("auto_explore", False) is True,
+                )
+            elif q_s:
+                res = self.navmesh.goto_landmark(query=str(q_s))
+            else:
+                return {"ok": False, "reason": "goto_target_required"}
+        else:
+            return {"ok": False, "reason": f"unknown_action:{action}"}
+
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "action": action,
+                "reason": res.get("reason"),
+                "result": res,
+                "recovery_options": self.navmesh.recovery_options(),
+            }
+
+        if wait_s <= 0.0:
+            return {
+                "ok": True,
+                "async": True,
+                "action": action,
+                "result": res,
+                "event_seq": int(res.get("event_seq") or self.navmesh.event_seq()),
+                "est_dist_m": res.get("est_dist_m"),
+                "est_eta_s": res.get("est_eta_s"),
+            }
+
+        # 事件驱动服务端等待（取代客户端高频轮询）
+        ev_cur = ev_start
+        deadline = t0 + wait_s
+        done_ok = False
+        done_reason = "timeout"
+        term_kinds = {"arrived", "arrived_view", "aborted", "explore_done", "target_not_found", "cancelled", "session_stopped"}
+        blocked_since: float | None = None
+        while True:
+            st = self.navmesh.status()
+            mode = str(st.get("mode") or "")
+            step = st.get("last_step") if isinstance(st.get("last_step"), dict) else {}
+            step_st = str(step.get("state") or "")
+            step_rs = str(step.get("reason") or "")
+            act_lm = (st.get("semantic") or {}).get("active_landmark")
+            act_st = str(act_lm.get("state") or "") if isinstance(act_lm, dict) else ""
+            fg = st.get("find_goal") if isinstance(st.get("find_goal"), dict) else None
+            fg_st = str(fg.get("state") or "") if fg else ""
+            if st.get("drive_block"):
+                done_ok = False
+                done_reason = f"drive_blocked:{st['drive_block']}"
+                break
+            if fg_st == "not_found":
+                done_ok = False
+                done_reason = "target_not_found"
+                break
+            still_align = step_st in ("align_landmark", "relocalizing") or (act_st == "approaching" and step_st == "arrived")
+            if mode in ("idle", "done") and not still_align and (time.monotonic() - t0) >= 0.15:
+                if act_st == "aborted":
+                    done_ok, done_reason = False, f"aborted:{step_st or 'unknown'}"
+                elif act_st in ("arrived", "arrived_view"):
+                    done_ok, done_reason = True, act_st
+                elif mode == "done":
+                    plan_r = str((st.get("last_plan") or {}).get("reason") or step_rs or "no_frontier")
+                    done_ok = (fg_st != "not_found")
+                    done_reason = plan_r
+                elif step_st in ("arrived", "done", "", "idle"):
+                    done_ok, done_reason = True, "arrived"
+                else:
+                    done_ok, done_reason = False, f"{mode}:{step_st}"
+                break
+            if step_st == "blocked":
+                if blocked_since is None:
+                    blocked_since = time.monotonic()
+                elif (time.monotonic() - blocked_since) >= 4.0:
+                    done_ok, done_reason = False, f"blocked:{step_rs or 'blocked'}"
+                    break
+            else:
+                blocked_since = None
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                done_ok, done_reason = False, "timeout"
+                break
+            ev_res = self.navmesh.wait_events(since=ev_cur, wait_s=min(1.5, rem))
+            ev_cur = int(ev_res.get("seq") or ev_cur)
+            hit_term = next((e for e in (ev_res.get("events") or ()) if str(e.get("kind")) in term_kinds), None)
+            if hit_term is not None:
+                k_ev = str(hit_term.get("kind"))
+                if k_ev in ("arrived", "arrived_view", "explore_done"):
+                    done_ok = True
+                    done_reason = str(hit_term.get("reason") or k_ev)
+                    break
+                if k_ev in ("aborted", "target_not_found", "cancelled", "session_stopped"):
+                    done_ok = False
+                    done_reason = k_ev if k_ev != "aborted" else f"aborted:{hit_term.get('reason') or 'unknown'}"
+                    break
+
+        if not done_ok and auto_cancel:
+            self.navmesh.cancel()
+        elapsed_s = round(time.monotonic() - t0, 2)
+        st_end = self.navmesh.status()
+        pose_e = st_end.get("pose") if isinstance(st_end.get("pose"), dict) else None
+        xy_e = pose_e.get("xy_m") if (pose_e and isinstance(pose_e.get("xy_m"), list) and len(pose_e["xy_m"]) >= 2) else None
+        moved_m = (
+            None if (xy0 is None or xy_e is None)
+            else round(math.hypot(float(xy_e[0]) - float(xy0[0]), float(xy_e[1]) - float(xy0[1])), 2)
+        )
+        receipt = self.navmesh_brief(
+            since_static_rev=data.get("since_static_rev"),
+            since_entity_seq=ent_start,
+            since_event_seq=ev_start,
+            with_image=with_image,
+            include_history=False,
+        )
+        return {
+            "ok": bool(done_ok),
+            "async": False,
+            "action": action,
+            "done_reason": done_reason,
+            "elapsed_s": elapsed_s,
+            "moved_m": moved_m,
+            "result": res,
+            "receipt": receipt,
+        }
 
     def navmesh_goto_zone(self, zone_id: Any) -> dict[str, Any]:
         if zone_id is None or not str(zone_id).strip():
