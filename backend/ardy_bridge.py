@@ -881,10 +881,12 @@ class ArdyMotionBridge:
             anchor_origin_xz=inherited_origin,
             out_anchors=frame_anchors,
         )
+        # 刹停段属于动态屈膝卸力动作，不能套用平静待机的 0.80 弯腰看门狗（实测急停屈膝可达 0.76）。
+        health_mode = "walking" if braking_from_walk else stab_mode
         healthy, reject_reason, _health_metrics = assess_chunk_health(
             frames,
             fps=fps,
-            mode=stab_mode,
+            mode=health_mode,
             profile=self.retargeter.profile,
         )
         if not healthy:
