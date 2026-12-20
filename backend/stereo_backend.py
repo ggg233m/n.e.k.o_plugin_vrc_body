@@ -319,7 +319,9 @@ def _las2_env() -> dict[str, str]:
     for key in _XPU_POLICY_ONLY_ENV:
         env.pop(key, None)
     env["PYTHONUTF8"] = "1"                      # inductor 用 gbk 解 cl 输出会 UnicodeDecodeError
-    env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "16")
+    # 默认用 4 个编译进程（原 16 进程在 Windows spawn + 机械盘 H: 下同时 import torch 会吃爆提交内存与
+    # 磁盘 I/O，并与同卡 ARDY/Policy 抢资源触发 BrokenProcessPool）；仍可通过环境变量显式覆盖。
+    env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")
     # 🔴 Windows 上只有 spawn 走得通（2026-10-26 实测两条死路）：
     #   * "subprocess"：torch 的 SubprocPool 用 subprocess.Popen(pass_fds=...) 传结果管道，
     #     而 Windows **不支持 pass_fds** ⇒ 编译直接 BackendCompilerFailed 退回 eager
@@ -603,6 +605,21 @@ def _las2_adapter() -> Any:
         raise RuntimeError("LAS2 backend needs an XPU device (torch.xpu.is_available() is False)")
     if not os.path.isfile(LAS2_CKPT):
         raise FileNotFoundError(f"LAS2 checkpoint missing: {LAS2_CKPT}")
+
+    # 限制单进程 XPU 缓存分配器上限（默认 0.25 ≈ A770 16GB 上的 4.18 GB，约为 LAS2 实际 2.3 GB 占用的 1.8×）：
+    # 见 Docs/XPU训练崩溃与16档编码（2026-11-23）.md，不限额时 XPU caching allocator 在同卡多模型并发
+    # （VRChat + ARDY + Policy + LAS2，尤其退回 eager 后）可能将 reserved 膨胀溢出到共享内存，
+    # 诱发延迟随机的 UR_RESULT_ERROR_UNKNOWN (2147483646)。设为 0 可关闭限额。
+    if hasattr(torch.xpu, "set_per_process_memory_fraction"):
+        try:
+            mem_frac = float(os.environ.get("NEKO_LAS_XPU_MEM_FRACTION", "0.25"))
+        except ValueError:
+            mem_frac = 0.25
+        if 0.0 < mem_frac <= 1.0:
+            try:
+                torch.xpu.set_per_process_memory_fraction(mem_frac)
+            except Exception:  # noqa: BLE001 - 旧版 torch-xpu / 无效设备索引时忽略
+                pass
 
     from .las2_model import LiteAnyStereoV2M
 
@@ -1010,6 +1027,12 @@ class _LAS2SubprocessAdapter:
         # cam_h 被标歪 0.3m、整个地面变成"假障碍"。宁可丢帧，不可喂垃圾。
         err = read_error(self.shm_disp.buf)
         if err:
+            # 命中 Level-Zero / XPU 驱动或显存致命错误（如 UR_RESULT_ERROR_UNKNOWN / DEVICE_LOST）时，
+            # worker 的 XPU 上下文已损坏且上层会话会立刻永久降级到 SGBM；必须立刻关闭并回收子进程，
+            # 否则残留的 stereo_worker 会一直霸占 ~2.3 GB 显存直到整个后端退出。
+            err_l = err.lower()
+            if any(tok in err_l for tok in ("ur_result_error_", "level_zero", "device_lost", "out of memory")):
+                self._fail_and_close(f"LAS2 frame failed: {err}")
             raise StereoWorkerError(f"LAS2 frame failed: {err}")
         return self._disp.copy()
 

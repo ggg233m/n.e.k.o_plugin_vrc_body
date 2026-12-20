@@ -5097,12 +5097,16 @@ class OnlineNavigator:
                     self._stereo_drops["busy"] += 1
                 kf_failed = True
             except StereoWorkerError as exc:
-                # 子进程起不来 / 崩了 / 预热失败：本会话不再重建（重建只会再崩），下一帧走 SGBM。
+                # 子进程起不来 / 崩了 / 预热失败：本会话不再重建（重建只会再崩），下一帧走 SGBM；
+                # 同时立刻回收已降级的 LAS2 子进程，避免僵尸进程在退回 SGBM 后继续占着 ~2.3 GB 显存。
                 with self._state_lock:
                     if self._is_stale(gen, stop_ev):
                         return
                     self._fail_locked("stereo_worker", exc)
                     self._stereo_degraded = True
+                if self.cfg.stereo_backend == "las2" and self.cfg.stereo_subprocess:
+                    with contextlib.suppress(Exception):
+                        close_las2()
                 matcher = None
                 matcher_key = None
                 kf_failed = True

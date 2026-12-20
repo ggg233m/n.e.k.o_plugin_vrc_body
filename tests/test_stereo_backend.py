@@ -370,6 +370,19 @@ class ChildEnvIsolationTest(unittest.TestCase):
         self.assertEqual(env.get("NEKO_TEST_PASSTHROUGH"), "keep")
         self.assertEqual(env.get("PYTHONUTF8"), "1")
 
+    def test_default_inductor_compile_threads_is_bounded_and_overridable(self) -> None:
+        # 默认 4 线程避免 16 个 spawn 进程抢爆机械盘与显存；仍允许显式环境变量覆盖。
+        saved = os.environ.pop("TORCHINDUCTOR_COMPILE_THREADS", None)
+        try:
+            env_default = stereo_backend._las2_env()
+            self.assertEqual(env_default.get("TORCHINDUCTOR_COMPILE_THREADS"), "4")
+            with mock.patch.dict(os.environ, {"TORCHINDUCTOR_COMPILE_THREADS": "8"}, clear=False):
+                env_override = stereo_backend._las2_env()
+            self.assertEqual(env_override.get("TORCHINDUCTOR_COMPILE_THREADS"), "8")
+        finally:
+            if saved is not None:
+                os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = saved
+
 
 class _FakeShm:
     """带 BufferError 模拟的共享内存替身：未先清 numpy 视图就 close() 会抛 BufferError。"""
@@ -592,6 +605,30 @@ class LAS2LifecycleGuardsTest(unittest.TestCase):
                 self.assertFalse(m._closed)
             with self.assertRaises(stereo_backend.StereoWorkerError):
                 m.compute(img, img)
+        self.assertTrue(m._closed)
+        self.assertIsNone(stereo_backend._sub)
+
+    def test_fatal_level_zero_frame_error_closes_worker_to_reclaim_vram(self) -> None:
+        """子进程报 Level-Zero / XPU 致命错误时必须立刻关闭并摘除全局单例，避免残留进程霸占 2.3 GB 显存。"""
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_EAGER, timeout_s=0.2)
+        self.addCleanup(m.close)
+        m._registered = True
+        stereo_backend._sub = m
+
+        def _fake_release(count: int = 1) -> bool:
+            m._ctrl[stereo_backend.SEQ_DONE] = m._ctrl[stereo_backend.SEQ_REQ]
+            stereo_worker._set_error(
+                m.shm_disp.buf,  # type: ignore[arg-type]
+                "RuntimeError: level_zero backend failed with error: 2147483646 (UR_RESULT_ERROR_UNKNOWN)",
+            )
+            m.sem_done.release()
+            return True
+
+        m.sem_ready.release = _fake_release  # type: ignore[method-assign]
+        img = np.zeros((8, 12, 3), np.uint8)
+        with self.assertRaises(stereo_backend.StereoWorkerError) as ctx:
+            m.compute(img, img)
+        self.assertIn("UR_RESULT_ERROR_UNKNOWN", str(ctx.exception))
         self.assertTrue(m._closed)
         self.assertIsNone(stereo_backend._sub)
 

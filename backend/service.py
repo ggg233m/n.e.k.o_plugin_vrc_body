@@ -1999,10 +1999,11 @@ class BackendService:
                     if self.vision_worker.start():
                         self._vision_stop_reason = "running"
                 self.navigator.start()
-                # LAS2 预热放后台：首帧编译 ~80 s（热缓存）起，等到开 navmesh 会话才编就会卡住首帧。
-                # 子进程模式下这里拉起的是 .venv_las 的 3.14 进程，主后端不必自带 torch，仍是非阻塞。
-                self.navmesh.prewarm()
+                # 错峰启动同卡 XPU 子进程：若启用了同步加载的 VLA 策略头（.venv_xpu），先等它完成权重加载，
+                # 再拉起后台 LAS2 预热（.venv_las + inductor 编译池），避免两个重型 XPU 进程在同一毫秒抢占
+                # 机械盘 I/O 与 A770 显存，引发策略头 180s 读超时与 LAS2 BrokenProcessPool；未启用策略头时零开销。
                 self._start_policy_head()
+                self.navmesh.prewarm()
                 self._started = True
                 self._last_error = None
             except Exception as exc:

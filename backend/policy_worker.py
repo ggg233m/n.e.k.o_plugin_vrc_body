@@ -86,6 +86,18 @@ def main() -> int:
             if op == "hello":
                 if rt is None:
                     import torch
+                    # 限制策略子进程 XPU 缓存池上限（默认 0.30 ≈ A770 16GB 上的 5.0 GB），
+                    # 防止与 VRChat + ARDY + LAS2 同卡并发时 allocator 预留溢出共享内存触发 Level-Zero 崩溃。
+                    if hasattr(torch, "xpu") and torch.xpu.is_available() and hasattr(torch.xpu, "set_per_process_memory_fraction"):
+                        try:
+                            mem_frac = float(os.environ.get("VRC_POLICY_XPU_MEM_FRACTION", "0.30"))
+                        except ValueError:
+                            mem_frac = 0.30
+                        if 0.0 < mem_frac <= 1.0:
+                            try:
+                                torch.xpu.set_per_process_memory_fraction(mem_frac)
+                            except Exception:  # noqa: BLE001
+                                pass
                     from policy_runtime import PolicyRuntime
                     model_dir = os.environ.get("VRC_POLICY_MODEL") or ""
                     run_dir = os.environ.get("VRC_POLICY_RUN") or ""
