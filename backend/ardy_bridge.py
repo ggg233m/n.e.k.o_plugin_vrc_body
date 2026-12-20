@@ -693,7 +693,10 @@ class ArdyMotionBridge:
 
         inherited_heading: float | None = None
         inherited_origin: tuple[float, float] | None = None
-        if cur is not None and not do_reset and (expressive_stationary or (regime == "turning" and cur.regime == "turning")) and cur.frame_anchors:
+        # 跨模式统一继承分支帧的 playspace 锚点（位置原点 + 相对朝向）：
+        # 无论是 expressive -> idle/walking、turning -> idle/walking 还是同模式续段，
+        # 新段第 0 帧都从上一帧精确位置与朝向无缝起步（0 cm / 0° 断崖），再在目标段内平滑缓归回中。
+        if cur is not None and not do_reset and cur.frame_anchors:
             anchor_idx = (
                 min(len(cur.frame_anchors) - 1, max(0, int(used_bf) - 1))
                 if isinstance(used_bf, int)
@@ -701,8 +704,7 @@ class ArdyMotionBridge:
             )
             anc_h, anc_o = cur.frame_anchors[anchor_idx]
             inherited_origin = anc_o
-            if expressive_stationary:
-                inherited_heading = anc_h
+            inherited_heading = anc_h
 
         frame_anchors: list[tuple[float, tuple[float, float]]] = []
         frames = self.retargeter.retarget_pose_dict(

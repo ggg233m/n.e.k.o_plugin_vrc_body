@@ -606,3 +606,68 @@ def test_option_b_standstill_locomotion_anticipation_and_cancel(tmp_path: Path):
         assert observed_prewarm_ctx[0].yaw_rate_rps > 1.4
     finally:
         svc.stop()
+
+
+def test_unified_pre_stop_lead_for_timed_walk_and_standing_turn(tmp_path: Path):
+    """Timed walks (duration >= 700ms) and standing turns pre-stop ~0.28s before completion so
+    ARDY's settling idle chunk lands right as motion reaches zero, without breaking short nav pulses."""
+    svc = BackendService(
+        {"vmc_idle": {"enabled": False, "manage_host_output": False}, "vision": {"enabled": False}},
+        config_dir=tmp_path,
+        dry_run=True,
+    )
+    try:
+        state = {
+            "active_axes": {},
+            "fb": {"available": True, "velocity_z": 1.6, "velocity_x": 0.0, "angular_speed": 0.0, "angular_age_ms": 20.0},
+            "heading": {"yaw_deg": 0.0, "target_yaw_deg": 90.0, "turning": False, "turn_speed_dps": 95.0},
+        }
+
+        class _StubOsc:
+            def snapshot(self, *, include_parameters: bool = True) -> dict[str, Any]:
+                return {"active_axes": dict(state["active_axes"])}
+
+            def motion_feedback(self, *, max_age_ms: int = 2000) -> dict[str, Any]:
+                return dict(state["fb"])
+
+            def stop(self) -> None:
+                return None
+
+        class _StubSched:
+            def snapshot(self) -> dict[str, Any]:
+                return {"heading": dict(state["heading"])}
+
+            def shutdown(self) -> None:
+                return None
+
+        svc.osc = _StubOsc()  # type: ignore[assignment]
+        svc.scheduler = _StubSched()  # type: ignore[assignment]
+
+        # 1) Long timed walk (1200ms): at 600ms left -> walking; at 200ms left -> pre-stop idle!
+        svc._locomotion_cmd_duration_ms = 1200.0
+        state["active_axes"] = {"move_vertical": {"value": 0.8, "remaining_ms": 600.0}}
+        ctx_mid = svc._ardy_motion_context()
+        assert ctx_mid.nav_mode == "walking" and ctx_mid.v_fwd_mps > 1.0
+
+        state["active_axes"] = {"move_vertical": {"value": 0.8, "remaining_ms": 200.0}}
+        ctx_pre = svc._ardy_motion_context()
+        assert ctx_pre.nav_mode == "idle" and ctx_pre.v_fwd_mps == 0.0
+
+        # 2) Short continuous navigation heartbeat (500ms): at 200ms left -> stays walking!
+        svc._locomotion_cmd_duration_ms = 500.0
+        ctx_nav = svc._ardy_motion_context()
+        assert ctx_nav.nav_mode == "walking"
+
+        # 3) Standing turn (95 dps): at 50 deg remaining -> turning; at 18 deg remaining -> pre-stop idle
+        #    even while stale VRChat AngularY feedback is still non-zero!
+        state["active_axes"] = {}
+        state["fb"] = {"available": True, "velocity_z": 0.0, "velocity_x": 0.0, "angular_speed": -1.6, "angular_age_ms": 20.0}
+        state["heading"] = {"yaw_deg": 40.0, "target_yaw_deg": 90.0, "turning": True, "turn_speed_dps": 95.0}
+        ctx_turn_mid = svc._ardy_motion_context()
+        assert ctx_turn_mid.nav_mode == "turning" and ctx_turn_mid.yaw_rate_rps > 1.4
+
+        state["heading"] = {"yaw_deg": 72.0, "target_yaw_deg": 90.0, "turning": True, "turn_speed_dps": 95.0}
+        ctx_turn_pre = svc._ardy_motion_context()
+        assert ctx_turn_pre.nav_mode == "idle" and ctx_turn_pre.yaw_rate_rps == 0.0
+    finally:
+        svc.stop()

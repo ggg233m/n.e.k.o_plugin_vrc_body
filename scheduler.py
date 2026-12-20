@@ -33,6 +33,7 @@ from .motion import (
     move_hand_target,
     quat_multiply,
     reach_target,
+    smoothstep,
 )
 from .protocol import encode_frame, encode_head_frame, validate_frame
 from .expression_motion import (
@@ -227,8 +228,11 @@ class BodyScheduler:
         self._yaw_hold_frames = 0
         self._yaw_commands = 0
         # 单次转向的可选限速（默认沿用安全上限 max_angular_speed_dps）；
-        # ARDY 原地转身时传入接近真人的 ~115 deg/s，让脚步有时间随转向真实抬脚迈步。
+        # ARDY 原地转身时传入接近真人的 ~95 deg/s 并启用平滑加减速（_yaw_smooth_profile），
+        # 既让脚步有时间随转向真实抬脚迈步，也消灭起步/刹停时的硬方波顿挫。
         self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
+        self._yaw_smooth_profile = False
+        self._yaw_ramp_elapsed = 0.0
         self._behavior = BehaviorStateMachine(
             history_size=self.config.behavior.transition_history_size
         )
@@ -847,17 +851,21 @@ class BodyScheduler:
             target = self._yaw_target_rad + math.radians(float(params.get("delta_deg", 0.0)))
         if not math.isfinite(target):
             raise CommandRejected("turn target must be finite")
+        was_at_rest = abs(self._yaw_target_rad - self._yaw_rad) <= 1e-6
         raw_speed = params.get("speed_dps")
+        max_spd = float(self.config.safety.max_angular_speed_dps)
         if raw_speed is None:
-            self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
+            self._yaw_speed_dps = max_spd
+            self._yaw_smooth_profile = False
         else:
             speed_val = float(raw_speed)
             if not math.isfinite(speed_val) or speed_val <= 0.0:
                 raise CommandRejected("turn speed_dps must be positive and finite")
-            self._yaw_speed_dps = min(
-                float(self.config.safety.max_angular_speed_dps),
-                max(30.0, speed_val),
-            )
+            self._yaw_speed_dps = min(max_spd, max(30.0, speed_val))
+            # 仅对显式传入真人限速的原地转身启用 S 型平滑加减速，保持默认高速转向/既有测试 100% 不变。
+            self._yaw_smooth_profile = self._yaw_speed_dps < (max_spd - 1e-3)
+            if was_at_rest:
+                self._yaw_ramp_elapsed = 0.0
         self._yaw_target_rad = target
         self._yaw_commands += 1
         # 转到位之后再多发一小段。身体输出关着时我们只在转向期间发包，丢掉收尾帧
@@ -877,6 +885,8 @@ class BodyScheduler:
         self._yaw_target_rad = self._yaw_rad
         self._yaw_hold_frames = 0
         self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
+        self._yaw_smooth_profile = False
+        self._yaw_ramp_elapsed = 0.0
 
     def _heading_snapshot(self) -> Dict[str, Any]:
         """当前朝向。相对会话起点，不是世界坐标——驱动不回传世界位姿。
@@ -901,11 +911,26 @@ class BodyScheduler:
             self._yaw_rad = self._yaw_target_rad
             if self._yaw_hold_frames > 0:
                 self._yaw_hold_frames -= 1
-            else:
+            if self._yaw_hold_frames == 0:
                 self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
+                self._yaw_smooth_profile = False
+                self._yaw_ramp_elapsed = 0.0
             return
         dt = 1.0 / self.config.rate_hz if previous is None else max(0.0, now - previous)
-        step = math.radians(self._yaw_speed_dps) * dt
+        eff_speed_dps = self._yaw_speed_dps
+        if self._yaw_smooth_profile:
+            # 起步 0.12 s 柔和加速（40% -> 100%）+ 末段 18° 平滑减速（100% -> 24%，最低 22°/s 确保有限时间精准落点），
+            # 彻底取代一帧硬启停，同时与 ARDY 的预停提前量自然衔接。
+            self._yaw_ramp_elapsed += dt
+            scale_in = 0.40 + 0.60 * smoothstep(min(1.0, self._yaw_ramp_elapsed / 0.12))
+            ease_out_rad = math.radians(18.0)
+            if abs(remaining) < ease_out_rad:
+                frac = abs(remaining) / ease_out_rad
+                scale_out = 0.24 + 0.76 * frac
+            else:
+                scale_out = 1.0
+            eff_speed_dps = max(22.0, self._yaw_speed_dps * min(scale_in, scale_out))
+        step = math.radians(eff_speed_dps) * dt
         if step <= 0.0 or step >= abs(remaining):
             self._yaw_rad = self._yaw_target_rad
         else:

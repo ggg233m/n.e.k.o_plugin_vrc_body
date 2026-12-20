@@ -377,3 +377,105 @@ def test_turning_roomscale_preserves_zero_slip_pivot_arc():
     )
     assert hmd_over_hip < 0.08
     validate_frame(frames[-1], SafetyConfig())
+
+
+def test_cross_mode_glide_eliminates_cliff_across_all_transitions():
+    """Exiting expressive (offset + yaw) or turning (offset) into idle/walking must start at
+    0 cm / 0 deg discontinuity and smoothly glide back to (0, 0, 0 deg) without yanking the HMD."""
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+
+    # 1) Expressive dance ends 0.32 m off-center and +35 deg rotated -> transitions to idle
+    rots_e, roots_e, hdgs_e = _rest_pose(frames=10)
+    for t in range(10):
+        frac = t / 9.0
+        ang = 35.0 * frac
+        rots_e[t, 0] = _ry(ang)
+        hdgs_e[t] = math.radians(ang)
+        roots_e[t, 0] = 0.32 * frac
+    exp_anchors: list[tuple[float, tuple[float, float]]] = []
+    exp_frames = retargeter.retarget_arrays(
+        rots_e, roots_e, hdgs_e, stabilize_mode="expressive", preserve_relative_yaw=True, out_anchors=exp_anchors
+    )
+    end_h, end_o = exp_anchors[-1]
+
+    # Next idle chunk starts from the exact same ARDY pose (0.32 m, +35 deg)
+    rots_i, roots_i, hdgs_i = _rest_pose(frames=20)
+    rots_i[:, 0] = _ry(35.0)
+    hdgs_i[:] = math.radians(35.0)
+    roots_i[:, 0] = 0.32
+    idle_frames = retargeter.retarget_arrays(
+        rots_i,
+        roots_i,
+        hdgs_i,
+        stabilize_mode="idle",
+        preserve_relative_yaw=False,
+        anchor_heading_rad=end_h,
+        anchor_origin_xz=end_o,
+    )
+    # Zero position cliff at frame 0!
+    cliff_m = math.hypot(
+        idle_frames[0].devices["hip"].position[0] - exp_frames[-1].devices["hip"].position[0],
+        idle_frames[0].devices["hip"].position[2] - exp_frames[-1].devices["hip"].position[2],
+    )
+    assert cliff_m < 0.005
+    # HMD rides above the gliding pelvis on frame 0 (NOT yanked backward by 0.14 m idle clamp!)
+    hmd_over_hip_0 = math.hypot(
+        idle_frames[0].devices["hmd"].position[0] - idle_frames[0].devices["hip"].position[0],
+        idle_frames[0].devices["hmd"].position[2] - idle_frames[0].devices["hip"].position[2],
+    )
+    assert hmd_over_hip_0 < 0.08
+    # Smoothly centered at (0, 0) by end of idle chunk
+    end_hip_r = math.hypot(idle_frames[-1].devices["hip"].position[0], idle_frames[-1].devices["hip"].position[2])
+    assert end_hip_r < 0.06  # canonical hip mount Z offset is ~4.8 cm
+    validate_frame(idle_frames[0], SafetyConfig())
+    validate_frame(idle_frames[-1], SafetyConfig())
+
+    # 2) Turning ends 0.14 m off-center -> transitions smoothly into walking with 0 cm cliff
+    rots_t, roots_t, hdgs_t = _rest_pose(frames=10)
+    for t in range(10):
+        frac = t / 9.0
+        ang = 90.0 * frac
+        rots_t[t, 0] = _ry(ang)
+        hdgs_t[t] = math.radians(ang)
+        roots_t[t, 0] = 0.14 * frac
+    turn_anchors: list[tuple[float, tuple[float, float]]] = []
+    turn_frames = retargeter.retarget_arrays(
+        rots_t, roots_t, hdgs_t, stabilize_mode="turning", preserve_relative_yaw=False, out_anchors=turn_anchors
+    )
+    th, to = turn_anchors[-1]
+    rots_w, roots_w, hdgs_w = _rest_pose(frames=20)
+    rots_w[:, 0] = _ry(90.0)
+    hdgs_w[:] = math.radians(90.0)
+    roots_w[:, 0] = 0.14
+    walk_frames = retargeter.retarget_arrays(
+        rots_w,
+        roots_w,
+        hdgs_w,
+        stabilize_mode="walking",
+        preserve_relative_yaw=False,
+        anchor_heading_rad=th,
+        anchor_origin_xz=to,
+    )
+    walk_cliff = math.hypot(
+        walk_frames[0].devices["hip"].position[0] - turn_frames[-1].devices["hip"].position[0],
+        walk_frames[0].devices["hip"].position[2] - turn_frames[-1].devices["hip"].position[2],
+    )
+    assert walk_cliff < 0.005
+
+    # 3) Large 0.55 m offset returns across 2 chunks smoothly (capped at 0.35 m/chunk)
+    rots_b, roots_b, hdgs_b = _rest_pose(frames=20)
+    roots_b[:, 0] = 0.55
+    c1_anchors: list[tuple[float, tuple[float, float]]] = []
+    c1 = retargeter.retarget_arrays(
+        rots_b, roots_b, hdgs_b, stabilize_mode="idle", anchor_origin_xz=(0.0, 0.0), out_anchors=c1_anchors
+    )
+    c2 = retargeter.retarget_arrays(
+        rots_b, roots_b, hdgs_b, stabilize_mode="idle", anchor_origin_xz=c1_anchors[-1][1]
+    )
+    # Chunk 1 ends mid-way (~0.20 m scaled = ~0.16 m), chunk 2 continues seamlessly and reaches center
+    c1_end_x = abs(c1[-1].devices["hip"].position[0])
+    c2_start_x = abs(c2[0].devices["hip"].position[0])
+    c2_end_x = abs(c2[-1].devices["hip"].position[0])
+    assert 0.12 <= c1_end_x <= 0.22
+    assert abs(c2_start_x - c1_end_x) < 0.005
+    assert c2_end_x < 0.01

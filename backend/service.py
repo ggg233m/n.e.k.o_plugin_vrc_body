@@ -484,6 +484,13 @@ class BackendService:
         # 原地转身协同参数：ARDY 在线且原地转身时，将调度器转速从 360°/s 限到平稳真人步频 ~95°/s，
         # 配合 heading_only 约束与 150 ms 预热，避免高速转盘甩转或离心侧倾。
         self._ardy_standing_turn_speed_dps: float = 95.0
+        # 统一预停提前量（匹配 GPU ~275 ms 推理耗时）：
+        # - 定时行走（duration_ms >= 700）：剩余 <= 280 ms 时提前触发 idle 收步，避免摇杆松开后多踏空气；
+        # - 原地转身：剩余角度进入末段减速区（~23°，含平滑减速约剩余 0.38 s）时提前触发 idle 收势，
+        #   让新待机段刚好在转速归零瞬间落地，彻底消除停转后延迟 300 ms 才切换的顿挫。
+        self._ardy_walk_pre_stop_lead_ms: float = 280.0
+        self._ardy_turn_pre_stop_lead_s: float = 0.24
+        self._locomotion_cmd_duration_ms: float = 0.0
         self._turn_prewarm: tuple[float, float] | None = None
         self._locomotion_stop_gen: int = 0
         self._locomotion_stop_event = threading.Event()
@@ -4803,6 +4810,9 @@ class BackendService:
                 self._locomotion_prewarm = None
                 if abs(normalized_vertical) > 0.05 or abs(normalized_horizontal) > 0.05:
                     self._last_locomotion_stop_mono = 0.0
+                    self._locomotion_cmd_duration_ms = float(normalized_duration)
+                else:
+                    self._locomotion_cmd_duration_ms = 0.0
                 if self.ardy is not None:
                     self.ardy.notify_context_changed()
             else:
@@ -4831,16 +4841,16 @@ class BackendService:
         return False, horizontal_result[1] or "VRChat OSC locomotion send failed"
 
     def _prepare_ardy_standing_turn(self, delta_deg: float) -> tuple[bool, float | None]:
-        """ARDY 在线时的原地转身脚步同步：限速到真人步频（~115°/s）并对静止首次转身做 150 ms 预热。
+        """ARDY 在线时的原地转身脚步同步：限速到真人步频（~95°/s）并对静止首次转身做 150 ms 预热。
 
-        - 若 ARDY 未启用/离线、转角 < 15° 或当前正在行走中（例如导航边走边转向），直接返回
-          ``(True, None)``，0 ms 延迟、沿用默认高速转向；
-        - 若 ARDY 处于平静待机且原地转身 >= 15°，先写入 _turn_prewarm 并唤醒 ARDY 生成真实
-          迈步转身帧（最多等 150 ms，可被 stop_movement 立即取消），再以 ~115°/s 驱动 playspace 旋转。
+        - 若 ARDY 未启用/离线、转角 < 25°（微小转向直接由平滑待机完成更自然）或当前正在行走中
+          （例如导航边走边转向），直接返回 ``(True, None)``，0 ms 延迟、沿用默认高速转向；
+        - 若 ARDY 处于平静待机且原地转身 >= 25°，先写入 _turn_prewarm 并唤醒 ARDY 生成真实
+          迈步转身帧（最多等 150 ms，可被 stop_movement 立即取消），再以 ~95°/s 平滑加减速旋转。
         """
         if self.ardy is None or not self.ardy.is_active():
             return True, None
-        if abs(delta_deg) < 15.0:
+        if abs(delta_deg) < 25.0:
             return True, None
         # 行走中叠加转向（如 NavMesh 边走边避障）不限速、不预热。
         osc = self.osc
@@ -4937,6 +4947,7 @@ class BackendService:
         # 立刻作废任何正在进行的 150 ms 静止起步/转身预热，保证急停永远是 0 ms 最高优先级。
         self._locomotion_stop_gen += 1
         self._locomotion_prewarm = None
+        self._locomotion_cmd_duration_ms = 0.0
         self._turn_prewarm = None
         self._locomotion_stop_event.set()
         direct_reason: str | None = None
@@ -5053,6 +5064,7 @@ class BackendService:
         # 立刻作废任何正在进行的 150 ms 静止起步/转身预热，保证急停永远是 0 ms 最高优先级。
         self._locomotion_stop_gen += 1
         self._locomotion_prewarm = None
+        self._locomotion_cmd_duration_ms = 0.0
         self._turn_prewarm = None
         self._locomotion_stop_event.set()
         direct_reason: str | None = None
@@ -5184,29 +5196,46 @@ class BackendService:
             except Exception:
                 osc_snap = None
             active_axes = osc_snap.get("active_axes") if isinstance(osc_snap, Mapping) else None
+            max_move_rem_ms = 0.0
             if isinstance(active_axes, Mapping):
                 mv = active_axes.get("move_vertical")
                 mh = active_axes.get("move_horizontal")
                 lh = active_axes.get("look_horizontal")
-                if isinstance(mv, Mapping) and float(mv.get("remaining_ms") or 0.0) > 0.0:
+                if isinstance(mv, Mapping):
+                    mv_rem = float(mv.get("remaining_ms") or 0.0)
                     val = float(mv.get("value") or 0.0)
-                    if abs(val) >= 0.08:
+                    if mv_rem > 0.0 and abs(val) >= 0.08:
                         cmd_fwd = val * 2.0
                         has_cmd_move = True
-                if isinstance(mh, Mapping) and float(mh.get("remaining_ms") or 0.0) > 0.0:
+                        max_move_rem_ms = max(max_move_rem_ms, mv_rem)
+                if isinstance(mh, Mapping):
+                    mh_rem = float(mh.get("remaining_ms") or 0.0)
                     val = float(mh.get("value") or 0.0)
-                    if abs(val) >= 0.08:
+                    if mh_rem > 0.0 and abs(val) >= 0.08:
                         cmd_right = val * 1.6
                         has_cmd_move = True
+                        max_move_rem_ms = max(max_move_rem_ms, mh_rem)
                 if isinstance(lh, Mapping) and float(lh.get("remaining_ms") or 0.0) > 0.0:
                     val = float(lh.get("value") or 0.0)
                     if abs(val) >= 0.08:
                         cmd_yaw = -val * 1.5
 
+            # 定时行走统一预停提前量：仅对单次长定时走位（duration_ms >= 700，不影响连续导航短心跳）
+            # 在最后 <= 280 ms 提前切回 idle 意图，让 ARDY 停步段刚好在摇杆释放瞬间落地收脚。
+            walk_pre_stopping = (
+                has_cmd_move
+                and self._locomotion_cmd_duration_ms >= 700.0
+                and 0.0 < max_move_rem_ms <= self._ardy_walk_pre_stop_lead_ms
+            )
+            if walk_pre_stopping:
+                cmd_fwd = 0.0
+                cmd_right = 0.0
+                has_cmd_move = False
+
             # 档位 B 静止起步预热前瞻：在 150 ms 预热窗内 OSC 轴尚未发出，但移动意图已确立，
             # 立刻按目标走位方向喂给 ARDY，使其提前 150 ms 启动真实神经首步生成。
             prewarm = self._locomotion_prewarm
-            if not has_cmd_move and prewarm is not None:
+            if not has_cmd_move and not walk_pre_stopping and prewarm is not None:
                 pre_fwd, pre_right, pre_exp = prewarm
                 if time.monotonic() < pre_exp:
                     cmd_fwd = pre_fwd
@@ -5216,11 +5245,16 @@ class BackendService:
                     self._locomotion_prewarm = None
 
             # 2) 收紧到 350 ms 的实测 OSC 速度反馈（避免停止后沿用 2 秒过期速度原地踏步）；
-            #    显式调用 stop_movement 后 450 ms 内忽略停止前的残留速度样本，立刻触发神经减速回待机。
+            #    显式调用 stop_movement 后 450 ms 内或定时行走预停窗内忽略残留速度，立刻触发神经减速回待机。
             recently_stopped = (
                 not has_cmd_move
-                and self._last_locomotion_stop_mono > 0.0
-                and (time.monotonic() - self._last_locomotion_stop_mono) < 0.45
+                and (
+                    walk_pre_stopping
+                    or (
+                        self._last_locomotion_stop_mono > 0.0
+                        and (time.monotonic() - self._last_locomotion_stop_mono) < 0.45
+                    )
+                )
             )
             fb = None
             if not recently_stopped:
@@ -5257,16 +5291,18 @@ class BackendService:
             if abs(yaw_rate) < 0.05 and abs(cmd_yaw) >= 0.08:
                 yaw_rate = cmd_yaw
 
-        if abs(yaw_rate) < 0.05:
-            t_pre = self._turn_prewarm
-            if t_pre is not None:
-                if time.monotonic() < t_pre[1]:
+        turn_prewarm_active = False
+        t_pre = self._turn_prewarm
+        if t_pre is not None:
+            if time.monotonic() < t_pre[1]:
+                turn_prewarm_active = True
+                if abs(yaw_rate) < 0.05:
                     yaw_rate = t_pre[0]
-                else:
-                    self._turn_prewarm = None
+            else:
+                self._turn_prewarm = None
 
         scheduler = self.scheduler
-        if scheduler is not None and abs(yaw_rate) < 0.05:
+        if scheduler is not None:
             try:
                 heading = scheduler.snapshot().get("heading")
             except Exception:
@@ -5275,10 +5311,14 @@ class BackendService:
                 cur_deg = float(heading.get("yaw_deg") or 0.0)
                 tgt_deg = float(heading.get("target_yaw_deg") or 0.0)
                 diff = ((tgt_deg - cur_deg + 180.0) % 360.0) - 180.0
-                if abs(diff) > 3.0:
-                    # 直接按调度器当前真实转速（例如 115°/s ≈ 2.0 rad/s）驱动 ARDY 转身步频，
-                    # 避免剩余角度变小时过早把角速度压低导致后半程收脚拖滑。
-                    turn_spd_dps = float(heading.get("turn_speed_dps") or self._ardy_standing_turn_speed_dps)
+                turn_spd_dps = float(heading.get("turn_speed_dps") or self._ardy_standing_turn_speed_dps)
+                # 原地转身预停提前量：接近目标角进入末段平滑减速区（95°/s 时约剩 22.8°，对应 ~0.38 s 减速收尾）时，
+                # 提前把 yaw_rate 归零（同时屏蔽残留 AngularY 反馈），让 ARDY 提前算出收势 idle 段并在停转瞬间落地。
+                pre_stop_deg = min(24.0, max(10.0, turn_spd_dps * self._ardy_turn_pre_stop_lead_s))
+                if not has_cmd_move and not turn_prewarm_active and abs(diff) <= pre_stop_deg:
+                    yaw_rate = 0.0
+                elif abs(yaw_rate) < 0.05 and abs(diff) > 3.0:
+                    # 直接按调度器当前真实转速（例如 95°/s ≈ 1.66 rad/s）驱动 ARDY 转身步频。
                     yaw_rate = math.copysign(min(2.1, max(1.4, math.radians(turn_spd_dps))), diff)
         speed = math.hypot(v_fwd, v_right)
         if speed >= 0.25:

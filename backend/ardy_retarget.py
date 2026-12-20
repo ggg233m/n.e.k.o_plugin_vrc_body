@@ -155,9 +155,13 @@ _DEFAULT_HAND_REACH_SCALE = 1.28
 _DEFAULT_HAND_SHOULDER_DROP_M = 0.035
 _DEFAULT_HEAD_MOUNT_UP_M = 0.10
 _EXPRESSIVE_ROOMSCALE_RADIUS_M = 0.75
-# 原地转身的小范围活动半径（0.28 m）：保留真人轴转时骨盆自然重心转移与踩步圆弧，
-# 使支撑脚在世界空间真正钉地不平移（实测滑移从 0.37 m/s 降到 0.04 m/s），同时不撞墙、不越界。
-_TURNING_ROOMSCALE_RADIUS_M = 0.28
+# 原地转身的小范围活动半径（0.16 m，按身高缩放后约 13 cm）：保留真人轴转时骨盆自然重心
+# 转移与踩步圆弧，同时避免过度偏离中心；切回 idle/walking 时由全局偏移缓归平滑回中。
+_TURNING_ROOMSCALE_RADIUS_M = 0.16
+# 跨模式切回回中模式（idle / walking）时每 2 秒段最大平滑回中步幅与最大偏航回正角，
+# 保证任何状态切换（expressive/turning -> idle/walking）都无瞬移断崖，且温和可控。
+_GLIDE_RETURN_MAX_OFFSET_M = 0.35
+_GLIDE_RETURN_MAX_YAW_DEG = 80.0
 _FBT_TRACKER_IDS: tuple[str, ...] = ("hip", "left_foot", "right_foot")
 _CANONICAL_FBT_POSITIONS: dict[str, np.ndarray] = {
     name: np.asarray(neutral_frame().devices[name].position, dtype=np.float64)
@@ -605,13 +609,15 @@ class ArdyRetargeter:
         ref = self._hmd_ref
         hx = float(hmd_pos[0])
         hz = float(hmd_pos[2])
-        if (preserve_relative_yaw or mode == "turning") and hip_horiz_xz is not None:
-            # Keep HMD riding naturally above the stepping/pivoting pelvis across room-scale motion
-            # instead of yanking the head back toward playspace (0, 0).
+        hip_r = math.hypot(hip_horiz_xz[0], hip_horiz_xz[1]) if hip_horiz_xz is not None else 0.0
+        gliding_offset = hip_r > 0.02
+        if (preserve_relative_yaw or mode == "turning" or gliding_offset) and hip_horiz_xz is not None:
+            # 让 HMD 在房间活动或跨模式缓归原点期间自然跟随在骨盆上方，
+            # 防止切回 idle/walking 时全局 0.08–0.14 m 限幅把头反向拉向原点导致躯干后仰/侧倾。
             rel_x = hx - hip_horiz_xz[0]
             rel_z = hz - hip_horiz_xz[1]
             rel_r = math.hypot(rel_x, rel_z)
-            max_head_over_hip = 0.28
+            max_head_over_hip = 0.28 if (preserve_relative_yaw or mode == "turning") else max(0.14, env.max_horiz_m)
             if rel_r > max_head_over_hip and rel_r > 1e-9:
                 s = _soft_clamp(rel_r, max_head_over_hip) / rel_r
                 hx = hip_horiz_xz[0] + rel_x * s
@@ -619,8 +625,10 @@ class ArdyRetargeter:
         dx = hx - float(ref[0])
         dz = hz - float(ref[2])
         horiz = math.hypot(dx, dz)
-        if horiz > env.max_horiz_m and horiz > 1e-9:
-            ratio = _soft_clamp(horiz, env.max_horiz_m) / horiz
+        # 骨盆处于跨模式缓归途中时，全局水平包络随骨盆当前半径同步收缩；归零后自动收紧回 env.max_horiz_m。
+        effective_max_horiz = max(env.max_horiz_m, hip_r + env.max_horiz_m) if gliding_offset else env.max_horiz_m
+        if horiz > effective_max_horiz and horiz > 1e-9:
+            ratio = _soft_clamp(horiz, effective_max_horiz) / horiz
             dx *= ratio
             dz *= ratio
         dy = (float(hmd_pos[1]) - float(ref[1])) * env.vertical_gain
@@ -658,24 +666,37 @@ class ArdyRetargeter:
         )
         frame0_xz = np.asarray((float(root_positions[0, 0]), 0.0, float(root_positions[0, 2])), dtype=np.float64)
 
-        # Continuous smooth-recentering anchor:
-        # Always start frame 0 from the EXACT inherited (anchor_heading_rad, anchor_origin_xz)
-        # of the previous chunk's branch frame (0.0 deg / 0.0 cm cliff!), then gently glide
-        # toward frame 0's centered pose across the chunk if the avatar drifted far during a spin/dance.
+        # 1) 相对偏航无缝衔接（覆盖 expressive -> idle/walking/turning 以及所有段间偏航缝隙）：
+        # - preserve_relative_yaw=True（表演模式）：继承锚定朝向，超 ±25° 时温和回中；
+        # - preserve_relative_yaw=False（待机/行走/转身）：若上一段结束时有残留相对偏航（如跳完萨尔萨偏转 35°），
+        #   第 0 帧精确从 anchor_heading_rad 起步（0° 断崖），再在整段内经 smoothstep 缓归正前方。
         start_theta = float(anchor_heading_rad) if (anchor_heading_rad is not None and preserve_relative_yaw) else frame0_theta
         yaw_err = ((frame0_theta - start_theta + math.pi) % (2.0 * math.pi)) - math.pi
-        # Only recenter yaw when drifted beyond ±25 deg, capped at 80 deg per 2 s chunk (smooth 40 deg/s).
         yaw_recenter = 0.0
         if preserve_relative_yaw and abs(yaw_err) > math.radians(25.0):
-            yaw_recenter = max(-math.radians(80.0), min(math.radians(80.0), yaw_err))
+            max_yr = math.radians(_GLIDE_RETURN_MAX_YAW_DEG)
+            yaw_recenter = max(-max_yr, min(max_yr, yaw_err))
 
+        entry_yaw_err = 0.0
+        yaw_glide_return = 0.0
+        if not preserve_relative_yaw and anchor_heading_rad is not None:
+            raw_yaw_err = ((frame0_theta - float(anchor_heading_rad) + math.pi) % (2.0 * math.pi)) - math.pi
+            if abs(raw_yaw_err) > math.radians(1.0):
+                entry_yaw_err = raw_yaw_err
+                max_yr = math.radians(_GLIDE_RETURN_MAX_YAW_DEG)
+                yaw_glide_return = max(-max_yr, min(max_yr, entry_yaw_err))
+
+        # 2) Playspace 水平原点无缝衔接（覆盖 expressive/turning -> idle/walking 全部切回回中场景）：
+        # - allow_roomscale_xz=True：允许指定半径内房间移动（表演 0.75 m / 转身 0.16 m）；
+        # - allow_roomscale_xz=False：若上一段结束时身体离 playspace 原点有偏移（> 5 mm），
+        #   第 0 帧严格继承该偏移（0 cm 瞬移），在整段内经 smoothstep 缓归 (0, 0)，彻底消灭“结束被拉回”顿挫。
         turning_roomscale = (not preserve_relative_yaw) and (stabilize_mode == "turning")
         allow_roomscale_xz = preserve_relative_yaw or turning_roomscale
         roomscale_radius_m = (
             _EXPRESSIVE_ROOMSCALE_RADIUS_M if preserve_relative_yaw else _TURNING_ROOMSCALE_RADIUS_M
         )
-        recenter_thresh_m = 0.45 if preserve_relative_yaw else 0.16
-        recenter_step_m = 0.30 if preserve_relative_yaw else 0.14
+        recenter_thresh_m = 0.45 if preserve_relative_yaw else 0.10
+        recenter_step_m = 0.30 if preserve_relative_yaw else 0.10
 
         if anchor_origin_xz is not None and allow_roomscale_xz:
             start_origin_xz = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
@@ -684,11 +705,22 @@ class ArdyRetargeter:
         origin_err = frame0_xz - start_origin_xz
         origin_err_dist = math.hypot(float(origin_err[0]), float(origin_err[2]))
         if allow_roomscale_xz and origin_err_dist > recenter_thresh_m:
-            # Allow genuine room-scale footwork (0.75 m expressive / 0.28 m turning) before gently gliding back.
+            # Allow genuine room-scale footwork (0.75 m expressive / 0.16 m turning) before gently gliding back.
             glide_frac = min(1.0, recenter_step_m / origin_err_dist)
             origin_recenter = origin_err * glide_frac
         else:
             origin_recenter = np.zeros(3, dtype=np.float64)
+
+        entry_origin_offset = np.zeros(3, dtype=np.float64)
+        origin_glide_return = np.zeros(3, dtype=np.float64)
+        if not allow_roomscale_xz and anchor_origin_xz is not None:
+            anc_o_vec = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
+            raw_off = frame0_xz - anc_o_vec
+            raw_off_dist = math.hypot(float(raw_off[0]), float(raw_off[2]))
+            if raw_off_dist > 0.005:
+                entry_origin_offset = raw_off
+                return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
+                origin_glide_return = entry_origin_offset * return_frac
 
         if out_anchors is not None:
             out_anchors.clear()
@@ -702,16 +734,16 @@ class ArdyRetargeter:
                 if headings is not None
                 else _infer_heading_from_hips(global_rots[t, _IDX_HIPS])
             )
+            if preserve_relative_yaw:
+                base_theta_t = start_theta + yaw_recenter * u
+                align_theta = base_theta_t
+                body_rel_yaw_deg = math.degrees(((frame_theta - base_theta_t + math.pi) % (2.0 * math.pi)) - math.pi)
+            else:
+                rem_yaw_t = entry_yaw_err - yaw_glide_return * u
+                align_theta = frame_theta - rem_yaw_t
+                body_rel_yaw_deg = math.degrees(rem_yaw_t)
+
             if allow_roomscale_xz:
-                if preserve_relative_yaw:
-                    base_theta_t = start_theta + yaw_recenter * u
-                    align_theta = base_theta_t
-                    body_rel_yaw_deg = math.degrees(((frame_theta - base_theta_t + math.pi) % (2.0 * math.pi)) - math.pi)
-                else:
-                    # 原地转身模式：由 scheduler.py 统一施加 playspace 旋转（避免双重旋转），
-                    # 但保留 0.28 m 内真实骨盆重心圆弧，抵消 Root-Lock 强拉导致的支撑脚平移。
-                    align_theta = frame_theta
-                    body_rel_yaw_deg = 0.0
                 base_origin_t = start_origin_xz + origin_recenter * u
                 dx_w = float(root_positions[t, 0] - base_origin_t[0])
                 dz_w = float(root_positions[t, 2] - base_origin_t[2])
@@ -725,9 +757,15 @@ class ArdyRetargeter:
                 else:
                     root_xz_origin = base_origin_t
             else:
-                align_theta = frame_theta
-                body_rel_yaw_deg = 0.0
-                root_xz_origin = np.asarray((float(root_positions[t, 0]), 0.0, float(root_positions[t, 2])), dtype=np.float64)
+                rem_off_t = entry_origin_offset - origin_glide_return * u
+                root_xz_origin = np.asarray(
+                    (
+                        float(root_positions[t, 0]) - float(rem_off_t[0]),
+                        0.0,
+                        float(root_positions[t, 2]) - float(rem_off_t[2]),
+                    ),
+                    dtype=np.float64,
+                )
 
             if out_anchors is not None:
                 out_anchors.append((align_theta, (float(root_xz_origin[0]), float(root_xz_origin[2]))))
@@ -736,6 +774,8 @@ class ArdyRetargeter:
             anchors = self._extract_device_anchors_single(posed_joints[t])
             hip_play_pos = (r_align @ (anchors["hip"] - root_xz_origin)) * self._scale
             hip_horiz_xz = (float(hip_play_pos[0]), float(hip_play_pos[2]))
+            # 缓归偏航期间同步保持颈部相对骨盆的限幅，避免头与躯干反向拧转。
+            hmd_preserve_yaw = preserve_relative_yaw or abs(body_rel_yaw_deg) > 1.0
             devices: dict[str, DeviceState] = {}
             for dev in DEVICE_IDS:
                 j_idx = _DEVICE_JOINT_INDEX[dev]
@@ -749,7 +789,7 @@ class ArdyRetargeter:
                         r_delta,
                         stabilize_mode,
                         body_rel_yaw_deg=body_rel_yaw_deg,
-                        preserve_relative_yaw=preserve_relative_yaw,
+                        preserve_relative_yaw=hmd_preserve_yaw,
                         hip_horiz_xz=hip_horiz_xz,
                     )
                 else:

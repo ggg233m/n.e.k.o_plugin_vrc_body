@@ -563,6 +563,31 @@ class SchedulerTests(unittest.TestCase):
             self.scheduler.snapshot()["heading"]["yaw_deg"], stopped_at, places=1
         )
 
+    def test_smooth_standing_turn_eases_in_and_out_then_resets(self) -> None:
+        """显式传入真人限速 speed_dps 的原地转身应启用柔和加减速并精准落点，结束后恢复默认档位。"""
+        self.scheduler._apply_turn_command({"delta_deg": 90.0, "speed_dps": 95.0})
+        self.assertTrue(self.scheduler._yaw_smooth_profile)
+        dt = 1.0 / 60.0
+        t = 0.0
+        self.scheduler._yaw_last_tick = t
+        steps: list[float] = []
+        for _ in range(180):
+            t += dt
+            prev = self.scheduler._yaw_rad
+            self.scheduler._advance_yaw(t)
+            delta = abs(self.scheduler._yaw_rad - prev)
+            if delta > 0.0:
+                steps.append(math.degrees(delta) / dt)
+            if abs(self.scheduler._yaw_target_rad - self.scheduler._yaw_rad) <= 1e-6 and self.scheduler._yaw_hold_frames == 0:
+                break
+        self.assertAlmostEqual(math.degrees(self.scheduler._yaw_rad), 90.0, places=3)
+        self.assertFalse(self.scheduler._yaw_smooth_profile)
+        # 首帧柔加速、中段接近 95°/s、尾帧柔减速（不再一帧硬启停）
+        mid = steps[len(steps) // 2]
+        self.assertGreater(mid, 90.0)
+        self.assertLess(steps[0], mid * 0.65)
+        self.assertLess(steps[-2], mid * 0.50)
+
     def test_disable_sends_six_neutral_frames_then_stops(self) -> None:
         self.enable()
         before = self.transport.count()
