@@ -212,9 +212,9 @@ HMD_STABILIZE_MODES: dict[str, HmdStabilizeEnvelope] = {
         max_yaw_deg=10.0,
         max_pitch_deg=6.0,
         max_roll_deg=2.0,
-        # 允许 HMD 跟随 0.28 m 转身重心圆弧平滑移动（避免头被硬拽在原点拉扯脖子），
+        # 放宽水平包络到 0.45 m（使 0.20 m 内的 _soft_clamp 衰减 < 1 cm，彻底消除 HMD 滞后拉歪上身），
         # 同时保持严格的偏航/俯仰/横滚角限幅确保 SLAM 稳像不晃。
-        max_horiz_m=0.30,
+        max_horiz_m=0.45,
         vertical_gain=0.30,
     ),
     "idle": HmdStabilizeEnvelope(
@@ -605,8 +605,8 @@ class ArdyRetargeter:
         ref = self._hmd_ref
         hx = float(hmd_pos[0])
         hz = float(hmd_pos[2])
-        if preserve_relative_yaw and hip_horiz_xz is not None:
-            # Keep HMD riding naturally above the stepping pelvis across room-scale dance/footwork
+        if (preserve_relative_yaw or mode == "turning") and hip_horiz_xz is not None:
+            # Keep HMD riding naturally above the stepping/pivoting pelvis across room-scale motion
             # instead of yanking the head back toward playspace (0, 0).
             rel_x = hx - hip_horiz_xz[0]
             rel_z = hz - hip_horiz_xz[1]

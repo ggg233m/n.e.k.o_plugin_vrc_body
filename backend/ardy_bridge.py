@@ -149,11 +149,10 @@ def compile_motion_directive(
     if moving:
         return "A person walks forward naturally with swinging arms.", "walking", "walking"
     if turning:
-        # 搭配下方 0.22 m 自然侧向轴转圆弧（v_right = ∓0.45 m/s）+ 0.28 m 转身活动半径，
-        # 实测 0.25–0.35 s 即明显双脚交替抬步（9–11 cm），支撑脚世界滑移仅 0.04–0.05 m/s。
+        # 搭配 heading_only 约束（只锁朝向角、放开 root_xz 自由落脚），避免侧移交叉步和侧倾。
         if ctx.yaw_rate_rps > 0.0:
-            return "A person sidesteps and pivots to turn left.", "turning", "turning"
-        return "A person sidesteps and pivots to turn right.", "turning", "turning"
+            return "A person turns smoothly to the left, stepping naturally.", "turning", "turning"
+        return "A person turns smoothly to the right, stepping naturally.", "turning", "turning"
     return (default_prompt or DEFAULT_ARDY_PROMPT), "idle", "idle"
 
 
@@ -613,10 +612,15 @@ class ArdyMotionBridge:
             and chain_len >= chain_limit
         )
         do_reset = bool(pending_reset or periodic_reanchor)
-        # 静止显式表演（跳舞、拳击、开合跳、踢腿、原地转圈）使用 free 2-pass 纯文本 CFG（对齐 NVIDIA 官方交互 Demo）：
-        # 彻底移除根约束分支 2.0*(cstr-uncond) 把身体往原地静立拉回的阻力，且始终用 4 帧（0.2s=1 token）短历史命中预热 (44, False) 2-pass 图！
+        # 静止显式表演用 free 2-pass 纯文本 CFG；原地转身用 heading_only（仅约束朝向角、放开 root_xz
+        # 让 ARDY 自然直立迈步，不钉死原点也不注入侧移）；行走/待机用 dense 全轨迹约束。
         expressive_stationary = bool(explicit is not None and regime == "idle")
-        constraint_mode = "free" if expressive_stationary else "dense"
+        if expressive_stationary:
+            constraint_mode = "free"
+        elif regime == "turning":
+            constraint_mode = "heading_only"
+        else:
+            constraint_mode = "dense"
 
         # 真无缝切换（对齐 NVIDIA ARDY 官方 DEFAULT_HISTORY_CROP_LENGTH=4）：
         # 切换提示词或表演续段均采用 4 帧短历史，既由 ARDY 神经网络按物理力学生成自然衔接，
@@ -646,21 +650,12 @@ class ArdyMotionBridge:
                 branch_frame = min(max_frames, max(4, raw_bf))
                 branch_seq = cur.seq
 
-        v_fwd_cmd = float(ctx.v_fwd_mps)
-        v_right_cmd = float(ctx.v_right_mps)
-        yaw_rate_cmd = float(ctx.yaw_rate_rps)
-        if regime == "turning" and abs(v_fwd_cmd) < 0.05 and abs(v_right_cmd) < 0.05 and abs(yaw_rate_cmd) >= 0.30:
-            # 纯原地转身时若把 root_xz 死钉在 (0,0)，ARDY 要等 0.50 s 才勉强抬脚；
-            # 注入微小自然侧向圆弧切速（±0.45 m/s，对应半径 R=v/ω≈0.22 m，向左转往左跨、向右转往右跨），
-            # 配合 retargeter 的 0.28 m 转身活动窗，立刻触发真实交替迈步且支撑脚零平移。
-            v_right_cmd = -math.copysign(0.45, yaw_rate_cmd)
-
         payload: dict[str, Any] = {
             "session_id": session_id,
             "prompt": prompt,
-            "v_fwd_mps": round(v_fwd_cmd, 4),
-            "v_right_mps": round(v_right_cmd, 4),
-            "yaw_rate_rps": round(yaw_rate_cmd, 4),
+            "v_fwd_mps": round(float(ctx.v_fwd_mps), 4),
+            "v_right_mps": round(float(ctx.v_right_mps), 4),
+            "yaw_rate_rps": round(float(ctx.yaw_rate_rps), 4),
             "reset_history": do_reset,
             "constraint_mode": constraint_mode,
         }

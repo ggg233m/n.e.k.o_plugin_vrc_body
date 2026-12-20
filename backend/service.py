@@ -481,9 +481,9 @@ class BackendService:
         # 持续行走/导航转向/急停均不延迟（0 ms），若 150 ms 内收到 stop_movement 则立即中止取消。
         self._locomotion_start_anticipation_ms: int = 150
         self._locomotion_prewarm: tuple[float, float, float] | None = None
-        # 原地转身协同参数：ARDY 在线且原地转身时，将调度器转速从 360°/s 限到真人步频 ~115°/s，
-        # 并对静止首次大角度转身（>=15°）做同样的 150 ms 预热，避免 0.22 s 转盘甩转导致脚来不及迈步。
-        self._ardy_standing_turn_speed_dps: float = 115.0
+        # 原地转身协同参数：ARDY 在线且原地转身时，将调度器转速从 360°/s 限到平稳真人步频 ~95°/s，
+        # 配合 heading_only 约束与 150 ms 预热，避免高速转盘甩转或离心侧倾。
+        self._ardy_standing_turn_speed_dps: float = 95.0
         self._turn_prewarm: tuple[float, float] | None = None
         self._locomotion_stop_gen: int = 0
         self._locomotion_stop_event = threading.Event()

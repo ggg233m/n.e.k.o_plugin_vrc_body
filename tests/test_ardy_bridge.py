@@ -107,10 +107,10 @@ def test_compile_motion_directive_regimes_and_slam_protection():
     assert r_jog == "walking" and s_jog == "walking" and "jogs" in p_jog
 
     p_turn, s_turn, r_turn = compile_motion_directive(MotionContext(yaw_rate_rps=0.8))
-    assert r_turn == "turning" and s_turn == "turning" and "sidesteps and pivots to turn left" in p_turn
+    assert r_turn == "turning" and s_turn == "turning" and "turns smoothly to the left" in p_turn
 
     p_turn_r, s_turn_r, r_turn_r = compile_motion_directive(MotionContext(yaw_rate_rps=-0.8))
-    assert r_turn_r == "turning" and s_turn_r == "turning" and "sidesteps and pivots to turn right" in p_turn_r
+    assert r_turn_r == "turning" and s_turn_r == "turning" and "turns smoothly to the right" in p_turn_r
 
     p_sr, s_sr, r_sr = compile_motion_directive(MotionContext(v_right_mps=1.0))
     assert r_sr == "walking" and s_sr == "walking" and "sidesteps to the right" in p_sr
@@ -472,11 +472,12 @@ def test_locomotion_regime_and_direction_preempts_stale_prefetch():
     assert bridge.snapshot()["stabilize_mode"] == "idle"
     assert bridge.is_standing_idle() is True
 
-    # Standing turn injects natural ±0.45 m/s lateral pivot-arc velocity for early foot lift!
-    ctx[0] = MotionContext(yaw_rate_rps=1.9, nav_mode="turning")
+    # Standing turn uses heading_only constraint with zero artificial lateral sidestep!
+    ctx[0] = MotionContext(yaw_rate_rps=1.65, nav_mode="turning")
     assert bridge.step_once_for_test() is True
-    assert client.calls[-1]["v_right_mps"] == pytest.approx(-0.45, abs=1e-3)
-    assert "sidesteps and pivots to turn left" in client.calls[-1]["prompt"]
+    assert client.calls[-1]["constraint_mode"] == "heading_only"
+    assert client.calls[-1]["v_right_mps"] == 0.0
+    assert "turns smoothly to the left" in client.calls[-1]["prompt"]
 
 
 def test_option_b_standstill_locomotion_anticipation_and_cancel(tmp_path: Path):
@@ -600,7 +601,7 @@ def test_option_b_standstill_locomotion_anticipation_and_cancel(tmp_path: Path):
         assert ok_t is True and reason_t is None
         assert turn_elapsed_ms >= 75.0
         assert turn_calls and turn_calls[-1][0] == "turn"
-        assert turn_calls[-1][1]["speed_dps"] == 115.0
+        assert turn_calls[-1][1]["speed_dps"] == 95.0
         assert observed_prewarm_ctx[0].nav_mode == "turning"
         assert observed_prewarm_ctx[0].yaw_rate_rps > 1.4
     finally:
