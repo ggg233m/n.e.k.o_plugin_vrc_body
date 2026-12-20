@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from collections import deque
 from contextlib import nullcontext
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -254,6 +255,75 @@ def _controller_hold_ms(value: Any, default: int, maximum: int) -> int:
     return int(numeric)
 
 
+# 实测 VRChat OSC 模拟摇杆曲线（直连 9000/9001 实测精确到 4 位小数）：
+# - 死区严格为 |axis| <= 0.10；超出死区后完全线性：v = v_max * (|axis| - 0.10) / 0.90；
+# - 标准世界满轴移速：前后 4.00 m/s、左右横移 3.00 m/s（运行中按稳态 OSC 速度慢速 EMA 自动适配任意世界）。
+_VRC_AXIS_DEADZONE = 0.10
+_VRC_DEFAULT_FWD_MAX_MPS = 4.00
+_VRC_DEFAULT_RIGHT_MAX_MPS = 3.00
+# ARDY 根速度反驱线性摇杆参数：
+# - 前馈 60 ms 精确抵消实测 VRChat 50 Hz 连续摇杆约 60 ms（3 帧）相位滞后；
+# - 每次发送携带 120 ms 死人保护 TTL，即便跟随线程异常阻塞 VRChat 也会在 120 ms 内自动归零。
+_ARDY_VEL_DRIVE_LEAD_S = 0.06
+_ARDY_VEL_DRIVE_PERIOD_S = 0.02
+_ARDY_VEL_DRIVE_AXIS_TTL_S = 0.12
+_ARDY_VEL_DRIVE_START_GRACE_S = 0.55
+_ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S = 0.35
+
+
+def vrc_axis_to_speed_mps(
+    axis: float,
+    max_speed_mps: float,
+    deadzone: float = _VRC_AXIS_DEADZONE,
+) -> float:
+    """将 VRChat 模拟摇杆输入 ``[-1, 1]`` 按死区与满轴速度换算为期望世界移速（m/s）。"""
+    mag = abs(float(axis))
+    if mag <= deadzone or max_speed_mps <= 1e-6:
+        return 0.0
+    eff = min(1.0, (mag - deadzone) / max(1e-6, 1.0 - deadzone))
+    return math.copysign(eff * float(max_speed_mps), axis)
+
+
+def vrc_speed_mps_to_axis(
+    speed_mps: float,
+    max_speed_mps: float,
+    deadzone: float = _VRC_AXIS_DEADZONE,
+) -> float:
+    """将目标世界移速（m/s）反解为带死区补偿的 VRChat 线性摇杆值 ``[-1, 1]``。"""
+    mag = abs(float(speed_mps))
+    if mag < 0.04 or max_speed_mps <= 1e-6:
+        return 0.0
+    eff = min(1.0, mag / float(max_speed_mps))
+    axis_mag = deadzone + (1.0 - deadzone) * eff
+    return math.copysign(min(1.0, axis_mag), speed_mps)
+
+
+@dataclass
+class _LocomotionIntent:
+    """ARDY 根速度闭环驱动期间的上层移动意图（由 set_locomotion 写入，50 Hz 跟随环消费）。"""
+
+    vertical: float
+    horizontal: float
+    duration_s: float
+    duration_ms: float
+    created_at: float
+    started_at: float
+    expires_at: float
+    awaiting_walk_start: bool = False
+    entered_walking: bool = False
+
+
+@dataclass
+class _DecelTail:
+    """正常定时走位结束后的有界减速尾迹（<= 0.35 s，严禁越过上一次发送速度，急停立即清空）。"""
+
+    started_at: float
+    sign_fwd: float
+    sign_right: float
+    max_fwd_mps: float
+    max_right_mps: float
+
+
 class _DryRunDatagramTransport:
     """只记录帧数、不触碰网络的调度器传输层。"""
 
@@ -456,10 +526,21 @@ class BackendService:
         # ARDY 一切出待机即刻提前返回，使迈脚与位移 0 ms 咬合）；持续行走/导航/急停均 0 ms 延迟。
         self._locomotion_start_anticipation_ms: int = 340
         self._locomotion_prewarm: tuple[float, float, float] | None = None
-        # VRChat 摇杆满轴 -> 世界移速（m/s）的自适应增益：默认按实测标准奔跑/横移速度（3.8 / 2.85 m/s），
-        # 运行中持续用实测 OSC VelocityZ/X EMA 自动校准，适配不同世界移速，消除首步速度错配脚滑。
-        self._vrc_fwd_speed_gain: float = 3.80
-        self._vrc_right_speed_gain: float = 2.85
+        # VRChat 模拟摇杆满轴世界移速（m/s）：按实测死区 0.10 + 线性斜率标定（默认 4.00 / 3.00 m/s），
+        # 运行中持续用稳态 OSC VelocityZ/X 慢速 EMA 自动校准，适配不同世界移速。
+        self._vrc_fwd_max_mps: float = _VRC_DEFAULT_FWD_MAX_MPS
+        self._vrc_right_max_mps: float = _VRC_DEFAULT_RIGHT_MAX_MPS
+        # ARDY 瞬时根速度闭环反驱 VRChat 线性摇杆状态（50 Hz 跟随线程 + 急停立即硬清零）。
+        self._ardy_vel_drive_enabled: bool = True
+        self._vel_drive_lock = threading.RLock()
+        self._vel_drive_stop = threading.Event()
+        self._vel_drive_wakeup = threading.Event()
+        self._vel_drive_thread: threading.Thread | None = None
+        self._locomotion_intent: _LocomotionIntent | None = None
+        self._locomotion_decel_tail: _DecelTail | None = None
+        self._vel_drive_last_axes: tuple[float, float] = (0.0, 0.0)
+        self._vel_drive_last_ardy_vel: tuple[float, float] = (0.0, 0.0)
+        self._vel_drive_nonzero_since: float = 0.0
         self._locomotion_cmd_started_mono: float = 0.0
         self._prev_osc_vfwd: float = 0.0
         self._prev_osc_vright: float = 0.0
@@ -1940,6 +2021,7 @@ class BackendService:
                 self.scheduler.start()
                 self.osc = VrchatOscBridge(self.config.vrchat_osc, logger=self.logger)
                 self.osc.start()
+                self._start_ardy_vel_drive_thread()
                 # 动作时间轴（路线历史通道）：必须在监听器之前构造，因为它同时是
                 # 监听器的 on_action sink。关闭时保持 None，监听器只做统计。
                 if self.config.driver_log.action_timeline_enabled:
@@ -2177,6 +2259,7 @@ class BackendService:
                 lambda: self.autonomy.disarm("backend_stopped"),
             )
             self._run_stop_step(timings, "navigator_stop", self.navigator.stop)
+            self._run_stop_step(timings, "ardy_vel_drive", self._stop_ardy_vel_drive_thread)
             self._run_stop_step(timings, "vmc_calibration", self._stop_vmc_calibration)
             self._run_stop_step(
                 timings,
@@ -2258,6 +2341,7 @@ class BackendService:
 
     def _release_all_inputs(self) -> None:
         """用于自主控制和关闭路径的尽力急停释放。"""
+        self._clear_ardy_vel_drive_state(stop_osc=False)
         scheduler = self.scheduler
         if scheduler is not None:
             try:
@@ -4059,8 +4143,8 @@ class BackendService:
         now = time.monotonic()
         # 写入短命前瞻意图（0.60 s 兜底过期），让 _ardy_motion_context() 在 t=0 ms 立刻上报真实目标移速。
         self._locomotion_prewarm = (
-            vertical * self._vrc_fwd_speed_gain,
-            horizontal * self._vrc_right_speed_gain,
+            vrc_axis_to_speed_mps(vertical, self._vrc_fwd_max_mps),
+            vrc_axis_to_speed_mps(horizontal, self._vrc_right_max_mps),
             now + 0.60,
         )
         if self.ardy is not None:
@@ -4078,12 +4162,258 @@ class BackendService:
                 return True
             self._locomotion_stop_event.wait(timeout=min(0.025, remaining))
 
+    def _ardy_vel_drive_active(self) -> bool:
+        """Return True iff ARDY 瞬时根速度闭环驱动 VRChat 线性摇杆的条件满足。"""
+        if not self._ardy_vel_drive_enabled:
+            return False
+        bridge = self.ardy
+        return (
+            bridge is not None
+            and bridge.is_active()
+            and callable(getattr(bridge, "sample_root_velocity", None))
+        )
+
+    def _has_active_locomotion_intent(self, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else float(now)
+        with self._vel_drive_lock:
+            intent = self._locomotion_intent
+            return intent is not None and (intent.awaiting_walk_start or t < intent.expires_at)
+
+    def _clear_ardy_vel_drive_state(self, *, stop_osc: bool = False) -> None:
+        """清空 ARDY 根速度闭环驱动意图与减速尾迹；急停路径在锁内串行化防止旧包覆盖归零。"""
+        with self._vel_drive_lock:
+            self._locomotion_stop_gen += 1
+            self._locomotion_intent = None
+            self._locomotion_decel_tail = None
+            self._vel_drive_last_axes = (0.0, 0.0)
+            self._vel_drive_last_ardy_vel = (0.0, 0.0)
+            self._vel_drive_nonzero_since = 0.0
+            if stop_osc and self.osc is not None:
+                stop_axes = getattr(self.osc, "stop_axes", None)
+                if callable(stop_axes):
+                    stop_axes(("move_vertical", "move_horizontal"))
+                else:
+                    self.osc.stop_all_axes()
+        self._vel_drive_wakeup.set()
+
+    def _start_ardy_vel_drive_thread(self) -> None:
+        with self._vel_drive_lock:
+            if self._vel_drive_thread is not None and self._vel_drive_thread.is_alive():
+                return
+            self._vel_drive_stop.clear()
+            self._vel_drive_wakeup.clear()
+            self._vel_drive_thread = threading.Thread(
+                target=self._run_ardy_vel_drive_loop,
+                name="neko-ardy-vel-drive",
+                daemon=True,
+            )
+            self._vel_drive_thread.start()
+
+    def _stop_ardy_vel_drive_thread(self) -> None:
+        self._clear_ardy_vel_drive_state(stop_osc=False)
+        self._vel_drive_stop.set()
+        self._vel_drive_wakeup.set()
+        thread = self._vel_drive_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+        self._vel_drive_thread = None
+
+    def _run_ardy_vel_drive_loop(self) -> None:
+        while not self._vel_drive_stop.is_set():
+            try:
+                active = self._step_ardy_vel_drive()
+            except Exception:
+                active = False
+            if self._vel_drive_stop.is_set():
+                break
+            timeout = _ARDY_VEL_DRIVE_PERIOD_S if active else 0.08
+            self._vel_drive_wakeup.wait(timeout=timeout)
+            self._vel_drive_wakeup.clear()
+
+    def _step_ardy_vel_drive(self, now: float | None = None) -> bool:
+        """执行一拍（50 Hz）ARDY 瞬时根速度 -> VRChat 线性摇杆闭环换算。
+
+        设计要点：
+        1. 静止起走时保持摇杆 0.0 直到 ARDY 真正切入 walking（上限 0.55 s 兜底），彻底消灭起步滞后滑行；
+        2. 提前 60 ms（_ARDY_VEL_DRIVE_LEAD_S）采样 ARDY 缩放后的根速度，抵消 VRChat 3 帧物理响应滞后；
+        3. 仅在指令方向且同号门控内输出并限幅（<= 1.15× 目标速），防止行走骨盆左右摆动串扰横移轴；
+        4. 按实测死区 0.10 + 线性斜率反解摇杆值，发 120 ms 短 TTL 死人保护包，急停时在锁内立刻硬清零。
+        """
+        t = time.monotonic() if now is None else float(now)
+        notify_ardy = False
+        bridge = self.ardy
+        osc = self.osc
+        with self._vel_drive_lock:
+            intent = self._locomotion_intent
+            decel = self._locomotion_decel_tail
+            last_axes = self._vel_drive_last_axes
+            last_vel = self._vel_drive_last_ardy_vel
+            if intent is None and decel is None and last_axes == (0.0, 0.0):
+                return False
+            if osc is None:
+                self._locomotion_intent = None
+                self._locomotion_decel_tail = None
+                self._vel_drive_last_axes = (0.0, 0.0)
+                self._vel_drive_last_ardy_vel = (0.0, 0.0)
+                self._vel_drive_nonzero_since = 0.0
+                return False
+
+            # 若 ARDY 行进中下线/超时，按剩余时长安全移交标准开环 OSC，绝不中断移动或卡死摇杆。
+            if not self._ardy_vel_drive_active() or bridge is None:
+                rem = (intent.expires_at - t) if (intent is not None and not intent.awaiting_walk_start) else (
+                    intent.duration_s if intent is not None else 0.0
+                )
+                self._locomotion_intent = None
+                self._locomotion_decel_tail = None
+                self._vel_drive_last_axes = (0.0, 0.0)
+                self._vel_drive_last_ardy_vel = (0.0, 0.0)
+                self._vel_drive_nonzero_since = 0.0
+                set_axes = getattr(osc, "set_axes", None)
+                if intent is not None and rem > 0.05 and callable(set_axes):
+                    set_axes({"move_vertical": intent.vertical, "move_horizontal": intent.horizontal}, rem)
+                elif last_axes != (0.0, 0.0):
+                    stop_axes = getattr(osc, "stop_axes", None)
+                    if callable(stop_axes):
+                        stop_axes(("move_vertical", "move_horizontal"))
+                    else:
+                        osc.stop_all_axes()
+                return False
+
+            v_fwd, v_right, regime, ardy_ok = bridge.sample_root_velocity(lead_s=_ARDY_VEL_DRIVE_LEAD_S)
+            if not ardy_ok:
+                self._locomotion_intent = None
+                self._locomotion_decel_tail = None
+                if last_axes != (0.0, 0.0):
+                    stop_axes = getattr(osc, "stop_axes", None)
+                    if callable(stop_axes):
+                        stop_axes(("move_vertical", "move_horizontal"))
+                    else:
+                        osc.stop_all_axes()
+                self._vel_drive_last_axes = (0.0, 0.0)
+                self._vel_drive_last_ardy_vel = (0.0, 0.0)
+                self._vel_drive_nonzero_since = 0.0
+                return False
+
+            out_v_fwd = 0.0
+            out_v_right = 0.0
+
+            if intent is not None:
+                if regime == "walking":
+                    if intent.awaiting_walk_start:
+                        intent.awaiting_walk_start = False
+                        intent.expires_at = t + intent.duration_s
+                    intent.entered_walking = True
+                elif intent.awaiting_walk_start and (t - intent.created_at) >= _ARDY_VEL_DRIVE_START_GRACE_S:
+                    intent.awaiting_walk_start = False
+                    intent.expires_at = t + intent.duration_s
+
+                if intent.awaiting_walk_start:
+                    # ARDY 仍在生成起步首段，保持摇杆 0.0 等待真正迈脚，0 ms 滑步。
+                    out_v_fwd = 0.0
+                    out_v_right = 0.0
+                elif t >= intent.expires_at:
+                    # 正常定时走位自然到期：若刚在走，切入有界减速尾迹（<= 0.35 s）跟 ARDY 收脚落地。
+                    if intent.entered_walking and (abs(last_vel[0]) > 0.12 or abs(last_vel[1]) > 0.12):
+                        decel = _DecelTail(
+                            started_at=t,
+                            sign_fwd=(1.0 if intent.vertical > 0.0 else (-1.0 if intent.vertical < 0.0 else 0.0)),
+                            sign_right=(1.0 if intent.horizontal > 0.0 else (-1.0 if intent.horizontal < 0.0 else 0.0)),
+                            max_fwd_mps=abs(last_vel[0]),
+                            max_right_mps=abs(last_vel[1]),
+                        )
+                        self._locomotion_decel_tail = decel
+                    self._locomotion_intent = None
+                    intent = None
+                    notify_ardy = True
+                else:
+                    tgt_fwd = vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps)
+                    tgt_right = vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps)
+                    if not intent.entered_walking and regime != "walking":
+                        # 超过起步宽限仍未进入 walking（例如表演提示占住 ARDY）：安全回退目标移速防死锁。
+                        out_v_fwd = tgt_fwd
+                        out_v_right = tgt_right
+                    elif regime in ("turning", "expressive"):
+                        out_v_fwd = 0.0
+                        out_v_right = 0.0
+                    else:
+                        if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
+                            out_v_fwd = math.copysign(
+                                min(abs(v_fwd), abs(tgt_fwd) * 1.15),
+                                intent.vertical,
+                            )
+                        if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
+                            out_v_right = math.copysign(
+                                min(abs(v_right), abs(tgt_right) * 1.15),
+                                intent.horizontal,
+                            )
+
+            if intent is None and decel is not None:
+                dt_decel = t - decel.started_at
+                if dt_decel >= _ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S or regime not in ("walking", "idle"):
+                    self._locomotion_decel_tail = None
+                    decel = None
+                else:
+                    if decel.sign_fwd != 0.0 and (v_fwd * decel.sign_fwd > 0.0):
+                        mag = min(abs(v_fwd), decel.max_fwd_mps)
+                        decel.max_fwd_mps = mag
+                        out_v_fwd = math.copysign(mag, decel.sign_fwd)
+                    else:
+                        decel.max_fwd_mps = 0.0
+                    if decel.sign_right != 0.0 and (v_right * decel.sign_right > 0.0):
+                        mag = min(abs(v_right), decel.max_right_mps)
+                        decel.max_right_mps = mag
+                        out_v_right = math.copysign(mag, decel.sign_right)
+                    else:
+                        decel.max_right_mps = 0.0
+                    if math.hypot(out_v_fwd, out_v_right) < 0.08:
+                        out_v_fwd = 0.0
+                        out_v_right = 0.0
+                        self._locomotion_decel_tail = None
+                        decel = None
+
+            ax_v = vrc_speed_mps_to_axis(out_v_fwd, self._vrc_fwd_max_mps)
+            ax_h = vrc_speed_mps_to_axis(out_v_right, self._vrc_right_max_mps)
+            set_axes = getattr(osc, "set_axes", None)
+            if ax_v != 0.0 or ax_h != 0.0:
+                if callable(set_axes):
+                    set_axes({"move_vertical": ax_v, "move_horizontal": ax_h}, _ARDY_VEL_DRIVE_AXIS_TTL_S)
+                else:
+                    osc.set_axis("move_vertical", ax_v, _ARDY_VEL_DRIVE_AXIS_TTL_S)
+                    osc.set_axis("move_horizontal", ax_h, _ARDY_VEL_DRIVE_AXIS_TTL_S)
+                if self._vel_drive_nonzero_since <= 0.0:
+                    self._vel_drive_nonzero_since = t
+                self._vel_drive_last_axes = (ax_v, ax_h)
+                self._vel_drive_last_ardy_vel = (out_v_fwd, out_v_right)
+            else:
+                if last_axes != (0.0, 0.0):
+                    stop_axes = getattr(osc, "stop_axes", None)
+                    if callable(stop_axes):
+                        stop_axes(("move_vertical", "move_horizontal"))
+                    else:
+                        osc.stop_all_axes()
+                self._vel_drive_last_axes = (0.0, 0.0)
+                self._vel_drive_last_ardy_vel = (0.0, 0.0)
+                self._vel_drive_nonzero_since = 0.0
+
+            keep_running = bool(
+                self._locomotion_intent is not None
+                or self._locomotion_decel_tail is not None
+                or self._vel_drive_last_axes != (0.0, 0.0)
+            )
+
+        if notify_ardy and bridge is not None:
+            bridge.notify_context_changed()
+        return keep_running
+
     def set_locomotion(self, vertical: Any, horizontal: Any, duration_ms: Any) -> tuple[bool, str | None]:
         """走位固定走 VRChat OSC，不经过 ``input.primary`` 路由。
 
         移动是游戏输入，不是骨骼姿态。VMC 那条路把摇杆值写成 avatar 的手臂
         pose，看起来像在推摇杆，VRChat 却收不到 ``/input/Move*``——人不动，
         而调用方拿到的是 ``accepted: true``。VMC 只负责待机动作。
+
+        当 ARDY 在线且启用根速度闭环反驱时，这里立即登记上层移动意图并返回（< 1 ms 非阻塞），
+        由 50 Hz 跟随环把 ARDY 瞬时根速度实时反解为 VRChat 线性摇杆值，实现 0 起步滑步与 1:1 锁脚。
         """
         try:
             normalized_vertical = _osc_axis_value(vertical, "vertical")
@@ -4093,12 +4423,6 @@ class BackendService:
             return False, str(exc)
         if self.osc is None:
             return False, "VRChat OSC bridge is unavailable"
-        # 档位 B：仅在完全静止首次起步时执行 ARDY 步态预热，让神经首步与位移同步。
-        if self._should_anticipate_locomotion_start(
-            normalized_vertical, normalized_horizontal, normalized_duration
-        ):
-            if not self._anticipate_locomotion_start(normalized_vertical, normalized_horizontal):
-                return False, "locomotion cancelled by stop_movement during start anticipation"
         duration_s = normalized_duration / 1000.0
         def record(sent: bool) -> None:
             if self.action_timeline is not None:
@@ -4106,6 +4430,67 @@ class BackendService:
                 self.action_timeline.record_command(
                     forward=normalized_vertical, strafe=normalized_horizontal, sent=sent
                 )
+
+        if self._ardy_vel_drive_active():
+            if abs(normalized_vertical) <= 0.05 and abs(normalized_horizontal) <= 0.05:
+                self._clear_ardy_vel_drive_state(stop_osc=True)
+                self._locomotion_cmd_started_mono = 0.0
+                self._locomotion_cmd_duration_ms = 0.0
+                if self.ardy is not None:
+                    self.ardy.notify_context_changed()
+                record(True)
+                return True, None
+            now = time.monotonic()
+            with self._vel_drive_lock:
+                prev = self._locomotion_intent
+                had_active = prev is not None and (prev.awaiting_walk_start or now < prev.expires_at)
+                same_dir = (
+                    had_active
+                    and prev is not None
+                    and (normalized_vertical == 0.0 or prev.vertical * normalized_vertical > 0.0)
+                    and (normalized_horizontal == 0.0 or prev.horizontal * normalized_horizontal > 0.0)
+                )
+                if not had_active:
+                    awaiting_start = bool(self.ardy is not None and self.ardy.is_standing_idle())
+                    entered_walking = not awaiting_start
+                    created_at = now
+                    started_at = now
+                else:
+                    awaiting_start = bool(prev.awaiting_walk_start) if prev is not None else False
+                    entered_walking = bool(prev.entered_walking) if prev is not None else False
+                    created_at = prev.created_at if prev is not None else now
+                    started_at = prev.started_at if (prev is not None and same_dir) else now
+                self._locomotion_intent = _LocomotionIntent(
+                    vertical=normalized_vertical,
+                    horizontal=normalized_horizontal,
+                    duration_s=duration_s,
+                    duration_ms=float(normalized_duration),
+                    created_at=created_at,
+                    started_at=started_at,
+                    expires_at=now + duration_s,
+                    awaiting_walk_start=awaiting_start,
+                    entered_walking=entered_walking,
+                )
+                self._locomotion_decel_tail = None
+                self._locomotion_prewarm = None
+                self._last_locomotion_stop_mono = 0.0
+                self._locomotion_cmd_duration_ms = float(normalized_duration)
+                if self._locomotion_cmd_started_mono <= 0.0 or not same_dir:
+                    self._locomotion_cmd_started_mono = now
+            if self._started and (self._vel_drive_thread is None or not self._vel_drive_thread.is_alive()):
+                self._start_ardy_vel_drive_thread()
+            if self.ardy is not None:
+                self.ardy.notify_context_changed()
+            self._vel_drive_wakeup.set()
+            record(True)
+            return True, None
+
+        # 回退路径（ARDY 未启用/离线）：沿用标准直发 OSC 路径。
+        if self._should_anticipate_locomotion_start(
+            normalized_vertical, normalized_horizontal, normalized_duration
+        ):
+            if not self._anticipate_locomotion_start(normalized_vertical, normalized_horizontal):
+                return False, "locomotion cancelled by stop_movement during start anticipation"
         set_axes = getattr(self.osc, "set_axes", None)
         if callable(set_axes):
             result = set_axes(
@@ -4166,6 +4551,8 @@ class BackendService:
         if abs(delta_deg) < 25.0:
             return True, None
         # 行走中叠加转向（如 NavMesh 边走边避障）不限速、不预热。
+        if self._has_active_locomotion_intent():
+            return True, None
         osc = self.osc
         if osc is not None:
             try:
@@ -4182,6 +4569,8 @@ class BackendService:
                         and abs(float(rec.get("value") or 0.0)) >= 0.08
                     ):
                         return True, None
+        with self._vel_drive_lock:
+            self._locomotion_decel_tail = None
 
         speed_dps = float(self._ardy_standing_turn_speed_dps)
         yaw_rate_rps = math.copysign(min(2.0, max(1.5, math.radians(speed_dps))), delta_deg)
@@ -4258,8 +4647,8 @@ class BackendService:
         VMC 覆盖层照常清掉（它持有待机动作的轴），但它成功不能掩盖 OSC 失败：
         那会把"还在走"报成已停住，而调用方不会重试。
         """
-        # 立刻作废任何正在进行的 150 ms 静止起步/转身预热，保证急停永远是 0 ms 最高优先级。
-        self._locomotion_stop_gen += 1
+        # 立刻作废任何正在进行的起步/转身预热与根速度闭环驱动（含减速尾迹），保证急停永远是 0 ms 最高优先级。
+        self._clear_ardy_vel_drive_state(stop_osc=False)
         self._locomotion_prewarm = None
         self._locomotion_cmd_started_mono = 0.0
         self._locomotion_cmd_duration_ms = 0.0
@@ -4276,7 +4665,8 @@ class BackendService:
             # 转向不在 OSC 轴里，stop_all_axes 碰不到它。不停就会继续转到目标角度。
             self.scheduler.submit("turn", {"halt": True})
         if self.osc is not None:
-            osc_ok, osc_reason = self.osc.stop_all_axes()
+            with self._vel_drive_lock:
+                osc_ok, osc_reason = self.osc.stop_all_axes()
             if osc_ok:
                 self._last_locomotion_stop_mono = time.monotonic()
                 if self.ardy is not None:
@@ -4377,7 +4767,7 @@ class BackendService:
             return False, "side must be left, right, or all"
         direct_ok = False
         # 立刻作废任何正在进行的 150 ms 静止起步/转身预热，保证急停永远是 0 ms 最高优先级。
-        self._locomotion_stop_gen += 1
+        self._clear_ardy_vel_drive_state(stop_osc=False)
         self._locomotion_prewarm = None
         self._locomotion_cmd_started_mono = 0.0
         self._locomotion_cmd_duration_ms = 0.0
@@ -4504,60 +4894,90 @@ class BackendService:
         cmd_right = 0.0
         cmd_yaw = 0.0
         has_cmd_move = False
+        walk_pre_stopping = False
+        intent_active = False
+        sent_mv_axis = 0.0
+        sent_mh_axis = 0.0
+        vel_drive_pushing_s = 0.0
+        now_mono = time.monotonic()
+
+        # 0) ARDY 根速度闭环驱动期间，优先从上层 _locomotion_intent 读取期望速度（与跟随环输出解耦，绝不产生反馈震荡）。
+        with self._vel_drive_lock:
+            intent = self._locomotion_intent
+            sent_mv_axis, sent_mh_axis = self._vel_drive_last_axes
+            if self._vel_drive_nonzero_since > 0.0:
+                vel_drive_pushing_s = max(0.0, now_mono - self._vel_drive_nonzero_since)
+            if intent is not None and (intent.awaiting_walk_start or now_mono < intent.expires_at):
+                intent_active = True
+                intent_rem_ms = (
+                    intent.duration_ms
+                    if intent.awaiting_walk_start
+                    else max(0.0, (intent.expires_at - now_mono) * 1000.0)
+                )
+                walk_pre_stopping = (
+                    (not intent.awaiting_walk_start)
+                    and intent.duration_ms >= 700.0
+                    and 0.0 < intent_rem_ms <= self._ardy_walk_pre_stop_lead_ms
+                )
+                if not walk_pre_stopping:
+                    cmd_fwd = vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps)
+                    cmd_right = vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps)
+                    has_cmd_move = (abs(cmd_fwd) > 0.02 or abs(cmd_right) > 0.02)
+
         osc = self.osc
         if osc is not None:
-            # 1) 0 ms 指令前瞻：正在下发 move_vertical / move_horizontal / look_horizontal 时无需苦等 VRChat 速度回传。
+            # 1) 0 ms 指令前瞻：未走根速度意图通道时（或读取 look_horizontal），从 OSC 活跃轴获取目标移速。
             try:
                 osc_snap = osc.snapshot(include_parameters=False)
             except Exception:
                 osc_snap = None
             active_axes = osc_snap.get("active_axes") if isinstance(osc_snap, Mapping) else None
             max_move_rem_ms = 0.0
-            raw_mv_val = 0.0
-            raw_mh_val = 0.0
+            raw_mv_val = sent_mv_axis if intent_active else 0.0
+            raw_mh_val = sent_mh_axis if intent_active else 0.0
             if isinstance(active_axes, Mapping):
                 mv = active_axes.get("move_vertical")
                 mh = active_axes.get("move_horizontal")
                 lh = active_axes.get("look_horizontal")
-                if isinstance(mv, Mapping):
-                    mv_rem = float(mv.get("remaining_ms") or 0.0)
-                    val = float(mv.get("value") or 0.0)
-                    if mv_rem > 0.0 and abs(val) >= 0.08:
-                        raw_mv_val = val
-                        cmd_fwd = val * self._vrc_fwd_speed_gain
-                        has_cmd_move = True
-                        max_move_rem_ms = max(max_move_rem_ms, mv_rem)
-                if isinstance(mh, Mapping):
-                    mh_rem = float(mh.get("remaining_ms") or 0.0)
-                    val = float(mh.get("value") or 0.0)
-                    if mh_rem > 0.0 and abs(val) >= 0.08:
-                        raw_mh_val = val
-                        cmd_right = val * self._vrc_right_speed_gain
-                        has_cmd_move = True
-                        max_move_rem_ms = max(max_move_rem_ms, mh_rem)
+                if not intent_active:
+                    if isinstance(mv, Mapping):
+                        mv_rem = float(mv.get("remaining_ms") or 0.0)
+                        val = float(mv.get("value") or 0.0)
+                        if mv_rem > 0.0 and abs(val) >= 0.08:
+                            raw_mv_val = val
+                            cmd_fwd = vrc_axis_to_speed_mps(val, self._vrc_fwd_max_mps)
+                            has_cmd_move = True
+                            max_move_rem_ms = max(max_move_rem_ms, mv_rem)
+                    if isinstance(mh, Mapping):
+                        mh_rem = float(mh.get("remaining_ms") or 0.0)
+                        val = float(mh.get("value") or 0.0)
+                        if mh_rem > 0.0 and abs(val) >= 0.08:
+                            raw_mh_val = val
+                            cmd_right = vrc_axis_to_speed_mps(val, self._vrc_right_max_mps)
+                            has_cmd_move = True
+                            max_move_rem_ms = max(max_move_rem_ms, mh_rem)
                 if isinstance(lh, Mapping) and float(lh.get("remaining_ms") or 0.0) > 0.0:
                     val = float(lh.get("value") or 0.0)
                     if abs(val) >= 0.08:
                         cmd_yaw = -val * 1.5
 
-            # 定时行走统一预停提前量：仅对单次长定时走位（duration_ms >= 700，不影响连续导航短心跳）
-            # 在最后 <= 280 ms 提前切回 idle 意图，让 ARDY 停步段刚好在摇杆释放瞬间落地收脚。
-            walk_pre_stopping = (
-                has_cmd_move
-                and self._locomotion_cmd_duration_ms >= 700.0
-                and 0.0 < max_move_rem_ms <= self._ardy_walk_pre_stop_lead_ms
-            )
-            if walk_pre_stopping:
-                cmd_fwd = 0.0
-                cmd_right = 0.0
-                has_cmd_move = False
+            # 非意图直发模式下的定时行走预停提前量（duration_ms >= 700 且剩余 <= 320 ms）。
+            if not intent_active:
+                walk_pre_stopping = (
+                    has_cmd_move
+                    and self._locomotion_cmd_duration_ms >= 700.0
+                    and 0.0 < max_move_rem_ms <= self._ardy_walk_pre_stop_lead_ms
+                )
+                if walk_pre_stopping:
+                    cmd_fwd = 0.0
+                    cmd_right = 0.0
+                    has_cmd_move = False
 
-            # 档位 B 静止起步预热前瞻：在预热窗内 OSC 轴尚未发出，但移动意图已确立，
-            # 立刻按目标走位方向与校准移速喂给 ARDY，使其提前启动真实神经首步生成。
+            # 静止起步预热前瞻（非根速度闭环兜底路径使用）。
             prewarm = self._locomotion_prewarm
             if not has_cmd_move and not walk_pre_stopping and prewarm is not None:
                 pre_fwd, pre_right, pre_exp = prewarm
-                if time.monotonic() < pre_exp:
+                if now_mono < pre_exp:
                     cmd_fwd = pre_fwd
                     cmd_right = pre_right
                     has_cmd_move = True
@@ -4572,7 +4992,7 @@ class BackendService:
                     walk_pre_stopping
                     or (
                         self._last_locomotion_stop_mono > 0.0
-                        and (time.monotonic() - self._last_locomotion_stop_mono) < 0.45
+                        and (now_mono - self._last_locomotion_stop_mono) < 0.45
                     )
                 )
             )
@@ -4587,7 +5007,8 @@ class BackendService:
                         fb = None
                 except Exception:
                     fb = None
-            if isinstance(fb, Mapping) and fb.get("available"):
+            fb_available = bool(isinstance(fb, Mapping) and fb.get("available"))
+            if fb_available:
                 vz = fb.get("velocity_z")
                 vx = fb.get("velocity_x")
                 if isinstance(vz, (int, float)) and math.isfinite(float(vz)):
@@ -4599,49 +5020,65 @@ class BackendService:
                 # （站立静止时就能飙到 -24.0），直接当 rad/s 喂入会导致无故锁进 turning 并触发 6 rad/s 甩臂。
                 # PC-VR 虚拟 HMD 模式下所有真实转向均由 cmd_yaw / _turn_prewarm / scheduler.heading 权威驱动。
 
-                # 仅在连续移动 >= 0.40 s 且速度进入平稳巡航平台（非起步加速坡、非撞墙卡死）时，
-                # 用 VRChat 实测速度慢速 EMA 自动校准满轴移速增益，自动适配任意世界移速。
-                now_cal = time.monotonic()
+                # 仅在连续推杆 >= 0.40 s 且速度进入平稳巡航平台（非起步加速坡、非撞墙卡死）时，
+                # 按实测死区 0.10 反推满轴世界移速并慢速 EMA 校准，自动适配任意世界移速。
                 if has_cmd_move:
                     if self._locomotion_cmd_started_mono <= 0.0:
-                        self._locomotion_cmd_started_mono = now_cal
+                        self._locomotion_cmd_started_mono = now_mono
                 else:
                     self._locomotion_cmd_started_mono = 0.0
-                cmd_elapsed = (
-                    (now_cal - self._locomotion_cmd_started_mono)
-                    if self._locomotion_cmd_started_mono > 0.0
-                    else 0.0
+                cal_elapsed = (
+                    vel_drive_pushing_s
+                    if intent_active
+                    else (
+                        (now_mono - self._locomotion_cmd_started_mono)
+                        if self._locomotion_cmd_started_mono > 0.0
+                        else 0.0
+                    )
                 )
                 if (
-                    cmd_elapsed >= 0.40
-                    and abs(raw_mv_val) >= 0.35
-                    and abs(v_fwd) >= 0.80
+                    cal_elapsed >= 0.40
+                    and abs(raw_mv_val) >= 0.30
+                    and abs(v_fwd) >= 0.60
                     and (raw_mv_val * v_fwd > 0.0)
                     and abs(v_fwd - self._prev_osc_vfwd) < 0.20
                 ):
-                    est_fwd = max(1.8, min(5.2, abs(v_fwd) / abs(raw_mv_val)))
-                    self._vrc_fwd_speed_gain = 0.92 * self._vrc_fwd_speed_gain + 0.08 * est_fwd
-                    cmd_fwd = raw_mv_val * self._vrc_fwd_speed_gain
+                    eff_v = (abs(raw_mv_val) - _VRC_AXIS_DEADZONE) / (1.0 - _VRC_AXIS_DEADZONE)
+                    est_max_fwd = max(1.5, min(8.0, abs(v_fwd) / max(0.05, eff_v)))
+                    self._vrc_fwd_max_mps = 0.92 * self._vrc_fwd_max_mps + 0.08 * est_max_fwd
+                    if not intent_active:
+                        cmd_fwd = vrc_axis_to_speed_mps(raw_mv_val, self._vrc_fwd_max_mps)
                 if (
-                    cmd_elapsed >= 0.40
-                    and abs(raw_mh_val) >= 0.35
-                    and abs(v_right) >= 0.65
+                    cal_elapsed >= 0.40
+                    and abs(raw_mh_val) >= 0.30
+                    and abs(v_right) >= 0.50
                     and (raw_mh_val * v_right > 0.0)
                     and abs(v_right - self._prev_osc_vright) < 0.20
                 ):
-                    est_right = max(1.4, min(4.2, abs(v_right) / abs(raw_mh_val)))
-                    self._vrc_right_speed_gain = 0.92 * self._vrc_right_speed_gain + 0.08 * est_right
-                    cmd_right = raw_mh_val * self._vrc_right_speed_gain
+                    eff_h = (abs(raw_mh_val) - _VRC_AXIS_DEADZONE) / (1.0 - _VRC_AXIS_DEADZONE)
+                    est_max_right = max(1.2, min(6.0, abs(v_right) / max(0.05, eff_h)))
+                    self._vrc_right_max_mps = 0.92 * self._vrc_right_max_mps + 0.08 * est_max_right
+                    if not intent_active:
+                        cmd_right = vrc_axis_to_speed_mps(raw_mh_val, self._vrc_right_max_mps)
                 self._prev_osc_vfwd = v_fwd
                 self._prev_osc_vright = v_right
 
-            # 指令前瞻兜底：刚起走尚未收到第一包 VelocityX/Z 或正处于前 150 ms 加速坡时，
-            # 直接喂入已校准的目标巡航速度，防止起步首段按 0.4 m/s 蜗牛速生成导致全段脚滑。
+            # 期望移速前瞻：
+            # - 根速度闭环驱动期间直接喂上层 _locomotion_intent 期望速度（撞墙持续 >= 0.45 s 且实测 < 0.12 m/s 除外）；
+            # - 直发 OSC 模式下在起步前未收到首包或处于前 150 ms 加速坡时用校准巡航速兜底。
             cmd_speed = math.hypot(cmd_fwd, cmd_right)
             meas_speed = math.hypot(v_fwd, v_right)
-            if has_cmd_move and (meas_speed < 0.25 or (cmd_speed >= 0.60 and meas_speed < cmd_speed * 0.55)):
-                v_fwd = cmd_fwd
-                v_right = cmd_right
+            wall_blocked = bool(
+                intent_active
+                and fb_available
+                and vel_drive_pushing_s >= 0.45
+                and (abs(sent_mv_axis) >= 0.25 or abs(sent_mh_axis) >= 0.25)
+                and meas_speed < 0.12
+            )
+            if has_cmd_move and not wall_blocked:
+                if intent_active or meas_speed < 0.25 or (cmd_speed >= 0.60 and meas_speed < cmd_speed * 0.55):
+                    v_fwd = cmd_fwd
+                    v_right = cmd_right
             if abs(yaw_rate) < 0.05 and abs(cmd_yaw) >= 0.08:
                 yaw_rate = cmd_yaw
 
@@ -4697,7 +5134,24 @@ class BackendService:
                 "service_url": self.config.ardy.service_url,
                 "service_ready": False,
             }
-        return bridge.snapshot()
+        snap = bridge.snapshot()
+        with self._vel_drive_lock:
+            intent = self._locomotion_intent
+            snap["vel_drive"] = {
+                "enabled": bool(self._ardy_vel_drive_enabled),
+                "active": bool(self._ardy_vel_drive_active()),
+                "intent_active": intent is not None,
+                "awaiting_walk_start": bool(intent.awaiting_walk_start) if intent is not None else False,
+                "decel_tail_active": self._locomotion_decel_tail is not None,
+                "lead_ms": int(round(_ARDY_VEL_DRIVE_LEAD_S * 1000.0)),
+                "last_ardy_v_fwd_mps": round(float(self._vel_drive_last_ardy_vel[0]), 3),
+                "last_ardy_v_right_mps": round(float(self._vel_drive_last_ardy_vel[1]), 3),
+                "last_axis_vertical": round(float(self._vel_drive_last_axes[0]), 4),
+                "last_axis_horizontal": round(float(self._vel_drive_last_axes[1]), 4),
+                "vrc_fwd_max_mps": round(float(self._vrc_fwd_max_mps), 3),
+                "vrc_right_max_mps": round(float(self._vrc_right_max_mps), 3),
+            }
+        return snap
 
     def ardy_set_enabled(self, enabled: bool) -> dict[str, Any]:
         bridge = self.ardy
@@ -4705,8 +5159,12 @@ class BackendService:
             return {"ok": False, "reason": "ardy_not_initialized", "ardy": self.ardy_status()}
         if enabled:
             bridge.start()
-        snap = bridge.set_enabled(bool(enabled))
-        return {"ok": True, "ardy": snap}
+            if self._started:
+                self._start_ardy_vel_drive_thread()
+        else:
+            self._clear_ardy_vel_drive_state(stop_osc=True)
+        bridge.set_enabled(bool(enabled))
+        return {"ok": True, "ardy": self.ardy_status()}
 
     def ardy_set_prompt(
         self,

@@ -513,6 +513,79 @@ def sample_chunk_at(frames: Sequence[FrameState], elapsed_s: float, fps: float =
     return interpolate_frame_linear(frames[idx0], frames[idx0 + 1], frac)
 
 
+def compute_local_root_velocities(
+    anchors: Sequence[tuple[float, tuple[float, float]]],
+    *,
+    fps: float = 20.0,
+    scale: float = 1.0,
+) -> list[tuple[float, float]]:
+    """Compute per-frame body-local horizontal root velocity ``(v_fwd_mps, v_right_mps)``.
+
+    Projects the stripped playspace horizontal origin trajectory ``root_xz_origin[t]`` onto each
+    frame's body heading ``align_theta`` and scales by ``scale`` (SteamVR meters/s). Because
+    Root-Lock subtracts ``root_xz_origin`` from every joint before scaling by ``scale``, driving
+    VRChat locomotion at this exact velocity cancels stance-foot ground slip 1:1.
+    """
+    n = len(anchors)
+    if n == 0:
+        return []
+    if n == 1:
+        return [(0.0, 0.0)]
+    rate = max(1.0, float(fps))
+    sc = float(scale)
+    raw: list[tuple[float, float]] = []
+    for i in range(n):
+        if i == 0:
+            vx = (anchors[1][1][0] - anchors[0][1][0]) * rate
+            vz = (anchors[1][1][1] - anchors[0][1][1]) * rate
+        elif i == n - 1:
+            vx = (anchors[-1][1][0] - anchors[-2][1][0]) * rate
+            vz = (anchors[-1][1][1] - anchors[-2][1][1]) * rate
+        else:
+            vx = (anchors[i + 1][1][0] - anchors[i - 1][1][0]) * (rate * 0.5)
+            vz = (anchors[i + 1][1][1] - anchors[i - 1][1][1]) * (rate * 0.5)
+        h = float(anchors[i][0])
+        sin_h = math.sin(h)
+        cos_h = math.cos(h)
+        # 与 _r_align_matrix(h) 及 pcvr.py 严格一致：前进 = (sin h, cos h)，向右 = (-cos h, sin h)
+        v_fwd = (vx * sin_h + vz * cos_h) * sc
+        v_right = (-vx * cos_h + vz * sin_h) * sc
+        raw.append((v_fwd, v_right))
+    if n < 3:
+        return raw
+    # 轻量 3 点三角平滑 [0.2, 0.6, 0.2] 滤除 20 Hz 差分高频抖动，同时保留起步/停步斜坡与步频节奏。
+    out: list[tuple[float, float]] = [raw[0]]
+    for i in range(1, n - 1):
+        vf = 0.2 * raw[i - 1][0] + 0.6 * raw[i][0] + 0.2 * raw[i + 1][0]
+        vr = 0.2 * raw[i - 1][1] + 0.6 * raw[i][1] + 0.2 * raw[i + 1][1]
+        out.append((vf, vr))
+    out.append(raw[-1])
+    return out
+
+
+def sample_velocity_at(
+    velocities: Sequence[tuple[float, float]],
+    elapsed_s: float,
+    fps: float = 20.0,
+) -> tuple[float, float]:
+    """Linearly interpolate a 20 Hz ``(v_fwd_mps, v_right_mps)`` trajectory at ``elapsed_s``."""
+    if not velocities:
+        return (0.0, 0.0)
+    if len(velocities) == 1 or elapsed_s <= 0.0:
+        return (float(velocities[0][0]), float(velocities[0][1]))
+    pos = float(elapsed_s) * float(fps)
+    idx0 = int(math.floor(pos))
+    if idx0 >= len(velocities) - 1:
+        return (float(velocities[-1][0]), float(velocities[-1][1]))
+    frac = pos - idx0
+    a = velocities[idx0]
+    b = velocities[idx0 + 1]
+    return (
+        float(a[0]) + (float(b[0]) - float(a[0])) * frac,
+        float(a[1]) + (float(b[1]) - float(a[1])) * frac,
+    )
+
+
 class ArdyRetargeter:
     """Retargets ARDY CoreSkeleton27 chunks into Root-Locked AnyaDance FrameStates."""
 

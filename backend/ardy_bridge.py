@@ -25,11 +25,14 @@ import uuid
 
 from ..config import BodyProfile, SafetyConfig
 from ..model import FrameState
+from ..motion import smoothstep
 from .ardy_retarget import (
     ArdyRetargeter,
     assess_chunk_health,
+    compute_local_root_velocities,
     crossfade_frames,
     sample_chunk_at,
+    sample_velocity_at,
 )
 
 
@@ -103,6 +106,7 @@ class _MotionChunk:
     fast_cutover: bool = False
     cutover_at_elapsed_s: float | None = None
     frame_anchors: list[tuple[float, tuple[float, float]]] | None = None
+    root_vels: list[tuple[float, float]] | None = None
     target_speed_mps: float = 0.0
     start_offset_s: float = 0.0
 
@@ -343,7 +347,7 @@ class ArdyMotionBridge:
     def is_standing_idle(self) -> bool:
         """Return True iff ARDY is actively streaming calm standing idle (not walking/turning/expressing).
 
-        Used by BackendService Option-B standstill locomotion anticipation so the 150 ms pre-step
+        Used by BackendService Option-B standstill locomotion anticipation so the pre-step
         window ONLY runs once when starting from full standstill, never mid-walk or when ARDY is off.
         """
         now = self._clock()
@@ -353,6 +357,57 @@ class ArdyMotionBridge:
             if self._active_explicit_prompt_locked(now) is not None:
                 return False
             return self._last_stabilize_mode == "idle"
+
+    def sample_root_velocity(self, *, lead_s: float = 0.06) -> tuple[float, float, str, bool]:
+        """采样 ``now + lead_s`` 处按身高缩放后的 ARDY 瞬时根速度 ``(v_fwd, v_right, regime, active)``。
+
+        用于 VRChat 线性摇杆闭环反驱：通过 ``lead_s=0.06`` 前馈抵消 VRChat OSC 约 60 ms（3 帧）
+        的物理响应滞后，并在跨段融合或预取切段边界同步插值速度，使支撑脚对地速度恒约 0。
+        """
+        now = self._clock()
+        lead = max(0.0, float(lead_s))
+        with self._lock:
+            if not self._enabled or self._state != "active":
+                return (0.0, 0.0, "idle", False)
+            chunk = self._current_chunk
+            if chunk is None or chunk.started_at is None:
+                return (0.0, 0.0, "idle", False)
+            elapsed = now - chunk.started_at
+            if elapsed - chunk.duration_s > self.settings.stale_after_s:
+                return (0.0, 0.0, "stale", False)
+
+            t_query = max(0.0, elapsed + lead)
+            nxt = self._next_chunk
+            cutover_at = (
+                nxt.cutover_at_elapsed_s
+                if (nxt is not None and nxt.cutover_at_elapsed_s is not None)
+                else chunk.duration_s
+            )
+            if nxt is not None and t_query >= cutover_at and nxt.root_vels:
+                nxt_t = max(0.0, t_query - cutover_at + max(0.0, float(nxt.start_offset_s)))
+                vf, vr = sample_velocity_at(nxt.root_vels, nxt_t, fps=nxt.fps)
+                regime = nxt.regime
+            elif chunk.root_vels:
+                vf, vr = sample_velocity_at(chunk.root_vels, t_query, fps=chunk.fps)
+                regime = chunk.regime
+            else:
+                vf, vr = 0.0, 0.0
+                regime = chunk.regime
+
+            # 跨段动态融合期间同步按 smoothstep 融合新旧两段根速度，避免速度台阶导致起步/停步抽动。
+            if self._blend_started_at is not None and self._blend_duration_s > 0.0:
+                progress = (now + lead - self._blend_started_at) / self._blend_duration_s
+                if 0.0 <= progress < 1.0:
+                    prev_c = self._blend_from_chunk
+                    if prev_c is not None and prev_c.started_at is not None and prev_c.root_vels:
+                        prev_t = min(prev_c.duration_s, max(0.0, now + lead - prev_c.started_at))
+                        pvf, pvr = sample_velocity_at(prev_c.root_vels, prev_t, fps=prev_c.fps)
+                    else:
+                        pvf, pvr = 0.0, 0.0
+                    w = smoothstep(progress)
+                    vf = pvf + (vf - pvf) * w
+                    vr = pvr + (vr - pvr) * w
+            return (vf, vr, regime, True)
 
     def clear_prompt(self) -> dict[str, Any]:
         with self._lock:
@@ -782,6 +837,11 @@ class ArdyMotionBridge:
                 self._next_chunk = None
             return True
 
+        root_vels = compute_local_root_velocities(
+            frame_anchors,
+            fps=fps,
+            scale=float(getattr(self.retargeter, "_scale", 1.0)),
+        )
         chunk = _MotionChunk(
             seq=int(resp.get("seq") or 0),
             prompt=prompt,
@@ -793,6 +853,7 @@ class ArdyMotionBridge:
             # 只有待机周期性静默重锚才走 800ms 慢淡入；真神经分支走 80ms 微抛光；迟到或重锚兜底走 300ms。
             reanchored=periodic_reanchor,
             frame_anchors=frame_anchors,
+            root_vels=root_vels,
             target_speed_mps=live_speed,
         )
         gen_ms = resp.get("generation_ms")

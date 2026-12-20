@@ -826,20 +826,197 @@ def test_dual_chunk_live_crossfade_and_stride_scale_velocity_compensation(tmp_pa
 
         osc = _SpeedOsc()
         svc.osc = osc  # type: ignore[assignment]
-        # Before first velocity packet -> calibrated 0.7 * 3.80 = 2.66 m/s (NOT 1.40 m/s!)
+        # Before first velocity packet -> calibrated 4.0 * (0.7 - 0.1) / 0.9 = 2.6667 m/s!
         ctx_init = svc._ardy_motion_context()
-        assert 2.50 <= ctx_init.v_fwd_mps <= 2.80
+        assert 2.60 <= ctx_init.v_fwd_mps <= 2.74
         # During early acceleration ramp (<0.40s or vz jumping 0.45 -> 1.40), EMA must NOT get poisoned!
         osc.fb = {"available": True, "velocity_z": 0.45, "velocity_x": 0.0}
         ctx_accel = svc._ardy_motion_context()
-        assert 2.50 <= ctx_accel.v_fwd_mps <= 2.80
-        g_before = svc._vrc_fwd_speed_gain
+        assert 2.60 <= ctx_accel.v_fwd_mps <= 2.74
+        g_before = svc._vrc_fwd_max_mps
         osc.fb = {"available": True, "velocity_z": 1.40, "velocity_x": 0.0}
         svc._ardy_motion_context()
-        assert svc._vrc_fwd_speed_gain == g_before
-        # Steady slower world (>=0.40s elapsed & steady plateau vz=1.40 at axis=0.7 -> 2.0 m/s gain) -> EMA adapts smoothly!
+        assert svc._vrc_fwd_max_mps == g_before
+        # Steady slower world (>=0.40s elapsed & steady plateau vz=1.40 at axis=0.7 -> 2.10 m/s max) -> EMA adapts smoothly!
         svc._locomotion_cmd_started_mono -= 0.50
         svc._ardy_motion_context()
-        assert svc._vrc_fwd_speed_gain < g_before
+        assert svc._vrc_fwd_max_mps < g_before
+    finally:
+        svc.stop()
+
+
+def test_ardy_root_velocity_closed_loop_joystick_drive(tmp_path: Path):
+    """Verify exact VRChat deadzone/linear mapping, ARDY root velocity extraction with 60 ms
+    feedforward, zero-slide standstill start, lateral sway gating, monotonic decel tail,
+    wall-block guard, and instant emergency stop."""
+    import time
+    from neko_anyadance_body.backend.ardy_retarget import compute_local_root_velocities
+    from neko_anyadance_body.backend.service import vrc_axis_to_speed_mps, vrc_speed_mps_to_axis
+
+    # 1) Exact live-measured VRChat linear curve (deadzone 0.10, fwd max 4.0 m/s, right max 3.0 m/s)
+    assert vrc_axis_to_speed_mps(0.08, 4.0) == 0.0
+    assert abs(vrc_axis_to_speed_mps(0.20, 4.0) - (4.0 / 9.0)) < 1e-4
+    assert abs(vrc_axis_to_speed_mps(0.70, 4.0) - (8.0 / 3.0)) < 1e-4
+    assert abs(vrc_axis_to_speed_mps(1.00, 4.0) - 4.0) < 1e-4
+    assert abs(vrc_axis_to_speed_mps(0.70, 3.0) - 2.0) < 1e-4
+    assert vrc_speed_mps_to_axis(0.02, 4.0) == 0.0
+    assert abs(vrc_speed_mps_to_axis(2.0, 4.0) - 0.55) < 1e-4
+    assert abs(vrc_speed_mps_to_axis(-2.0, 3.0) - (-0.70)) < 1e-4
+
+    # 2) Per-frame scaled local root velocity extraction (heading=0 and heading=+90 deg CCW)
+    anchors_fwd = [(0.0, (0.0, i * 0.12)) for i in range(10)]  # +2.4 m/s along +Z at 20 Hz
+    vels_fwd = compute_local_root_velocities(anchors_fwd, fps=20.0, scale=0.8314)
+    assert abs(vels_fwd[5][0] - (2.4 * 0.8314)) < 1e-3
+    assert abs(vels_fwd[5][1]) < 1e-6
+
+    anchors_rot90 = [(math.pi / 2.0, (i * 0.10, 0.0)) for i in range(10)]  # heading +90° faces +X -> forward +2.0 m/s
+    vels_rot90 = compute_local_root_velocities(anchors_rot90, fps=20.0, scale=1.0)
+    assert abs(vels_rot90[5][0] - 2.0) < 1e-3
+    assert abs(vels_rot90[5][1]) < 1e-6
+
+    # 2b) Real ArdyMotionBridge.sample_root_velocity(lead_s=0.06) returns scaled velocity & blends on cutover
+    now_b = [20.0]
+    ctx_b = [MotionContext(v_fwd_mps=2.5, nav_mode="walking")]
+
+    class _WalkVelClient:
+        def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+            pose = _make_fake_pose(frames=40)
+            for i in range(40):
+                pose["root_positions"][i][2] = i * 0.15  # +3.0 m/s in ARDY source skeleton
+            return {"ok": True, "seq": 1, "fps": 20.0, "branch_frame": None, "pose": pose}
+
+    b_vel = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx_b[0],
+        client=_WalkVelClient(),
+        clock=lambda: now_b[0],
+    )
+    assert b_vel.step_once_for_test() is True
+    vf_s, vr_s, reg_s, ok_s = b_vel.sample_root_velocity(lead_s=0.06)
+    assert ok_s is True and reg_s == "walking"
+    assert abs(vf_s - (3.0 * b_vel.retargeter._scale)) < 0.05
+    assert abs(vr_s) < 1e-4
+
+    # 3) Closed-loop follower with ArdyMotionBridge + BackendService
+    svc = BackendService(
+        {"vmc_idle": {"enabled": False, "manage_host_output": False}, "vision": {"enabled": False}},
+        config_dir=tmp_path,
+        dry_run=True,
+    )
+    try:
+        class _RecordingOsc:
+            def __init__(self) -> None:
+                self.axes_calls: list[tuple[dict[str, float], float]] = []
+                self.stop_calls: int = 0
+                self.fb: dict[str, Any] = {"available": False}
+
+            def snapshot(self, *, include_parameters: bool = True) -> dict[str, Any]:
+                return {"active_axes": {}}
+
+            def motion_feedback(self, *, max_age_ms: int = 2000) -> dict[str, Any]:
+                return dict(self.fb)
+
+            def set_axes(self, axes: dict[str, float], duration_s: float) -> tuple[bool, str | None]:
+                self.axes_calls.append((dict(axes), duration_s))
+                return True, None
+
+            def stop_axes(self, axes: Any = None) -> tuple[bool, str | None]:
+                self.stop_calls += 1
+                return True, None
+
+            def stop_all_axes(self) -> tuple[bool, str | None]:
+                self.stop_calls += 1
+                return True, None
+
+            def stop(self) -> None:
+                return None
+
+        vel_state = {"vf": 0.0, "vr": 0.0, "regime": "idle", "active": True}
+
+        class _LiveArdyStub:
+            def __init__(self) -> None:
+                self.wakes = 0
+
+            def is_active(self) -> bool:
+                return vel_state["active"]
+
+            def is_standing_idle(self) -> bool:
+                return vel_state["active"] and vel_state["regime"] == "idle"
+
+            def notify_context_changed(self) -> None:
+                self.wakes += 1
+
+            def sample_root_velocity(self, *, lead_s: float = 0.06) -> tuple[float, float, str, bool]:
+                return (vel_state["vf"], vel_state["vr"], vel_state["regime"], vel_state["active"])
+
+            def snapshot(self) -> dict[str, Any]:
+                return {"enabled": True, "state": "active" if vel_state["active"] else "offline"}
+
+            def stop(self) -> None:
+                return None
+
+        osc = _RecordingOsc()
+        ardy = _LiveArdyStub()
+        svc.osc = osc  # type: ignore[assignment]
+        svc.ardy = ardy  # type: ignore[assignment]
+
+        # Start walk from standstill -> non-blocking (< 50 ms), keeps VRChat joystick 0.0 while ARDY is still idle!
+        t0 = time.monotonic()
+        ok, err = svc.set_locomotion(0.7, 0.0, 1000)
+        assert ok is True and err is None
+        assert (time.monotonic() - t0) < 0.05
+        assert ardy.wakes >= 1
+        # ARDY context immediately sees calibrated target speed ~2.67 m/s even though VRChat joystick is 0.0!
+        ctx_wait = svc._ardy_motion_context()
+        assert ctx_wait.nav_mode == "walking" and 2.60 <= ctx_wait.v_fwd_mps <= 2.74
+        # Follower step while ARDY still idle -> zero OSC axes sent (zero premature slide!)
+        t_base = time.monotonic()
+        assert svc._step_ardy_vel_drive(t_base + 0.10) is True
+        assert len(osc.axes_calls) == 0
+
+        # ARDY transitions to walking with scaled root vel 2.0 m/s + spurious lateral hip sway 0.28 m/s
+        vel_state.update({"vf": 2.0, "vr": 0.28, "regime": "walking"})
+        assert svc._step_ardy_vel_drive(t_base + 0.30) is True
+        assert len(osc.axes_calls) == 1
+        axes_sent, ttl = osc.axes_calls[-1]
+        assert abs(axes_sent["move_vertical"] - 0.55) < 1e-3  # 0.10 + 0.90*(2.0/4.0)
+        assert axes_sent["move_horizontal"] == 0.0  # lateral sway strictly gated out!
+        assert ttl <= 0.15
+
+        # Status telemetry exposes live vel_drive readings
+        st = svc.ardy_status()
+        assert st["vel_drive"]["active"] is True
+        assert abs(st["vel_drive"]["last_axis_vertical"] - 0.55) < 1e-3
+
+        # Wall-block guard: pushing >= 0.45 s while VRChat VelocityZ stuck at 0.0 -> context drops to idle!
+        svc._vel_drive_nonzero_since = time.monotonic() - 0.60
+        osc.fb = {"available": True, "velocity_z": 0.02, "velocity_x": 0.0}
+        ctx_wall = svc._ardy_motion_context()
+        assert ctx_wall.nav_mode == "idle"
+
+        # Natural expiry -> monotonic deceleration tail follows ARDY slowing down 1.0 -> 0.4 -> 0.0
+        osc.fb = {"available": False}
+        vel_state.update({"vf": 1.0, "vr": 0.0, "regime": "idle"})
+        assert svc._step_ardy_vel_drive(t_base + 1.35) is True  # expires_at was t_base + 0.30 + 1.00 = +1.30
+        assert svc._locomotion_intent is None
+        assert svc._locomotion_decel_tail is not None
+        assert abs(osc.axes_calls[-1][0]["move_vertical"] - 0.325) < 1e-3  # 0.10 + 0.90*(1.0/4.0)
+
+        # Decel tail must NEVER re-accelerate even if ARDY spikes up!
+        vel_state["vf"] = 2.4
+        assert svc._step_ardy_vel_drive(t_base + 1.40) is True
+        assert abs(osc.axes_calls[-1][0]["move_vertical"] - 0.325) < 1e-3
+
+        # Emergency stop_movement() immediately wipes decel tail and zeroes OSC!
+        stops_before = osc.stop_calls
+        ok_stop, _ = svc.stop_movement()
+        assert ok_stop is True
+        assert svc._locomotion_decel_tail is None
+        assert osc.stop_calls > stops_before
     finally:
         svc.stop()
