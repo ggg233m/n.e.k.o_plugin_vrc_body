@@ -476,6 +476,13 @@ class BackendService:
         self.vmc_idle: VmcIdleRelay | None = None
         self.ardy: ArdyMotionBridge | None = None
         self._last_locomotion_stop_mono: float = 0.0
+        # 档位 B（静止起步同步预热）：从完全静止首次发移动指令时，提前 150 ms 写入意图前瞻并唤醒 ARDY
+        # 生成真实首步，再向 VRChat 发移动轴，使迈脚与位移在 ~100 ms 内同步且 100% 纯神经无接缝；
+        # 持续行走/导航转向/急停均不延迟（0 ms），若 150 ms 内收到 stop_movement 则立即中止取消。
+        self._locomotion_start_anticipation_ms: int = 150
+        self._locomotion_prewarm: tuple[float, float, float] | None = None
+        self._locomotion_stop_gen: int = 0
+        self._locomotion_stop_event = threading.Event()
         self._idle_source: CompositeIdleSource | None = None
         self.host_vmc: HostVmcController | None = None
         self._vmc_calibration_stop = threading.Event()
@@ -4651,6 +4658,83 @@ class BackendService:
             return False, "VRChat OSC jump release could not be scheduled"
         return True, None
 
+    def _should_anticipate_locomotion_start(
+        self,
+        vertical: float,
+        horizontal: float,
+        duration_ms: int,
+    ) -> bool:
+        """判断是否需要执行「静止起步 150 ms ARDY 步态预热」（档位 B）。
+
+        触发条件全部严格受限于“从完全静止起走的第一下”：
+          1. 预热开关开启（_locomotion_start_anticipation_ms > 0）；
+          2. ARDY 在线且当前正处于平静待机（is_standing_idle() == True，已在走/转/表演中或离线直接 0 ms 透传）；
+          3. 本次指令是有效位移（合轴幅值 >= 0.15 且持续 >= 300 ms，避免吞掉极短微调）；
+          4. 当前没有任何活跃移动轴且实测水平速度 < 0.20 m/s（确保持续行走与 10 Hz NavMesh 续帧 0 ms 延迟）。
+        """
+        if self._locomotion_start_anticipation_ms <= 0:
+            return False
+        if self.ardy is None or not self.ardy.is_standing_idle():
+            return False
+        if math.hypot(vertical, horizontal) < 0.15 or duration_ms < 300:
+            return False
+        osc = self.osc
+        if osc is not None:
+            try:
+                snap = osc.snapshot(include_parameters=False)
+            except Exception:
+                snap = None
+            active_axes = snap.get("active_axes") if isinstance(snap, Mapping) else None
+            if isinstance(active_axes, Mapping):
+                for axis in ("move_vertical", "move_horizontal"):
+                    rec = active_axes.get(axis)
+                    if (
+                        isinstance(rec, Mapping)
+                        and float(rec.get("remaining_ms") or 0.0) > 0.0
+                        and abs(float(rec.get("value") or 0.0)) >= 0.08
+                    ):
+                        return False
+            try:
+                fb = osc.motion_feedback(max_age_ms=350)
+            except TypeError:
+                fb = osc.motion_feedback()
+            except Exception:
+                fb = None
+            if (
+                isinstance(fb, Mapping)
+                and fb.get("available")
+                and float(fb.get("horizontal_speed_mps") or 0.0) >= 0.20
+            ):
+                return False
+        return True
+
+    def _anticipate_locomotion_start(self, vertical: float, horizontal: float) -> bool:
+        """在发送首个移动 OSC 包前提前唤醒 ARDY 生成真实第一步，最多等待 150 ms。
+
+        返回 True 表示正常完成预热可继续下发移动轴；返回 False 表示等待期间收到 stop_movement，
+        必须放弃下发以防“停后漏走”。若 ARDY 提前切出待机状态也会立即提前结束等待。
+        """
+        stop_gen = self._locomotion_stop_gen
+        self._locomotion_stop_event.clear()
+        self._last_locomotion_stop_mono = 0.0
+        now = time.monotonic()
+        # 写入短命前瞻意图（0.45 s 兜底过期），让 _ardy_motion_context() 在 t=0 ms 立刻上报目标走位速度。
+        self._locomotion_prewarm = (vertical * 2.0, horizontal * 1.6, now + 0.45)
+        if self.ardy is not None:
+            self.ardy.notify_context_changed()
+        deadline = now + (self._locomotion_start_anticipation_ms / 1000.0)
+        while True:
+            if self._locomotion_stop_gen != stop_gen:
+                self._locomotion_prewarm = None
+                return False
+            if self.ardy is not None and not self.ardy.is_standing_idle():
+                # ARDY 已经提前完成切换并迈步，无需继续等满 150 ms。
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return True
+            self._locomotion_stop_event.wait(timeout=min(0.025, remaining))
+
     def set_locomotion(self, vertical: Any, horizontal: Any, duration_ms: Any) -> tuple[bool, str | None]:
         """走位固定走 VRChat OSC，不经过 ``input.primary`` 路由。
 
@@ -4666,6 +4750,12 @@ class BackendService:
             return False, str(exc)
         if self.osc is None:
             return False, "VRChat OSC bridge is unavailable"
+        # 档位 B：仅在完全静止首次起步时执行最多 150 ms ARDY 步态预热，让神经首步与位移同步。
+        if self._should_anticipate_locomotion_start(
+            normalized_vertical, normalized_horizontal, normalized_duration
+        ):
+            if not self._anticipate_locomotion_start(normalized_vertical, normalized_horizontal):
+                return False, "locomotion cancelled by stop_movement during start anticipation"
         duration_s = normalized_duration / 1000.0
         def record(sent: bool) -> None:
             if self.action_timeline is not None:
@@ -4684,10 +4774,13 @@ class BackendService:
             )
             record(bool(result[0]))
             if result[0]:
+                self._locomotion_prewarm = None
                 if abs(normalized_vertical) > 0.05 or abs(normalized_horizontal) > 0.05:
                     self._last_locomotion_stop_mono = 0.0
                 if self.ardy is not None:
                     self.ardy.notify_context_changed()
+            else:
+                self._locomotion_prewarm = None
             return result
         vertical_result = self.osc.set_axis("move_vertical", normalized_vertical, duration_s)
         if not vertical_result[0]:
@@ -4752,6 +4845,10 @@ class BackendService:
         VMC 覆盖层照常清掉（它持有待机动作的轴），但它成功不能掩盖 OSC 失败：
         那会把"还在走"报成已停住，而调用方不会重试。
         """
+        # 立刻作废任何正在进行的 150 ms 静止起步预热，保证急停永远是 0 ms 最高优先级。
+        self._locomotion_stop_gen += 1
+        self._locomotion_prewarm = None
+        self._locomotion_stop_event.set()
         direct_reason: str | None = None
         if self.config.input.primary == "anyadance" and self.scheduler is not None:
             result = self.scheduler.submit("input_release", {"side": "all"})
@@ -4863,6 +4960,10 @@ class BackendService:
         if normalized_side not in {"left", "right", "all"}:
             return False, "side must be left, right, or all"
         direct_ok = False
+        # 立刻作废任何正在进行的 150 ms 静止起步预热，保证急停永远是 0 ms 最高优先级。
+        self._locomotion_stop_gen += 1
+        self._locomotion_prewarm = None
+        self._locomotion_stop_event.set()
         direct_reason: str | None = None
         if self.scheduler is not None:
             result = self.scheduler.submit("input_release", {"side": normalized_side})
@@ -5010,6 +5111,18 @@ class BackendService:
                     val = float(lh.get("value") or 0.0)
                     if abs(val) >= 0.08:
                         cmd_yaw = -val * 1.5
+
+            # 档位 B 静止起步预热前瞻：在 150 ms 预热窗内 OSC 轴尚未发出，但移动意图已确立，
+            # 立刻按目标走位方向喂给 ARDY，使其提前 150 ms 启动真实神经首步生成。
+            prewarm = self._locomotion_prewarm
+            if not has_cmd_move and prewarm is not None:
+                pre_fwd, pre_right, pre_exp = prewarm
+                if time.monotonic() < pre_exp:
+                    cmd_fwd = pre_fwd
+                    cmd_right = pre_right
+                    has_cmd_move = True
+                else:
+                    self._locomotion_prewarm = None
 
             # 2) 收紧到 350 ms 的实测 OSC 速度反馈（避免停止后沿用 2 秒过期速度原地踏步）；
             #    显式调用 stop_movement 后 450 ms 内忽略停止前的残留速度样本，立刻触发神经减速回待机。

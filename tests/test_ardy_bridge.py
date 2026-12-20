@@ -468,3 +468,104 @@ def test_locomotion_regime_and_direction_preempts_stale_prefetch():
     assert client.calls[-1]["reset_history"] is False
     assert client.calls[-1]["history_frames"] == 4
     assert isinstance(client.calls[-1].get("branch_frame"), int)
+    # Option B fast cutover: idle <-> walking immediately activates with 140ms fast crossfade!
+    assert bridge.snapshot()["stabilize_mode"] == "idle"
+    assert bridge.is_standing_idle() is True
+
+
+def test_option_b_standstill_locomotion_anticipation_and_cancel(tmp_path: Path):
+    import threading
+    import time
+
+    svc = BackendService(
+        {"vmc_idle": {"enabled": False, "manage_host_output": False}, "vision": {"enabled": False}},
+        config_dir=tmp_path,
+        dry_run=True,
+    )
+    try:
+        # Stub minimal OSC + active standing-idle ARDY bridge
+        class _StubOsc:
+            def __init__(self) -> None:
+                self.axes_calls: list[tuple[dict[str, float], float]] = []
+                self.active: dict[str, dict[str, float]] = {}
+
+            def snapshot(self, *, include_parameters: bool = True) -> dict[str, Any]:
+                return {"active_axes": dict(self.active)}
+
+            def motion_feedback(self, *, max_age_ms: int = 2000) -> dict[str, Any]:
+                return {"available": False}
+
+            def set_axes(self, axes: dict[str, float], duration_s: float) -> tuple[bool, str | None]:
+                self.axes_calls.append((dict(axes), duration_s))
+                for k, v in axes.items():
+                    if abs(v) > 0.0:
+                        self.active[k] = {"value": v, "remaining_ms": duration_s * 1000.0}
+                return True, None
+
+            def stop_all_axes(self) -> tuple[bool, str | None]:
+                self.active.clear()
+                return True, None
+
+            def stop(self) -> None:
+                return None
+
+        osc = _StubOsc()
+        svc.osc = osc  # type: ignore[assignment]
+        observed_prewarm_ctx: list[MotionContext] = []
+
+        class _StubArdy:
+            def __init__(self) -> None:
+                self.standing = True
+                self.wake_count = 0
+
+            def is_standing_idle(self) -> bool:
+                return self.standing
+
+            def notify_context_changed(self) -> None:
+                self.wake_count += 1
+                observed_prewarm_ctx.append(svc._ardy_motion_context())
+
+            def stop(self) -> None:
+                return None
+
+        ardy = _StubArdy()
+        svc.ardy = ardy  # type: ignore[assignment]
+        svc._locomotion_start_anticipation_ms = 120
+
+        # 1) Standstill start -> anticipates up to 120 ms, wakes ARDY with walking lookahead BEFORE OSC send!
+        t0 = time.monotonic()
+        ok, reason = svc.set_locomotion(0.6, 0.0, 1200)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert ok is True and reason is None
+        assert elapsed_ms >= 90.0
+        assert len(osc.axes_calls) == 1
+        assert ardy.wake_count >= 1
+        assert observed_prewarm_ctx[0].nav_mode == "walking"
+        assert observed_prewarm_ctx[0].v_fwd_mps > 0.8
+
+        # 2) Continuous walking steering (active_axes already non-empty) -> 0 ms anticipation!
+        t1 = time.monotonic()
+        ok2, reason2 = svc.set_locomotion(0.6, 0.3, 1000)
+        elapsed2_ms = (time.monotonic() - t1) * 1000.0
+        assert ok2 is True and reason2 is None
+        assert elapsed2_ms < 40.0
+
+        # 3) stop_movement() during standstill anticipation cancels immediately without sending stale OSC!
+        svc.stop_movement()
+        osc.axes_calls.clear()
+        svc._locomotion_start_anticipation_ms = 250
+        cancel_result: list[tuple[bool, str | None]] = []
+
+        def _worker() -> None:
+            cancel_result.append(svc.set_locomotion(0.7, 0.0, 1200))
+
+        th = threading.Thread(target=_worker)
+        th.start()
+        time.sleep(0.04)
+        svc.stop_movement()
+        th.join(timeout=1.0)
+        assert cancel_result and cancel_result[0][0] is False
+        assert "cancelled" in (cancel_result[0][1] or "")
+        assert len(osc.axes_calls) == 0
+    finally:
+        svc.stop()

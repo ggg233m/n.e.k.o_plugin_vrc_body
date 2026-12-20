@@ -61,9 +61,15 @@ class ArdyRuntimeSettings:
     hmd_stabilize: bool = True
     crossfade_ms: int = 300
     seamless_seam_ms: int = 80
+    # 行走起步/急停立即切入时的短融合时长（ms）：站立待机或急停切段不等远期 branch_frame，
+    # 用 140 ms 快速 SLERP 切入真实神经步态，显著压缩起步滑步与急停收脚延迟。
+    locomotion_crossfade_ms: int = 140
     reanchor_crossfade_ms: int = 800
     switch_history_frames: int = 4
+    # 显式动作切换（如拳击->拍手->挥手）保持 8 帧（0.40 s）分支提前量以换取 0 cm 神经接缝；
+    # 移动起停（idle <-> walking/turning）用 4 帧（0.20 s）紧提前量对齐 ~250 ms 推理耗时，避免算完后空等。
     branch_lead_frames: int = 8
+    locomotion_branch_lead_frames: int = 4
     max_idle_chain: int = 10
     max_moving_chain: int = 15
     prefetch_lead_s: float = 0.90
@@ -93,6 +99,7 @@ class _MotionChunk:
     explicit: bool = False
     reanchored: bool = False
     seamless_seam: bool = False
+    fast_cutover: bool = False
     cutover_at_elapsed_s: float | None = None
     frame_anchors: list[tuple[float, tuple[float, float]]] | None = None
 
@@ -312,6 +319,20 @@ class ArdyMotionBridge:
         """Wake the producer immediately when locomotion/turn/stop state changes."""
         self._wakeup.set()
 
+    def is_standing_idle(self) -> bool:
+        """Return True iff ARDY is actively streaming calm standing idle (not walking/turning/expressing).
+
+        Used by BackendService Option-B standstill locomotion anticipation so the 150 ms pre-step
+        window ONLY runs once when starting from full standstill, never mid-walk or when ARDY is off.
+        """
+        now = self._clock()
+        with self._lock:
+            if not self._enabled or self._state != "active":
+                return False
+            if self._active_explicit_prompt_locked(now) is not None:
+                return False
+            return self._last_stabilize_mode == "idle"
+
     def clear_prompt(self) -> dict[str, Any]:
         with self._lock:
             self._explicit_prompt = None
@@ -375,6 +396,24 @@ class ArdyMotionBridge:
             blend_ms = (
                 min(self.settings.crossfade_ms, self.settings.seamless_seam_ms)
                 if seam_gap_m <= 0.10
+                else self.settings.crossfade_ms
+            )
+        elif chunk.fast_cutover:
+            # 移动起停快切路径：仅当重心/双脚与上一帧差距 <= 18 cm 时用 140 ms 快融合，
+            # 若偶发大幅跳变则自动退回 300 ms 常规融合兜底。
+            seam_gap_m = 0.0
+            if self._last_sampled_frame is not None and chunk.frames:
+                f_prev = self._last_sampled_frame
+                f_next = chunk.frames[0]
+                for dev in ("hmd", "hip", "left_foot", "right_foot"):
+                    pa = f_prev.devices[dev].position
+                    pb = f_next.devices[dev].position
+                    d = math.sqrt((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2 + (pa[2] - pb[2]) ** 2)
+                    if d > seam_gap_m:
+                        seam_gap_m = d
+            blend_ms = (
+                min(self.settings.crossfade_ms, self.settings.locomotion_crossfade_ms)
+                if seam_gap_m <= 0.18
                 else self.settings.crossfade_ms
             )
         else:
@@ -587,7 +626,14 @@ class ArdyMotionBridge:
             if (urgent or regime_changed) and cur.started_at is not None and cur.seq > 0:
                 cur_elapsed = max(0.0, now - cur.started_at)
                 cur_frame = int(math.floor(cur_elapsed * cur.fps))
-                lead = max(4, int(self.settings.branch_lead_frames))
+                # 显式表演切段用 8 帧（0.40 s）提前量求 0 误差神经对齐；
+                # 移动起停/转向切段用 4 帧（0.20 s）紧提前量，贴近 GPU 推理时间以消灭起停空等。
+                lead_cfg = (
+                    self.settings.branch_lead_frames
+                    if urgent
+                    else self.settings.locomotion_branch_lead_frames
+                )
+                lead = max(4, int(lead_cfg))
                 raw_bf = ((cur_frame + lead + 3) // 4) * 4
                 max_frames = max(4, (len(cur.frames) // 4) * 4)
                 branch_frame = min(max_frames, max(4, raw_bf))
@@ -718,19 +764,24 @@ class ArdyMotionBridge:
             ):
                 cutover_elapsed = min(self._current_chunk.duration_s, used_bf / max(1.0, self._current_chunk.fps))
                 cur_elapsed_now = now_done - self._current_chunk.started_at
-                if cur_elapsed_now < cutover_elapsed:
+                # 移动起停（idle <-> walking/turning）时只要新步态已算完就立即以 140 ms 快融合切入，
+                # 不再原地干等未来的 branch_frame 边界；显式动作切段（urgent=True）仍等精确神经边界。
+                loco_immediate = bool(regime_changed and not urgent and (cur.regime == "idle" or regime == "idle"))
+                if cur_elapsed_now < cutover_elapsed and not loco_immediate:
                     # Arrived BEFORE the planned branch frame: schedule exact neural handoff!
                     chunk.cutover_at_elapsed_s = cutover_elapsed
                     chunk.seamless_seam = True
                     self._urgent_cutover = False
                     self._next_chunk = chunk
                 else:
-                    # Slightly late past branch frame: cut immediately with safe 300ms crossfade.
+                    # Locomotion start/stop immediate cutover, or slightly late past branch frame.
                     chunk.seamless_seam = False
+                    chunk.fast_cutover = bool(regime_changed and not urgent)
                     self._urgent_cutover = False
                     self._next_chunk = None
                     self._activate_chunk_locked(chunk, now_done)
             elif urgent or regime_changed:
+                chunk.fast_cutover = bool(regime_changed and not urgent)
                 self._urgent_cutover = False
                 self._next_chunk = None
                 self._activate_chunk_locked(chunk, now_done)
