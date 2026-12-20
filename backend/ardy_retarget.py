@@ -140,18 +140,19 @@ _DEVICE_JOINT_INDEX: dict[str, int] = {
     "right_foot": _IDX_RIGHT_FOOT,
 }
 
-# Retarget parameters calibrated against live VRChat FBT + anime avatars:
+# Retarget parameters calibrated against live VRChat FBT + anime avatars (properly calibrated
+# Upright ≈ 0.99, HMD = 1.50 m):
 # - HMD & controllers are direct-tracked in SteamVR (NOT FBT offset-calibrated):
 #   * HMD receives the +0.10 m head-origin -> headset mount lift (rest HMD = 1.50 m).
-#   * Controllers use anatomical 1.50x shoulder->palm reach + 0.055 m anime shoulder drop
-#     with ZERO rotated mount offsets, giving straight relaxed idle arms (y≈0.43-0.50 m)
-#     and horizontal arms aligned with anime shoulders (~1.16 m).
+#   * Controllers use anatomical 1.28x shoulder->palm reach (~0.61 m full arm length, matching
+#     anime avatar arm span without locking bent elbows straight during boxing/clap/wave) +
+#     0.035 m anime shoulder drop (shoulders ~1.195 m, straight idle wrists ~0.58 m).
 # - FBT trackers (hip, left_foot, right_foot) ARE offset-calibrated by VRChat against
 #   neutral_frame() T-pose (hip y=1.07 m, feet y=0.26 m). They MUST carry rigid rotated
 #   mount offsets (same as vmc_idle.py) so ARDY takeover causes zero floor sinking or knee bend.
 _CANONICAL_HEIGHT_M = 1.50
-_DEFAULT_HAND_REACH_SCALE = 1.50
-_DEFAULT_HAND_SHOULDER_DROP_M = 0.055
+_DEFAULT_HAND_REACH_SCALE = 1.28
+_DEFAULT_HAND_SHOULDER_DROP_M = 0.035
 _DEFAULT_HEAD_MOUNT_UP_M = 0.10
 _EXPRESSIVE_ROOMSCALE_RADIUS_M = 0.75
 _FBT_TRACKER_IDS: tuple[str, ...] = ("hip", "left_foot", "right_foot")

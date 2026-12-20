@@ -120,7 +120,7 @@ def test_rest_tpose_anatomical_positions_and_index_hand_basis():
     fd = retargeter.retarget_arrays(rots_d, roots_d, headings_d, stabilize_mode="off")[0]
     assert abs(fd.devices["right_controller"].position[0] - 0.16) < 0.05  # straight below shoulder (~0.16m)
     assert abs(fd.devices["right_controller"].position[2]) < 0.04  # not pushed forward
-    assert 0.42 <= fd.devices["right_controller"].position[1] <= 0.54  # straight relaxed arms without chicken-wing flare
+    assert 0.54 <= fd.devices["right_controller"].position[1] <= 0.62  # straight relaxed arms (~0.58 m) without elbow lock
     mld = _quat_to_mat(fd.devices["left_controller"].rotation)
     mrd = _quat_to_mat(fd.devices["right_controller"].rotation)
     assert np.allclose(mld @ np.asarray(_vmd_bake._NEUTRAL_INDEX_LEFT), [0.0, -1.0, 0.0], atol=1e-4)
