@@ -268,7 +268,8 @@ _ARDY_VEL_DRIVE_LEAD_S = 0.06
 _ARDY_VEL_DRIVE_PERIOD_S = 0.02
 _ARDY_VEL_DRIVE_AXIS_TTL_S = 0.12
 _ARDY_VEL_DRIVE_START_GRACE_S = 0.55
-_ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S = 0.35
+# 正常停步减速尾迹上限放宽至 0.75 s，完整覆盖慢跑 0.70 s 自然前倾刹停步态（急停 stop_movement 仍 0 ms 硬清零）。
+_ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S = 0.75
 
 
 def vrc_axis_to_speed_mps(

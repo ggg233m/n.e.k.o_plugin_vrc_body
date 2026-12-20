@@ -207,9 +207,10 @@ class HmdStabilizeEnvelope:
 HMD_STABILIZE_MODES: dict[str, HmdStabilizeEnvelope] = {
     "walking": HmdStabilizeEnvelope(
         max_yaw_deg=15.0,
-        max_pitch_deg=8.0,
+        max_pitch_deg=10.0,
         max_roll_deg=3.0,
-        max_horiz_m=0.08,
+        # 放宽水平包络至 0.14 m，保留慢跑/快走的自然前倾而不把头反向拉直，仍严格保护 SLAM 稳像。
+        max_horiz_m=0.14,
         vertical_gain=0.35,
     ),
     "turning": HmdStabilizeEnvelope(
@@ -225,7 +226,8 @@ HMD_STABILIZE_MODES: dict[str, HmdStabilizeEnvelope] = {
         max_yaw_deg=25.0,
         max_pitch_deg=15.0,
         max_roll_deg=5.0,
-        max_horiz_m=0.14,
+        # 放宽待机水平包络至 0.22 m，允许急停刹步时的短暂前倾卸力不被强行拉回后仰。
+        max_horiz_m=0.22,
         vertical_gain=0.65,
     ),
     "expressive": HmdStabilizeEnvelope(

@@ -75,8 +75,9 @@ class ArdyRuntimeSettings:
     locomotion_branch_lead_frames: int = 4
     max_idle_chain: int = 10
     max_moving_chain: int = 15
-    # 预取提前窗从 0.90 s 收紧至 0.65 s（仍为 320 ms 推理耗时的 2× 裕量），降低待机预取撞上突发起步的概率。
-    prefetch_lead_s: float = 0.65
+    # 预取提前窗保持 0.90 s：服务端已具备 4 段 _recent_chunks 环形分支缓存，提早预取不会造成
+    # 分支失配，同时能在 LAS2 偶发 500 ms 抖动下彻底杜绝播完断粮冻结。
+    prefetch_lead_s: float = 0.90
     stale_after_s: float = 1.50
     default_prompt: str = DEFAULT_ARDY_PROMPT
 
@@ -109,6 +110,7 @@ class _MotionChunk:
     root_vels: list[tuple[float, float]] | None = None
     target_speed_mps: float = 0.0
     start_offset_s: float = 0.0
+    is_braking: bool = False
 
     @property
     def duration_s(self) -> float:
@@ -245,6 +247,9 @@ class ArdyMotionBridge:
 
         self._current_chunk: _MotionChunk | None = None
         self._next_chunk: _MotionChunk | None = None
+        # 当切动作发生在旧段最后 < 0.48 s 且 _next_chunk 已就绪时，新动作直接从 _next_chunk 分支；
+        # 若 GPU 在旧段播完前就算完，新段暂存在 _queued_after_next，等 _next_chunk 接棒瞬间自动上墙，0 ms 冻结。
+        self._queued_after_next: _MotionChunk | None = None
         self._last_sampled_frame: FrameState | None = None
         # 双段动态融合源：优先保留仍在推进中的旧 _MotionChunk（而非冻结的静态帧快照），
         # 让跨段融合期间新旧两段动作同时流动，彻底消除切换时的“冻结-硬拽”卡顿感。
@@ -295,6 +300,7 @@ class ArdyMotionBridge:
                 self._state = "disabled"
                 self._current_chunk = None
                 self._next_chunk = None
+                self._queued_after_next = None
                 self._blend_from = None
                 self._blend_from_chunk = None
                 self._blend_started_at = None
@@ -324,7 +330,9 @@ class ArdyMotionBridge:
             self._explicit_expires_at = now + dur
             self._explicit_generation += 1
             if immediate:
-                self._next_chunk = None
+                # 绝不清空已预取好的 _next_chunk！保留它作为断粮兜底缓冲，防止旧段剩 100-300 ms
+                # 时新段还在 GPU 推理，导致角色在切换瞬间僵死冻结数百毫秒。
+                self._queued_after_next = None
                 self._urgent_cutover = True
         self._wakeup.set()
         return {
@@ -414,7 +422,7 @@ class ArdyMotionBridge:
             self._explicit_prompt = None
             self._explicit_expires_at = None
             self._explicit_generation += 1
-            self._next_chunk = None
+            self._queued_after_next = None
             self._urgent_cutover = True
         self._wakeup.set()
         return {"accepted": True, "ardy": self.snapshot()}
@@ -423,6 +431,7 @@ class ArdyMotionBridge:
         with self._lock:
             self._current_chunk = None
             self._next_chunk = None
+            self._queued_after_next = None
             self._blend_from = None
             self._blend_from_chunk = None
             self._blend_started_at = None
@@ -517,10 +526,13 @@ class ArdyMotionBridge:
             if not self._enabled:
                 return None
 
-            # Promote prefetched chunk immediately on urgent cutover or when current ends.
+            # Promote prefetched chunk cleanly at its scheduled cutover (or end of current).
+            # 注意：不再用 _urgent_cutover 抢先推进旧预取段，_urgent_cutover 仅作为生产者触发标志，
+            # 新动作算完后会精准切入或按 branch_frame 排程，彻底杜绝切换冻结与漏生成。
             if self._current_chunk is None and self._next_chunk is not None:
                 self._activate_chunk_locked(self._next_chunk, now)
-                self._next_chunk = None
+                self._next_chunk = self._queued_after_next
+                self._queued_after_next = None
             elif self._current_chunk is not None and self._next_chunk is not None:
                 assert self._current_chunk.started_at is not None
                 elapsed = now - self._current_chunk.started_at
@@ -529,10 +541,10 @@ class ArdyMotionBridge:
                     if self._next_chunk.cutover_at_elapsed_s is not None
                     else self._current_chunk.duration_s
                 )
-                if self._urgent_cutover or elapsed >= cutover_at:
-                    self._urgent_cutover = False
+                if elapsed >= cutover_at:
                     self._activate_chunk_locked(self._next_chunk, now)
-                    self._next_chunk = None
+                    self._next_chunk = self._queued_after_next
+                    self._queued_after_next = None
 
             chunk = self._current_chunk
             if chunk is None or chunk.started_at is None:
@@ -639,12 +651,19 @@ class ArdyMotionBridge:
         active_mismatch = (
             cur is not None
             and explicit is None
-            and (cur.regime != regime or (not cur.explicit and cur.prompt != prompt) or speed_diverged)
+            and (
+                cur.regime != regime
+                or (not cur.explicit and not (cur.is_braking and regime == "idle") and cur.prompt != prompt)
+                or speed_diverged
+            )
         )
         nxt_already_matches = (
             nxt is not None
             and nxt.regime == regime
-            and (explicit is not None or (not nxt.explicit and nxt.prompt == prompt))
+            and (
+                explicit is not None
+                or (not nxt.explicit and (nxt.prompt == prompt or (nxt.is_braking and regime == "idle")))
+            )
             and (regime != "walking" or abs(live_speed - nxt.target_speed_mps) < 0.70)
         )
         regime_changed = bool(active_mismatch and not nxt_already_matches)
@@ -712,6 +731,22 @@ class ArdyMotionBridge:
         else:
             constraint_mode = "dense"
 
+        # 行走/慢跑切回静止时注入自然刹车提示词（搭配 pcvr.py 真实减速度斜坡），
+        # 让 ARDY 生成带轻微前倾卸力与 1-2 步刹停的真实停步动作，而不是僵直倒拉。
+        braking_from_walk = bool(
+            not do_reset
+            and explicit is None
+            and cur is not None
+            and cur.regime == "walking"
+            and regime == "idle"
+            and cur.target_speed_mps >= 0.70
+        )
+        if braking_from_walk:
+            if cur is not None and cur.target_speed_mps >= 2.0:
+                prompt = "A person slows down from jogging with a brief natural forward lean and two braking steps, then stands calmly upright."
+            else:
+                prompt = "A person slows down from walking with a natural stopping step and stands calmly upright."
+
         # 真无缝切换（对齐 NVIDIA ARDY 官方 DEFAULT_HISTORY_CROP_LENGTH=4）：
         # 切换提示词或表演续段均采用 4 帧短历史，既由 ARDY 神经网络按物理力学生成自然衔接，
         # 又摆脱 20 帧旧动作惯性与 3-pass 根约束阻力，同时命中更快的 2-pass Graph-Replay（~160ms）。
@@ -720,25 +755,47 @@ class ArdyMotionBridge:
         )
         branch_frame: int | None = None
         branch_seq: int | None = None
+        branch_target: _MotionChunk | None = cur
         history_frames: int | None = None
         if not do_reset and cur is not None:
             if prompt_or_regime_changed or expressive_stationary:
                 history_frames = max(4, (int(self.settings.switch_history_frames) // 4) * 4)
             if (urgent or regime_changed) and cur.started_at is not None and cur.seq > 0:
                 cur_elapsed = max(0.0, now - cur.started_at)
-                cur_frame = int(math.floor(cur_elapsed * cur.fps))
-                # 显式表演切段用 12 帧（0.60 s）提前量求 < 2 cm 神经对齐；
-                # 移动起停/转向切段用 4 帧（0.20 s）紧提前量，贴近 GPU 推理时间以消灭起停空等。
+                cur_rem = cur.duration_s - cur_elapsed
+                # 显式表演切段（explicit 非空）用 12 帧（0.60 s）提前量求 < 2 cm 神经对齐；
+                # 移动起停/转向切段（含 clear_prompt 后立刻起步）用 4 帧（0.20 s）紧提前量消灭空等。
+                expressive_urgent = bool(urgent and (explicit is not None or not regime_changed))
                 lead_cfg = (
                     self.settings.branch_lead_frames
-                    if urgent
+                    if expressive_urgent
                     else self.settings.locomotion_branch_lead_frames
                 )
                 lead = max(4, int(lead_cfg))
-                raw_bf = ((cur_frame + lead + 3) // 4) * 4
-                max_frames = max(4, (len(cur.frames) // 4) * 4)
-                branch_frame = min(max_frames, max(4, raw_bf))
-                branch_seq = cur.seq
+                lead_s = lead / max(1.0, cur.fps)
+                # 零冻结无缝接棒：若旧段 cur 只剩 < 0.48 s 且已预取好连续续段 nxt，
+                # GPU 推理期间 cur 必然自然滚进 nxt，因此直接从 nxt 的对应前瞻帧分支，
+                # 播放侧 0 ms 断粮，新动作在 nxt 播放时精准落地！
+                if (
+                    expressive_urgent
+                    and cur_rem < 0.48
+                    and nxt is not None
+                    and nxt.seq > 0
+                    and nxt.cutover_at_elapsed_s is None
+                ):
+                    branch_target = nxt
+                    overflow_frames = int(math.ceil(max(0.0, lead_s - max(0.0, cur_rem)) * nxt.fps))
+                    raw_bf = ((overflow_frames + 3) // 4) * 4
+                    max_nxt = max(4, (len(nxt.frames) // 4) * 4)
+                    branch_frame = min(max_nxt, max(4, raw_bf))
+                    branch_seq = nxt.seq
+                else:
+                    branch_target = cur
+                    cur_frame = int(math.floor(cur_elapsed * cur.fps))
+                    raw_bf = ((cur_frame + lead + 3) // 4) * 4
+                    max_frames = max(4, (len(cur.frames) // 4) * 4)
+                    branch_frame = min(max_frames, max(4, raw_bf))
+                    branch_seq = cur.seq
 
         # 身高步幅比例补偿：ARDY 源骨架高 1.806 m，retargeter 会将所有步幅乘以 _scale（1.50 m 档为 0.8314）。
         # 若直接把 VRChat 世界速度原样喂给 ARDY，缩放后的脚底后蹬速度只有实际移速的 ~75-80%（持续脚滑）；
@@ -798,9 +855,9 @@ class ArdyMotionBridge:
         # - 若服务端显式返回 branch_frame=None（长距离行走预取段 nxt 已提交导致旧 seq 过期），
         #   则改从 nxt.frame_anchors[-1] 继承（若无 nxt 则跳过，避免跨数米旧坐标产生伪偏移）。
         if not do_reset:
-            if isinstance(used_bf, int) and cur is not None and cur.frame_anchors:
-                anchor_idx = min(len(cur.frame_anchors) - 1, max(0, int(used_bf) - 1))
-                anc_h, anc_o = cur.frame_anchors[anchor_idx]
+            if isinstance(used_bf, int) and branch_target is not None and branch_target.frame_anchors:
+                anchor_idx = min(len(branch_target.frame_anchors) - 1, max(0, int(used_bf) - 1))
+                anc_h, anc_o = branch_target.frame_anchors[anchor_idx]
                 inherited_origin = anc_o
                 inherited_heading = anc_h
             elif branch_frame is None and cur is not None and cur.frame_anchors:
@@ -855,6 +912,7 @@ class ArdyMotionBridge:
             frame_anchors=frame_anchors,
             root_vels=root_vels,
             target_speed_mps=live_speed,
+            is_braking=braking_from_walk,
         )
         gen_ms = resp.get("generation_ms")
         now_done = self._clock()
@@ -862,7 +920,19 @@ class ArdyMotionBridge:
             if not self._enabled or session_id != self._session_id:
                 return False
             if self._explicit_generation != explicit_gen:
-                # Newer prompt arrived while this chunk was generating; discard stale candidate.
+                # 推理途中来了更新的提示词：若是旧动作的普通续段预取且当前段快播完（< 1.0 s）且 _next_chunk 为空，
+                # 仍先泊入 _next_chunk 防止播放断粮冻结，同时保留 _urgent_cutover 立即进入下一轮生成新提示词！
+                if (
+                    not urgent
+                    and not regime_changed
+                    and self._next_chunk is None
+                    and self._current_chunk is cur
+                    and cur is not None
+                    and cur.started_at is not None
+                    and (cur.duration_s - (now_done - cur.started_at)) < 1.0
+                ):
+                    chunk.seamless_seam = (not do_reset)
+                    self._next_chunk = chunk
                 return True
             self._pending_reset = False
             self._consecutive_failures = 0
@@ -883,39 +953,57 @@ class ArdyMotionBridge:
             if self._current_chunk is None:
                 self._urgent_cutover = False
                 self._next_chunk = None
+                self._queued_after_next = None
                 self._activate_chunk_locked(chunk, now_done)
             elif (
                 (urgent or regime_changed)
                 and not do_reset
                 and isinstance(used_bf, int)
-                and self._current_chunk is cur
+                and branch_target is not None
+                and self._current_chunk is branch_target
                 and self._current_chunk.started_at is not None
             ):
                 cutover_elapsed = min(self._current_chunk.duration_s, used_bf / max(1.0, self._current_chunk.fps))
                 cur_elapsed_now = now_done - self._current_chunk.started_at
-                # 移动状态切换（idle / walking / turning 之间互切）只要新步态算完就立即以 100 ms 动态快融合切入，
-                # 不再原地干等未来的 branch_frame 边界；显式表演切段（urgent=True）仍等精确神经边界。
-                loco_immediate = bool(regime_changed and not urgent)
+                # 移动状态切换（idle / walking / turning 之间互切，包括 clear_prompt 后立即行走）
+                # 只要新步态算完就立即以 100 ms 动态快融合切入；显式表演切段仍等精确神经边界。
+                loco_immediate = bool(regime_changed and explicit is None)
                 if cur_elapsed_now < cutover_elapsed and not loco_immediate:
                     # Arrived BEFORE the planned branch frame: schedule exact neural handoff!
                     chunk.cutover_at_elapsed_s = cutover_elapsed
                     chunk.seamless_seam = True
                     self._urgent_cutover = False
                     self._next_chunk = chunk
+                    self._queued_after_next = None
                 else:
                     # Locomotion start/stop immediate cutover, or slightly late past branch frame.
                     chunk.seamless_seam = False
-                    chunk.fast_cutover = bool(regime_changed and not urgent)
+                    chunk.fast_cutover = loco_immediate
                     if regime == "walking" and cur is not None and cur.regime == "idle":
                         # 起步首段跳过第 0 帧静止衔接帧，激活瞬间即进入抬脚迈步相位。
                         chunk.start_offset_s = 1.0 / max(1.0, chunk.fps)
                     self._urgent_cutover = False
                     self._next_chunk = None
+                    self._queued_after_next = None
                     self._activate_chunk_locked(chunk, now_done)
+            elif (
+                urgent
+                and not do_reset
+                and isinstance(used_bf, int)
+                and branch_target is not None
+                and self._next_chunk is branch_target
+            ):
+                # 从 _next_chunk 分支的新动作在旧段播完前就算完了：挂入 _queued_after_next，
+                # 等旧段自然滚进 _next_chunk 后在精确 branch_frame 无缝接棒，全程 0 ms 冻结！
+                chunk.cutover_at_elapsed_s = min(branch_target.duration_s, used_bf / max(1.0, branch_target.fps))
+                chunk.seamless_seam = True
+                self._urgent_cutover = False
+                self._queued_after_next = chunk
             elif urgent or regime_changed:
                 chunk.fast_cutover = bool(regime_changed and not urgent)
                 self._urgent_cutover = False
                 self._next_chunk = None
+                self._queued_after_next = None
                 self._activate_chunk_locked(chunk, now_done)
             else:
                 # Normal end-of-chunk continuation (or natural return to idle at frame 40):

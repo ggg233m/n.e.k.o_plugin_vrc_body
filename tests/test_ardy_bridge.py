@@ -1020,3 +1020,77 @@ def test_ardy_root_velocity_closed_loop_joystick_drive(tmp_path: Path):
         assert osc.stop_calls > stops_before
     finally:
         svc.stop()
+
+
+def test_zero_freeze_prompt_switch_near_chunk_end_and_natural_braking_prompt():
+    """Verify: (1) set_prompt near the end of cur preserves _next_chunk (zero playback freeze)
+    and branches off _next_chunk seamlessly; (2) walking -> idle uses a natural braking prompt
+    without self-interrupting mid-stop."""
+    now = [10.0]
+    ctx = [MotionContext(nav_mode="idle")]
+
+    class _SeqClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self._seq = 0
+
+        def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+            self.calls.append(dict(payload))
+            self._seq += 1
+            return {
+                "ok": True,
+                "seq": self._seq,
+                "fps": 20.0,
+                "branch_frame": payload.get("branch_frame"),
+                "pose": _make_fake_pose(frames=40),
+            }
+
+    client = _SeqClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, prefetch_lead_s=0.90),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    # 1) Chunk 1 (seq=1) + prefetch Chunk 2 (seq=2) into _next_chunk
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    now[0] = 11.20
+    assert bridge.step_once_for_test() is True
+    assert bridge._next_chunk is not None and bridge._next_chunk.seq == 2
+
+    # 2) Trigger prompt switch with only 0.20s left on cur -> _next_chunk MUST NOT be wiped!
+    now[0] = 11.80
+    bridge.set_prompt("A person throws crisp boxing punches.", duration_s=4.0)
+    assert bridge._next_chunk is not None and bridge._next_chunk.seq == 2
+    # Producer branches off seq=2 (nxt) and queues chunk 3 in _queued_after_next while cur finishes!
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["branch_seq"] == 2
+    assert bridge._queued_after_next is not None and bridge._queued_after_next.seq == 3
+
+    # 3) Cur ends at t=12.05 -> promotes seq=2 smoothly (0 ms freeze!) and slides seq=3 into _next_chunk!
+    now[0] = 12.05
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is not None and bridge._current_chunk.seq == 2
+    assert bridge._next_chunk is not None and bridge._next_chunk.seq == 3
+
+    # 4) Walking -> idle generates a natural braking prompt (is_braking=True) and does not self-interrupt!
+    bridge.clear_prompt()
+    ctx[0] = MotionContext(v_fwd_mps=2.6, nav_mode="walking")
+    now[0] = 12.10
+    assert bridge.step_once_for_test() is True
+    assert bridge._current_chunk is not None and bridge._current_chunk.regime == "walking"
+
+    ctx[0] = MotionContext(nav_mode="idle")
+    now[0] = 12.50
+    assert bridge.step_once_for_test() is True
+    assert "slows down from jogging" in client.calls[-1]["prompt"]
+    assert bridge._current_chunk is not None and bridge._current_chunk.is_braking is True
+    # Next poll 100ms later must NOT treat braking prompt as active_mismatch!
+    now[0] = 12.60
+    assert bridge.step_once_for_test() is False
