@@ -793,9 +793,9 @@ class ArdyMotionBridge:
             ):
                 cutover_elapsed = min(self._current_chunk.duration_s, used_bf / max(1.0, self._current_chunk.fps))
                 cur_elapsed_now = now_done - self._current_chunk.started_at
-                # 移动起停（idle <-> walking/turning）时只要新步态已算完就立即以 140 ms 快融合切入，
-                # 不再原地干等未来的 branch_frame 边界；显式动作切段（urgent=True）仍等精确神经边界。
-                loco_immediate = bool(regime_changed and not urgent and (cur.regime == "idle" or regime == "idle"))
+                # 移动状态切换（idle / walking / turning 之间互切）只要新步态算完就立即以 140 ms 快融合切入，
+                # 不再原地干等未来的 branch_frame 边界；显式表演切段（urgent=True）仍等精确神经边界。
+                loco_immediate = bool(regime_changed and not urgent)
                 if cur_elapsed_now < cutover_elapsed and not loco_immediate:
                     # Arrived BEFORE the planned branch frame: schedule exact neural handoff!
                     chunk.cutover_at_elapsed_s = cutover_elapsed

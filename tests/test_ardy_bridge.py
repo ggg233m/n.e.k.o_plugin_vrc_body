@@ -669,6 +669,13 @@ def test_unified_pre_stop_lead_for_timed_walk_and_standing_turn(tmp_path: Path):
         state["heading"] = {"yaw_deg": 72.0, "target_yaw_deg": 90.0, "turning": True, "turn_speed_dps": 95.0}
         ctx_turn_pre = svc._ardy_motion_context()
         assert ctx_turn_pre.nav_mode == "idle" and ctx_turn_pre.yaw_rate_rps == 0.0
+
+        # 4) Raw VRChat FBT AngularY self-echo (e.g. -24.0 deg/s while standing still) must NEVER
+        #    hijack idle into bogus turning/spin!
+        state["heading"] = {"yaw_deg": 90.0, "target_yaw_deg": 90.0, "turning": False, "turn_speed_dps": 360.0}
+        state["fb"] = {"available": True, "velocity_z": 0.0, "velocity_x": 0.0, "angular_speed": -24.0, "angular_age_ms": 15.0}
+        ctx_echo = svc._ardy_motion_context()
+        assert ctx_echo.nav_mode == "idle" and ctx_echo.yaw_rate_rps == 0.0
     finally:
         svc.stop()
 

@@ -4569,19 +4569,14 @@ class BackendService:
             if isinstance(fb, Mapping) and fb.get("available"):
                 vz = fb.get("velocity_z")
                 vx = fb.get("velocity_x")
-                ang = fb.get("angular_speed")
-                ang_age = fb.get("angular_age_ms")
                 if isinstance(vz, (int, float)) and math.isfinite(float(vz)):
                     v_fwd = float(vz)
                 if isinstance(vx, (int, float)) and math.isfinite(float(vx)):
                     v_right = float(vx)
-                if (
-                    isinstance(ang, (int, float))
-                    and math.isfinite(float(ang))
-                    and (ang_age is None or float(ang_age) <= 350.0)
-                ):
-                    # VRChat Unity AngularY 正向为顺时针（右转），ARDY 右手系正向为逆时针（左转）。
-                    yaw_rate = -float(ang)
+                # 注意：绝不把 VRChat OSC 回传的 AngularY 喂给 yaw_rate！
+                # 实测 FBT 模式下 VRChat 的 AngularY 单位为度/秒且会回声 ARDY 自身骨盆/头部微摆
+                # （站立静止时就能飙到 -24.0），直接当 rad/s 喂入会导致无故锁进 turning 并触发 6 rad/s 甩臂。
+                # PC-VR 虚拟 HMD 模式下所有真实转向均由 cmd_yaw / _turn_prewarm / scheduler.heading 权威驱动。
 
             # 指令前瞻兜底：刚起走尚未收到第一包 VelocityX/Z 时立即喂入指令方向，避免起步滞后。
             if has_cmd_move and math.hypot(v_fwd, v_right) < 0.25:
@@ -4686,8 +4681,14 @@ class BackendService:
             if bridge is not None:
                 snap = bridge.snapshot()
                 if snap.get("enabled") and snap.get("service_ready"):
+                    dur_s_raw = params.get("duration_s")
                     dur_ms = params.get("duration_ms")
-                    dur_s = float(dur_ms) / 1000.0 if isinstance(dur_ms, (int, float)) and dur_ms > 0 else 4.0
+                    if isinstance(dur_s_raw, (int, float)) and not isinstance(dur_s_raw, bool) and dur_s_raw > 0:
+                        dur_s = float(dur_s_raw)
+                    elif isinstance(dur_ms, (int, float)) and not isinstance(dur_ms, bool) and dur_ms > 0:
+                        dur_s = float(dur_ms) / 1000.0
+                    else:
+                        dur_s = 4.0
                     res = self.ardy_set_prompt(motion_prompt, duration_s=dur_s, immediate=True)
                     if res.get("accepted"):
                         return {
