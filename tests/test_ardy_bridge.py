@@ -169,30 +169,31 @@ def test_ardy_bridge_prefetch_cutover_and_stale_fallback():
     assert snap["ardy"]["text_encoder_mode"] == "minilm_onnx"
     assert snap["ardy"]["chunks_generated"] == 1
 
-    # Explicit prompt triggers true ARDY 4-frame neural branching on a future 4-frame boundary!
+    # Explicit prompt triggers true ARDY 4-frame neural branching with adaptive arbitrary-frame lead!
     res = bridge.set_prompt("A person waves happily.", duration_s=3.0)
     assert res["accepted"] is True
-    now[0] += 0.3  # cur at frame 6 -> lead 12 -> branch_frame = 20 (t = 1.00s)
+    now[0] += 0.3  # cur at ~frame 6, gen_ms=162.5ms -> adaptive lead 6 frames -> branch_frame=11/12 (0.55-0.60s)
     assert bridge.step_once_for_test() is True
     assert client.calls[-1]["prompt"] == "A person waves happily."
     assert client.calls[-1]["constraint_mode"] == "free"
     assert client.calls[-1]["reset_history"] is False
     assert client.calls[-1]["history_frames"] == 4
-    assert client.calls[-1]["branch_frame"] == 20
+    bf = client.calls[-1]["branch_frame"]
+    assert bf in (11, 12)
     assert client.calls[-1]["branch_seq"] == 1
-    # Arrived at t=0.3s BEFORE branch_frame=20 (t=1.00s): queued for exact neural handoff!
+    # Arrived at t=0.3s BEFORE branch_frame: queued for exact neural handoff!
     assert bridge._next_chunk is not None
     assert bridge._next_chunk.seamless_seam is True
-    assert abs((bridge._next_chunk.cutover_at_elapsed_s or 0.0) - 1.00) < 1e-6
+    assert abs((bridge._next_chunk.cutover_at_elapsed_s or 0.0) - (bf / 20.0)) < 1e-6
 
-    # Advance to branch boundary t=1.00s -> promotes seamlessly with 80ms micro-seam polish!
-    now[0] += 0.75
+    # Advance past branch boundary -> promotes smoothly (idle -> expressive + 20 deg head yaw widens blend to 200ms)!
+    now[0] += 0.40
     f_wave = composite.latest_frame()
     assert f_wave is not None
     validate_frame(f_wave, SafetyConfig())
     assert bridge.snapshot()["active_prompt"] == "A person waves happily."
     assert bridge._current_chunk is not None and bridge._current_chunk.reanchored is False
-    assert abs(bridge._blend_duration_s - 0.08) < 1e-6
+    assert abs(bridge._blend_duration_s - 0.20) < 1e-6
 
     # If motion-service goes offline and current chunk expires past stale_after_s,
     # bridge returns None and CompositeIdleSource smoothly falls back to VMC!
@@ -1228,9 +1229,103 @@ def test_low_hip_natural_standup_transition_and_antistuck_reanchor():
     now_b[0] += 1.20
     assert bridge_b.step_once_for_test() is True
     assert client_b.calls[-1]["reset_history"] is False
-    assert client_b.calls[-1]["constraint_mode"] == "waypoints"
+    assert client_b.calls[-1]["constraint_mode"] == "free"
+    assert client_b.calls[-1]["cfg_text"] == 2.0
+    assert client_b.calls[-1]["history_frames"] == 4
     assert "stands calmly" in client_b.calls[-1]["prompt"]
     assert bridge_b._next_chunk is not None and bridge_b._next_chunk.is_rising is False
     assert bridge_b._next_chunk.stabilize_mode == "idle"
     assert bridge_b._rising_chain_len == 0
     assert bridge_b.snapshot()["rejected_chunks"] == 0
+
+
+def test_native_ardy_alignment_midpoint_expiry_stooped_bow_and_arbitrary_branch():
+    """Verify native-ARDY alignment:
+    1) Steady idle uses constraint_mode='free', cfg_text=2.0, history_frames=4;
+    2) Adaptive lead branches on arbitrary non-%4 frame based on measured gen_ms EMA;
+    3) Normal prefetch checks expiry at next-chunk midpoint (no duplicate extra 2s bow chunk);
+    4) Stooped waist-bow (high hip, tilted/low head) triggers back-straightening rising chunk."""
+    now = [100.0]
+
+    def _bow_pose(pitch_deg: float) -> dict[str, Any]:
+        pose = _make_fake_pose(frames=40)
+        r = math.radians(pitch_deg)
+        c, s = math.cos(r), math.sin(r)
+        rx = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+        for i in range(40):
+            # Bend Spine (joint 1) forward by pitch_deg -> hips stay high (~1.07 m), head drops & tilts!
+            pose["local_rot_mats"][i][1] = rx
+        return pose
+
+    class _NativeClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self._seq = 0
+            self.gen_ms = 210.0
+            self.next_pitch = 0.0
+
+        def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+            self.calls.append(dict(payload))
+            self._seq += 1
+            return {
+                "ok": True,
+                "seq": self._seq,
+                "fps": 20.0,
+                "generation_ms": self.gen_ms,
+                "branch_frame": payload.get("branch_frame"),
+                "pose": _bow_pose(self.next_pitch),
+            }
+
+    client = _NativeClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, prefetch_lead_s=0.90, branch_lead_frames=12),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        client=client,
+        clock=lambda: now[0],
+    )
+    # 1) Initial calm idle -> free + cfg_text=2.0
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["constraint_mode"] == "free"
+    assert client.calls[-1]["cfg_text"] == 2.0
+    assert bridge.latest_frame() is not None
+
+    # 2) Prefetch next idle chunk -> ALWAYS history_frames=4 (native DEFAULT_HISTORY_CROP_LENGTH=4)
+    now[0] += 1.15
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["history_frames"] == 4
+    assert client.calls[-1]["constraint_mode"] == "free"
+    assert client.calls[-1]["cfg_text"] == 2.0
+    now[0] += 0.90
+    assert bridge.latest_frame() is not None  # promotes seq=2 with 0 ms native splice!
+    assert bridge._blend_duration_s == 0.0
+
+    # 3) Explicit bow prompt with duration_s=2.4 -> adaptive lead from gen_ms_ema=210ms (+110ms = 320ms -> 7 frames!)
+    #    cur_frame at t+0.15s is 3 -> raw_bf = 3 + 7 = 10 (arbitrary non-%4 frame!)
+    client.next_pitch = 65.0
+    bridge.set_prompt("A person bows deeply politely.", duration_s=2.4)
+    now[0] += 0.15
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["branch_frame"] == 10  # arbitrary non-%4 frame!
+    assert client.calls[-1]["constraint_mode"] == "free"
+    assert "cfg_text" not in client.calls[-1]  # uses prewarmed expressive 3.5!
+
+    # Promote bow chunk at branch boundary t=0.50s (now = 102.55s; explicit expires at 104.45s)
+    now[0] += 0.40
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is not None and bridge._current_chunk.explicit is True
+    # Cross-mode idle -> expressive smoothly widens blend instead of 0ms snap
+    assert bridge._blend_duration_s >= 0.20
+
+    # 4) Advance into prefetch window at t_bow + 1.15s (now = 103.75s, STILL 0.70s BEFORE expiry at 104.45s!):
+    #    Next chunk midpoint is 103.75 + 0.80 + 0.975 = 105.525s >= 104.45s -> MUST NOT duplicate bow!
+    #    AND because bow chunk has hip_y ~ 1.07 (high) but head bowed 65 deg -> MUST trigger stooped-torso rise!
+    client.next_pitch = 0.0
+    now[0] += 1.15
+    assert bridge.step_once_for_test() is True
+    assert "straightens their back" in client.calls[-1]["prompt"]
+    assert client.calls[-1]["constraint_mode"] == "free"
+    assert bridge._next_chunk is not None and bridge._next_chunk.is_rising is True
