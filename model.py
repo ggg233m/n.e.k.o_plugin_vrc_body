@@ -86,6 +86,9 @@ class ControllerInputOverlay:
 class FrameState:
     devices: Dict[str, DeviceState]
     controllers: Dict[str, ControllerState]
+    # 原子朝向过户增量（弧度）：idle source（如 ARDY 表演结束站稳/切入行走）将自由转出的局部偏航角
+    # 随首帧一并原子过户给 BodyScheduler._yaw_rad，实现 0.000° 帧跳变与零转盘回正。
+    yaw_handoff_rad: float = field(default=0.0, compare=False)
 
     def clone(self) -> "FrameState":
         return copy.deepcopy(self)

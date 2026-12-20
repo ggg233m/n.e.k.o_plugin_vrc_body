@@ -1329,3 +1329,109 @@ def test_native_ardy_alignment_midpoint_expiry_stooped_bow_and_arbitrary_branch(
     assert "straightens their back" in client.calls[-1]["prompt"]
     assert client.calls[-1]["constraint_mode"] == "free"
     assert bridge._next_chunk is not None and bridge._next_chunk.is_rising is True
+
+
+def test_atomic_yaw_handoff_bridge_composite_and_scheduler_end_to_end():
+    """End-to-end Option 2 test: ARDY expressive spin (+65 deg) -> idle hands off +65 deg atomically
+    via FrameState.yaw_handoff_rad into BodyScheduler._yaw_rad with 0.0 deg SteamVR output discontinuity
+    (including across dual-chunk crossfade) and zero double-application."""
+    from neko_anyadance_body.backend.ardy_retarget import _quat_angle_deg
+    from neko_anyadance_body.config import PluginConfig
+    from neko_anyadance_body.scheduler import BodyScheduler
+
+    now = [100.0]
+
+    def _spun_pose(yaw_deg: float) -> dict[str, Any]:
+        pose = _make_fake_pose(frames=40)
+        ry = _ry(yaw_deg)
+        rad = math.radians(yaw_deg)
+        for i in range(40):
+            pose["local_rot_mats"][i][0] = ry
+            pose["root_heading"][i] = rad
+        return pose
+
+    class _SpinClient:
+        def __init__(self) -> None:
+            self._seq = 0
+            self.yaw_deg = 0.0
+
+        def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+            self._seq += 1
+            return {
+                "ok": True,
+                "seq": self._seq,
+                "fps": 20.0,
+                "generation_ms": 180.0,
+                "branch_frame": payload.get("branch_frame"),
+                "pose": _spun_pose(self.yaw_deg),
+            }
+
+    client = _SpinClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, prefetch_lead_s=0.90),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        client=client,
+        clock=lambda: now[0],
+    )
+    composite = CompositeIdleSource(bridge, _FakeFallbackSource(), crossfade_ms=200, clock=lambda: now[0])
+    sched = BodyScheduler(PluginConfig(), idle_frame_source=composite, clock=lambda: now[0])
+    sched._enabled = True
+    sched._state = "idle"
+
+    def _tick_world() -> FrameState:
+        sched._sample_idle_relay()
+        sched._output_frame = sched._frame.clone()
+        sched._apply_play_space_yaw()
+        return sched._output_frame.clone()
+
+    # 1) Initial idle at 0 deg
+    assert bridge.step_once_for_test() is True
+    w0 = _tick_world()
+    assert abs(sched._yaw_rad) < 1e-6
+
+    # 2) Expressive spin to +65 deg (no handoff during expressive!)
+    client.yaw_deg = 65.0
+    bridge.set_prompt("A person turns gracefully to the left.", duration_s=1.5)
+    now[0] += 0.20
+    assert bridge.step_once_for_test() is True
+    now[0] += 0.50  # promote expressive chunk (starts 220ms mode crossfade)
+    _tick_world()
+    now[0] += 0.30  # crossfade finishes -> hip now at +65 deg
+    w_exp = _tick_world()
+    assert abs(sched._yaw_rad) < 1e-6  # still 0 during expressive!
+    assert _quat_angle_deg(w0.devices["hip"].rotation, w_exp.devices["hip"].rotation) > 60.0
+
+    # 3) Explicit expires -> prefetches calm idle at +65 deg -> emits +65 deg atomic yaw handoff!
+    now[0] += 1.00
+    assert bridge.step_once_for_test() is True
+    assert bridge._next_chunk is not None
+    assert abs(math.degrees(bridge._next_chunk.yaw_handoff_rad) - 65.0) < 1e-3
+
+    # Right before cutover (still expressive) -> yaw_rad still 0
+    now[0] += 0.60
+    w_before = _tick_world()
+    assert abs(sched._yaw_rad) < 1e-6
+
+    # Cross cutover into idle -> scheduler atomically absorbs +65 deg on the EXACT cutover frame!
+    now[0] += 0.25
+    w_after = _tick_world()
+    assert abs(math.degrees(sched._yaw_rad) - 65.0) < 1e-3
+    assert abs(math.degrees(sched._yaw_target_rad) - 65.0) < 1e-3
+    # SteamVR Frame-3 output is strictly continuous across the handoff (even during 220ms mode crossfade!)
+    assert _quat_angle_deg(w_before.devices["hip"].rotation, w_after.devices["hip"].rotation) < 1e-2
+    assert _quat_angle_deg(w_before.devices["hmd"].rotation, w_after.devices["hmd"].rotation) < 1e-2
+
+    # Subsequent tick mid-crossfade & post-crossfade must NOT double-apply handoff or drift yaw!
+    now[0] += 0.10
+    w_mid = _tick_world()
+    assert abs(math.degrees(sched._yaw_rad) - 65.0) < 1e-3
+    assert _quat_angle_deg(w_before.devices["hip"].rotation, w_mid.devices["hip"].rotation) < 1e-2
+
+    now[0] += 0.30
+    w_done = _tick_world()
+    assert abs(math.degrees(sched._yaw_rad) - 65.0) < 1e-3
+    assert _quat_angle_deg(w_before.devices["hip"].rotation, w_done.devices["hip"].rotation) < 1e-2

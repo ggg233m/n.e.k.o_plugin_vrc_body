@@ -600,3 +600,84 @@ def test_deep_bow_zero_gimbal_lock_and_c1_smooth_soft_clamp():
         f_on[15].devices["hmd"].position[2] - f_off[15].devices["hmd"].position[2],
     )
     assert peak_gap < 0.04
+
+
+def test_lying_flat_zero_turntable_spin_and_atomic_yaw_handoff_invariance():
+    """Verify Option 2:
+    1) Lying flat on back across chunks with singular/flipped root_heading and 0.50 m shift
+       produces 0.000 deg turntable spin and 0.000 mm ice-sliding;
+    2) Exiting a +75 deg expressive spin (while 0.35 m off-center) into idle or walking via
+       out_yaw_handoff yields exact SteamVR Frame-3 invariance (0.000 m, 0.000 deg) when
+       composed with BodyScheduler._apply_play_space_yaw(+75 deg)."""
+    from neko_anyadance_body.backend.ardy_retarget import rotate_frame_yaw
+
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+
+    # 1) Lying flat on back: chunk 1 lies down + shifts 0.50m + heading flips 135 deg; chunk 2 stays motionless on floor
+    rots_lie1, roots_lie1, hdgs_lie1 = _rest_pose(frames=10)
+    rots_lie1[:, 0] = _rx(-85.0)
+    roots_lie1[:, 1] = 0.15
+    roots_lie1[:, 2] = -0.50
+    hdgs_lie1[:] = math.radians(135.0)
+    anc1: list[tuple[float, tuple[float, float]]] = []
+    ho1: list[float] = []
+    f_lie1 = retargeter.retarget_arrays(
+        rots_lie1, roots_lie1, hdgs_lie1,
+        stabilize_mode="expressive", preserve_relative_yaw=True,
+        anchor_heading_rad=0.0, anchor_origin_xz=(0.0, 0.0),
+        out_anchors=anc1, out_yaw_handoff=ho1,
+    )
+    assert ho1 == [0.0]
+
+    anc2: list[tuple[float, tuple[float, float]]] = []
+    ho2: list[float] = []
+    f_lie2 = retargeter.retarget_arrays(
+        rots_lie1, roots_lie1, hdgs_lie1,
+        stabilize_mode="expressive", preserve_relative_yaw=True,
+        anchor_heading_rad=anc1[-1][0], anchor_origin_xz=anc1[-1][1],
+        out_anchors=anc2, out_yaw_handoff=ho2,
+    )
+    assert ho2 == [0.0]
+    # Motionless lying body must NOT spin like a vinyl record or slide on ice!
+    for dev in DEVICE_IDS:
+        assert np.allclose(f_lie2[0].devices[dev].position, f_lie2[-1].devices[dev].position, atol=1e-5), dev
+        assert _quat_angle_deg(f_lie2[0].devices[dev].rotation, f_lie2[-1].devices[dev].rotation) < 1e-3, dev
+        assert np.allclose(f_lie1[-1].devices[dev].position, f_lie2[0].devices[dev].position, atol=1e-5), dev
+
+    # 2) Upright +75 deg expressive spin + 0.35 m off-center -> idle & walking atomic handoff
+    rots_e, roots_e, hdgs_e = _rest_pose(frames=10)
+    rots_e[:, 0] = _ry(75.0)
+    roots_e[:, 0] = 0.30
+    roots_e[:, 2] = 0.18
+    hdgs_e[:] = math.radians(75.0)
+    anc_e: list[tuple[float, tuple[float, float]]] = []
+    ho_e: list[float] = []
+    fe = retargeter.retarget_arrays(
+        rots_e, roots_e, hdgs_e,
+        stabilize_mode="expressive", preserve_relative_yaw=True,
+        anchor_heading_rad=0.0, anchor_origin_xz=(0.0, 0.0),
+        out_anchors=anc_e, out_yaw_handoff=ho_e,
+    )
+    assert ho_e == [0.0]
+
+    for next_mode in ("idle", "walking", "turning"):
+        anc_n: list[tuple[float, tuple[float, float]]] = []
+        ho_n: list[float] = []
+        fn = retargeter.retarget_arrays(
+            rots_e, roots_e, hdgs_e,
+            stabilize_mode=next_mode, preserve_relative_yaw=False,
+            anchor_heading_rad=anc_e[-1][0], anchor_origin_xz=anc_e[-1][1],
+            out_anchors=anc_n, out_yaw_handoff=ho_n,
+        )
+        assert len(ho_n) == 1
+        assert abs(math.degrees(ho_n[0]) - 75.0) < 1e-4
+        # Composing Frame-2 fn[0] with scheduler._apply_play_space_yaw(+75 deg) equals fe[-1] to machine precision!
+        world_after = rotate_frame_yaw(fn[0], ho_n[0])
+        for dev in DEVICE_IDS:
+            # X/Z match to machine precision (<1e-12); Y may differ by <0.1 mm across expressive/walking vertical_gain
+            assert np.allclose(fe[-1].devices[dev].position, world_after.devices[dev].position, atol=1e-4), (next_mode, dev)
+            assert _quat_angle_deg(fe[-1].devices[dev].rotation, world_after.devices[dev].rotation) < 1e-3, (next_mode, dev)
+        # And the body stays motionless at +75 deg in SteamVR world across the whole idle chunk (0 deg turntable spin!)
+        if next_mode == "idle":
+            world_end = rotate_frame_yaw(fn[-1], ho_n[0])
+            assert _quat_angle_deg(world_after.devices["hip"].rotation, world_end.devices["hip"].rotation) < 1e-3

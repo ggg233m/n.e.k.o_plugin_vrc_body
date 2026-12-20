@@ -507,6 +507,29 @@ def crossfade_frames(prev: FrameState, curr: FrameState, progress: float) -> Fra
     return interpolate_frame_linear(prev, curr, smoothstep(progress))
 
 
+def rotate_frame_yaw(frame: FrameState, yaw_rad: float) -> FrameState:
+    """Rotate all 6 device positions and orientations around +Y by ``yaw_rad``."""
+    if abs(yaw_rad) < 1e-9:
+        return frame.clone()
+    cos_y = math.cos(yaw_rad)
+    sin_y = math.sin(yaw_rad)
+    q_rot: Quat = (0.0, math.sin(yaw_rad * 0.5), 0.0, math.cos(yaw_rad * 0.5))
+    devices: dict[str, DeviceState] = {}
+    for name, dev in frame.devices.items():
+        x, y, z = dev.position
+        devices[name] = DeviceState(
+            position=(x * cos_y + z * sin_y, y, -x * sin_y + z * cos_y),
+            rotation=quat_multiply(q_rot, dev.rotation),
+            valid=dev.valid,
+            connected=dev.connected,
+        )
+    controllers = {
+        name: ControllerState(finger_bends=dict(ctrl.finger_bends))
+        for name, ctrl in frame.controllers.items()
+    }
+    return FrameState(devices=devices, controllers=controllers)
+
+
 def sample_chunk_at(frames: Sequence[FrameState], elapsed_s: float, fps: float = 20.0) -> FrameState:
     """Sample a 20 Hz FrameState sequence at arbitrary monotonic offset ``elapsed_s``."""
     if not frames:
@@ -759,6 +782,7 @@ class ArdyRetargeter:
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
         out_anchors: list[tuple[float, tuple[float, float]]] | None = None,
+        out_yaw_handoff: list[float] | None = None,
     ) -> list[FrameState]:
         """Convert ARDY Core27 numpy arrays into a list of Root-Locked FrameStates."""
         global_rots, posed_joints = fk_core27(local_rot_mats, root_positions)
@@ -777,40 +801,63 @@ class ArdyRetargeter:
         )
         frame0_xz = np.asarray((float(root_positions[0, 0]), 0.0, float(root_positions[0, 2])), dtype=np.float64)
 
-        # 1) 相对偏航无缝衔接（覆盖 expressive / idle / turning / walking 全切换）：
-        # - preserve_relative_yaw=True（表演模式）：继承锚定朝向，超 ±25° 时温和回中；
-        # - idle_roomscale（平静待机，非刹停）：保留 ±14° 自然站姿微侧身，超 ±14°（如刚跳完舞）温和回正；
-        # - walking / turning / braking：第 0 帧严格继承残留偏航（0° 断崖），整段 smoothstep 缓归正前方。
+        # 1) 相对偏航无缝衔接（方案 2：原子过户给 BodyScheduler._yaw_rad，彻底消灭地板转盘回正）：
+        # - preserve_relative_yaw=True（表演/躺卧/起身）：严格固定地板参考角 start_theta，绝不触发 yaw_recenter，
+        #   杜绝仰面躺平触碰 root_heading 奇点时整个人在地上像黑胶唱片一样空转，也不限制自由转体；
+        # - idle_roomscale（站立待机）：<= ±14° 保留自然微侧身；若超出 ±14° 且调用方支持原子过户（out_yaw_handoff）
+        #   且骨盆直立（非平躺奇点），直接将偏航增量过户给 scheduler._yaw_rad，0° 拧回、0° 跳变；
+        # - walking / turning / braking（Root-Lock，防止与 scheduler._yaw_rad 双倍转身）：
+        #   站立态同样通过原子过户直接对齐 frame0_theta（0° 跳变、0° 拧回）；仅在未传 out_yaw_handoff（离线单测）
+        #   或躺卧奇点起步时回退到平滑 yaw_glide_return。
         idle_roomscale = (not preserve_relative_yaw) and (stabilize_mode == "idle") and (not is_braking)
         turning_roomscale = (not preserve_relative_yaw) and (stabilize_mode == "turning")
         free_yaw_mode = preserve_relative_yaw or idle_roomscale
-        yaw_recenter_thresh = math.radians(25.0 if preserve_relative_yaw else 14.0)
+        pelvis_up_y = float(global_rots[0, _IDX_HIPS][1, 1])
+        pelvis_upright = pelvis_up_y >= 0.65
 
-        start_theta = float(anchor_heading_rad) if (anchor_heading_rad is not None and free_yaw_mode) else frame0_theta
-        yaw_err = ((frame0_theta - start_theta + math.pi) % (2.0 * math.pi)) - math.pi
+        handoff_yaw_rad = 0.0
         yaw_recenter = 0.0
-        if free_yaw_mode and abs(yaw_err) > yaw_recenter_thresh:
-            max_yr = math.radians(_GLIDE_RETURN_MAX_YAW_DEG)
-            yaw_recenter = max(-max_yr, min(max_yr, yaw_err))
-
         entry_yaw_err = 0.0
         yaw_glide_return = 0.0
-        if not free_yaw_mode and anchor_heading_rad is not None:
-            raw_yaw_err = ((frame0_theta - float(anchor_heading_rad) + math.pi) % (2.0 * math.pi)) - math.pi
-            if abs(raw_yaw_err) > math.radians(1.0):
-                entry_yaw_err = raw_yaw_err
-                max_yr = math.radians(_GLIDE_RETURN_MAX_YAW_DEG)
-                yaw_glide_return = max(-max_yr, min(max_yr, entry_yaw_err))
+
+        if preserve_relative_yaw:
+            start_theta = float(anchor_heading_rad) if anchor_heading_rad is not None else frame0_theta
+        elif idle_roomscale:
+            start_theta = float(anchor_heading_rad) if anchor_heading_rad is not None else frame0_theta
+            yaw_err = ((frame0_theta - start_theta + math.pi) % (2.0 * math.pi)) - math.pi
+            if abs(yaw_err) > math.radians(14.0):
+                if out_yaw_handoff is not None and pelvis_upright:
+                    handoff_yaw_rad = yaw_err
+                    start_theta = start_theta + handoff_yaw_rad
+                else:
+                    max_yr = math.radians(_GLIDE_RETURN_MAX_YAW_DEG)
+                    yaw_recenter = max(-max_yr, min(max_yr, yaw_err))
+        else:
+            start_theta = frame0_theta
+            if anchor_heading_rad is not None:
+                raw_yaw_err = ((frame0_theta - float(anchor_heading_rad) + math.pi) % (2.0 * math.pi)) - math.pi
+                if abs(raw_yaw_err) > math.radians(1.0):
+                    if out_yaw_handoff is not None and pelvis_upright:
+                        handoff_yaw_rad = raw_yaw_err
+                    else:
+                        entry_yaw_err = raw_yaw_err
+                        max_yr = math.radians(_GLIDE_RETURN_MAX_YAW_DEG)
+                        yaw_glide_return = max(-max_yr, min(max_yr, entry_yaw_err))
+
+        if out_yaw_handoff is not None:
+            out_yaw_handoff.clear()
+            out_yaw_handoff.append(handoff_yaw_rad)
 
         # 2) Playspace 水平原点无缝衔接：
         # - allow_roomscale_xz=True：允许自然房间内重心移动（表演 0.75 m / 待机 0.18 m / 转身 0.16 m）；
+        #   表演期放宽至 0.65 m 贴近硬边界才温和回中，避免平躺（~0.50 m 骨盆后移）在地板上滑冰。
         # - allow_roomscale_xz=False（行走 / 刹停）：全部水平位移由 root_xz_origin 剥离并送入 vel_drive
         #   驱动 VRChat 线性摇杆，保证 1:1 锁脚；若有跨模式残留偏移（> 5 mm）则 smoothstep 缓归 (0, 0)。
         allow_roomscale_xz = preserve_relative_yaw or turning_roomscale or idle_roomscale
         if preserve_relative_yaw:
             roomscale_radius_m = _EXPRESSIVE_ROOMSCALE_RADIUS_M
-            recenter_thresh_m = 0.45
-            recenter_step_m = 0.30
+            recenter_thresh_m = 0.65
+            recenter_step_m = 0.25
         elif idle_roomscale:
             roomscale_radius_m = _IDLE_ROOMSCALE_RADIUS_M
             recenter_thresh_m = 0.14
@@ -969,6 +1016,7 @@ class ArdyRetargeter:
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
         out_anchors: list[tuple[float, tuple[float, float]]] | None = None,
+        out_yaw_handoff: list[float] | None = None,
     ) -> list[FrameState]:
         """Convert a ``/pcvr/step`` JSON ``pose`` dictionary into FrameStates."""
         local_rots = np.asarray(pose["local_rot_mats"], dtype=np.float64)
@@ -987,4 +1035,5 @@ class ArdyRetargeter:
             anchor_heading_rad=anchor_heading_rad,
             anchor_origin_xz=anchor_origin_xz,
             out_anchors=out_anchors,
+            out_yaw_handoff=out_yaw_handoff,
         )

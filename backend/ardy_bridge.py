@@ -31,6 +31,7 @@ from .ardy_retarget import (
     assess_chunk_health,
     compute_local_root_velocities,
     crossfade_frames,
+    rotate_frame_yaw,
     sample_chunk_at,
     sample_velocity_at,
 )
@@ -117,6 +118,7 @@ class _MotionChunk:
     start_offset_s: float = 0.0
     is_braking: bool = False
     is_rising: bool = False
+    yaw_handoff_rad: float = 0.0
 
     @property
     def duration_s(self) -> float:
@@ -261,8 +263,10 @@ class ArdyMotionBridge:
         # 让跨段融合期间新旧两段动作同时流动，彻底消除切换时的“冻结-硬拽”卡顿感。
         self._blend_from: FrameState | None = None
         self._blend_from_chunk: _MotionChunk | None = None
+        self._blend_from_yaw_offset_rad: float = 0.0
         self._blend_started_at: float | None = None
         self._blend_duration_s: float = max(0.0, settings.crossfade_ms / 1000.0)
+        self._pending_yaw_handoff_rad: float = 0.0
 
         self._explicit_prompt: str | None = None
         self._explicit_expires_at: float | None = None
@@ -311,7 +315,9 @@ class ArdyMotionBridge:
                 self._queued_after_next = None
                 self._blend_from = None
                 self._blend_from_chunk = None
+                self._blend_from_yaw_offset_rad = 0.0
                 self._blend_started_at = None
+                self._pending_yaw_handoff_rad = 0.0
                 self._rising_chain_len = 0
                 self._gen_ms_ema = None
             else:
@@ -444,7 +450,9 @@ class ArdyMotionBridge:
             self._queued_after_next = None
             self._blend_from = None
             self._blend_from_chunk = None
+            self._blend_from_yaw_offset_rad = 0.0
             self._blend_started_at = None
+            self._pending_yaw_handoff_rad = 0.0
             self._explicit_prompt = None
             self._explicit_expires_at = None
             self._pending_reset = True
@@ -484,6 +492,13 @@ class ArdyMotionBridge:
 
     def _activate_chunk_locked(self, chunk: _MotionChunk, now: float) -> None:
         prev_chunk = self._current_chunk
+        handoff = float(chunk.yaw_handoff_rad)
+        if abs(handoff) > 1e-9:
+            # 原子朝向过户：新段局部系已旋转 -handoff，待发给 scheduler._yaw_rad 累加 +handoff 抵消；
+            # 同步把上一帧快照也转到新局部系，确保接缝差距检测与跨段融合完全在同坐标系下进行。
+            self._pending_yaw_handoff_rad += handoff
+            if self._last_sampled_frame is not None:
+                self._last_sampled_frame = rotate_frame_yaw(self._last_sampled_frame, -handoff)
         # 衡量全 6 设备（含双手控制器）的位置接缝差 + HMD 四元数角差 + 稳像模式切换：
         # 同模式真神经接力（<4 cm 且 HMD <5°）走 0 ms 原生直拼不糊动作；跨模式/大角差用动态融合平滑吸收。
         seam_gap_m = 0.0
@@ -538,11 +553,13 @@ class ArdyMotionBridge:
                 if (not was_blending and prev_chunk is not None and prev_chunk.started_at is not None and prev_chunk.frames)
                 else None
             )
+            self._blend_from_yaw_offset_rad = -handoff if self._blend_from_chunk is not None else 0.0
             self._blend_started_at = now
             self._blend_duration_s = blend_ms / 1000.0
         else:
             self._blend_from = None
             self._blend_from_chunk = None
+            self._blend_from_yaw_offset_rad = 0.0
             self._blend_started_at = None
             self._blend_duration_s = 0.0
         chunk.started_at = now - max(0.0, float(chunk.start_offset_s))
@@ -601,19 +618,29 @@ class ArdyMotionBridge:
                         if prev_c is not None and prev_c.started_at is not None:
                             prev_elapsed = min(prev_c.duration_s, max(0.0, now - prev_c.started_at))
                             from_frame = sample_chunk_at(prev_c.frames, prev_elapsed, fps=prev_c.fps)
+                            if abs(self._blend_from_yaw_offset_rad) > 1e-9:
+                                from_frame = rotate_frame_yaw(from_frame, self._blend_from_yaw_offset_rad)
                         else:
                             from_frame = self._blend_from
                         frame = crossfade_frames(from_frame, frame, progress)
                     else:
                         self._blend_from = None
                         self._blend_from_chunk = None
+                        self._blend_from_yaw_offset_rad = 0.0
                         self._blend_started_at = None
                 else:
                     self._blend_from = None
                     self._blend_from_chunk = None
+                    self._blend_from_yaw_offset_rad = 0.0
                     self._blend_started_at = None
 
             self._last_sampled_frame = frame
+            handoff_out = self._pending_yaw_handoff_rad
+            if abs(handoff_out) > 1e-9:
+                self._pending_yaw_handoff_rad = 0.0
+                out_frame = frame.clone()
+                out_frame.yaw_handoff_rad = handoff_out
+                return out_frame
             return frame
 
     def snapshot(self) -> dict[str, Any]:
@@ -990,6 +1017,7 @@ class ArdyMotionBridge:
                 inherited_heading = anc_h
 
         frame_anchors: list[tuple[float, tuple[float, float]]] = []
+        yaw_handoff_out: list[float] = []
         effective_stab_mode = "expressive" if rising_to_stand else stab_mode
         frames = self.retargeter.retarget_pose_dict(
             pose_dict,
@@ -1000,6 +1028,7 @@ class ArdyMotionBridge:
             anchor_heading_rad=inherited_heading,
             anchor_origin_xz=inherited_origin,
             out_anchors=frame_anchors,
+            out_yaw_handoff=yaw_handoff_out,
         )
         # 刹停段属于动态屈膝卸力动作，起身段起步处于低胯/平躺姿态，均不可套用平静待机的 0.80 弯腰看门狗。
         if rising_to_stand:
@@ -1044,6 +1073,7 @@ class ArdyMotionBridge:
             target_speed_mps=live_speed,
             is_braking=braking_from_walk,
             is_rising=rising_to_stand,
+            yaw_handoff_rad=float(yaw_handoff_out[0]) if yaw_handoff_out else 0.0,
         )
         gen_ms = resp.get("generation_ms")
         now_done = self._clock()
@@ -1236,14 +1266,20 @@ class CompositeIdleSource:
                 return None
 
             out = frame
+            handoff_yaw = float(getattr(frame, "yaw_handoff_rad", 0.0) or 0.0)
             if self._handoff_from is not None and self._handoff_started_at is not None:
+                if abs(handoff_yaw) > 1e-9:
+                    self._handoff_from = rotate_frame_yaw(self._handoff_from, -handoff_yaw)
                 progress = (now - self._handoff_started_at) / self._crossfade_s
                 if progress < 1.0:
                     out = crossfade_frames(self._handoff_from, frame, progress)
+                    out.yaw_handoff_rad = handoff_yaw
                 else:
                     self._handoff_from = None
                     self._handoff_started_at = None
-            self._last_frame = out
+            last_copy = out.clone()
+            last_copy.yaw_handoff_rad = 0.0
+            self._last_frame = last_copy
             return out
 
     def snapshot(self) -> dict[str, Any]:

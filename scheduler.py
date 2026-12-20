@@ -1081,6 +1081,12 @@ class BodyScheduler:
             self._idle_relay_error = f"idle VMC frame rejected: {exc}"
             return
         self._frame = frame
+        handoff = float(getattr(frame, "yaw_handoff_rad", 0.0) or 0.0)
+        if math.isfinite(handoff) and abs(handoff) > 1e-9:
+            # 原子接收来自 ARDY 的自由偏航过户：与帧内 align_theta 等量对冲，SteamVR 最终朝向变化严格为 0°。
+            self._yaw_rad += handoff
+            self._yaw_target_rad += handoff
+            frame.yaw_handoff_rad = 0.0
         self._idle_relay_applied = True
         self._idle_relay_error = None
 
