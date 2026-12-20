@@ -1096,3 +1096,141 @@ def test_zero_freeze_prompt_switch_near_chunk_end_and_natural_braking_prompt():
     # Next poll 100ms later must NOT treat braking prompt as active_mismatch!
     now[0] = 12.60
     assert bridge.step_once_for_test() is False
+
+
+def test_low_hip_natural_standup_transition_and_antistuck_reanchor():
+    """Exiting lying/crouching expressive pose must generate natural free-mode rising chunks
+    without hitting idle_crouch_drift watchdog, return smoothly to calm idle once upright,
+    and trigger an 800 ms anti-stuck reanchor if still low after 2 rising chunks."""
+    floor_y = float(min(CORE27_NEUTRAL_JOINTS[22, 1], CORE27_NEUTRAL_JOINTS[26, 1]))
+    stand_y = -floor_y
+
+    def _pose_with_root_y(y0: float, y1: float) -> dict[str, Any]:
+        pose = _make_fake_pose(frames=40)
+        for i in range(40):
+            t = i / 39.0
+            pose["root_positions"][i][1] = y0 + (y1 - y0) * t
+        return pose
+
+    class _ScriptedRiseClient:
+        def __init__(self, y_pairs: list[tuple[float, float]]) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self._pairs = list(y_pairs)
+            self._seq = 0
+
+        def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+            self.calls.append(dict(payload))
+            idx = min(self._seq, len(self._pairs) - 1)
+            self._seq += 1
+            y0, y1 = self._pairs[idx]
+            return {
+                "ok": True,
+                "seq": self._seq,
+                "fps": 20.0,
+                "branch_frame": payload.get("branch_frame"),
+                "pose": _pose_with_root_y(y0, y1),
+            }
+
+    # Case A: lying -> 1st rise reaches crouch -> 2nd rise still crouched -> 3rd triggers anti-stuck reset
+    now = [100.0]
+    client_a = _ScriptedRiseClient([
+        (stand_y, stand_y),  # seq 1: initial standing idle
+        (stand_y, 0.0),      # seq 2: explicit lie-down (ends at hip_ratio ~ 0.26 < 0.45)
+        (0.0, 0.45),         # seq 3: rising #1 (lying -> crouch, hip_ratio ~ 0.61 < 0.82)
+        (0.45, 0.45),        # seq 4: rising #2 (stuck crouching)
+        (stand_y, stand_y),  # seq 5: anti-stuck reanchor back to upright
+    ])
+    bridge_a = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, prefetch_lead_s=0.90),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        client=client_a,
+        clock=lambda: now[0],
+    )
+    assert bridge_a.step_once_for_test() is True
+    assert bridge_a.latest_frame() is not None
+
+    # Lie down explicitly
+    bridge_a.set_prompt("A person lies flat on their back on the floor.", duration_s=1.2)
+    now[0] += 0.20
+    assert bridge_a.step_once_for_test() is True
+    # Promote lying chunk (branch_frame=16 -> 0.80 s)
+    now[0] += 0.70
+    assert bridge_a.latest_frame() is not None
+    assert bridge_a._current_chunk is not None and bridge_a._current_chunk.seq == 2
+
+    # Explicit prompt expires -> advance into prefetch window -> MUST generate lying-push-up rising chunk #1!
+    now[0] += 1.25
+    assert bridge_a.step_once_for_test() is True
+    assert client_a.calls[-1]["reset_history"] is False
+    assert client_a.calls[-1]["constraint_mode"] == "free"
+    assert client_a.calls[-1]["history_frames"] == 4
+    assert "lying on the floor" in client_a.calls[-1]["prompt"]
+    assert bridge_a.snapshot()["rejected_chunks"] == 0
+    assert bridge_a._next_chunk is not None and bridge_a._next_chunk.is_rising is True
+
+    # Promote rising #1 -> must NOT self-interrupt while playing!
+    now[0] += 0.80
+    assert bridge_a.latest_frame() is not None
+    assert bridge_a._current_chunk is not None and bridge_a._current_chunk.is_rising is True
+    assert bridge_a.step_once_for_test() is False
+
+    # Prefetch after rising #1 (ended crouching ~0.61) -> rising #2 uses crouching prompt!
+    now[0] += 1.20
+    assert bridge_a.step_once_for_test() is True
+    assert client_a.calls[-1]["reset_history"] is False
+    assert client_a.calls[-1]["constraint_mode"] == "free"
+    assert "from crouching" in client_a.calls[-1]["prompt"]
+    assert bridge_a._next_chunk is not None and bridge_a._next_chunk.is_rising is True
+
+    # Promote rising #2 -> still crouched at end -> anti-stuck fallback resets cleanly!
+    now[0] += 0.85
+    assert bridge_a.latest_frame() is not None
+    now[0] += 1.20
+    assert bridge_a.step_once_for_test() is True
+    assert client_a.calls[-1]["reset_history"] is True
+    assert "stands calmly" in client_a.calls[-1]["prompt"]
+    assert bridge_a._next_chunk is not None and bridge_a._next_chunk.reanchored is True
+    assert bridge_a._next_chunk.is_rising is False
+    assert bridge_a.snapshot()["reanchor_count"] == 1
+    assert bridge_a._rising_chain_len == 0
+
+    # Case B: lying -> 1st rise succeeds upright -> next chunk seamlessly resumes calm idle waypoints!
+    now_b = [200.0]
+    client_b = _ScriptedRiseClient([
+        (stand_y, stand_y),  # seq 1: standing idle
+        (stand_y, 0.0),      # seq 2: lying down
+        (0.0, stand_y),      # seq 3: rising #1 reaches upright (hip_ratio = 1.0)
+        (stand_y, stand_y),  # seq 4: calm idle waypoints
+    ])
+    bridge_b = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, prefetch_lead_s=0.90),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        client=client_b,
+        clock=lambda: now_b[0],
+    )
+    assert bridge_b.step_once_for_test() is True
+    assert bridge_b.latest_frame() is not None
+    bridge_b.set_prompt("A person lies flat on the floor.", duration_s=1.2)
+    now_b[0] += 0.20
+    assert bridge_b.step_once_for_test() is True
+    now_b[0] += 0.70
+    assert bridge_b.latest_frame() is not None
+    now_b[0] += 1.25
+    assert bridge_b.step_once_for_test() is True
+    assert bridge_b._next_chunk is not None and bridge_b._next_chunk.is_rising is True
+    now_b[0] += 0.80
+    assert bridge_b.latest_frame() is not None
+    now_b[0] += 1.20
+    assert bridge_b.step_once_for_test() is True
+    assert client_b.calls[-1]["reset_history"] is False
+    assert client_b.calls[-1]["constraint_mode"] == "waypoints"
+    assert "stands calmly" in client_b.calls[-1]["prompt"]
+    assert bridge_b._next_chunk is not None and bridge_b._next_chunk.is_rising is False
+    assert bridge_b._next_chunk.stabilize_mode == "idle"
+    assert bridge_b._rising_chain_len == 0
+    assert bridge_b.snapshot()["rejected_chunks"] == 0

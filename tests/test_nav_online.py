@@ -5693,5 +5693,79 @@ class Batch5BOnlineFixesTest(unittest.TestCase):
             self.assertEqual(len(delegate_calls), 1)
 
 
+class ExtremeHmdPoseGuardTest(unittest.TestCase):
+    """头显大倾角（平躺/深鞠躬）、低蹲高度与大幅房间偏移必须暂停关键帧入图，且不影响正常行走/旧测试桩。"""
+
+    @staticmethod
+    def _rot_x(deg: float) -> np.ndarray:
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], float)
+
+    @staticmethod
+    def _rot_z(deg: float) -> np.ndarray:
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], float)
+
+    def _make_nav(self) -> OnlineNavigator:
+        return OnlineNavigator(
+            cfg=OnlineNavConfig(decoupled=False, loop_closure=False),
+            motion_history=lambda: (),
+            send_move=lambda *a, **kw: None,
+            send_turn=lambda *a, **kw: None,
+            stop_motion=lambda: None,
+            drive_block_reason=lambda: None,
+        )
+
+    def test_tilt_low_head_and_roomscale_offset_detection(self) -> None:
+        from types import SimpleNamespace
+
+        nav = self._make_nav()
+        # 1) 启动时处于平躺看天花板（+85° 仰角，y=0.17）→ 立刻拦截且绝不把站立参考锁死在地板高度
+        r_ceil = hmd_to_base_rotation(self._rot_x(85.0))
+        sens = SimpleNamespace(last_hmd_position=np.array([0.0, 0.17, 0.0]))
+        self.assertEqual(nav._is_extreme_hmd_pose(r_ceil, sens, 1.0), (True, "extreme_tilt"))
+        self.assertIsNone(nav._hmd_standing_ref)
+
+        # 2) 起身站直并偏航 45° → 通过并锁定站立参考 (0, 1.50, 0)
+        r_stand = hmd_to_base_rotation(hmd_yaw(45.0))
+        sens.last_hmd_position = np.array([0.0, 1.50, 0.0])
+        self.assertEqual(nav._is_extreme_hmd_pose(r_stand, sens, 2.0), (False, None))
+        assert nav._hmd_standing_ref is not None
+        np.testing.assert_allclose(nav._hmd_standing_ref, [0.0, 1.50, 0.0])
+
+        # 3) 正常行走/待机（25° 轻微低头 + 18 cm 重心晃动）→ 放行
+        r_mild = hmd_to_base_rotation(hmd_yaw(-30.0) @ self._rot_x(-25.0))
+        sens.last_hmd_position = np.array([0.15, 1.42, -0.10])
+        self.assertEqual(nav._is_extreme_hmd_pose(r_mild, sens, 3.0), (False, None))
+
+        # 4) 深鞠躬（-60° 俯角）与大侧倾（50° 滚转）→ extreme_tilt 暂停建图
+        self.assertEqual(
+            nav._is_extreme_hmd_pose(hmd_to_base_rotation(self._rot_x(-60.0)), sens, 4.0),
+            (True, "extreme_tilt"),
+        )
+        self.assertEqual(
+            nav._is_extreme_hmd_pose(hmd_to_base_rotation(self._rot_z(50.0)), sens, 4.5),
+            (True, "extreme_tilt"),
+        )
+
+        # 5) 保持平视但深蹲/坐地（y=0.80 < 0.72 * 1.50 = 1.08）→ low_head 暂停建图
+        sens.last_hmd_position = np.array([0.05, 0.80, 0.05])
+        self.assertEqual(nav._is_extreme_hmd_pose(r_stand, sens, 5.0), (True, "low_head"))
+
+        # 6) 表演大跨步水平偏移 > 0.40 m（SLAM DR 未叠加 playspace 平移）→ roomscale_offset 暂停建图
+        sens.last_hmd_position = np.array([0.55, 1.48, 0.0])
+        self.assertEqual(nav._is_extreme_hmd_pose(r_stand, sens, 6.0), (True, "roomscale_offset"))
+
+        # 7) 缺失 last_hmd_position 的旧测试桩站立帧保持兼容放行
+        self.assertEqual(nav._is_extreme_hmd_pose(r_stand, SimpleNamespace(), 7.0), (False, None))
+
+        # 8) status() 外显诊断计数与当前原因
+        st = nav.status()
+        self.assertEqual(st["kf_extreme_pose_skipped"], 0)
+        self.assertIsNone(st["extreme_pose_reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

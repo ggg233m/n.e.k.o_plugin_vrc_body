@@ -86,6 +86,15 @@ def hmd_to_base_rotation(r_hmd: np.ndarray) -> np.ndarray:
     return C_BASE.T @ np.asarray(r_hmd, float).reshape(3, 3) @ C_BASE
 
 
+# 极端头显姿态建图暂停门限：
+# - 倾角 > 40°（r_ob[2,2] == cos(tilt) < 0.766）：平躺看天花板、深鞠躬盯脚面、倒立/翻滚；
+# - 头显高度 < 0.72 × 站立参考高度：下蹲/坐地/平躺（nav_mapping 按站立 cam_h 投影高度，低头会错移地/墙高程）；
+# - 房间水平偏移 > 0.40 m：表演大幅位移/躺卧头移（超过正常待机/行走/转身范围，且 DR 未叠加 playspace 平移）。
+_EXTREME_TILT_COS = math.cos(math.radians(40.0))
+_EXTREME_LOW_HEAD_RATIO = 0.72
+_EXTREME_ROOMSCALE_OFFSET_M = 0.40
+
+
 _SCIPY_PREWARM_LOCK = threading.Lock()
 _SCIPY_PREWARM_STARTED = False
 
@@ -2173,6 +2182,9 @@ class OnlineNavigator:
         self._kf_frozen = 0
         self._kf_fast_turn = 0
         self._kf_airborne_skipped = 0
+        self._kf_extreme_pose_skipped = 0
+        self._extreme_pose_reason: str | None = None
+        self._hmd_standing_ref: np.ndarray | None = None
         self._kf_lr_mismatch_skipped = 0
         self._kf_frozen_frame_skipped = 0
         self._last_kf_stereo_fp: tuple[tuple[int, int], int, int] | None = None
@@ -2604,6 +2616,7 @@ class OnlineNavigator:
                     "kf_frozen": int(self._kf_frozen),
                     "kf_fast_turn": int(self._kf_fast_turn),
                     "kf_airborne_skipped": int(self._kf_airborne_skipped),
+                    "kf_extreme_pose_skipped": int(self._kf_extreme_pose_skipped),
                     "kf_lr_mismatch_skipped": int(self._kf_lr_mismatch_skipped),
                     "kf_frozen_frame_skipped": int(self._kf_frozen_frame_skipped),
                     "kf_dashboard_skipped": int(self._kf_dashboard_skipped),
@@ -4466,6 +4479,8 @@ class OnlineNavigator:
                             jump_seq_snap = int(self._yaw_jump_seq)
                             T_img = T.copy()
                             T_img[:3, :3] = r_img
+                            extreme_pose, extreme_reason = self._is_extreme_hmd_pose(r_img, sensors, tick)
+                            self._extreme_pose_reason = extreme_reason
                             if c.decoupled:
                                 # 只交接，不在这里算视差（见 _stereo_worker_loop）。
                                 # 关键帧判定也在这里做：它按 tick 算位移/转角/时长，
@@ -4498,6 +4513,12 @@ class OnlineNavigator:
                                         policy.undo()
                                         kf_kind = None
                                         self._kf_airborne_skipped += 1
+                                    elif kf_kind is not None and extreme_pose:
+                                        # 头显大倾角（>40° 如平躺看天花板/深鞠躬）、低蹲/躺卧（<0.72×站立高）或
+                                        # 大幅房间偏移（>0.40 m，SLAM DR 未叠加 playspace 平移）时暂停关键帧入图。
+                                        policy.undo()
+                                        kf_kind = None
+                                        self._kf_extreme_pose_skipped += 1
                                 self._stereo_seq += 1
                                 # pair[0] 已是左目灰度，job[4] 留 None 避免重复 RGB2GRAY；
                                 # 末尾附带采集时刻的 yaw_rate_dps，避免异步消费时读到 ~80 ms 后的新值。
@@ -4575,6 +4596,10 @@ class OnlineNavigator:
                                     policy.undo()
                                     kf_kind = None
                                     self._kf_airborne_skipped += 1
+                                elif kf_kind is not None and extreme_pose:
+                                    policy.undo()
+                                    kf_kind = None
+                                    self._kf_extreme_pose_skipped += 1
                             if kf_kind is not None and not stereo_lr_consistent(pair[0], pair[1])[0]:
                                 policy.undo()
                                 kf_kind = None
@@ -4867,6 +4892,44 @@ class OnlineNavigator:
         if math.isfinite(vy) and abs(vy) > 0.5 and -0.5 <= vy_age <= 0.35:
             return True
         return False
+
+    def _is_extreme_hmd_pose(self, r_ob: np.ndarray, sensors: Any, tick: float) -> tuple[bool, str | None]:
+        """判定当前 HMD 姿态是否处于极端倾角、低蹲/躺卧或大幅房间偏移状态。
+
+        任一条件触发时应暂停关键帧入图：
+        1. ``r_ob[2, 2] < cos(40°)``：俯仰/滚转合倾角超过 40°（平躺看天花板、深鞠躬、翻滚）；
+        2. ``hmd_y < 0.72 * standing_ref_y``：高度显著低于站立参考（建图按固定站立 ``cam_h`` 投影，低头会错移地/墙高程）；
+        3. ``hypot(dx, dz) > 0.40 m``：相对站立参考水平偏移过大（``DeadReckoner`` 未叠加 SteamVR 房间平移，防重影墙）。
+        """
+        cos_tilt = float(r_ob[2, 2])
+        if not math.isfinite(cos_tilt) or cos_tilt < _EXTREME_TILT_COS:
+            return True, "extreme_tilt"
+
+        hp_raw = getattr(sensors, "last_hmd_position", None)
+        if hp_raw is not None:
+            try:
+                hp = np.asarray(hp_raw, dtype=float).reshape(3)
+            except (TypeError, ValueError):
+                hp = None
+            if hp is not None and bool(np.all(np.isfinite(hp))):
+                airborne = self._is_airborne(tick)
+                ref = self._hmd_standing_ref
+                if ref is None:
+                    # 仅在站直且未离地（倾角 <= ~25°、头高 >= 0.6 m）时锁定站立参考，避免平躺/深蹲启动锁错基准。
+                    if cos_tilt >= 0.90 and float(hp[1]) >= 0.60 and not airborne:
+                        self._hmd_standing_ref = hp.copy()
+                        ref = self._hmd_standing_ref
+                elif cos_tilt >= 0.94 and not airborne and float(hp[1]) > float(ref[1]) + 0.10:
+                    # 若启动时略微弯腰锁低了参考，站直后自动抬升到真实站立高度。
+                    self._hmd_standing_ref = hp.copy()
+                    ref = self._hmd_standing_ref
+
+                if ref is not None:
+                    if float(hp[1]) < float(ref[1]) * _EXTREME_LOW_HEAD_RATIO:
+                        return True, "low_head"
+                    if math.hypot(float(hp[0] - ref[0]), float(hp[2] - ref[2])) > _EXTREME_ROOMSCALE_OFFSET_M:
+                        return True, "roomscale_offset"
+        return False, None
 
     def _pose_gap_s(self, t_kf: float) -> float | None:
         """这一帧采集时，OSC 速度已静默多久（秒）；None = 还没收到过样本。"""
@@ -9224,6 +9287,8 @@ class OnlineNavigator:
                 else "refresh_and_repeat"),
             "keyframes_deferred": 0 if self._kf_policy is None else self._kf_policy.deferred,
             "kf_airborne_skipped": int(self._kf_airborne_skipped),
+            "kf_extreme_pose_skipped": int(self._kf_extreme_pose_skipped),
+            "extreme_pose_reason": self._extreme_pose_reason,
             "kf_lr_mismatch_skipped": int(self._kf_lr_mismatch_skipped),
             "kf_frozen_frame_skipped": int(self._kf_frozen_frame_skipped),
             "kf_dashboard_skipped": int(self._kf_dashboard_skipped),

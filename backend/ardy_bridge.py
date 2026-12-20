@@ -24,7 +24,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from ..config import BodyProfile, SafetyConfig
-from ..model import FrameState
+from ..model import FrameState, neutral_frame
 from ..motion import smoothstep
 from .ardy_retarget import (
     ArdyRetargeter,
@@ -37,6 +37,8 @@ from .ardy_retarget import (
 
 
 DEFAULT_ARDY_PROMPT = "A person stands calmly with relaxed arms."
+_CANONICAL_HIP_Y = float(neutral_frame().devices["hip"].position[1])
+_LOW_HIP_RISE_MAX_CHAIN = 2
 _OPEN_HAND_KEYWORDS = ("wave", "waving", "clap", "clapping", "high five", "high-five", "salute", "open hand", "palm", "jumping jack")
 _FIST_HAND_KEYWORDS = ("box", "punch", "fist", "jab", "uppercut", "martial", "karate", "kung fu", "kick", "fight", "flex")
 
@@ -111,6 +113,7 @@ class _MotionChunk:
     target_speed_mps: float = 0.0
     start_offset_s: float = 0.0
     is_braking: bool = False
+    is_rising: bool = False
 
     @property
     def duration_s(self) -> float:
@@ -265,6 +268,7 @@ class ArdyMotionBridge:
         self._pending_reset = False
 
         self._chain_len = 0
+        self._rising_chain_len = 0
         self._reanchor_count = 0
         self._rejected_chunks = 0
         self._last_reject_reason: str | None = None
@@ -304,6 +308,7 @@ class ArdyMotionBridge:
                 self._blend_from = None
                 self._blend_from_chunk = None
                 self._blend_started_at = None
+                self._rising_chain_len = 0
             else:
                 if changed:
                     self._state = "loading" if self._service_ready else "offline"
@@ -440,6 +445,7 @@ class ArdyMotionBridge:
             self._pending_reset = True
             self._urgent_cutover = False
             self._chain_len = 0
+            self._rising_chain_len = 0
             self._session_id = uuid.uuid4().hex
         self._wakeup.set()
         return {"accepted": True, "ardy": self.snapshot()}
@@ -653,7 +659,12 @@ class ArdyMotionBridge:
             and explicit is None
             and (
                 cur.regime != regime
-                or (not cur.explicit and not (cur.is_braking and regime == "idle") and cur.prompt != prompt)
+                or (
+                    not cur.explicit
+                    and not (cur.is_braking and regime == "idle")
+                    and not (cur.is_rising and regime == "idle")
+                    and cur.prompt != prompt
+                )
                 or speed_diverged
             )
         )
@@ -662,7 +673,14 @@ class ArdyMotionBridge:
             and nxt.regime == regime
             and (
                 explicit is not None
-                or (not nxt.explicit and (nxt.prompt == prompt or (nxt.is_braking and regime == "idle")))
+                or (
+                    not nxt.explicit
+                    and (
+                        nxt.prompt == prompt
+                        or (nxt.is_braking and regime == "idle")
+                        or (nxt.is_rising and regime == "idle")
+                    )
+                )
             )
             and (regime != "walking" or abs(live_speed - nxt.target_speed_mps) < 0.70)
         )
@@ -708,10 +726,11 @@ class ArdyMotionBridge:
         if not need_chunk:
             return False
 
-        # 周期性洁净重锚：限制自回归链条长度（待机默认 5 段 ≈ 10s，移动 12 段 ≈ 24s），
-        # 彻底防止长时自回归累积漂移导致弯腰与高频抽搐；切回洁净先验时走 450ms 平滑淡入淡出。
+        # 周期性洁净重锚：限制自回归链条长度（待机默认 10 段 ≈ 20s，移动 15 段 ≈ 30s），
+        # 彻底防止长时自回归累积漂移导致弯腰与高频抽搐；切回洁净先验时走平滑淡入淡出。
         with self._lock:
             chain_len = self._chain_len
+            rising_chain_len = self._rising_chain_len
         chain_limit = self.settings.max_idle_chain if regime == "idle" else self.settings.max_moving_chain
         periodic_reanchor = (
             not pending_reset
@@ -721,46 +740,13 @@ class ArdyMotionBridge:
             and chain_len >= chain_limit
         )
         do_reset = bool(pending_reset or periodic_reanchor)
-        # 静止显式表演用 free 2-pass 纯文本 CFG；原地转身用 heading_only（仅约束朝向角、放开 root_xz
-        # 让 ARDY 自然直立迈步）；行走/刹停/待机用原生风格稀疏路点 waypoints（walking 每 8 帧、刹停
-        # 放开前段减速自由前倾卸力、idle 每 1 s 轻锚），配合 vel_drive 闭环反驱兼顾高自由度与 0 脚滑。
         expressive_stationary = bool(explicit is not None and regime == "idle")
-        if expressive_stationary:
-            constraint_mode = "free"
-        elif regime == "turning":
-            constraint_mode = "heading_only"
-        else:
-            constraint_mode = "waypoints"
 
-        # 行走/慢跑切回静止时注入自然刹车提示词（搭配 pcvr.py 真实减速度斜坡），
-        # 让 ARDY 生成带轻微前倾卸力与 1-2 步刹停的真实停步动作，而不是僵直倒拉。
-        braking_from_walk = bool(
-            not do_reset
-            and explicit is None
-            and cur is not None
-            and cur.regime == "walking"
-            and regime == "idle"
-            and cur.target_speed_mps >= 0.70
-        )
-        if braking_from_walk:
-            if cur is not None and cur.target_speed_mps >= 2.0:
-                prompt = "A person slows down from jogging with a brief natural forward lean and two braking steps, then stands calmly upright."
-            else:
-                prompt = "A person slows down from walking with a natural stopping step and stands calmly upright."
-
-        # 真无缝切换（对齐 NVIDIA ARDY 官方 DEFAULT_HISTORY_CROP_LENGTH=4）：
-        # 切换提示词或表演续段均采用 4 帧短历史，既由 ARDY 神经网络按物理力学生成自然衔接，
-        # 又摆脱 20 帧旧动作惯性与 3-pass 根约束阻力，同时命中更快的 2-pass Graph-Replay（~160ms）。
-        prompt_or_regime_changed = (
-            cur is not None and (cur.prompt != prompt or cur.regime != regime)
-        )
+        # 先确定本次神经分支的目标段与帧号，便于准确检查分支瞬间的骨盆高度（平躺/坐地/深蹲自然起身过渡）。
         branch_frame: int | None = None
         branch_seq: int | None = None
         branch_target: _MotionChunk | None = cur
-        history_frames: int | None = None
-        if not do_reset and cur is not None:
-            if prompt_or_regime_changed or expressive_stationary:
-                history_frames = max(4, (int(self.settings.switch_history_frames) // 4) * 4)
+        if not pending_reset and cur is not None:
             if (urgent or regime_changed) and cur.started_at is not None and cur.seq > 0:
                 cur_elapsed = max(0.0, now - cur.started_at)
                 cur_rem = cur.duration_s - cur_elapsed
@@ -797,6 +783,83 @@ class ArdyMotionBridge:
                     max_frames = max(4, (len(cur.frames) // 4) * 4)
                     branch_frame = min(max_frames, max(4, raw_bf))
                     branch_seq = cur.seq
+
+        # 行走/慢跑切回静止时注入自然刹车提示词（搭配 pcvr.py 真实减速度斜坡），
+        # 让 ARDY 生成带轻微前倾卸力与 1-2 步刹停的真实停步动作，而不是僵直倒拉。
+        braking_from_walk = bool(
+            not do_reset
+            and explicit is None
+            and cur is not None
+            and cur.regime == "walking"
+            and regime == "idle"
+            and cur.target_speed_mps >= 0.70
+        )
+        if braking_from_walk:
+            if cur is not None and cur.target_speed_mps >= 2.0:
+                prompt = "A person slows down from jogging with a brief natural forward lean and two braking steps, then stands calmly upright."
+            else:
+                prompt = "A person slows down from walking with a natural stopping step and stands calmly upright."
+
+        # 低胯/躺卧自然起身过渡：退出平躺/坐地/深蹲/深鞠躬回到 idle 时，不能直接切平静待机（会被
+        # idle_crouch_drift(0.80) 看门狗拦下后硬重置弹起），而是先走 free 约束 + 自然起身提示词，
+        # 最多允许连续 2 段（~4 s）自然撑地/起身，仍未站起则触发 800 ms 平滑防卡死重锚。
+        rising_to_stand = False
+        rising_reanchor = False
+        if (
+            not pending_reset
+            and explicit is None
+            and regime == "idle"
+            and not braking_from_walk
+            and branch_target is not None
+            and branch_target.frames
+        ):
+            sample_idx = (
+                min(len(branch_target.frames) - 1, max(0, int(branch_frame) - 1))
+                if isinstance(branch_frame, int)
+                else len(branch_target.frames) - 1
+            )
+            hip_y = float(branch_target.frames[sample_idx].devices["hip"].position[1])
+            rest_hip_y = _CANONICAL_HIP_Y * (self.retargeter.profile.height_m / 1.50)
+            hip_ratio = hip_y / max(0.2, rest_hip_y)
+            low_hip_thresh = (
+                0.82
+                if (branch_target.explicit or branch_target.is_rising or branch_target.is_braking)
+                else 0.76
+            )
+            if hip_ratio < low_hip_thresh:
+                if rising_chain_len < _LOW_HIP_RISE_MAX_CHAIN:
+                    rising_to_stand = True
+                    periodic_reanchor = False
+                    do_reset = False
+                    if hip_ratio < 0.45:
+                        prompt = "A person pushes up smoothly with their hands from lying on the floor and stands back up calmly upright."
+                    else:
+                        prompt = "A person rises smoothly from crouching to standing calmly upright."
+                else:
+                    do_reset = True
+                    rising_reanchor = True
+
+        # 静止显式表演与低胯自然起身用 free 2-pass 纯文本 CFG；原地转身用 heading_only；
+        # 行走/刹停/待机用原生风格稀疏路点 waypoints，配合 vel_drive 闭环反驱兼顾高自由度与 0 脚滑。
+        if expressive_stationary or rising_to_stand:
+            constraint_mode = "free"
+        elif regime == "turning":
+            constraint_mode = "heading_only"
+        else:
+            constraint_mode = "waypoints"
+
+        # 真无缝切换（对齐 NVIDIA ARDY 官方 DEFAULT_HISTORY_CROP_LENGTH=4）：
+        # 切换提示词、表演续段或低胯起身均采用 4 帧短历史，摆脱 20 帧旧姿态惯性，同时命中更快 2-pass Graph-Replay。
+        prompt_or_regime_changed = (
+            cur is not None and (cur.prompt != prompt or cur.regime != regime)
+        )
+        history_frames: int | None = None
+        if do_reset:
+            branch_frame = None
+            branch_seq = None
+        elif cur is not None:
+            if prompt_or_regime_changed or expressive_stationary or rising_to_stand:
+                history_frames = max(4, (int(self.settings.switch_history_frames) // 4) * 4)
 
         # 身高步幅比例补偿：ARDY 源骨架高 1.806 m，retargeter 会将所有步幅乘以 _scale（1.50 m 档为 0.8314）。
         # 若直接把 VRChat 世界速度原样喂给 ARDY，缩放后的脚底后蹬速度只有实际移速的 ~75-80%（持续脚滑）；
@@ -871,18 +934,24 @@ class ArdyMotionBridge:
                 inherited_heading = anc_h
 
         frame_anchors: list[tuple[float, tuple[float, float]]] = []
+        effective_stab_mode = "expressive" if rising_to_stand else stab_mode
         frames = self.retargeter.retarget_pose_dict(
             pose_dict,
-            stabilize_mode=stab_mode,
+            stabilize_mode=effective_stab_mode,
             hand_pose=_prompt_hand_pose(prompt),
-            preserve_relative_yaw=expressive_stationary,
+            preserve_relative_yaw=(expressive_stationary or rising_to_stand),
             is_braking=braking_from_walk,
             anchor_heading_rad=inherited_heading,
             anchor_origin_xz=inherited_origin,
             out_anchors=frame_anchors,
         )
-        # 刹停段属于动态屈膝卸力动作，不能套用平静待机的 0.80 弯腰看门狗（实测急停屈膝可达 0.76）。
-        health_mode = "walking" if braking_from_walk else stab_mode
+        # 刹停段属于动态屈膝卸力动作，起身段起步处于低胯/平躺姿态，均不可套用平静待机的 0.80 弯腰看门狗。
+        if rising_to_stand:
+            health_mode = "expressive"
+        elif braking_from_walk:
+            health_mode = "walking"
+        else:
+            health_mode = stab_mode
         healthy, reject_reason, _health_metrics = assess_chunk_health(
             frames,
             fps=fps,
@@ -895,6 +964,7 @@ class ArdyMotionBridge:
                 self._last_reject_reason = reject_reason
                 self._pending_reset = True
                 self._chain_len = 0
+                self._rising_chain_len = 0
                 self._next_chunk = None
             return True
 
@@ -906,17 +976,18 @@ class ArdyMotionBridge:
         chunk = _MotionChunk(
             seq=int(resp.get("seq") or 0),
             prompt=prompt,
-            stabilize_mode=stab_mode,
+            stabilize_mode=effective_stab_mode,
             fps=fps,
             frames=frames,
             regime=regime,
             explicit=bool(explicit),
-            # 只有待机周期性静默重锚才走 800ms 慢淡入；真神经分支走 80ms 微抛光；迟到或重锚兜底走 300ms。
-            reanchored=periodic_reanchor,
+            # 只有周期性重锚或防卡死起身重锚才走 800ms 慢淡入；真神经分支走 80ms 微抛光；迟到走 300ms。
+            reanchored=(periodic_reanchor or rising_reanchor),
             frame_anchors=frame_anchors,
             root_vels=root_vels,
             target_speed_mps=live_speed,
             is_braking=braking_from_walk,
+            is_rising=rising_to_stand,
         )
         gen_ms = resp.get("generation_ms")
         now_done = self._clock()
@@ -942,9 +1013,13 @@ class ArdyMotionBridge:
             self._consecutive_failures = 0
             self._last_error = None
             self._chunks_generated += 1
+            if rising_to_stand:
+                self._rising_chain_len += 1
+            else:
+                self._rising_chain_len = 0
             if do_reset:
                 self._chain_len = 1
-                if periodic_reanchor:
+                if periodic_reanchor or rising_reanchor:
                     self._reanchor_count += 1
             else:
                 self._chain_len += 1
