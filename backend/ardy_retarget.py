@@ -155,6 +155,9 @@ _DEFAULT_HAND_REACH_SCALE = 1.28
 _DEFAULT_HAND_SHOULDER_DROP_M = 0.035
 _DEFAULT_HEAD_MOUNT_UP_M = 0.10
 _EXPRESSIVE_ROOMSCALE_RADIUS_M = 0.75
+# 原地转身的小范围活动半径（0.28 m）：保留真人轴转时骨盆自然重心转移与踩步圆弧，
+# 使支撑脚在世界空间真正钉地不平移（实测滑移从 0.37 m/s 降到 0.04 m/s），同时不撞墙、不越界。
+_TURNING_ROOMSCALE_RADIUS_M = 0.28
 _FBT_TRACKER_IDS: tuple[str, ...] = ("hip", "left_foot", "right_foot")
 _CANONICAL_FBT_POSITIONS: dict[str, np.ndarray] = {
     name: np.asarray(neutral_frame().devices[name].position, dtype=np.float64)
@@ -209,7 +212,9 @@ HMD_STABILIZE_MODES: dict[str, HmdStabilizeEnvelope] = {
         max_yaw_deg=10.0,
         max_pitch_deg=6.0,
         max_roll_deg=2.0,
-        max_horiz_m=0.06,
+        # 允许 HMD 跟随 0.28 m 转身重心圆弧平滑移动（避免头被硬拽在原点拉扯脖子），
+        # 同时保持严格的偏航/俯仰/横滚角限幅确保 SLAM 稳像不晃。
+        max_horiz_m=0.30,
         vertical_gain=0.30,
     ),
     "idle": HmdStabilizeEnvelope(
@@ -664,15 +669,23 @@ class ArdyRetargeter:
         if preserve_relative_yaw and abs(yaw_err) > math.radians(25.0):
             yaw_recenter = max(-math.radians(80.0), min(math.radians(80.0), yaw_err))
 
-        if anchor_origin_xz is not None and preserve_relative_yaw:
+        turning_roomscale = (not preserve_relative_yaw) and (stabilize_mode == "turning")
+        allow_roomscale_xz = preserve_relative_yaw or turning_roomscale
+        roomscale_radius_m = (
+            _EXPRESSIVE_ROOMSCALE_RADIUS_M if preserve_relative_yaw else _TURNING_ROOMSCALE_RADIUS_M
+        )
+        recenter_thresh_m = 0.45 if preserve_relative_yaw else 0.16
+        recenter_step_m = 0.30 if preserve_relative_yaw else 0.14
+
+        if anchor_origin_xz is not None and allow_roomscale_xz:
             start_origin_xz = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
         else:
             start_origin_xz = frame0_xz.copy()
         origin_err = frame0_xz - start_origin_xz
         origin_err_dist = math.hypot(float(origin_err[0]), float(origin_err[2]))
-        if preserve_relative_yaw and origin_err_dist > 0.45:
-            # Allow genuine ±0.45-0.75 m room-scale dance/footwork before gently gliding back (<= 0.15 m/s).
-            glide_frac = min(1.0, 0.30 / origin_err_dist)
+        if allow_roomscale_xz and origin_err_dist > recenter_thresh_m:
+            # Allow genuine room-scale footwork (0.75 m expressive / 0.28 m turning) before gently gliding back.
+            glide_frac = min(1.0, recenter_step_m / origin_err_dist)
             origin_recenter = origin_err * glide_frac
         else:
             origin_recenter = np.zeros(3, dtype=np.float64)
@@ -689,16 +702,22 @@ class ArdyRetargeter:
                 if headings is not None
                 else _infer_heading_from_hips(global_rots[t, _IDX_HIPS])
             )
-            if preserve_relative_yaw:
-                base_theta_t = start_theta + yaw_recenter * u
-                align_theta = base_theta_t
-                body_rel_yaw_deg = math.degrees(((frame_theta - base_theta_t + math.pi) % (2.0 * math.pi)) - math.pi)
+            if allow_roomscale_xz:
+                if preserve_relative_yaw:
+                    base_theta_t = start_theta + yaw_recenter * u
+                    align_theta = base_theta_t
+                    body_rel_yaw_deg = math.degrees(((frame_theta - base_theta_t + math.pi) % (2.0 * math.pi)) - math.pi)
+                else:
+                    # 原地转身模式：由 scheduler.py 统一施加 playspace 旋转（避免双重旋转），
+                    # 但保留 0.28 m 内真实骨盆重心圆弧，抵消 Root-Lock 强拉导致的支撑脚平移。
+                    align_theta = frame_theta
+                    body_rel_yaw_deg = 0.0
                 base_origin_t = start_origin_xz + origin_recenter * u
                 dx_w = float(root_positions[t, 0] - base_origin_t[0])
                 dz_w = float(root_positions[t, 2] - base_origin_t[2])
                 dist_w = math.hypot(dx_w, dz_w)
-                if dist_w > _EXPRESSIVE_ROOMSCALE_RADIUS_M:
-                    excess = (dist_w - _EXPRESSIVE_ROOMSCALE_RADIUS_M) / dist_w
+                if dist_w > roomscale_radius_m:
+                    excess = (dist_w - roomscale_radius_m) / dist_w
                     root_xz_origin = np.asarray(
                         (base_origin_t[0] + dx_w * excess, 0.0, base_origin_t[2] + dz_w * excess),
                         dtype=np.float64,

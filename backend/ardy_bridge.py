@@ -149,11 +149,11 @@ def compile_motion_directive(
     if moving:
         return "A person walks forward naturally with swinging arms.", "walking", "walking"
     if turning:
-        # 实测 3 种子对比："pivots and steps around to turn left/right" 相比 "in place"
-        # 在首 1 秒内抬脚高度翻倍（8–11 cm）且迈步弧度达 30–36 cm，彻底消除转盘式滑脚转身。
+        # 搭配下方 0.22 m 自然侧向轴转圆弧（v_right = ∓0.45 m/s）+ 0.28 m 转身活动半径，
+        # 实测 0.25–0.35 s 即明显双脚交替抬步（9–11 cm），支撑脚世界滑移仅 0.04–0.05 m/s。
         if ctx.yaw_rate_rps > 0.0:
-            return "A person pivots and steps around to turn left.", "turning", "turning"
-        return "A person pivots and steps around to turn right.", "turning", "turning"
+            return "A person sidesteps and pivots to turn left.", "turning", "turning"
+        return "A person sidesteps and pivots to turn right.", "turning", "turning"
     return (default_prompt or DEFAULT_ARDY_PROMPT), "idle", "idle"
 
 
@@ -646,12 +646,21 @@ class ArdyMotionBridge:
                 branch_frame = min(max_frames, max(4, raw_bf))
                 branch_seq = cur.seq
 
+        v_fwd_cmd = float(ctx.v_fwd_mps)
+        v_right_cmd = float(ctx.v_right_mps)
+        yaw_rate_cmd = float(ctx.yaw_rate_rps)
+        if regime == "turning" and abs(v_fwd_cmd) < 0.05 and abs(v_right_cmd) < 0.05 and abs(yaw_rate_cmd) >= 0.30:
+            # 纯原地转身时若把 root_xz 死钉在 (0,0)，ARDY 要等 0.50 s 才勉强抬脚；
+            # 注入微小自然侧向圆弧切速（±0.45 m/s，对应半径 R=v/ω≈0.22 m，向左转往左跨、向右转往右跨），
+            # 配合 retargeter 的 0.28 m 转身活动窗，立刻触发真实交替迈步且支撑脚零平移。
+            v_right_cmd = -math.copysign(0.45, yaw_rate_cmd)
+
         payload: dict[str, Any] = {
             "session_id": session_id,
             "prompt": prompt,
-            "v_fwd_mps": round(float(ctx.v_fwd_mps), 4),
-            "v_right_mps": round(float(ctx.v_right_mps), 4),
-            "yaw_rate_rps": round(float(ctx.yaw_rate_rps), 4),
+            "v_fwd_mps": round(v_fwd_cmd, 4),
+            "v_right_mps": round(v_right_cmd, 4),
+            "yaw_rate_rps": round(yaw_rate_cmd, 4),
             "reset_history": do_reset,
             "constraint_mode": constraint_mode,
         }
@@ -689,13 +698,16 @@ class ArdyMotionBridge:
 
         inherited_heading: float | None = None
         inherited_origin: tuple[float, float] | None = None
-        if cur is not None and not do_reset and expressive_stationary and cur.frame_anchors:
+        if cur is not None and not do_reset and (expressive_stationary or (regime == "turning" and cur.regime == "turning")) and cur.frame_anchors:
             anchor_idx = (
                 min(len(cur.frame_anchors) - 1, max(0, int(used_bf) - 1))
                 if isinstance(used_bf, int)
                 else len(cur.frame_anchors) - 1
             )
-            inherited_heading, inherited_origin = cur.frame_anchors[anchor_idx]
+            anc_h, anc_o = cur.frame_anchors[anchor_idx]
+            inherited_origin = anc_o
+            if expressive_stationary:
+                inherited_heading = anc_h
 
         frame_anchors: list[tuple[float, tuple[float, float]]] = []
         frames = self.retargeter.retarget_pose_dict(

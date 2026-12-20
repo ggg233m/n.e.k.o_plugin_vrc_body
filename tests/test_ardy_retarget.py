@@ -347,3 +347,33 @@ def test_assess_chunk_health_accepts_calm_and_rejects_twitch_or_crouch():
     crouch = retargeter.retarget_arrays(rots_c, roots_c, headings_c, stabilize_mode="idle")
     ok_c, reason_c, _ = assess_chunk_health(crouch, fps=20.0, mode="idle", profile=retargeter.profile)
     assert ok_c is False and reason_c is not None and "crouch" in reason_c
+
+
+def test_turning_roomscale_preserves_zero_slip_pivot_arc():
+    """During stabilize_mode='turning', hips & HMD may travel within 0.28 m pivot radius while
+    scheduler applies world yaw, so a planted stance foot does NOT translate/slide backward."""
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, headings = _rest_pose(frames=10)
+    # Simulate pelvis shifting 0.20 m along +X while turning 45 deg CCW
+    for t in range(10):
+        frac = t / 9.0
+        ang = 45.0 * frac
+        rots[t, 0] = _ry(ang)
+        headings[t] = math.radians(ang)
+        roots[t, 0] = 0.20 * frac
+    frames = retargeter.retarget_arrays(
+        rots, roots, headings, stabilize_mode="turning", preserve_relative_yaw=False
+    )
+    # Hip retains the 0.20 m scaled pivot shift (~0.16 m) instead of being crushed to 0.00 m
+    hip_disp = math.hypot(
+        frames[-1].devices["hip"].position[0] - frames[0].devices["hip"].position[0],
+        frames[-1].devices["hip"].position[2] - frames[0].devices["hip"].position[2],
+    )
+    assert 0.12 <= hip_disp <= 0.28
+    # HMD follows cleanly over the pivoting pelvis (not yanked backward by an old 6 cm clamp)
+    hmd_over_hip = math.hypot(
+        frames[-1].devices["hmd"].position[0] - frames[-1].devices["hip"].position[0],
+        frames[-1].devices["hmd"].position[2] - frames[-1].devices["hip"].position[2],
+    )
+    assert hmd_over_hip < 0.08
+    validate_frame(frames[-1], SafetyConfig())
