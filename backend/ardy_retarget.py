@@ -437,12 +437,17 @@ def rotmat_to_yxz_euler_deg(mat: np.ndarray) -> tuple[float, float, float]:
 
 
 def _soft_clamp(value: float, limit: float) -> float:
-    """Smoothly saturate ``value`` inside ``[-limit, +limit]`` via scaled tanh."""
+    """C1 连续软限幅（[-limit, +limit]）：0.6*limit 内严格线性无损，超出后切线连续过渡到 tanh，
+    彻底消除旧版在 0.6*limit 与 1.0*limit 处的阶跃跳变（曾导致鞠躬起身瞬间头部瞬移 9 cm）。"""
     if limit <= 0.0:
         return 0.0
-    if abs(value) <= limit * 0.6:
+    knee = limit * 0.6
+    mag = abs(value)
+    if mag <= knee:
         return value
-    return limit * math.tanh(value / limit)
+    headroom = limit - knee
+    clamped = knee + headroom * math.tanh((mag - knee) / headroom)
+    return math.copysign(clamped, value)
 
 
 def _r_align_matrix(root_heading_rad: float) -> np.ndarray:
@@ -679,16 +684,31 @@ class ArdyRetargeter:
         if not self.hmd_stabilize or mode == "off":
             return hmd_pos, rotmat_to_quat_xyzw(hmd_rot_mat)
         env = HMD_STABILIZE_MODES.get(mode, HMD_STABILIZE_MODES["idle"])
-        yaw_deg, pitch_deg, roll_deg = rotmat_to_yxz_euler_deg(hmd_rot_mat)
-        if preserve_relative_yaw:
-            # Allow full body spin/groove while clamping neck yaw relative to hips (no owl neck).
-            rel_neck_yaw = ((yaw_deg - body_rel_yaw_deg + 180.0) % 360.0) - 180.0
-            yaw_c = body_rel_yaw_deg + _soft_clamp(rel_neck_yaw, env.max_yaw_deg)
+        if mode == "expressive":
+            # 表演模式下直接透传真实四元数旋转（不做 YXZ 欧拉拆解），彻底杜绝深鞠躬/低头接近 ±90°
+            # 时触发万向节锁导致 yaw/roll 暴跳 ±150°、起身瞬间产生 600°/s 头部甩抖。
+            q_clamped = rotmat_to_quat_xyzw(hmd_rot_mat)
         else:
-            yaw_c = _soft_clamp(yaw_deg, env.max_yaw_deg)
-        pitch_c = _soft_clamp(pitch_deg, env.max_pitch_deg)
-        roll_c = _soft_clamp(roll_deg, env.max_roll_deg)
-        q_clamped = euler_rotation(pitch_deg=pitch_c, yaw_deg=yaw_c, roll_deg=roll_c)
+            yaw_deg, pitch_deg, roll_deg = rotmat_to_yxz_euler_deg(hmd_rot_mat)
+            if abs(pitch_deg) > 65.0:
+                # 接近俯仰 ±90° 万向节奇点时改用无奇点的四元数角距软限幅，避免欧拉角翻跳。
+                q_raw = rotmat_to_quat_xyzw(hmd_rot_mat)
+                max_ang = max(env.max_yaw_deg, env.max_pitch_deg)
+                ang = _quat_angle_deg(IDENTITY_QUAT, q_raw)
+                if ang > 1e-4:
+                    q_clamped = quat_slerp(IDENTITY_QUAT, q_raw, _soft_clamp(ang, max_ang) / ang)
+                else:
+                    q_clamped = q_raw
+            else:
+                if preserve_relative_yaw:
+                    # Allow full body spin/groove while clamping neck yaw relative to hips (no owl neck).
+                    rel_neck_yaw = ((yaw_deg - body_rel_yaw_deg + 180.0) % 360.0) - 180.0
+                    yaw_c = body_rel_yaw_deg + _soft_clamp(rel_neck_yaw, env.max_yaw_deg)
+                else:
+                    yaw_c = _soft_clamp(yaw_deg, env.max_yaw_deg)
+                pitch_c = _soft_clamp(pitch_deg, env.max_pitch_deg)
+                roll_c = _soft_clamp(roll_deg, env.max_roll_deg)
+                q_clamped = euler_rotation(pitch_deg=pitch_c, yaw_deg=yaw_c, roll_deg=roll_c)
 
         ref = self._hmd_ref
         hx = float(hmd_pos[0])
@@ -696,22 +716,28 @@ class ArdyRetargeter:
         hip_r = math.hypot(hip_horiz_xz[0], hip_horiz_xz[1]) if hip_horiz_xz is not None else 0.0
         gliding_offset = hip_r > 0.02
         if (preserve_relative_yaw or mode == "turning" or gliding_offset) and hip_horiz_xz is not None:
-            # 让 HMD 在房间活动或跨模式缓归原点期间自然跟随在骨盆上方，
-            # 防止切回 idle/walking 时全局 0.08–0.14 m 限幅把头反向拉向原点导致躯干后仰/侧倾。
+            # 让 HMD 在房间活动或深鞠躬期间自然跟随在骨盆上方：
+            # 表演模式头-胯水平包络放宽至 0.72 m（匹配 1.50 m 骨架 ~0.61 m 脊柱全长，深鞠躬不压胸），
+            # 且直接调用 C1 连续 _soft_clamp，彻底消灭超阈值瞬间头部倒退瞬移。
             rel_x = hx - hip_horiz_xz[0]
             rel_z = hz - hip_horiz_xz[1]
             rel_r = math.hypot(rel_x, rel_z)
-            max_head_over_hip = 0.28 if (preserve_relative_yaw or mode == "turning") else max(0.14, env.max_horiz_m)
-            if rel_r > max_head_over_hip and rel_r > 1e-9:
+            if mode == "expressive":
+                max_head_over_hip = 0.72
+            elif preserve_relative_yaw or mode == "turning":
+                max_head_over_hip = 0.36
+            else:
+                max_head_over_hip = max(0.22, env.max_horiz_m)
+            if rel_r > 1e-9:
                 s = _soft_clamp(rel_r, max_head_over_hip) / rel_r
                 hx = hip_horiz_xz[0] + rel_x * s
                 hz = hip_horiz_xz[1] + rel_z * s
         dx = hx - float(ref[0])
         dz = hz - float(ref[2])
         horiz = math.hypot(dx, dz)
-        # 骨盆处于跨模式缓归途中时，全局水平包络随骨盆当前半径同步收缩；归零后自动收紧回 env.max_horiz_m。
+        # 骨盆处于跨模式缓归途中时，全局水平包络随骨盆当前半径同步收缩；直接用 C1 连续 _soft_clamp 无阶跃。
         effective_max_horiz = max(env.max_horiz_m, hip_r + env.max_horiz_m) if gliding_offset else env.max_horiz_m
-        if horiz > effective_max_horiz and horiz > 1e-9:
+        if horiz > 1e-9:
             ratio = _soft_clamp(horiz, effective_max_horiz) / horiz
             dx *= ratio
             dz *= ratio

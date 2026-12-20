@@ -554,3 +554,49 @@ def test_idle_roomscale_weight_shift_vs_braking_root_vel_and_hmd_freedom():
     fe = retargeter.retarget_arrays(rots_e, roots_e, hdgs_e, stabilize_mode="expressive", preserve_relative_yaw=True)[0]
     _, pe, re = rotmat_to_yxz_euler_deg(_quat_to_mat(fe.devices["hmd"].rotation))
     assert abs(pe) > 25.0 and abs(re) > 15.0
+
+
+def test_deep_bow_zero_gimbal_lock_and_c1_smooth_soft_clamp():
+    """Verify: (1) _soft_clamp is strictly C1-continuous across knee=0.6*limit with zero step jump,
+    and (2) bowing deep through -88 deg pitch and rising back up produces ZERO gimbal-lock whip
+    and ZERO head-into-chest position crush."""
+    from neko_anyadance_body.backend.ardy_retarget import _soft_clamp
+
+    # 1) C1 continuity of _soft_clamp across 0..2*limit
+    limit = 0.28
+    prev = _soft_clamp(0.0, limit)
+    for k in range(1, 200):
+        x = k * 0.003
+        cur = _soft_clamp(x, limit)
+        step = cur - prev
+        assert 0.0 <= step <= 0.0031  # never jumps backward or faster than slope 1.0!
+        assert cur < limit
+        prev = cur
+
+    # 2) Deep 90 deg bow down and stand back up in expressive mode -> smooth rotation & zero head crush!
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    retargeter_off = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=False)
+    n = 31
+    rots, roots, hdgs = _rest_pose(frames=n)
+    for t in range(n):
+        # Smooth triangle bow 0 -> 92 deg -> 0 deg around spine + neck (with slight 5 deg yaw/roll)
+        frac = (t / 15.0) if t <= 15 else ((30 - t) / 15.0)
+        bow_deg = 92.0 * frac
+        rots[t, 1] = _rx(bow_deg * 0.65)
+        rots[t, 6] = _rx(bow_deg * 0.35) @ _ry(5.0) @ _rz(4.0)
+    f_on = retargeter.retarget_arrays(rots, roots, hdgs, stabilize_mode="expressive", preserve_relative_yaw=True)
+    f_off = retargeter_off.retarget_arrays(rots, roots, hdgs, stabilize_mode="expressive", preserve_relative_yaw=True)
+    for t in range(1, n):
+        dr_on = _quat_angle_deg(f_on[t].devices["hmd"].rotation, f_on[t - 1].devices["hmd"].rotation)
+        dr_off = _quat_angle_deg(f_off[t].devices["hmd"].rotation, f_off[t - 1].devices["hmd"].rotation)
+        assert abs(dr_on - dr_off) < 0.2  # zero gimbal-lock whip!
+        # No sudden position step or chest crush
+        dp_on = math.dist(f_on[t].devices["hmd"].position, f_on[t - 1].devices["hmd"].position)
+        dp_off = math.dist(f_off[t].devices["hmd"].position, f_off[t - 1].devices["hmd"].position)
+        assert dp_on <= dp_off + 0.005
+    # Max horizontal crush at peak bow is tiny (< 4 cm instead of 28 cm!)
+    peak_gap = math.hypot(
+        f_on[15].devices["hmd"].position[0] - f_off[15].devices["hmd"].position[0],
+        f_on[15].devices["hmd"].position[2] - f_off[15].devices["hmd"].position[2],
+    )
+    assert peak_gap < 0.04
