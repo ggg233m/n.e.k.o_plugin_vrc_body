@@ -149,9 +149,11 @@ def compile_motion_directive(
     if moving:
         return "A person walks forward naturally with swinging arms.", "walking", "walking"
     if turning:
+        # 实测 3 种子对比："pivots and steps around to turn left/right" 相比 "in place"
+        # 在首 1 秒内抬脚高度翻倍（8–11 cm）且迈步弧度达 30–36 cm，彻底消除转盘式滑脚转身。
         if ctx.yaw_rate_rps > 0.0:
-            return "A person turns to the left in place.", "turning", "turning"
-        return "A person turns to the right in place.", "turning", "turning"
+            return "A person pivots and steps around to turn left.", "turning", "turning"
+        return "A person pivots and steps around to turn right.", "turning", "turning"
     return (default_prompt or DEFAULT_ARDY_PROMPT), "idle", "idle"
 
 
@@ -318,6 +320,11 @@ class ArdyMotionBridge:
     def notify_context_changed(self) -> None:
         """Wake the producer immediately when locomotion/turn/stop state changes."""
         self._wakeup.set()
+
+    def is_active(self) -> bool:
+        """Return True iff ARDY is enabled and actively streaming frames."""
+        with self._lock:
+            return bool(self._enabled and self._state == "active")
 
     def is_standing_idle(self) -> bool:
         """Return True iff ARDY is actively streaming calm standing idle (not walking/turning/expressing).

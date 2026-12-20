@@ -226,6 +226,9 @@ class BodyScheduler:
         self._yaw_last_tick: Optional[float] = None
         self._yaw_hold_frames = 0
         self._yaw_commands = 0
+        # 单次转向的可选限速（默认沿用安全上限 max_angular_speed_dps）；
+        # ARDY 原地转身时传入接近真人的 ~115 deg/s，让脚步有时间随转向真实抬脚迈步。
+        self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
         self._behavior = BehaviorStateMachine(
             history_size=self.config.behavior.transition_history_size
         )
@@ -240,6 +243,7 @@ class BodyScheduler:
                 "target_yaw_deg": 0.0,
                 "turning": False,
                 "turn_commands": 0,
+                "turn_speed_dps": self.config.safety.max_angular_speed_dps,
                 "max_turn_speed_dps": self.config.safety.max_angular_speed_dps,
             },
             "udp": {
@@ -843,6 +847,17 @@ class BodyScheduler:
             target = self._yaw_target_rad + math.radians(float(params.get("delta_deg", 0.0)))
         if not math.isfinite(target):
             raise CommandRejected("turn target must be finite")
+        raw_speed = params.get("speed_dps")
+        if raw_speed is None:
+            self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
+        else:
+            speed_val = float(raw_speed)
+            if not math.isfinite(speed_val) or speed_val <= 0.0:
+                raise CommandRejected("turn speed_dps must be positive and finite")
+            self._yaw_speed_dps = min(
+                float(self.config.safety.max_angular_speed_dps),
+                max(30.0, speed_val),
+            )
         self._yaw_target_rad = target
         self._yaw_commands += 1
         # 转到位之后再多发一小段。身体输出关着时我们只在转向期间发包，丢掉收尾帧
@@ -861,6 +876,7 @@ class BodyScheduler:
         """停在当前朝向。转向没有「回中」的概念，只有停。"""
         self._yaw_target_rad = self._yaw_rad
         self._yaw_hold_frames = 0
+        self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
 
     def _heading_snapshot(self) -> Dict[str, Any]:
         """当前朝向。相对会话起点，不是世界坐标——驱动不回传世界位姿。
@@ -873,6 +889,7 @@ class BodyScheduler:
             "target_yaw_deg": round(math.degrees(self._yaw_target_rad), 2) % 360.0,
             "turning": self._yaw_is_settling(),
             "turn_commands": self._yaw_commands,
+            "turn_speed_dps": round(self._yaw_speed_dps, 2),
             "max_turn_speed_dps": self.config.safety.max_angular_speed_dps,
         }
 
@@ -884,9 +901,11 @@ class BodyScheduler:
             self._yaw_rad = self._yaw_target_rad
             if self._yaw_hold_frames > 0:
                 self._yaw_hold_frames -= 1
+            else:
+                self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
             return
         dt = 1.0 / self.config.rate_hz if previous is None else max(0.0, now - previous)
-        step = math.radians(self.config.safety.max_angular_speed_dps) * dt
+        step = math.radians(self._yaw_speed_dps) * dt
         if step <= 0.0 or step >= abs(remaining):
             self._yaw_rad = self._yaw_target_rad
         else:

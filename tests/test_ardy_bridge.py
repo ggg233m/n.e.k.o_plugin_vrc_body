@@ -107,10 +107,10 @@ def test_compile_motion_directive_regimes_and_slam_protection():
     assert r_jog == "walking" and s_jog == "walking" and "jogs" in p_jog
 
     p_turn, s_turn, r_turn = compile_motion_directive(MotionContext(yaw_rate_rps=0.8))
-    assert r_turn == "turning" and s_turn == "turning" and "turns to the left" in p_turn
+    assert r_turn == "turning" and s_turn == "turning" and "pivots and steps around to turn left" in p_turn
 
     p_turn_r, s_turn_r, r_turn_r = compile_motion_directive(MotionContext(yaw_rate_rps=-0.8))
-    assert r_turn_r == "turning" and s_turn_r == "turning" and "turns to the right" in p_turn_r
+    assert r_turn_r == "turning" and s_turn_r == "turning" and "pivots and steps around to turn right" in p_turn_r
 
     p_sr, s_sr, r_sr = compile_motion_directive(MotionContext(v_right_mps=1.0))
     assert r_sr == "walking" and s_sr == "walking" and "sidesteps to the right" in p_sr
@@ -518,6 +518,9 @@ def test_option_b_standstill_locomotion_anticipation_and_cancel(tmp_path: Path):
                 self.standing = True
                 self.wake_count = 0
 
+            def is_active(self) -> bool:
+                return True
+
             def is_standing_idle(self) -> bool:
                 return self.standing
 
@@ -567,5 +570,32 @@ def test_option_b_standstill_locomotion_anticipation_and_cancel(tmp_path: Path):
         assert cancel_result and cancel_result[0][0] is False
         assert "cancelled" in (cancel_result[0][1] or "")
         assert len(osc.axes_calls) == 0
+
+        # 4) Standing turn with active ARDY -> anticipates 120ms, wakes ARDY in 'turning' mode, passes speed_dps=115.0!
+        turn_calls: list[tuple[str, dict[str, Any]]] = []
+
+        class _StubSched:
+            def submit(self, kind: str, params: dict[str, Any]) -> dict[str, Any]:
+                turn_calls.append((kind, dict(params)))
+                return {"accepted": True}
+
+            def snapshot(self) -> dict[str, Any]:
+                return {"heading": {"yaw_deg": 0.0, "target_yaw_deg": 81.0, "turning": True, "turn_speed_dps": 115.0}}
+
+            def shutdown(self) -> None:
+                return None
+
+        svc.scheduler = _StubSched()  # type: ignore[assignment]
+        svc._locomotion_start_anticipation_ms = 100
+        observed_prewarm_ctx.clear()
+        t_turn0 = time.monotonic()
+        ok_t, reason_t = svc.set_turn(0.5, 900)
+        turn_elapsed_ms = (time.monotonic() - t_turn0) * 1000.0
+        assert ok_t is True and reason_t is None
+        assert turn_elapsed_ms >= 75.0
+        assert turn_calls and turn_calls[-1][0] == "turn"
+        assert turn_calls[-1][1]["speed_dps"] == 115.0
+        assert observed_prewarm_ctx[0].nav_mode == "turning"
+        assert observed_prewarm_ctx[0].yaw_rate_rps > 1.4
     finally:
         svc.stop()

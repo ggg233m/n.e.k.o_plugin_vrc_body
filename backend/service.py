@@ -481,6 +481,10 @@ class BackendService:
         # 持续行走/导航转向/急停均不延迟（0 ms），若 150 ms 内收到 stop_movement 则立即中止取消。
         self._locomotion_start_anticipation_ms: int = 150
         self._locomotion_prewarm: tuple[float, float, float] | None = None
+        # 原地转身协同参数：ARDY 在线且原地转身时，将调度器转速从 360°/s 限到真人步频 ~115°/s，
+        # 并对静止首次大角度转身（>=15°）做同样的 150 ms 预热，避免 0.22 s 转盘甩转导致脚来不及迈步。
+        self._ardy_standing_turn_speed_dps: float = 115.0
+        self._turn_prewarm: tuple[float, float] | None = None
         self._locomotion_stop_gen: int = 0
         self._locomotion_stop_event = threading.Event()
         self._idle_source: CompositeIdleSource | None = None
@@ -3516,7 +3520,29 @@ class BackendService:
                     ),
                     "safety_state": state["safety_state"],
                 })
+        if kind == "turn" and not normalized.get("halt") and "speed_dps" not in normalized:
+            raw_delta = normalized.get("delta_deg")
+            if isinstance(raw_delta, (int, float)) and math.isfinite(float(raw_delta)):
+                proceed, speed_dps = self._prepare_ardy_standing_turn(float(raw_delta))
+                if not proceed:
+                    state = scheduler.snapshot()
+                    return finish({
+                        "accepted": False,
+                        "action_id": None,
+                        "state": state["state"],
+                        "normalized_params": normalized,
+                        "reason": "turn cancelled by stop_movement during start anticipation",
+                        "safety_state": state["safety_state"],
+                    })
+                if speed_dps is not None:
+                    normalized["speed_dps"] = speed_dps
         result = scheduler.submit(kind, normalized)
+        if kind == "turn" and result.get("accepted"):
+            if self._turn_prewarm is not None:
+                # 调度器 60 Hz 线程在 ~16 ms 内消费 turn；仅留 80 ms 交接窗即可由 heading["turning"] 接管。
+                self._turn_prewarm = (self._turn_prewarm[0], time.monotonic() + 0.08)
+            if self.ardy is not None:
+                self.ardy.notify_context_changed()
         if preconditions_declared:
             result["precondition_check"] = precondition_check
         return finish(result)
@@ -4804,6 +4830,58 @@ class BackendService:
         record(False)
         return False, horizontal_result[1] or "VRChat OSC locomotion send failed"
 
+    def _prepare_ardy_standing_turn(self, delta_deg: float) -> tuple[bool, float | None]:
+        """ARDY 在线时的原地转身脚步同步：限速到真人步频（~115°/s）并对静止首次转身做 150 ms 预热。
+
+        - 若 ARDY 未启用/离线、转角 < 15° 或当前正在行走中（例如导航边走边转向），直接返回
+          ``(True, None)``，0 ms 延迟、沿用默认高速转向；
+        - 若 ARDY 处于平静待机且原地转身 >= 15°，先写入 _turn_prewarm 并唤醒 ARDY 生成真实
+          迈步转身帧（最多等 150 ms，可被 stop_movement 立即取消），再以 ~115°/s 驱动 playspace 旋转。
+        """
+        if self.ardy is None or not self.ardy.is_active():
+            return True, None
+        if abs(delta_deg) < 15.0:
+            return True, None
+        # 行走中叠加转向（如 NavMesh 边走边避障）不限速、不预热。
+        osc = self.osc
+        if osc is not None:
+            try:
+                snap = osc.snapshot(include_parameters=False)
+            except Exception:
+                snap = None
+            active_axes = snap.get("active_axes") if isinstance(snap, Mapping) else None
+            if isinstance(active_axes, Mapping):
+                for axis in ("move_vertical", "move_horizontal"):
+                    rec = active_axes.get(axis)
+                    if (
+                        isinstance(rec, Mapping)
+                        and float(rec.get("remaining_ms") or 0.0) > 0.0
+                        and abs(float(rec.get("value") or 0.0)) >= 0.08
+                    ):
+                        return True, None
+
+        speed_dps = float(self._ardy_standing_turn_speed_dps)
+        yaw_rate_rps = math.copysign(min(2.0, max(1.5, math.radians(speed_dps))), delta_deg)
+        now = time.monotonic()
+        self._turn_prewarm = (yaw_rate_rps, now + 0.45)
+        self.ardy.notify_context_changed()
+
+        if self._locomotion_start_anticipation_ms > 0 and self.ardy.is_standing_idle():
+            stop_gen = self._locomotion_stop_gen
+            self._locomotion_stop_event.clear()
+            deadline = now + (self._locomotion_start_anticipation_ms / 1000.0)
+            while True:
+                if self._locomotion_stop_gen != stop_gen:
+                    self._turn_prewarm = None
+                    return False, None
+                if not self.ardy.is_standing_idle():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._locomotion_stop_event.wait(timeout=min(0.025, remaining))
+        return True, speed_dps
+
     def set_turn(
         self,
         horizontal: Any,
@@ -4828,7 +4906,18 @@ class BackendService:
         if self.scheduler is None:
             return False, "AnyaDance scheduler is not initialized"
         delta_deg = normalized_horizontal * TURN_SPEED_DPS * (normalized_duration / 1000.0)
-        result = self.scheduler.submit("turn", {"delta_deg": delta_deg})
+        proceed, speed_dps = self._prepare_ardy_standing_turn(delta_deg)
+        if not proceed:
+            return False, "turn cancelled by stop_movement during start anticipation"
+        turn_params: dict[str, Any] = {"delta_deg": delta_deg}
+        if speed_dps is not None:
+            turn_params["speed_dps"] = speed_dps
+        result = self.scheduler.submit("turn", turn_params)
+        if result.get("accepted") and self._turn_prewarm is not None:
+            # 调度器 60 Hz 线程在 ~16 ms 内生效；交接窗收短到 80 ms，转完立刻停脚不拖尾。
+            self._turn_prewarm = (self._turn_prewarm[0], time.monotonic() + 0.08)
+        elif not result.get("accepted"):
+            self._turn_prewarm = None
         recorder = getattr(self, "_record_turn_submission", None)
         if recorder is not None:
             recorder(source, delta_deg, bool(result.get("accepted")))
@@ -4845,9 +4934,10 @@ class BackendService:
         VMC 覆盖层照常清掉（它持有待机动作的轴），但它成功不能掩盖 OSC 失败：
         那会把"还在走"报成已停住，而调用方不会重试。
         """
-        # 立刻作废任何正在进行的 150 ms 静止起步预热，保证急停永远是 0 ms 最高优先级。
+        # 立刻作废任何正在进行的 150 ms 静止起步/转身预热，保证急停永远是 0 ms 最高优先级。
         self._locomotion_stop_gen += 1
         self._locomotion_prewarm = None
+        self._turn_prewarm = None
         self._locomotion_stop_event.set()
         direct_reason: str | None = None
         if self.config.input.primary == "anyadance" and self.scheduler is not None:
@@ -4960,9 +5050,10 @@ class BackendService:
         if normalized_side not in {"left", "right", "all"}:
             return False, "side must be left, right, or all"
         direct_ok = False
-        # 立刻作废任何正在进行的 150 ms 静止起步预热，保证急停永远是 0 ms 最高优先级。
+        # 立刻作废任何正在进行的 150 ms 静止起步/转身预热，保证急停永远是 0 ms 最高优先级。
         self._locomotion_stop_gen += 1
         self._locomotion_prewarm = None
+        self._turn_prewarm = None
         self._locomotion_stop_event.set()
         direct_reason: str | None = None
         if self.scheduler is not None:
@@ -5166,6 +5257,14 @@ class BackendService:
             if abs(yaw_rate) < 0.05 and abs(cmd_yaw) >= 0.08:
                 yaw_rate = cmd_yaw
 
+        if abs(yaw_rate) < 0.05:
+            t_pre = self._turn_prewarm
+            if t_pre is not None:
+                if time.monotonic() < t_pre[1]:
+                    yaw_rate = t_pre[0]
+                else:
+                    self._turn_prewarm = None
+
         scheduler = self.scheduler
         if scheduler is not None and abs(yaw_rate) < 0.05:
             try:
@@ -5176,8 +5275,11 @@ class BackendService:
                 cur_deg = float(heading.get("yaw_deg") or 0.0)
                 tgt_deg = float(heading.get("target_yaw_deg") or 0.0)
                 diff = ((tgt_deg - cur_deg + 180.0) % 360.0) - 180.0
-                if abs(diff) > 2.0:
-                    yaw_rate = math.copysign(min(1.8, max(0.5, math.radians(abs(diff)))), diff)
+                if abs(diff) > 3.0:
+                    # 直接按调度器当前真实转速（例如 115°/s ≈ 2.0 rad/s）驱动 ARDY 转身步频，
+                    # 避免剩余角度变小时过早把角速度压低导致后半程收脚拖滑。
+                    turn_spd_dps = float(heading.get("turn_speed_dps") or self._ardy_standing_turn_speed_dps)
+                    yaw_rate = math.copysign(min(2.1, max(1.4, math.radians(turn_spd_dps))), diff)
         speed = math.hypot(v_fwd, v_right)
         if speed >= 0.25:
             nav_mode = "walking"
