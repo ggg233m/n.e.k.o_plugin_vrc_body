@@ -479,3 +479,33 @@ def test_cross_mode_glide_eliminates_cliff_across_all_transitions():
     assert 0.12 <= c1_end_x <= 0.22
     assert abs(c2_start_x - c1_end_x) < 0.005
     assert c2_end_x < 0.01
+
+
+def test_bogus_multimeter_anchor_ignored_and_radial_clamp_survives_arbitrary_yaw():
+    """A stale multi-meter anchor mismatch (e.g. NavMesh long walk prefetch) must be ignored,
+    and _clamp_position's circular XZ bound must remain valid under arbitrary playspace yaw."""
+    safety = SafetyConfig(max_position_abs_m=3.0, max_y_m=2.0)
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), safety, hmd_stabilize=True)
+
+    # 1) Bogus 4.8 m anchor delta in idle/turning must be dropped instead of throwing the avatar off-center
+    rots, roots, hdgs = _rest_pose(frames=10)
+    roots[:, 2] = 8.0
+    idle_safe = retargeter.retarget_arrays(rots, roots, hdgs, stabilize_mode="idle", anchor_origin_xz=(0.0, 3.2))
+    assert math.hypot(idle_safe[0].devices["hip"].position[0], idle_safe[0].devices["hip"].position[2]) < 0.08
+    turn_safe = retargeter.retarget_arrays(rots, roots, hdgs, stabilize_mode="turning", anchor_origin_xz=(0.0, 3.2))
+    assert math.hypot(turn_safe[0].devices["hip"].position[0], turn_safe[0].devices["hip"].position[2]) < 0.08
+
+    # 2) Circular clamp guarantees rotating (x, z) by 45 deg never exceeds max_position_abs_m
+    cx, cy, cz = retargeter._clamp_position(np.asarray((5.0, 1.5, 5.0), dtype=np.float64))
+    assert math.hypot(cx, cz) < safety.max_position_abs_m
+    c45, s45 = math.cos(math.radians(45.0)), math.sin(math.radians(45.0))
+    rx, rz = cx * c45 + cz * s45, -cx * s45 + cz * c45
+    assert abs(rx) <= safety.max_position_abs_m and abs(rz) <= safety.max_position_abs_m
+
+    # 3) Calm idle with a single-frame 820 dps wrist flick (med ~0 dps) is accepted (not falsely rejected)
+    rots_f, roots_f, hdgs_f = _rest_pose(frames=20)
+    for t in range(10, 20):
+        rots_f[t, 10] = _rx(41.0)
+    flick_frames = retargeter.retarget_arrays(rots_f, roots_f, hdgs_f, stabilize_mode="idle")
+    ok_f, reason_f, _ = assess_chunk_health(flick_frames, fps=20.0, mode="idle", profile=retargeter.profile)
+    assert ok_f is True and reason_f is None

@@ -650,12 +650,17 @@ class ArdyMotionBridge:
                 branch_frame = min(max_frames, max(4, raw_bf))
                 branch_seq = cur.seq
 
+        # 对 VRChat 原始速度/角速度做安全限幅（落在 motion-service /pcvr/step 合法区间内），
+        # 避免瞬时物理碰撞或转向尖峰触发 HTTP 400。
+        safe_v_fwd = max(-2.8, min(4.8, float(ctx.v_fwd_mps)))
+        safe_v_right = max(-2.8, min(2.8, float(ctx.v_right_mps)))
+        safe_yaw_rate = max(-6.0, min(6.0, float(ctx.yaw_rate_rps)))
         payload: dict[str, Any] = {
             "session_id": session_id,
             "prompt": prompt,
-            "v_fwd_mps": round(float(ctx.v_fwd_mps), 4),
-            "v_right_mps": round(float(ctx.v_right_mps), 4),
-            "yaw_rate_rps": round(float(ctx.yaw_rate_rps), 4),
+            "v_fwd_mps": round(safe_v_fwd, 4),
+            "v_right_mps": round(safe_v_right, 4),
+            "yaw_rate_rps": round(safe_yaw_rate, 4),
             "reset_history": do_reset,
             "constraint_mode": constraint_mode,
         }
@@ -686,25 +691,33 @@ class ArdyMotionBridge:
 
         fps = float(resp.get("fps") or 20.0)
         pose_dict = resp["pose"]
+        has_bf_key = "branch_frame" in resp
         used_bf = resp.get("branch_frame")
-        if used_bf is None and branch_frame is not None and not do_reset:
-            # Fake clients in tests may omit branch_frame echo; honor requested branch_frame if still on same chunk.
+        if not has_bf_key and branch_frame is not None and not do_reset:
+            # 仅兼容不回显 branch_frame 键的轻量测试桩；真实 motion-service 显式返回
+            # branch_frame=None 代表请求的 branch_seq 已过期（服务端已推进到预取段 nxt），绝不能误套回 cur！
             used_bf = branch_frame
 
         inherited_heading: float | None = None
         inherited_origin: tuple[float, float] | None = None
         # 跨模式统一继承分支帧的 playspace 锚点（位置原点 + 相对朝向）：
-        # 无论是 expressive -> idle/walking、turning -> idle/walking 还是同模式续段，
-        # 新段第 0 帧都从上一帧精确位置与朝向无缝起步（0 cm / 0° 断崖），再在目标段内平滑缓归回中。
-        if cur is not None and not do_reset and cur.frame_anchors:
-            anchor_idx = (
-                min(len(cur.frame_anchors) - 1, max(0, int(used_bf) - 1))
-                if isinstance(used_bf, int)
-                else len(cur.frame_anchors) - 1
-            )
-            anc_h, anc_o = cur.frame_anchors[anchor_idx]
-            inherited_origin = anc_o
-            inherited_heading = anc_h
+        # - 若服务端确实在 cur 的 used_bf 分支，则从 cur.frame_anchors[used_bf - 1] 继承；
+        # - 若服务端显式返回 branch_frame=None（长距离行走预取段 nxt 已提交导致旧 seq 过期），
+        #   则改从 nxt.frame_anchors[-1] 继承（若无 nxt 则跳过，避免跨数米旧坐标产生伪偏移）。
+        if not do_reset:
+            if isinstance(used_bf, int) and cur is not None and cur.frame_anchors:
+                anchor_idx = min(len(cur.frame_anchors) - 1, max(0, int(used_bf) - 1))
+                anc_h, anc_o = cur.frame_anchors[anchor_idx]
+                inherited_origin = anc_o
+                inherited_heading = anc_h
+            elif branch_frame is None and cur is not None and cur.frame_anchors:
+                anc_h, anc_o = cur.frame_anchors[-1]
+                inherited_origin = anc_o
+                inherited_heading = anc_h
+            elif has_bf_key and used_bf is None and nxt is not None and nxt.frame_anchors:
+                anc_h, anc_o = nxt.frame_anchors[-1]
+                inherited_origin = anc_o
+                inherited_heading = anc_h
 
         frame_anchors: list[tuple[float, tuple[float, float]]] = []
         frames = self.retargeter.retarget_pose_dict(

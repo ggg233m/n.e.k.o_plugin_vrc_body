@@ -325,8 +325,9 @@ def assess_chunk_health(
     if mode == "idle":
         if min_hip_ratio < 0.80:
             return False, f"idle_crouch_drift(hip_ratio={min_hip_ratio:.2f})", metrics
-        if med_rot > 180.0 or max_rot > 750.0:
-            return False, f"hand_rot_jitter(med={med_rot:.0f}dps,max={max_rot:.0f}dps)", metrics
+        # 用 med/p90 抑制单帧手腕微抖误杀（实测静止偶发 med=83dps、单帧 814dps），仍严格拦截真高频抽搐。
+        if med_rot > 180.0 or p90_rot > 450.0 or max_rot > 1200.0:
+            return False, f"hand_rot_jitter(med={med_rot:.0f}dps,p90={p90_rot:.0f}dps,max={max_rot:.0f}dps)", metrics
         if med_speed > 0.90 or p90_speed > 3.2 or max_speed > 5.5:
             return False, f"hand_pos_jitter(med={med_speed:.2f}mps,p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
         return True, None, metrics
@@ -575,11 +576,18 @@ class ArdyRetargeter:
         }
 
     def _clamp_position(self, pos: np.ndarray) -> Vec3:
-        max_abs = float(self.safety.max_position_abs_m) - 1e-3
-        max_y = float(self.safety.max_y_m) - 1e-3
-        x = max(-max_abs, min(max_abs, float(pos[0])))
+        # 水平面采用旋转不变的圆形包络（sqrt(x^2 + z^2) <= max_abs），
+        # 保证 scheduler._apply_play_space_yaw 叠任意朝向角后 X/Z 永远不会因对角线放大越过 safety.max_position_abs_m。
+        max_abs = float(self.safety.max_position_abs_m) - 2e-3
+        max_y = float(self.safety.max_y_m) - 2e-3
+        x = float(pos[0])
+        z = float(pos[2])
+        r = math.hypot(x, z)
+        if r > max_abs and r > 1e-9:
+            scale = max_abs / r
+            x *= scale
+            z *= scale
         y = max(0.0, min(max_y, float(pos[1])))
-        z = max(-max_abs, min(max_abs, float(pos[2])))
         return (x, y, z)
 
     def _stabilize_hmd(
@@ -698,8 +706,15 @@ class ArdyRetargeter:
         recenter_thresh_m = 0.45 if preserve_relative_yaw else 0.10
         recenter_step_m = 0.30 if preserve_relative_yaw else 0.10
 
+        # 合法的跨模式原点偏移不会超过最大房间活动半径（0.75 m + 容差 0.15 m）；
+        # 若因上游序列号错位出现数米级的伪跳变，直接熔断忽略，防止把角色甩出安全边界。
+        _max_sane_origin_err = _EXPRESSIVE_ROOMSCALE_RADIUS_M + 0.15
         if anchor_origin_xz is not None and allow_roomscale_xz:
-            start_origin_xz = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
+            cand_origin = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
+            if math.hypot(float(frame0_xz[0] - cand_origin[0]), float(frame0_xz[2] - cand_origin[2])) <= _max_sane_origin_err:
+                start_origin_xz = cand_origin
+            else:
+                start_origin_xz = frame0_xz.copy()
         else:
             start_origin_xz = frame0_xz.copy()
         origin_err = frame0_xz - start_origin_xz
@@ -717,7 +732,7 @@ class ArdyRetargeter:
             anc_o_vec = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
             raw_off = frame0_xz - anc_o_vec
             raw_off_dist = math.hypot(float(raw_off[0]), float(raw_off[2]))
-            if raw_off_dist > 0.005:
+            if 0.005 < raw_off_dist <= _max_sane_origin_err:
                 entry_origin_offset = raw_off
                 return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
                 origin_glide_return = entry_origin_offset * return_frac

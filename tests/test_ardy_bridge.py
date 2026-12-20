@@ -671,3 +671,66 @@ def test_unified_pre_stop_lead_for_timed_walk_and_standing_turn(tmp_path: Path):
         assert ctx_turn_pre.nav_mode == "idle" and ctx_turn_pre.yaw_rate_rps == 0.0
     finally:
         svc.stop()
+
+
+def test_stale_branch_frame_null_during_long_walk_prefetch_never_corrupts_origin_and_clamps_vel():
+    """Reproduces the exact NavMesh long-walk prefetch + regime_changed scenario:
+    server already advanced to seq=2 (+8m) and echoes branch_frame=None; bridge must NOT
+    subtract cur's old (+3.2m) anchor and must clamp raw VRChat velocity spikes."""
+    def _walk_pose(z_start: float, z_end: float, frames: int = 40) -> dict[str, Any]:
+        pose = _make_fake_pose(frames=frames)
+        for i in range(frames):
+            z = z_start + (z_end - z_start) * (i / max(1, frames - 1))
+            pose["root_positions"][i][2] = z
+        return pose
+
+    class _NavWalkClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self._seq = 0
+
+        def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+            self.calls.append(dict(payload))
+            self._seq += 1
+            if self._seq == 1:
+                return {"ok": True, "seq": 1, "fps": 20.0, "branch_frame": None, "pose": _walk_pose(0.0, 4.0)}
+            if self._seq == 2:
+                return {"ok": True, "seq": 2, "fps": 20.0, "branch_frame": None, "pose": _walk_pose(4.0, 8.0)}
+            # Seq 3: stale branch_seq=1 rejected by server -> echoes branch_frame=None, continues from 8.0m!
+            return {"ok": True, "seq": 3, "fps": 20.0, "branch_frame": None, "pose": _walk_pose(8.0, 8.0)}
+
+    now = [100.0]
+    ctx = [MotionContext(v_fwd_mps=-5.5, v_right_mps=4.2, yaw_rate_rps=9.0, nav_mode="walking")]
+    client = _NavWalkClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, prefetch_lead_s=0.9),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    # 1) Chunk 1 (0 -> 4m) with extreme raw velocity spikes -> clamped inside /pcvr/step bounds!
+    assert bridge.step_once_for_test() is True
+    assert -2.8 <= client.calls[0]["v_fwd_mps"] <= 4.8
+    assert -2.8 <= client.calls[0]["v_right_mps"] <= 2.8
+    assert -6.0 <= client.calls[0]["yaw_rate_rps"] <= 6.0
+
+    # 2) Advance to prefetch window -> prefetches seq=2 (4 -> 8m) into _next_chunk
+    now[0] = 101.2
+    assert bridge.step_once_for_test() is True
+    assert len(client.calls) == 2
+
+    # 3) NavMesh suddenly stops (walking -> idle) while cur=seq 1 is still playing;
+    #    server declines stale branch_seq=1 with branch_frame=None at 8.0m!
+    ctx[0] = MotionContext(nav_mode="idle")
+    now[0] = 101.3
+    assert bridge.step_once_for_test() is True
+    frame = bridge.latest_frame()
+    assert frame is not None
+    # Hip stays cleanly centered near (0, 0) instead of jumping +4.8m and tripping SafetyConfig!
+    assert math.hypot(frame.devices["hip"].position[0], frame.devices["hip"].position[2]) < 0.08
+    validate_frame(frame, SafetyConfig())
