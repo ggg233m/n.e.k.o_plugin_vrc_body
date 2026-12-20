@@ -61,18 +61,19 @@ class ArdyRuntimeSettings:
     hmd_stabilize: bool = True
     crossfade_ms: int = 300
     seamless_seam_ms: int = 80
-    # 行走起步/急停立即切入时的短融合时长（ms）：站立待机或急停切段不等远期 branch_frame，
-    # 用 140 ms 快速 SLERP 切入真实神经步态，显著压缩起步滑步与急停收脚延迟。
-    locomotion_crossfade_ms: int = 140
+    # 行走起步/急停立即切入时的短融合时长（ms）：配合双段实时动态融合（旧段继续播放不冻成雕塑），
+    # 用 100 ms 干脆切入真实神经步态，消灭起步滑步与急停收脚延迟。
+    locomotion_crossfade_ms: int = 100
     reanchor_crossfade_ms: int = 800
     switch_history_frames: int = 4
-    # 显式动作切换（如拳击->拍手->挥手）保持 8 帧（0.40 s）分支提前量以换取 0 cm 神经接缝；
-    # 移动起停（idle <-> walking/turning）用 4 帧（0.20 s）紧提前量对齐 ~250 ms 推理耗时，避免算完后空等。
-    branch_lead_frames: int = 8
+    # 显式动作切换（如挥手->拍手->拳击）用 12 帧（0.60 s）分支提前量，在 LAS2 并发（gen ~320-380 ms）下
+    # 稳定赶在精确神经分支帧之前送达，命中 < 2 cm 无缝接力；移动起停用 4 帧紧提前量消灭空等。
+    branch_lead_frames: int = 12
     locomotion_branch_lead_frames: int = 4
     max_idle_chain: int = 10
     max_moving_chain: int = 15
-    prefetch_lead_s: float = 0.90
+    # 预取提前窗从 0.90 s 收紧至 0.65 s（仍为 320 ms 推理耗时的 2× 裕量），降低待机预取撞上突发起步的概率。
+    prefetch_lead_s: float = 0.65
     stale_after_s: float = 1.50
     default_prompt: str = DEFAULT_ARDY_PROMPT
 
@@ -102,6 +103,8 @@ class _MotionChunk:
     fast_cutover: bool = False
     cutover_at_elapsed_s: float | None = None
     frame_anchors: list[tuple[float, tuple[float, float]]] | None = None
+    target_speed_mps: float = 0.0
+    start_offset_s: float = 0.0
 
     @property
     def duration_s(self) -> float:
@@ -138,16 +141,24 @@ def compile_motion_directive(
             stab = "expressive"
         return prompt, stab, regime
 
-    if speed >= 2.8:
-        return "A person jogs forward steadily with natural swinging arms.", "walking", "walking"
     if abs(ctx.v_right_mps) >= 0.35 and abs(ctx.v_right_mps) > abs(ctx.v_fwd_mps) * 1.15:
+        if abs(ctx.v_right_mps) >= 1.5:
+            if ctx.v_right_mps > 0.0:
+                return "A person shuffles quickly sideways to the right with athletic steps.", "walking", "walking"
+            return "A person shuffles quickly sideways to the left with athletic steps.", "walking", "walking"
         if ctx.v_right_mps > 0.0:
             return "A person sidesteps to the right with balanced arms.", "walking", "walking"
         return "A person sidesteps to the left with balanced arms.", "walking", "walking"
     if ctx.v_fwd_mps <= -0.25 and abs(ctx.v_fwd_mps) >= abs(ctx.v_right_mps):
+        if ctx.v_fwd_mps <= -1.8:
+            return "A person jogs backward briskly with balanced arms.", "walking", "walking"
         return "A person walks backward carefully with balanced relaxed arms.", "walking", "walking"
     if moving:
-        return "A person walks forward naturally with swinging arms.", "walking", "walking"
+        if speed >= 2.35:
+            return "A person jogs forward steadily with natural swinging arms.", "walking", "walking"
+        if speed >= 1.65:
+            return "A person walks forward briskly with strong swinging arms.", "walking", "walking"
+        return "A person walks forward casually with relaxed swinging arms.", "walking", "walking"
     if turning:
         # 搭配 heading_only 约束（只锁朝向角、放开 root_xz 自由落脚），避免侧移交叉步和侧倾。
         if ctx.yaw_rate_rps > 0.0:
@@ -231,7 +242,10 @@ class ArdyMotionBridge:
         self._current_chunk: _MotionChunk | None = None
         self._next_chunk: _MotionChunk | None = None
         self._last_sampled_frame: FrameState | None = None
+        # 双段动态融合源：优先保留仍在推进中的旧 _MotionChunk（而非冻结的静态帧快照），
+        # 让跨段融合期间新旧两段动作同时流动，彻底消除切换时的“冻结-硬拽”卡顿感。
         self._blend_from: FrameState | None = None
+        self._blend_from_chunk: _MotionChunk | None = None
         self._blend_started_at: float | None = None
         self._blend_duration_s: float = max(0.0, settings.crossfade_ms / 1000.0)
 
@@ -278,6 +292,7 @@ class ArdyMotionBridge:
                 self._current_chunk = None
                 self._next_chunk = None
                 self._blend_from = None
+                self._blend_from_chunk = None
                 self._blend_started_at = None
             else:
                 if changed:
@@ -354,6 +369,7 @@ class ArdyMotionBridge:
             self._current_chunk = None
             self._next_chunk = None
             self._blend_from = None
+            self._blend_from_chunk = None
             self._blend_started_at = None
             self._explicit_prompt = None
             self._explicit_expires_at = None
@@ -384,55 +400,56 @@ class ArdyMotionBridge:
         return self._explicit_prompt
 
     def _activate_chunk_locked(self, chunk: _MotionChunk, now: float) -> None:
+        prev_chunk = self._current_chunk
+        # 衡量全 6 设备（含双手控制器！）的真实接缝差距，防止双脚对齐但双手跳 25 cm 时仍用 80 ms 硬甩。
+        seam_gap_m = 0.0
+        if self._last_sampled_frame is not None and chunk.frames:
+            f_prev = self._last_sampled_frame
+            f_next = sample_chunk_at(chunk.frames, max(0.0, chunk.start_offset_s), fps=chunk.fps)
+            for dev in ("hmd", "hip", "left_controller", "right_controller", "left_foot", "right_foot"):
+                pa = f_prev.devices[dev].position
+                pb = f_next.devices[dev].position
+                d = math.sqrt((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2 + (pa[2] - pb[2]) ** 2)
+                if d > seam_gap_m:
+                    seam_gap_m = d
+
         if chunk.reanchored:
             blend_ms = max(self.settings.crossfade_ms, self.settings.reanchor_crossfade_ms)
         elif chunk.seamless_seam:
-            # Safety net: only use 80 ms micro-seam polish when hip/feet actually match cleanly;
-            # if a rare diffusion or heading jump > 10 cm occurred, automatically widen to crossfade_ms.
-            seam_gap_m = 0.0
-            if self._last_sampled_frame is not None and chunk.frames:
-                f_prev = self._last_sampled_frame
-                f_next = chunk.frames[0]
-                for dev in ("hmd", "hip", "left_foot", "right_foot"):
-                    pa = f_prev.devices[dev].position
-                    pb = f_next.devices[dev].position
-                    d = math.sqrt((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2 + (pa[2] - pb[2]) ** 2)
-                    if d > seam_gap_m:
-                        seam_gap_m = d
-            blend_ms = (
-                min(self.settings.crossfade_ms, self.settings.seamless_seam_ms)
-                if seam_gap_m <= 0.10
-                else self.settings.crossfade_ms
-            )
+            if seam_gap_m <= 0.10:
+                blend_ms = min(self.settings.crossfade_ms, self.settings.seamless_seam_ms)
+            elif seam_gap_m <= 0.25:
+                blend_ms = min(self.settings.crossfade_ms, 220)
+            else:
+                blend_ms = max(self.settings.crossfade_ms, 340)
         elif chunk.fast_cutover:
-            # 移动起停快切路径：仅当重心/双脚与上一帧差距 <= 18 cm 时用 140 ms 快融合，
-            # 若偶发大幅跳变则自动退回 300 ms 常规融合兜底。
-            seam_gap_m = 0.0
-            if self._last_sampled_frame is not None and chunk.frames:
-                f_prev = self._last_sampled_frame
-                f_next = chunk.frames[0]
-                for dev in ("hmd", "hip", "left_foot", "right_foot"):
-                    pa = f_prev.devices[dev].position
-                    pb = f_next.devices[dev].position
-                    d = math.sqrt((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2 + (pa[2] - pb[2]) ** 2)
-                    if d > seam_gap_m:
-                        seam_gap_m = d
+            # 移动起停快切路径：重心/四肢差距 <= 18 cm 时用 100 ms 双段动态快融合，大跳变自动放宽至 240 ms。
             blend_ms = (
                 min(self.settings.crossfade_ms, self.settings.locomotion_crossfade_ms)
                 if seam_gap_m <= 0.18
-                else self.settings.crossfade_ms
+                else min(self.settings.crossfade_ms, 240)
             )
         else:
-            blend_ms = self.settings.crossfade_ms
+            blend_ms = max(self.settings.crossfade_ms, 340) if seam_gap_m > 0.25 else self.settings.crossfade_ms
+
         if self._last_sampled_frame is not None and blend_ms > 0:
+            # 仅当上一段融合已结束时才挂载 prev_chunk 做双段实时动态融合；若上一段仍在融合半途就被二次打断，
+            # 保留混合后的 _last_sampled_frame 快照即可，避免起跳瞬间跳回未混合的原始 prev_chunk。
+            was_blending = self._blend_started_at is not None
             self._blend_from = self._last_sampled_frame.clone()
+            self._blend_from_chunk = (
+                prev_chunk
+                if (not was_blending and prev_chunk is not None and prev_chunk.started_at is not None and prev_chunk.frames)
+                else None
+            )
             self._blend_started_at = now
             self._blend_duration_s = blend_ms / 1000.0
         else:
             self._blend_from = None
+            self._blend_from_chunk = None
             self._blend_started_at = None
             self._blend_duration_s = 0.0
-        chunk.started_at = now
+        chunk.started_at = now - max(0.0, float(chunk.start_offset_s))
         self._current_chunk = chunk
         self._state = "active"
         self._last_prompt = chunk.prompt
@@ -479,12 +496,22 @@ class ArdyMotionBridge:
                 if blend_dur > 0.0:
                     progress = (now - self._blend_started_at) / blend_dur
                     if progress < 1.0:
-                        frame = crossfade_frames(self._blend_from, frame, progress)
+                        # 双段实时动态融合：旧段继续沿原轨迹推进（播完后自然停在末帧，绝不跳回旧快照），
+                        # 避免跨段融合期间把旧动作冻成静止雕塑。
+                        prev_c = self._blend_from_chunk
+                        if prev_c is not None and prev_c.started_at is not None:
+                            prev_elapsed = min(prev_c.duration_s, max(0.0, now - prev_c.started_at))
+                            from_frame = sample_chunk_at(prev_c.frames, prev_elapsed, fps=prev_c.fps)
+                        else:
+                            from_frame = self._blend_from
+                        frame = crossfade_frames(from_frame, frame, progress)
                     else:
                         self._blend_from = None
+                        self._blend_from_chunk = None
                         self._blend_started_at = None
                 else:
                     self._blend_from = None
+                    self._blend_from_chunk = None
                     self._blend_started_at = None
 
             self._last_sampled_frame = frame
@@ -544,18 +571,26 @@ class ArdyMotionBridge:
             default_prompt=self.settings.default_prompt,
         )
 
-        # Trigger immediate neural cutover whenever locomotion regime or locomotion gait direction
-        # changes (e.g. idle <-> walking <-> turning, or walk_back <-> walk_fwd <-> strafe),
+        # Trigger immediate neural cutover whenever locomotion regime, gait direction, or speed tier
+        # changes (e.g. idle <-> walking <-> turning, walk_back <-> walk_fwd <-> strafe, or walk -> run),
         # even if a stale prefetched `nxt` chunk from the previous regime/direction already exists!
+        live_speed = math.hypot(float(ctx.v_fwd_mps), float(ctx.v_right_mps))
+        speed_diverged = (
+            cur is not None
+            and cur.regime == "walking"
+            and regime == "walking"
+            and abs(live_speed - cur.target_speed_mps) >= 0.90
+        )
         active_mismatch = (
             cur is not None
             and explicit is None
-            and (cur.regime != regime or (not cur.explicit and cur.prompt != prompt))
+            and (cur.regime != regime or (not cur.explicit and cur.prompt != prompt) or speed_diverged)
         )
         nxt_already_matches = (
             nxt is not None
             and nxt.regime == regime
             and (explicit is not None or (not nxt.explicit and nxt.prompt == prompt))
+            and (regime != "walking" or abs(live_speed - nxt.target_speed_mps) < 0.70)
         )
         regime_changed = bool(active_mismatch and not nxt_already_matches)
 
@@ -637,7 +672,7 @@ class ArdyMotionBridge:
             if (urgent or regime_changed) and cur.started_at is not None and cur.seq > 0:
                 cur_elapsed = max(0.0, now - cur.started_at)
                 cur_frame = int(math.floor(cur_elapsed * cur.fps))
-                # 显式表演切段用 8 帧（0.40 s）提前量求 0 误差神经对齐；
+                # 显式表演切段用 12 帧（0.60 s）提前量求 < 2 cm 神经对齐；
                 # 移动起停/转向切段用 4 帧（0.20 s）紧提前量，贴近 GPU 推理时间以消灭起停空等。
                 lead_cfg = (
                     self.settings.branch_lead_frames
@@ -650,10 +685,13 @@ class ArdyMotionBridge:
                 branch_frame = min(max_frames, max(4, raw_bf))
                 branch_seq = cur.seq
 
-        # 对 VRChat 原始速度/角速度做安全限幅（落在 motion-service /pcvr/step 合法区间内），
-        # 避免瞬时物理碰撞或转向尖峰触发 HTTP 400。
-        safe_v_fwd = max(-2.8, min(4.8, float(ctx.v_fwd_mps)))
-        safe_v_right = max(-2.8, min(2.8, float(ctx.v_right_mps)))
+        # 身高步幅比例补偿：ARDY 源骨架高 1.806 m，retargeter 会将所有步幅乘以 _scale（1.50 m 档为 0.8314）。
+        # 若直接把 VRChat 世界速度原样喂给 ARDY，缩放后的脚底后蹬速度只有实际移速的 ~75-80%（持续脚滑）；
+        # 按 1 / stride_scale（~1.20×）补偿后再限幅到 motion-service 合法区间，使脚底与地面 1:1 咬合。
+        stride_scale = max(0.68, min(1.0, float(getattr(self.retargeter, "_scale", 1.0))))
+        comp = (1.0 / stride_scale) if regime == "walking" else 1.0
+        safe_v_fwd = max(-3.8, min(5.2, float(ctx.v_fwd_mps) * comp))
+        safe_v_right = max(-3.8, min(3.8, float(ctx.v_right_mps) * comp))
         safe_yaw_rate = max(-6.0, min(6.0, float(ctx.yaw_rate_rps)))
         payload: dict[str, Any] = {
             "session_id": session_id,
@@ -755,6 +793,7 @@ class ArdyMotionBridge:
             # 只有待机周期性静默重锚才走 800ms 慢淡入；真神经分支走 80ms 微抛光；迟到或重锚兜底走 300ms。
             reanchored=periodic_reanchor,
             frame_anchors=frame_anchors,
+            target_speed_mps=live_speed,
         )
         gen_ms = resp.get("generation_ms")
         now_done = self._clock()
@@ -793,7 +832,7 @@ class ArdyMotionBridge:
             ):
                 cutover_elapsed = min(self._current_chunk.duration_s, used_bf / max(1.0, self._current_chunk.fps))
                 cur_elapsed_now = now_done - self._current_chunk.started_at
-                # 移动状态切换（idle / walking / turning 之间互切）只要新步态算完就立即以 140 ms 快融合切入，
+                # 移动状态切换（idle / walking / turning 之间互切）只要新步态算完就立即以 100 ms 动态快融合切入，
                 # 不再原地干等未来的 branch_frame 边界；显式表演切段（urgent=True）仍等精确神经边界。
                 loco_immediate = bool(regime_changed and not urgent)
                 if cur_elapsed_now < cutover_elapsed and not loco_immediate:
@@ -806,6 +845,9 @@ class ArdyMotionBridge:
                     # Locomotion start/stop immediate cutover, or slightly late past branch frame.
                     chunk.seamless_seam = False
                     chunk.fast_cutover = bool(regime_changed and not urgent)
+                    if regime == "walking" and cur is not None and cur.regime == "idle":
+                        # 起步首段跳过第 0 帧静止衔接帧，激活瞬间即进入抬脚迈步相位。
+                        chunk.start_offset_s = 1.0 / max(1.0, chunk.fps)
                     self._urgent_cutover = False
                     self._next_chunk = None
                     self._activate_chunk_locked(chunk, now_done)

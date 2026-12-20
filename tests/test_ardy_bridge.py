@@ -172,21 +172,21 @@ def test_ardy_bridge_prefetch_cutover_and_stale_fallback():
     # Explicit prompt triggers true ARDY 4-frame neural branching on a future 4-frame boundary!
     res = bridge.set_prompt("A person waves happily.", duration_s=3.0)
     assert res["accepted"] is True
-    now[0] += 0.3  # cur at frame 6 -> lead 8 -> branch_frame = 16 (t = 0.80s)
+    now[0] += 0.3  # cur at frame 6 -> lead 12 -> branch_frame = 20 (t = 1.00s)
     assert bridge.step_once_for_test() is True
     assert client.calls[-1]["prompt"] == "A person waves happily."
     assert client.calls[-1]["constraint_mode"] == "free"
     assert client.calls[-1]["reset_history"] is False
     assert client.calls[-1]["history_frames"] == 4
-    assert client.calls[-1]["branch_frame"] == 16
+    assert client.calls[-1]["branch_frame"] == 20
     assert client.calls[-1]["branch_seq"] == 1
-    # Arrived at t=0.3s BEFORE branch_frame=16 (t=0.80s): queued for exact neural handoff!
+    # Arrived at t=0.3s BEFORE branch_frame=20 (t=1.00s): queued for exact neural handoff!
     assert bridge._next_chunk is not None
     assert bridge._next_chunk.seamless_seam is True
-    assert abs((bridge._next_chunk.cutover_at_elapsed_s or 0.0) - 0.80) < 1e-6
+    assert abs((bridge._next_chunk.cutover_at_elapsed_s or 0.0) - 1.00) < 1e-6
 
-    # Advance to branch boundary t=0.80s -> promotes seamlessly with 80ms micro-seam polish!
-    now[0] += 0.55
+    # Advance to branch boundary t=1.00s -> promotes seamlessly with 80ms micro-seam polish!
+    now[0] += 0.75
     f_wave = composite.latest_frame()
     assert f_wave is not None
     validate_frame(f_wave, SafetyConfig())
@@ -722,8 +722,8 @@ def test_stale_branch_frame_null_during_long_walk_prefetch_never_corrupts_origin
     )
     # 1) Chunk 1 (0 -> 4m) with extreme raw velocity spikes -> clamped inside /pcvr/step bounds!
     assert bridge.step_once_for_test() is True
-    assert -2.8 <= client.calls[0]["v_fwd_mps"] <= 4.8
-    assert -2.8 <= client.calls[0]["v_right_mps"] <= 2.8
+    assert -3.8 <= client.calls[0]["v_fwd_mps"] <= 5.2
+    assert -3.8 <= client.calls[0]["v_right_mps"] <= 3.8
     assert -6.0 <= client.calls[0]["yaw_rate_rps"] <= 6.0
 
     # 2) Advance to prefetch window -> prefetches seq=2 (4 -> 8m) into _next_chunk
@@ -741,3 +741,105 @@ def test_stale_branch_frame_null_during_long_walk_prefetch_never_corrupts_origin
     # Hip stays cleanly centered near (0, 0) instead of jumping +4.8m and tripping SafetyConfig!
     assert math.hypot(frame.devices["hip"].position[0], frame.devices["hip"].position[2]) < 0.08
     validate_frame(frame, SafetyConfig())
+
+
+def test_dual_chunk_live_crossfade_and_stride_scale_velocity_compensation(tmp_path: Path):
+    """Verify: (1) outgoing chunk keeps advancing during crossfade instead of freezing into a statue,
+    (2) hand jump > 25cm widens crossfade to 340ms, (3) walking velocity sent to motion-service is
+    compensated by 1 / stride_scale, and (4) service lookahead uses calibrated 3.8/2.85 gains."""
+    # 1) Outgoing moving chunk continues advancing during crossfade (not frozen at cutover frame)
+    now = [10.0]
+    ctx = [MotionContext(v_fwd_mps=2.66, nav_mode="walking")]
+
+    class _MovingClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self._seq = 0
+
+        def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+            self.calls.append(dict(payload))
+            self._seq += 1
+            pose = _make_fake_pose(frames=40)
+            if self._seq == 1:
+                # Outgoing chunk smoothly lifts right arm (joint 8) across frames 0..39
+                for i in range(40):
+                    ang = math.radians(-5.0 - 2.0 * i)
+                    c, s = math.cos(ang), math.sin(ang)
+                    pose["local_rot_mats"][i][8] = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+            else:
+                # Incoming chunk has right arm raised +90 deg -> >25 cm hand gap vs neutral!
+                ang = math.radians(85.0)
+                c, s = math.cos(ang), math.sin(ang)
+                for i in range(40):
+                    pose["local_rot_mats"][i][8] = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+            return {"ok": True, "seq": self._seq, "fps": 20.0, "branch_frame": payload.get("branch_frame"), "pose": pose}
+
+    client = _MovingClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, crossfade_ms=300),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    # Stride-scale compensation: 2.66 / 0.8314 ≈ 3.20 m/s, and jog prompt selected!
+    assert 3.05 <= client.calls[0]["v_fwd_mps"] <= 3.35
+    assert "jogs forward" in client.calls[0]["prompt"]
+    f0 = bridge.latest_frame()
+    assert f0 is not None
+
+    # Switch to explicit prompt -> arrives before branch_frame, promotes at cutover,
+    # hand jump > 25cm must widen blend to 340ms AND retain live _blend_from_chunk!
+    bridge.set_prompt("A person waves happily.", duration_s=3.0)
+    now[0] = 10.2
+    assert bridge.step_once_for_test() is True
+    now[0] = 10.95  # promote past branch_frame=16 (0.80s)
+    f_cut = bridge.latest_frame()
+    assert f_cut is not None
+    assert bridge._blend_from_chunk is not None
+    assert bridge._blend_duration_s >= 0.33
+
+    # 2) Service lookahead defaults to VRChat calibrated 3.80/2.85 m/s gains and auto-calibrates on steady feedback
+    svc = BackendService(
+        {"vmc_idle": {"enabled": False, "manage_host_output": False}, "vision": {"enabled": False}},
+        config_dir=tmp_path,
+        dry_run=True,
+    )
+    try:
+        class _SpeedOsc:
+            def __init__(self) -> None:
+                self.fb: dict[str, Any] = {"available": False}
+
+            def snapshot(self, *, include_parameters: bool = True) -> dict[str, Any]:
+                return {"active_axes": {"move_vertical": {"value": 0.7, "remaining_ms": 600.0}}}
+
+            def motion_feedback(self, *, max_age_ms: int = 2000) -> dict[str, Any]:
+                return dict(self.fb)
+
+            def stop(self) -> None:
+                return None
+
+        osc = _SpeedOsc()
+        svc.osc = osc  # type: ignore[assignment]
+        # Before first velocity packet -> calibrated 0.7 * 3.80 = 2.66 m/s (NOT 1.40 m/s!)
+        ctx_init = svc._ardy_motion_context()
+        assert 2.50 <= ctx_init.v_fwd_mps <= 2.80
+        # During early acceleration ramp (<0.40s or vz jumping 0.45 -> 1.40), EMA must NOT get poisoned!
+        osc.fb = {"available": True, "velocity_z": 0.45, "velocity_x": 0.0}
+        ctx_accel = svc._ardy_motion_context()
+        assert 2.50 <= ctx_accel.v_fwd_mps <= 2.80
+        g_before = svc._vrc_fwd_speed_gain
+        osc.fb = {"available": True, "velocity_z": 1.40, "velocity_x": 0.0}
+        svc._ardy_motion_context()
+        assert svc._vrc_fwd_speed_gain == g_before
+        # Steady slower world (>=0.40s elapsed & steady plateau vz=1.40 at axis=0.7 -> 2.0 m/s gain) -> EMA adapts smoothly!
+        svc._locomotion_cmd_started_mono -= 0.50
+        svc._ardy_motion_context()
+        assert svc._vrc_fwd_speed_gain < g_before
+    finally:
+        svc.stop()

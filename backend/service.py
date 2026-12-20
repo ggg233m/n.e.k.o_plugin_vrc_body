@@ -451,19 +451,26 @@ class BackendService:
         self.vmc_idle: VmcIdleRelay | None = None
         self.ardy: ArdyMotionBridge | None = None
         self._last_locomotion_stop_mono: float = 0.0
-        # 档位 B（静止起步同步预热）：从完全静止首次发移动指令时，提前 150 ms 写入意图前瞻并唤醒 ARDY
-        # 生成真实首步，再向 VRChat 发移动轴，使迈脚与位移在 ~100 ms 内同步且 100% 纯神经无接缝；
-        # 持续行走/导航转向/急停均不延迟（0 ms），若 150 ms 内收到 stop_movement 则立即中止取消。
-        self._locomotion_start_anticipation_ms: int = 150
+        # 档位 B（静止起步同步预热）：从完全静止首次发移动指令时，提前写入目标速度前瞻并唤醒 ARDY
+        # 生成真实首步，再向 VRChat 发移动轴（上限 340 ms 对齐 LAS2 并发时的 ~320 ms 推理耗时，
+        # ARDY 一切出待机即刻提前返回，使迈脚与位移 0 ms 咬合）；持续行走/导航/急停均 0 ms 延迟。
+        self._locomotion_start_anticipation_ms: int = 340
         self._locomotion_prewarm: tuple[float, float, float] | None = None
+        # VRChat 摇杆满轴 -> 世界移速（m/s）的自适应增益：默认按实测标准奔跑/横移速度（3.8 / 2.85 m/s），
+        # 运行中持续用实测 OSC VelocityZ/X EMA 自动校准，适配不同世界移速，消除首步速度错配脚滑。
+        self._vrc_fwd_speed_gain: float = 3.80
+        self._vrc_right_speed_gain: float = 2.85
+        self._locomotion_cmd_started_mono: float = 0.0
+        self._prev_osc_vfwd: float = 0.0
+        self._prev_osc_vright: float = 0.0
         # 原地转身协同参数：ARDY 在线且原地转身时，将调度器转速从 360°/s 限到平稳真人步频 ~95°/s，
-        # 配合 heading_only 约束与 150 ms 预热，避免高速转盘甩转或离心侧倾。
+        # 配合 heading_only 约束与预热，避免高速转盘甩转或离心侧倾。
         self._ardy_standing_turn_speed_dps: float = 95.0
-        # 统一预停提前量（匹配 GPU ~275 ms 推理耗时）：
-        # - 定时行走（duration_ms >= 700）：剩余 <= 280 ms 时提前触发 idle 收步，避免摇杆松开后多踏空气；
+        # 统一预停提前量（匹配 LAS2 并发时 ~320 ms 推理耗时）：
+        # - 定时行走（duration_ms >= 700）：剩余 <= 320 ms 时提前触发 idle 收步，避免摇杆松开后多踏空气；
         # - 原地转身：剩余角度进入末段减速区（~23°，含平滑减速约剩余 0.38 s）时提前触发 idle 收势，
         #   让新待机段刚好在转速归零瞬间落地，彻底消除停转后延迟 300 ms 才切换的顿挫。
-        self._ardy_walk_pre_stop_lead_ms: float = 280.0
+        self._ardy_walk_pre_stop_lead_ms: float = 320.0
         self._ardy_turn_pre_stop_lead_s: float = 0.24
         self._locomotion_cmd_duration_ms: float = 0.0
         self._turn_prewarm: tuple[float, float] | None = None
@@ -4041,7 +4048,7 @@ class BackendService:
         return True
 
     def _anticipate_locomotion_start(self, vertical: float, horizontal: float) -> bool:
-        """在发送首个移动 OSC 包前提前唤醒 ARDY 生成真实第一步，最多等待 150 ms。
+        """在发送首个移动 OSC 包前提前唤醒 ARDY 生成真实第一步，最多等待 _locomotion_start_anticipation_ms。
 
         返回 True 表示正常完成预热可继续下发移动轴；返回 False 表示等待期间收到 stop_movement，
         必须放弃下发以防“停后漏走”。若 ARDY 提前切出待机状态也会立即提前结束等待。
@@ -4050,8 +4057,12 @@ class BackendService:
         self._locomotion_stop_event.clear()
         self._last_locomotion_stop_mono = 0.0
         now = time.monotonic()
-        # 写入短命前瞻意图（0.45 s 兜底过期），让 _ardy_motion_context() 在 t=0 ms 立刻上报目标走位速度。
-        self._locomotion_prewarm = (vertical * 2.0, horizontal * 1.6, now + 0.45)
+        # 写入短命前瞻意图（0.60 s 兜底过期），让 _ardy_motion_context() 在 t=0 ms 立刻上报真实目标移速。
+        self._locomotion_prewarm = (
+            vertical * self._vrc_fwd_speed_gain,
+            horizontal * self._vrc_right_speed_gain,
+            now + 0.60,
+        )
         if self.ardy is not None:
             self.ardy.notify_context_changed()
         deadline = now + (self._locomotion_start_anticipation_ms / 1000.0)
@@ -4060,7 +4071,7 @@ class BackendService:
                 self._locomotion_prewarm = None
                 return False
             if self.ardy is not None and not self.ardy.is_standing_idle():
-                # ARDY 已经提前完成切换并迈步，无需继续等满 150 ms。
+                # ARDY 已经提前完成切换并迈步，无需继续等满预热上限。
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
@@ -4082,7 +4093,7 @@ class BackendService:
             return False, str(exc)
         if self.osc is None:
             return False, "VRChat OSC bridge is unavailable"
-        # 档位 B：仅在完全静止首次起步时执行最多 150 ms ARDY 步态预热，让神经首步与位移同步。
+        # 档位 B：仅在完全静止首次起步时执行 ARDY 步态预热，让神经首步与位移同步。
         if self._should_anticipate_locomotion_start(
             normalized_vertical, normalized_horizontal, normalized_duration
         ):
@@ -4108,9 +4119,12 @@ class BackendService:
             if result[0]:
                 self._locomotion_prewarm = None
                 if abs(normalized_vertical) > 0.05 or abs(normalized_horizontal) > 0.05:
+                    if self._locomotion_cmd_started_mono <= 0.0:
+                        self._locomotion_cmd_started_mono = time.monotonic()
                     self._last_locomotion_stop_mono = 0.0
                     self._locomotion_cmd_duration_ms = float(normalized_duration)
                 else:
+                    self._locomotion_cmd_started_mono = 0.0
                     self._locomotion_cmd_duration_ms = 0.0
                 if self.ardy is not None:
                     self.ardy.notify_context_changed()
@@ -4178,7 +4192,8 @@ class BackendService:
         if self._locomotion_start_anticipation_ms > 0 and self.ardy.is_standing_idle():
             stop_gen = self._locomotion_stop_gen
             self._locomotion_stop_event.clear()
-            deadline = now + (self._locomotion_start_anticipation_ms / 1000.0)
+            turn_wait_ms = min(260, self._locomotion_start_anticipation_ms)
+            deadline = now + (turn_wait_ms / 1000.0)
             while True:
                 if self._locomotion_stop_gen != stop_gen:
                     self._turn_prewarm = None
@@ -4246,6 +4261,7 @@ class BackendService:
         # 立刻作废任何正在进行的 150 ms 静止起步/转身预热，保证急停永远是 0 ms 最高优先级。
         self._locomotion_stop_gen += 1
         self._locomotion_prewarm = None
+        self._locomotion_cmd_started_mono = 0.0
         self._locomotion_cmd_duration_ms = 0.0
         self._turn_prewarm = None
         self._locomotion_stop_event.set()
@@ -4363,6 +4379,7 @@ class BackendService:
         # 立刻作废任何正在进行的 150 ms 静止起步/转身预热，保证急停永远是 0 ms 最高优先级。
         self._locomotion_stop_gen += 1
         self._locomotion_prewarm = None
+        self._locomotion_cmd_started_mono = 0.0
         self._locomotion_cmd_duration_ms = 0.0
         self._turn_prewarm = None
         self._locomotion_stop_event.set()
@@ -4496,6 +4513,8 @@ class BackendService:
                 osc_snap = None
             active_axes = osc_snap.get("active_axes") if isinstance(osc_snap, Mapping) else None
             max_move_rem_ms = 0.0
+            raw_mv_val = 0.0
+            raw_mh_val = 0.0
             if isinstance(active_axes, Mapping):
                 mv = active_axes.get("move_vertical")
                 mh = active_axes.get("move_horizontal")
@@ -4504,14 +4523,16 @@ class BackendService:
                     mv_rem = float(mv.get("remaining_ms") or 0.0)
                     val = float(mv.get("value") or 0.0)
                     if mv_rem > 0.0 and abs(val) >= 0.08:
-                        cmd_fwd = val * 2.0
+                        raw_mv_val = val
+                        cmd_fwd = val * self._vrc_fwd_speed_gain
                         has_cmd_move = True
                         max_move_rem_ms = max(max_move_rem_ms, mv_rem)
                 if isinstance(mh, Mapping):
                     mh_rem = float(mh.get("remaining_ms") or 0.0)
                     val = float(mh.get("value") or 0.0)
                     if mh_rem > 0.0 and abs(val) >= 0.08:
-                        cmd_right = val * 1.6
+                        raw_mh_val = val
+                        cmd_right = val * self._vrc_right_speed_gain
                         has_cmd_move = True
                         max_move_rem_ms = max(max_move_rem_ms, mh_rem)
                 if isinstance(lh, Mapping) and float(lh.get("remaining_ms") or 0.0) > 0.0:
@@ -4531,8 +4552,8 @@ class BackendService:
                 cmd_right = 0.0
                 has_cmd_move = False
 
-            # 档位 B 静止起步预热前瞻：在 150 ms 预热窗内 OSC 轴尚未发出，但移动意图已确立，
-            # 立刻按目标走位方向喂给 ARDY，使其提前 150 ms 启动真实神经首步生成。
+            # 档位 B 静止起步预热前瞻：在预热窗内 OSC 轴尚未发出，但移动意图已确立，
+            # 立刻按目标走位方向与校准移速喂给 ARDY，使其提前启动真实神经首步生成。
             prewarm = self._locomotion_prewarm
             if not has_cmd_move and not walk_pre_stopping and prewarm is not None:
                 pre_fwd, pre_right, pre_exp = prewarm
@@ -4578,8 +4599,47 @@ class BackendService:
                 # （站立静止时就能飙到 -24.0），直接当 rad/s 喂入会导致无故锁进 turning 并触发 6 rad/s 甩臂。
                 # PC-VR 虚拟 HMD 模式下所有真实转向均由 cmd_yaw / _turn_prewarm / scheduler.heading 权威驱动。
 
-            # 指令前瞻兜底：刚起走尚未收到第一包 VelocityX/Z 时立即喂入指令方向，避免起步滞后。
-            if has_cmd_move and math.hypot(v_fwd, v_right) < 0.25:
+                # 仅在连续移动 >= 0.40 s 且速度进入平稳巡航平台（非起步加速坡、非撞墙卡死）时，
+                # 用 VRChat 实测速度慢速 EMA 自动校准满轴移速增益，自动适配任意世界移速。
+                now_cal = time.monotonic()
+                if has_cmd_move:
+                    if self._locomotion_cmd_started_mono <= 0.0:
+                        self._locomotion_cmd_started_mono = now_cal
+                else:
+                    self._locomotion_cmd_started_mono = 0.0
+                cmd_elapsed = (
+                    (now_cal - self._locomotion_cmd_started_mono)
+                    if self._locomotion_cmd_started_mono > 0.0
+                    else 0.0
+                )
+                if (
+                    cmd_elapsed >= 0.40
+                    and abs(raw_mv_val) >= 0.35
+                    and abs(v_fwd) >= 0.80
+                    and (raw_mv_val * v_fwd > 0.0)
+                    and abs(v_fwd - self._prev_osc_vfwd) < 0.20
+                ):
+                    est_fwd = max(1.8, min(5.2, abs(v_fwd) / abs(raw_mv_val)))
+                    self._vrc_fwd_speed_gain = 0.92 * self._vrc_fwd_speed_gain + 0.08 * est_fwd
+                    cmd_fwd = raw_mv_val * self._vrc_fwd_speed_gain
+                if (
+                    cmd_elapsed >= 0.40
+                    and abs(raw_mh_val) >= 0.35
+                    and abs(v_right) >= 0.65
+                    and (raw_mh_val * v_right > 0.0)
+                    and abs(v_right - self._prev_osc_vright) < 0.20
+                ):
+                    est_right = max(1.4, min(4.2, abs(v_right) / abs(raw_mh_val)))
+                    self._vrc_right_speed_gain = 0.92 * self._vrc_right_speed_gain + 0.08 * est_right
+                    cmd_right = raw_mh_val * self._vrc_right_speed_gain
+                self._prev_osc_vfwd = v_fwd
+                self._prev_osc_vright = v_right
+
+            # 指令前瞻兜底：刚起走尚未收到第一包 VelocityX/Z 或正处于前 150 ms 加速坡时，
+            # 直接喂入已校准的目标巡航速度，防止起步首段按 0.4 m/s 蜗牛速生成导致全段脚滑。
+            cmd_speed = math.hypot(cmd_fwd, cmd_right)
+            meas_speed = math.hypot(v_fwd, v_right)
+            if has_cmd_move and (meas_speed < 0.25 or (cmd_speed >= 0.60 and meas_speed < cmd_speed * 0.55)):
                 v_fwd = cmd_fwd
                 v_right = cmd_right
             if abs(yaw_rate) < 0.05 and abs(cmd_yaw) >= 0.08:
