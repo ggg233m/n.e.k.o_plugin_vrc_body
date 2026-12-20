@@ -509,3 +509,48 @@ def test_bogus_multimeter_anchor_ignored_and_radial_clamp_survives_arbitrary_yaw
     flick_frames = retargeter.retarget_arrays(rots_f, roots_f, hdgs_f, stabilize_mode="idle")
     ok_f, reason_f, _ = assess_chunk_health(flick_frames, fps=20.0, mode="idle", profile=retargeter.profile)
     assert ok_f is True and reason_f is None
+
+
+def test_idle_roomscale_weight_shift_vs_braking_root_vel_and_hmd_freedom():
+    """Calm idle preserves natural weight-shift (<= 0.18 m) & subtle posture twist (<= 14 deg),
+    while braking idle keeps Root-Lock so 100% of deceleration displacement drives vel_drive."""
+    from neko_anyadance_body.backend.ardy_retarget import compute_local_root_velocities
+
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+
+    # 1) Calm idle shifts weight 0.12 m sideways and turns hips +10 deg -> preserved visibly in playspace!
+    rots_i, roots_i, hdgs_i = _rest_pose(frames=10)
+    for t in range(10):
+        u = t / 9.0
+        roots_i[t, 0] = 0.12 * u
+        rots_i[t, 0] = _ry(10.0 * u)
+        hdgs_i[t] = math.radians(10.0 * u)
+    idle_anchors: list[tuple[float, tuple[float, float]]] = []
+    idle_frames = retargeter.retarget_arrays(
+        rots_i, roots_i, hdgs_i, stabilize_mode="idle", is_braking=False, out_anchors=idle_anchors
+    )
+    hip_shift = abs(idle_frames[-1].devices["hip"].position[0] - idle_frames[0].devices["hip"].position[0])
+    assert hip_shift > 0.08  # ~0.10 m scaled weight shift preserved (NOT welded to 0.0!)
+    hip_yaw, _, _ = rotmat_to_yxz_euler_deg(_quat_to_mat(idle_frames[-1].devices["hip"].rotation))
+    assert abs(hip_yaw - 10.0) < 1.5
+    # And root_vels stay ~0 so VRChat joystick never drifts during calm standing sway!
+    idle_vels = compute_local_root_velocities(idle_anchors, fps=20.0, scale=retargeter._scale)
+    assert max(abs(v[0]) + abs(v[1]) for v in idle_vels) < 1e-4
+
+    # 2) Braking idle (is_braking=True) moving +0.60 m forward -> routes 100% of velocity to vel_drive!
+    rots_b, roots_b, hdgs_b = _rest_pose(frames=10)
+    for t in range(10):
+        roots_b[t, 2] = 0.60 * (t / 9.0)
+    brake_anchors: list[tuple[float, tuple[float, float]]] = []
+    retargeter.retarget_arrays(
+        rots_b, roots_b, hdgs_b, stabilize_mode="idle", is_braking=True, out_anchors=brake_anchors
+    )
+    brake_vels = compute_local_root_velocities(brake_anchors, fps=20.0, scale=retargeter._scale)
+    assert brake_vels[5][0] > 1.0  # forward deceleration velocity passed cleanly to vel_drive!
+
+    # 3) Expressive HMD envelope allows generous head tilt/bow (> 20 deg pitch, > 15 deg roll)
+    rots_e, roots_e, hdgs_e = _rest_pose(frames=1)
+    rots_e[0, 6] = _rx(35.0) @ _rz(22.0)
+    fe = retargeter.retarget_arrays(rots_e, roots_e, hdgs_e, stabilize_mode="expressive", preserve_relative_yaw=True)[0]
+    _, pe, re = rotmat_to_yxz_euler_deg(_quat_to_mat(fe.devices["hmd"].rotation))
+    assert abs(pe) > 25.0 and abs(re) > 15.0

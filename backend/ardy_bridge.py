@@ -722,14 +722,15 @@ class ArdyMotionBridge:
         )
         do_reset = bool(pending_reset or periodic_reanchor)
         # 静止显式表演用 free 2-pass 纯文本 CFG；原地转身用 heading_only（仅约束朝向角、放开 root_xz
-        # 让 ARDY 自然直立迈步，不钉死原点也不注入侧移）；行走/待机用 dense 全轨迹约束。
+        # 让 ARDY 自然直立迈步）；行走/刹停/待机用原生风格稀疏路点 waypoints（walking 每 8 帧、刹停
+        # 放开前段减速自由前倾卸力、idle 每 1 s 轻锚），配合 vel_drive 闭环反驱兼顾高自由度与 0 脚滑。
         expressive_stationary = bool(explicit is not None and regime == "idle")
         if expressive_stationary:
             constraint_mode = "free"
         elif regime == "turning":
             constraint_mode = "heading_only"
         else:
-            constraint_mode = "dense"
+            constraint_mode = "waypoints"
 
         # 行走/慢跑切回静止时注入自然刹车提示词（搭配 pcvr.py 真实减速度斜坡），
         # 让 ARDY 生成带轻微前倾卸力与 1-2 步刹停的真实停步动作，而不是僵直倒拉。
@@ -875,6 +876,7 @@ class ArdyMotionBridge:
             stabilize_mode=stab_mode,
             hand_pose=_prompt_hand_pose(prompt),
             preserve_relative_yaw=expressive_stationary,
+            is_braking=braking_from_walk,
             anchor_heading_rad=inherited_heading,
             anchor_origin_xz=inherited_origin,
             out_anchors=frame_anchors,

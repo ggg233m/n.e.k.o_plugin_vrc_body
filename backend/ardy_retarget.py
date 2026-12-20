@@ -155,9 +155,10 @@ _DEFAULT_HAND_REACH_SCALE = 1.28
 _DEFAULT_HAND_SHOULDER_DROP_M = 0.035
 _DEFAULT_HEAD_MOUNT_UP_M = 0.10
 _EXPRESSIVE_ROOMSCALE_RADIUS_M = 0.75
-# 原地转身的小范围活动半径（0.16 m，按身高缩放后约 13 cm）：保留真人轴转时骨盆自然重心
-# 转移与踩步圆弧，同时避免过度偏离中心；切回 idle/walking 时由全局偏移缓归平滑回中。
+# 原地转身与平静待机的小范围活动半径：保留轴转踩步圆弧与待机自然重心换脚/微晃（~13–15 cm），
+# 离开阈值后由跨模式缓归温和回中；刹停段（is_braking=True）保持 Root-Lock 让全部刹停位移进 vel_drive。
 _TURNING_ROOMSCALE_RADIUS_M = 0.16
+_IDLE_ROOMSCALE_RADIUS_M = 0.18
 # 跨模式切回回中模式（idle / walking）时每 2 秒段最大平滑回中步幅与最大偏航回正角，
 # 保证任何状态切换（expressive/turning -> idle/walking）都无瞬移断崖，且温和可控。
 _GLIDE_RETURN_MAX_OFFSET_M = 0.35
@@ -206,36 +207,36 @@ class HmdStabilizeEnvelope:
 
 HMD_STABILIZE_MODES: dict[str, HmdStabilizeEnvelope] = {
     "walking": HmdStabilizeEnvelope(
-        max_yaw_deg=15.0,
-        max_pitch_deg=10.0,
-        max_roll_deg=3.0,
-        # 放宽水平包络至 0.14 m，保留慢跑/快走的自然前倾而不把头反向拉直，仍严格保护 SLAM 稳像。
-        max_horiz_m=0.14,
-        vertical_gain=0.35,
+        max_yaw_deg=20.0,
+        max_pitch_deg=16.0,
+        max_roll_deg=8.0,
+        # 放宽行走/慢跑头部自由度（保留 70% 真实跑步上下弹性与自然前倾/微晃），仍将剧烈甩头控制在 SLAM 安全区内。
+        max_horiz_m=0.18,
+        vertical_gain=0.70,
     ),
     "turning": HmdStabilizeEnvelope(
-        max_yaw_deg=10.0,
-        max_pitch_deg=6.0,
-        max_roll_deg=2.0,
-        # 放宽水平包络到 0.45 m（使 0.20 m 内的 _soft_clamp 衰减 < 1 cm，彻底消除 HMD 滞后拉歪上身），
-        # 同时保持严格的偏航/俯仰/横滚角限幅确保 SLAM 稳像不晃。
+        max_yaw_deg=16.0,
+        max_pitch_deg=12.0,
+        max_roll_deg=6.0,
+        # 放宽水平包络到 0.45 m（使 0.20 m 内的 _soft_clamp 衰减 < 1 cm，彻底消除 HMD 滞后拉歪上身）。
         max_horiz_m=0.45,
-        vertical_gain=0.30,
+        vertical_gain=0.60,
     ),
     "idle": HmdStabilizeEnvelope(
-        max_yaw_deg=25.0,
-        max_pitch_deg=15.0,
-        max_roll_deg=5.0,
-        # 放宽待机水平包络至 0.22 m，允许急停刹步时的短暂前倾卸力不被强行拉回后仰。
-        max_horiz_m=0.22,
-        vertical_gain=0.65,
+        max_yaw_deg=35.0,
+        max_pitch_deg=28.0,
+        max_roll_deg=15.0,
+        # 放宽待机头部自由度：支持自然歪头、低头/抬头看人与急停刹步短暂前倾卸力。
+        max_horiz_m=0.30,
+        vertical_gain=0.85,
     ),
     "expressive": HmdStabilizeEnvelope(
-        max_yaw_deg=35.0,
-        max_pitch_deg=20.0,
-        max_roll_deg=6.0,
-        max_horiz_m=0.85,
-        vertical_gain=0.75,
+        max_yaw_deg=55.0,
+        max_pitch_deg=45.0,
+        max_roll_deg=25.0,
+        # 表演模式下不做导航建图，几乎完全解放头部自由度（鞠躬、蹲跳、开心歪头、热舞头身一体）。
+        max_horiz_m=0.95,
+        vertical_gain=0.95,
     ),
 }
 
@@ -728,6 +729,7 @@ class ArdyRetargeter:
         open_hands: bool = False,
         hand_pose: str | None = None,
         preserve_relative_yaw: bool = False,
+        is_braking: bool = False,
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
         out_anchors: list[tuple[float, tuple[float, float]]] | None = None,
@@ -749,37 +751,48 @@ class ArdyRetargeter:
         )
         frame0_xz = np.asarray((float(root_positions[0, 0]), 0.0, float(root_positions[0, 2])), dtype=np.float64)
 
-        # 1) 相对偏航无缝衔接（覆盖 expressive -> idle/walking/turning 以及所有段间偏航缝隙）：
+        # 1) 相对偏航无缝衔接（覆盖 expressive / idle / turning / walking 全切换）：
         # - preserve_relative_yaw=True（表演模式）：继承锚定朝向，超 ±25° 时温和回中；
-        # - preserve_relative_yaw=False（待机/行走/转身）：若上一段结束时有残留相对偏航（如跳完萨尔萨偏转 35°），
-        #   第 0 帧精确从 anchor_heading_rad 起步（0° 断崖），再在整段内经 smoothstep 缓归正前方。
-        start_theta = float(anchor_heading_rad) if (anchor_heading_rad is not None and preserve_relative_yaw) else frame0_theta
+        # - idle_roomscale（平静待机，非刹停）：保留 ±14° 自然站姿微侧身，超 ±14°（如刚跳完舞）温和回正；
+        # - walking / turning / braking：第 0 帧严格继承残留偏航（0° 断崖），整段 smoothstep 缓归正前方。
+        idle_roomscale = (not preserve_relative_yaw) and (stabilize_mode == "idle") and (not is_braking)
+        turning_roomscale = (not preserve_relative_yaw) and (stabilize_mode == "turning")
+        free_yaw_mode = preserve_relative_yaw or idle_roomscale
+        yaw_recenter_thresh = math.radians(25.0 if preserve_relative_yaw else 14.0)
+
+        start_theta = float(anchor_heading_rad) if (anchor_heading_rad is not None and free_yaw_mode) else frame0_theta
         yaw_err = ((frame0_theta - start_theta + math.pi) % (2.0 * math.pi)) - math.pi
         yaw_recenter = 0.0
-        if preserve_relative_yaw and abs(yaw_err) > math.radians(25.0):
+        if free_yaw_mode and abs(yaw_err) > yaw_recenter_thresh:
             max_yr = math.radians(_GLIDE_RETURN_MAX_YAW_DEG)
             yaw_recenter = max(-max_yr, min(max_yr, yaw_err))
 
         entry_yaw_err = 0.0
         yaw_glide_return = 0.0
-        if not preserve_relative_yaw and anchor_heading_rad is not None:
+        if not free_yaw_mode and anchor_heading_rad is not None:
             raw_yaw_err = ((frame0_theta - float(anchor_heading_rad) + math.pi) % (2.0 * math.pi)) - math.pi
             if abs(raw_yaw_err) > math.radians(1.0):
                 entry_yaw_err = raw_yaw_err
                 max_yr = math.radians(_GLIDE_RETURN_MAX_YAW_DEG)
                 yaw_glide_return = max(-max_yr, min(max_yr, entry_yaw_err))
 
-        # 2) Playspace 水平原点无缝衔接（覆盖 expressive/turning -> idle/walking 全部切回回中场景）：
-        # - allow_roomscale_xz=True：允许指定半径内房间移动（表演 0.75 m / 转身 0.16 m）；
-        # - allow_roomscale_xz=False：若上一段结束时身体离 playspace 原点有偏移（> 5 mm），
-        #   第 0 帧严格继承该偏移（0 cm 瞬移），在整段内经 smoothstep 缓归 (0, 0)，彻底消灭“结束被拉回”顿挫。
-        turning_roomscale = (not preserve_relative_yaw) and (stabilize_mode == "turning")
-        allow_roomscale_xz = preserve_relative_yaw or turning_roomscale
-        roomscale_radius_m = (
-            _EXPRESSIVE_ROOMSCALE_RADIUS_M if preserve_relative_yaw else _TURNING_ROOMSCALE_RADIUS_M
-        )
-        recenter_thresh_m = 0.45 if preserve_relative_yaw else 0.10
-        recenter_step_m = 0.30 if preserve_relative_yaw else 0.10
+        # 2) Playspace 水平原点无缝衔接：
+        # - allow_roomscale_xz=True：允许自然房间内重心移动（表演 0.75 m / 待机 0.18 m / 转身 0.16 m）；
+        # - allow_roomscale_xz=False（行走 / 刹停）：全部水平位移由 root_xz_origin 剥离并送入 vel_drive
+        #   驱动 VRChat 线性摇杆，保证 1:1 锁脚；若有跨模式残留偏移（> 5 mm）则 smoothstep 缓归 (0, 0)。
+        allow_roomscale_xz = preserve_relative_yaw or turning_roomscale or idle_roomscale
+        if preserve_relative_yaw:
+            roomscale_radius_m = _EXPRESSIVE_ROOMSCALE_RADIUS_M
+            recenter_thresh_m = 0.45
+            recenter_step_m = 0.30
+        elif idle_roomscale:
+            roomscale_radius_m = _IDLE_ROOMSCALE_RADIUS_M
+            recenter_thresh_m = 0.14
+            recenter_step_m = _GLIDE_RETURN_MAX_OFFSET_M
+        else:
+            roomscale_radius_m = _TURNING_ROOMSCALE_RADIUS_M
+            recenter_thresh_m = 0.10
+            recenter_step_m = 0.10
 
         # 合法的跨模式原点偏移不会超过最大房间活动半径（0.75 m + 容差 0.15 m）；
         # 若因上游序列号错位出现数米级的伪跳变，直接熔断忽略，防止把角色甩出安全边界。
@@ -824,7 +837,7 @@ class ArdyRetargeter:
                 if headings is not None
                 else _infer_heading_from_hips(global_rots[t, _IDX_HIPS])
             )
-            if preserve_relative_yaw:
+            if free_yaw_mode:
                 base_theta_t = start_theta + yaw_recenter * u
                 align_theta = base_theta_t
                 body_rel_yaw_deg = math.degrees(((frame_theta - base_theta_t + math.pi) % (2.0 * math.pi)) - math.pi)
@@ -838,8 +851,14 @@ class ArdyRetargeter:
                 dx_w = float(root_positions[t, 0] - base_origin_t[0])
                 dz_w = float(root_positions[t, 2] - base_origin_t[2])
                 dist_w = math.hypot(dx_w, dz_w)
-                if dist_w > roomscale_radius_m:
-                    excess = (dist_w - roomscale_radius_m) / dist_w
+                # 从大半径模式（如 expressive 0.75 m）切入小半径模式（idle 0.18 m）时，
+                # 包络半径随回中进度 u 平滑收敛，确保第 0 帧 0 mm 断崖。
+                eff_radius = max(
+                    roomscale_radius_m,
+                    origin_err_dist * (1.0 - u) + roomscale_radius_m * u,
+                )
+                if dist_w > eff_radius and dist_w > 1e-9:
+                    excess = (dist_w - eff_radius) / dist_w
                     root_xz_origin = np.asarray(
                         (base_origin_t[0] + dx_w * excess, 0.0, base_origin_t[2] + dz_w * excess),
                         dtype=np.float64,
@@ -920,6 +939,7 @@ class ArdyRetargeter:
         open_hands: bool = False,
         hand_pose: str | None = None,
         preserve_relative_yaw: bool = False,
+        is_braking: bool = False,
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
         out_anchors: list[tuple[float, tuple[float, float]]] | None = None,
@@ -937,6 +957,7 @@ class ArdyRetargeter:
             open_hands=open_hands,
             hand_pose=hand_pose,
             preserve_relative_yaw=preserve_relative_yaw,
+            is_braking=is_braking,
             anchor_heading_rad=anchor_heading_rad,
             anchor_origin_xz=anchor_origin_xz,
             out_anchors=out_anchors,

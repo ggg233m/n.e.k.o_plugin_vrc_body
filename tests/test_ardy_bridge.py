@@ -1084,11 +1084,13 @@ def test_zero_freeze_prompt_switch_near_chunk_end_and_natural_braking_prompt():
     ctx[0] = MotionContext(v_fwd_mps=2.6, nav_mode="walking")
     now[0] = 12.10
     assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["constraint_mode"] == "waypoints"
     assert bridge._current_chunk is not None and bridge._current_chunk.regime == "walking"
 
     ctx[0] = MotionContext(nav_mode="idle")
     now[0] = 12.50
     assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["constraint_mode"] == "waypoints"
     assert "slows down from jogging" in client.calls[-1]["prompt"]
     assert bridge._current_chunk is not None and bridge._current_chunk.is_braking is True
     # Next poll 100ms later must NOT treat braking prompt as active_mismatch!
