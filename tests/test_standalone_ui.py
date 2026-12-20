@@ -257,17 +257,34 @@ class UiAssetSyntaxTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0,
                              f"{js.name} 语法错误：{proc.stderr.strip()[:300]}")
 
-    def test_main_page_exposes_vla_prompt_controls(self) -> None:
-        """独立 WebUI 必须能直接设置场次提示词，不能只在宿主面板里提供入口。"""
+    def test_main_page_removes_retired_vla_policy_controls_and_loads_legacy_settings(self) -> None:
+        """已下线的 VLA 策略头不得再出现在独立 WebUI 中，但历史 settings.json 含旧 policy 段时必须可平滑加载。"""
+        from neko_anyadance_body.backend.webui import load_settings_file
+
         ui = Path(__file__).resolve().parents[1] / "backend" / "standalone_ui"
         html = (ui / "index.html").read_text(encoding="utf-8")
         app = (ui / "app.js").read_text(encoding="utf-8")
-        for el_id in ("policyPrompt", "setPolicyPrompt", "clearPolicyPrompt", "policyPromptFact"):
-            self.assertIn(f'id="{el_id}"', html, f"index.html 少了 {el_id}")
-            if el_id != "policyPromptFact":
-                self.assertIn(f'byId("{el_id}")', app, f"app.js 没绑定 {el_id}")
-        self.assertIn('"/policy/prompt"', app)
-        self.assertIn("提示词入口只用于测试当前模型的零样本泛化", html)
+        for retired in ("policyPrompt", "cfgPolicyEnabled", "cfgPolicyModelPath", "/policy/prompt", "/policy/state"):
+            self.assertNotIn(retired, html)
+            self.assertNotIn(retired, app)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "settings.json"
+            legacy.write_text(
+                json.dumps({
+                    "config": {
+                        "anyadance": {"host": "127.0.0.1", "port": 39570},
+                        "policy": {
+                            "enabled": True,
+                            "model_path": r"G:\vrc_recording\vrc_model\weights\GameScaling-0.8B-S3",
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+            loaded = load_settings_file(legacy)
+            self.assertNotIn("policy", loaded)
+            self.assertEqual(loaded["anyadance"]["port"], 39570)
 
     def test_navmesh_panel_exposes_every_status_block_it_renders(self) -> None:
         """面板行是**固定行**：`status()` 新加的字段没人往 HTML/JS 里写，就永远不会显示。

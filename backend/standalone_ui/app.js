@@ -4,14 +4,11 @@ const state = {
   token: "",
   snapshot: null,
   perception: null,
-  policy: null,
   config: null,
   configInitialized: false,
   frameRevision: null,
   worldmodel: null,
   timer: null,
-  // 输入框正在编辑时，轮询不能用后端旧值覆盖用户内容。
-  policyPromptDirty: false,
   // 已经点过「关停后端」：进程正在退出，轮询要停，连接失败也不再当错误喊（见 shutdownBackend）。
   shuttingDown: false,
 };
@@ -144,44 +141,6 @@ function renderOverview() {
   byId("runtimeLog").textContent = lines.join("\n");
   renderEntities(world.entities || []);
   renderAutonomy(autonomy, navigation);
-  renderPolicy();
-}
-
-function renderPolicy() {
-  const policy = state.policy || {};
-  const cfg = policy.config || {};
-  const taskPrompt = policy.task_prompt || {};
-  const badge = byId("policyStatusBadge");
-  if (!badge) return;
-  if (policy.present) {
-    badge.textContent = cfg.dry_run ? "已加载 · dry-run" : "已加载 · 可控制";
-    badge.className = `badge ${cfg.dry_run ? "starting" : "bad"}`;
-  } else if (cfg.enabled) {
-    badge.textContent = "启用但未加载";
-    badge.className = "badge bad";
-  } else {
-    badge.textContent = "未启用";
-    badge.className = "badge muted";
-  }
-  text("policyRuntimeFact", policy.present
-    ? `${policy.runner_alive ? "运行中" : "已停止"} · ${number(policy.runner_hz, 2)} Hz · ${policy.dry_run ? "只记录" : "实际控制"} · ${policy.astar_control_enabled ? "A*执行器开" : "A*执行器关"}`
-    : (policy.reason || "未启动"));
-  text("policyInputFact", policy.present
-     ? `帧 ${number(policy.last_frame_age_s, 2)} s · 身体 ${Array.isArray(policy.body_now) ? policy.body_now.map((v) => number(v, 2)).join(", ") : "—"} · 引导 ${policy.astar_guidance?.valid ? `有效/${number(policy.astar_guidance.confidence, 2)}` : "无效"}`
-    : "—");
-  const block = policy.present ? (policy.executor_block_last || policy.runner_block_last) : null;
-  text("policyActionFact", Array.isArray(block) && block.length
-     ? block.slice(0, 2).map((v) => `[${(v || []).map((x) => number(x, 2)).join(", ")}]`).join(" ")
-    : "—");
-  const promptInput = byId("policyPrompt");
-  if (promptInput && !state.policyPromptDirty && document.activeElement !== promptInput) {
-    promptInput.value = taskPrompt.text || "";
-  }
-  const promptState = taskPrompt.active
-    ? `已生效 · ${taskPrompt.text || "有提示"} · ${taskPrompt.trained ? "已训练" : "仅推理实验"}`
-    : `未设置 · ${taskPrompt.trained ? "已训练" : "仅推理实验"}`;
-  text("policyPromptFact", promptState);
-  text("policyErrorFact", policy.start_error || "无");
 }
 
 function renderEntities(entities) {
@@ -381,15 +340,6 @@ function populateConfig() {
   byId("cfgAutonomyTtl").value = autonomy.session_ttl_minutes ?? 0;
   byId("cfgPersistWorld").checked = Boolean(memory.persist_world);
   byId("cfgPersistPlayers").checked = Boolean(memory.persist_players);
-  const policy = cfg.policy || {};
-  byId("cfgPolicyEnabled").checked = Boolean(policy.enabled);
-  byId("cfgPolicyDryRun").checked = policy.dry_run !== false;
-  byId("cfgPolicyModelPath").value = policy.model_path || "";
-  byId("cfgPolicyRunPath").value = policy.run_path || "";
-  byId("cfgPolicyHz").value = policy.hz ?? 2.0;
-  byId("cfgPolicyVmax").value = policy.v_max ?? 1.2;
-  byId("cfgPolicyStale").value = policy.stale_s ?? 0.8;
-  byId("cfgPolicyMaxLen").value = policy.max_len ?? 192;
   text("settingsPath", state.config.settings_path || "配置由宿主管理");
   byId("restartBanner").classList.toggle("hidden", !state.config.restart_required);
   byId("managedBanner").classList.toggle("hidden", state.config.editable);
@@ -422,21 +372,6 @@ function collectConfig() {
       persist_world: byId("cfgPersistWorld").checked,
       persist_players: byId("cfgPersistPlayers").checked,
     },
-    policy: {
-      enabled: byId("cfgPolicyEnabled").checked,
-      model_path: value("cfgPolicyModelPath"),
-      run_path: value("cfgPolicyRunPath"),
-      // 页面默认勾选；只有用户明确取消才允许真驱动。
-      dry_run: byId("cfgPolicyDryRun").checked,
-      hz: numericValue("cfgPolicyHz"),
-      v_max: numericValue("cfgPolicyVmax"),
-      stale_s: numericValue("cfgPolicyStale"),
-      // 独立 VLA 不接入 A* 跟随器速度下限。
-      floor_frac: 0,
-      max_len: numericValue("cfgPolicyMaxLen"),
-      path_in: false,
-      graph: false,
-    },
     vision: {
       enabled: byId("cfgVisionEnabled").checked,
       source: "none",
@@ -462,13 +397,12 @@ function collectConfig() {
 async function refresh({ includeConfig = false } = {}) {
   if (!state.token || state.shuttingDown) return;
   try {
-    const requests = [api("/snapshot"), api("/perception"), api("/policy/state")];
+    const requests = [api("/snapshot"), api("/perception")];
     if (includeConfig || !state.config) requests.push(api("/config"));
     const results = await Promise.all(requests);
     state.snapshot = results[0];
     state.perception = results[1];
-    state.policy = results[2];
-    if (results[3]) state.config = results[3];
+    if (results[2]) state.config = results[2];
     // 这批请求可能是在点「关停后端」之前发出的；回来时进程也许已经退了，别再渲染，
     // 也别把徽标刷回「已连接」——那会让刚关掉的后端看起来还活着。
     if (state.shuttingDown) return;
@@ -594,23 +528,6 @@ function bind() {
   byId("emergencyStop").addEventListener("click", () => command("急停", "/action", { kind: "stop", params: {} }));
   byId("startVision").addEventListener("click", () => command("启动视觉", "/vision/start"));
   byId("stopVision").addEventListener("click", () => command("停止视觉", "/vision/stop", { reason: "standalone_ui" }));
-  byId("policyPrompt").addEventListener("input", () => { state.policyPromptDirty = true; });
-  byId("setPolicyPrompt").addEventListener("click", async () => {
-    const result = await command("设置 VLA 提示", "/policy/prompt", { text: value("policyPrompt") });
-    if (result && result.accepted !== false) {
-      state.policyPromptDirty = false;
-      byId("policyPrompt").value = result.prompt || "";
-      renderPolicy();
-    }
-  });
-  byId("clearPolicyPrompt").addEventListener("click", async () => {
-    const result = await command("清除 VLA 提示", "/policy/prompt", { text: "" });
-    if (result && result.accepted !== false) {
-      state.policyPromptDirty = false;
-      byId("policyPrompt").value = "";
-      renderPolicy();
-    }
-  });
   byId("wmStart").addEventListener("click", () => command("启动世界模型", "/worldmodel/start"));
   byId("wmStop").addEventListener("click", () => command("停止世界模型", "/worldmodel/stop", { reason: "standalone_ui" }));
   byId("wmSaveWorld").addEventListener("click", async () => {

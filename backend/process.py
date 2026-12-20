@@ -511,9 +511,6 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         if path == "/autonomy":
             self._json(200, self.server.service.autonomy_snapshot())
             return
-        if path == "/policy/state":
-            self._json(200, self.server.service.policy_state())
-            return
         if path == "/ardy/status":
             self._json(200, self.server.service.ardy_status())
             return
@@ -764,8 +761,6 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.service.plan(value)
             elif self.path == "/cognition/feedback":
                 result = self.server.service.cognition_feedback(value)
-            elif self.path == "/policy/prompt":
-                result = self.server.service.policy_prompt(value.get("text"))
             elif self.path == "/ardy/mode":
                 result = self.server.service.ardy_set_enabled(bool(value.get("enabled")))
             elif self.path == "/ardy/prompt":

@@ -55,10 +55,6 @@ _EDITABLE_FIELDS = {
         "detector_accelerator_interval_ms", "lifecycle_watermark_limit",
         "window_title", "window_track_interval_ms",
     }),
-    "policy": frozenset({
-        "enabled", "model_path", "run_path", "dry_run", "hz", "v_max",
-        "stale_s", "floor_frac", "graph", "path_in", "max_len",
-    }),
 }
 
 
@@ -86,8 +82,10 @@ def load_settings_file(path: Path) -> dict[str, Any]:
     config = value.get("config", value)
     if not isinstance(config, Mapping):
         raise ValueError("standalone settings config must be an object")
+    # 兼容历史覆盖文件：静默剔除已下线的旧 [policy] 段，避免旧 settings.json 升级重启时报错。
+    cleaned = {k: v for k, v in config.items() if str(k) != "policy"}
     # 手工编辑的文件也走与 Web API 相同的白名单，不能借重启偷偷注入凭据字段。
-    return _validate_update(config)
+    return _validate_update(cleaned)
 
 
 def _canonical_config(config: PluginConfig) -> dict[str, Any]:
@@ -103,7 +101,6 @@ def _canonical_config(config: PluginConfig) -> dict[str, Any]:
         "autonomy": asdict(config.autonomy),
         "world_memory": asdict(config.world_memory),
         "vision": asdict(config.vision),
-        "policy": asdict(config.policy),
     }
 
 

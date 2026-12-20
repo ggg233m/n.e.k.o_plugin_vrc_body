@@ -370,12 +370,12 @@ class ChildEnvIsolationTest(unittest.TestCase):
         self.assertEqual(env.get("NEKO_TEST_PASSTHROUGH"), "keep")
         self.assertEqual(env.get("PYTHONUTF8"), "1")
 
-    def test_default_inductor_compile_threads_is_bounded_and_overridable(self) -> None:
-        # 默认 4 线程避免 16 个 spawn 进程抢爆机械盘与显存；仍允许显式环境变量覆盖。
+    def test_default_inductor_compile_threads_is_sixteen_and_overridable(self) -> None:
+        # 保留默认 16 线程以保证 LAS2 首次编译速度，仍允许环境变量覆盖。
         saved = os.environ.pop("TORCHINDUCTOR_COMPILE_THREADS", None)
         try:
             env_default = stereo_backend._las2_env()
-            self.assertEqual(env_default.get("TORCHINDUCTOR_COMPILE_THREADS"), "4")
+            self.assertEqual(env_default.get("TORCHINDUCTOR_COMPILE_THREADS"), "16")
             with mock.patch.dict(os.environ, {"TORCHINDUCTOR_COMPILE_THREADS": "8"}, clear=False):
                 env_override = stereo_backend._las2_env()
             self.assertEqual(env_override.get("TORCHINDUCTOR_COMPILE_THREADS"), "8")

@@ -319,9 +319,7 @@ def _las2_env() -> dict[str, str]:
     for key in _XPU_POLICY_ONLY_ENV:
         env.pop(key, None)
     env["PYTHONUTF8"] = "1"                      # inductor 用 gbk 解 cl 输出会 UnicodeDecodeError
-    # 默认用 4 个编译进程（原 16 进程在 Windows spawn + 机械盘 H: 下同时 import torch 会吃爆提交内存与
-    # 磁盘 I/O，并与同卡 ARDY/Policy 抢资源触发 BrokenProcessPool）；仍可通过环境变量显式覆盖。
-    env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")
+    env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "16")
     # 🔴 Windows 上只有 spawn 走得通（2026-10-26 实测两条死路）：
     #   * "subprocess"：torch 的 SubprocPool 用 subprocess.Popen(pass_fds=...) 传结果管道，
     #     而 Windows **不支持 pass_fds** ⇒ 编译直接 BackendCompilerFailed 退回 eager
@@ -608,7 +606,7 @@ def _las2_adapter() -> Any:
 
     # 限制单进程 XPU 缓存分配器上限（默认 0.25 ≈ A770 16GB 上的 4.18 GB，约为 LAS2 实际 2.3 GB 占用的 1.8×）：
     # 见 Docs/XPU训练崩溃与16档编码（2026-11-23）.md，不限额时 XPU caching allocator 在同卡多模型并发
-    # （VRChat + ARDY + Policy + LAS2，尤其退回 eager 后）可能将 reserved 膨胀溢出到共享内存，
+    # （VRChat + ARDY + LAS2，尤其退回 eager 后）可能将 reserved 膨胀溢出到共享内存，
     # 诱发延迟随机的 UR_RESULT_ERROR_UNKNOWN (2147483646)。设为 0 可关闭限额。
     if hasattr(torch.xpu, "set_per_process_memory_fraction"):
         try:

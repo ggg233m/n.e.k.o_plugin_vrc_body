@@ -334,24 +334,6 @@ class BackendClient:
         """兼容 Hosted UI 目录接口的名称。"""
         return self.list_clips()
 
-    def policy_state(self) -> dict[str, Any]:
-        """读取 VLA 运行状态与当前场次提示。"""
-        try:
-            return self.request("GET", "/policy/state")
-        except BackendUnavailable as exc:
-            return {
-                "present": False,
-                "reason": str(exc),
-                "task_prompt": {"text": "", "active": False},
-            }
-
-    def policy_prompt(self, text: str | None = "") -> dict[str, Any]:
-        """设置或清除 VLA 的场次级测试提示。"""
-        try:
-            return _control_request(self, "POST", "/policy/prompt", {"text": text or ""})
-        except BackendUnavailable as exc:
-            return {"accepted": False, "reason": str(exc), "prompt": text or ""}
-
     def request(
         self,
         method: str,
