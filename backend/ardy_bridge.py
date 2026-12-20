@@ -75,8 +75,11 @@ class ArdyRuntimeSettings:
     # 约 5-9 帧（0.25-0.45 s）的任意精确帧（取消 %4 凑整），既更快响应又稳定赶在分支帧前无缝接力。
     branch_lead_frames: int = 12
     locomotion_branch_lead_frames: int = 4
-    max_idle_chain: int = 10
-    max_moving_chain: int = 15
+    # 默认关闭周期性定时冷重置（0=禁用）：对齐原生 4 帧短历史 + free_2.0 待机后已无长时漂移累积；
+    # 实测 reset_history=True 首窗落入 core_warmup.py 的 force_eager 路径会阻塞 ~1058 ms（超过 0.9 s 预取窗），
+    # 改为仅在健康看门狗（assess_chunk_health）或起身防卡死触发时按需重置，彻底消灭每 20 s 一次的 1 秒卡顿。
+    max_idle_chain: int = 0
+    max_moving_chain: int = 0
     # 预取提前窗保持 0.90 s：服务端已具备 4 段 _recent_chunks 环形分支缓存，提早预取不会造成
     # 分支失配，同时能在 LAS2 偶发 500 ms 抖动下彻底杜绝播完断粮冻结。
     prefetch_lead_s: float = 0.90
