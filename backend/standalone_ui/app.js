@@ -157,6 +157,13 @@ function renderArdy(ardy) {
     "ardyStatsFact",
     `${info.chunks_generated ?? 0} 段 · 耗时 ${number(info.last_generation_ms, 0)} ms · 缓冲 ${number(info.buffer_remaining_s, 2)} s`,
   );
+  const livingIdleOn = info.living_idle !== false;
+  text(
+    "ardyLivingIdleFact",
+    livingIdleOn
+      ? `${info.living_idle_active ? "律动中" : "已开启"} · 已触发 ${info.living_idle_count ?? 0} 次`
+      : "已关闭",
+  );
   text(
     "ardyVelDriveFact",
     vel.active
@@ -191,11 +198,16 @@ function renderArdy(ardy) {
 
   const enableBtn = byId("enableArdy");
   const disableBtn = byId("disableArdy");
+  const livingIdleBtn = byId("toggleLivingIdle");
   const resetBtn = byId("resetArdy");
   const sendPromptBtn = byId("sendArdyPrompt");
   const clearPromptBtn = byId("clearArdyPrompt");
   if (enableBtn) enableBtn.disabled = state.ardyBusy || enabled;
   if (disableBtn) disableBtn.disabled = state.ardyBusy || !enabled;
+  if (livingIdleBtn) {
+    livingIdleBtn.disabled = state.ardyBusy;
+    livingIdleBtn.textContent = livingIdleOn ? "活人待机：开" : "活人待机：关";
+  }
   if (resetBtn) resetBtn.disabled = state.ardyBusy || !enabled;
   if (sendPromptBtn) sendPromptBtn.disabled = state.ardyBusy || !enabled;
   if (clearPromptBtn) clearPromptBtn.disabled = state.ardyBusy || !enabled;
@@ -707,6 +719,13 @@ function bind() {
   const disableArdyBtn = byId("disableArdy");
   if (disableArdyBtn) {
     disableArdyBtn.addEventListener("click", () => ardyCommand("关闭 ARDY", "/ardy/mode", { enabled: false }));
+  }
+  const toggleLivingIdleBtn = byId("toggleLivingIdle");
+  if (toggleLivingIdleBtn) {
+    toggleLivingIdleBtn.addEventListener("click", () => {
+      const curOn = get(state.snapshot, "ardy.living_idle", true) !== false;
+      void ardyCommand(curOn ? "关闭活人待机" : "开启活人待机", "/ardy/mode", { living_idle: !curOn });
+    });
   }
   const resetArdyBtn = byId("resetArdy");
   if (resetArdyBtn) {

@@ -109,6 +109,7 @@ class MotionTagRelay:
         dispatch: Callable[[MotionTagEvent], Mapping[str, Any]],
         poll_interval_s: float = 0.12,
         dedupe_repeat_window_s: float = 0.40,
+        same_turn_cooldown_s: float = 1.50,
         logger: Any = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -118,6 +119,7 @@ class MotionTagRelay:
         self._dispatch = dispatch
         self._poll_interval_s = max(0.05, float(poll_interval_s))
         self._dedupe_repeat_window_s = max(0.0, float(dedupe_repeat_window_s))
+        self._same_turn_cooldown_s = max(0.0, float(same_turn_cooldown_s))
         self.logger = logger
         self._clock = clock
         self._wall_clock = wall_clock
@@ -138,6 +140,7 @@ class MotionTagRelay:
         self._error_count = 0
         self._last_prompt: str | None = None
         self._last_observed_prompt: str | None = None
+        self._last_dispatched_turn_id: str | None = None
         self._last_dispatched_at: float | None = None
         self._last_dispatched_mono: float | None = None
         self._last_reason: str | None = None
@@ -218,6 +221,32 @@ class MotionTagRelay:
             ):
                 self._skipped_count += 1
                 return False
+            # 同一轮发言若在 1.5 s 内连吐两条 [m: ...]，保留第一条清晰动作，
+            # 防止十几毫秒后的第二条标签把刚下发的动作瞬间顶掉。
+            if (
+                self._same_turn_cooldown_s > 0.0
+                and event.turn_id
+                and event.turn_id == self._last_dispatched_turn_id
+                and self._last_dispatched_mono is not None
+                and (now_mono - self._last_dispatched_mono) < self._same_turn_cooldown_s
+            ):
+                self._skipped_count += 1
+                self._last_observed_prompt = event.prompt
+                self._last_reason = "same_turn_coalesced"
+                self._recent.append({
+                    "at_unix": round(self._wall_clock(), 3),
+                    "prompt": event.prompt,
+                    "effective_prompt": event.prompt,
+                    "accepted": False,
+                    "reason": "same_turn_coalesced",
+                })
+                if self.logger is not None:
+                    self.logger.info(
+                        "Motion tag skipped (same_turn_coalesced): %r (turn=%s)",
+                        event.prompt,
+                        event.turn_id,
+                    )
+                return False
 
         try:
             result = self._dispatch(event)
@@ -250,6 +279,7 @@ class MotionTagRelay:
             if accepted:
                 self._dispatched_count += 1
                 self._last_prompt = event.prompt
+                self._last_dispatched_turn_id = event.turn_id
                 self._last_dispatched_at = now_wall
                 self._last_dispatched_mono = now_mono
                 self._last_error = None

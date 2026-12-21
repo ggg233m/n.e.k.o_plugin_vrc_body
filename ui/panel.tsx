@@ -684,6 +684,13 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
                     : (ardyVelDrive.enabled ? "已开启" : "关闭"),
                 },
                 {
+                  key: "ardyLivingIdle",
+                  label: "活人待机",
+                  value: ardy.living_idle === false
+                    ? "已关闭"
+                    : `${ardy.living_idle_active ? "律动中" : "已开启"}（已触发 ${ardy.living_idle_count ?? 0} 次）`,
+                },
+                {
                   key: "motionTagRelay",
                   label: "内联标签转发",
                   value: `${motionTagRelay.thread_alive ? (motionTagRelay.mode || "running") : "未运行"} · 已发 ${motionTagRelay.dispatched_count ?? 0} / 让权 ${motionTagRelay.yielded_count ?? 0} / 跳过 ${motionTagRelay.skipped_count ?? 0}`,

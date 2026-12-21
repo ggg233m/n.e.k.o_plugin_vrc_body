@@ -772,7 +772,14 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             elif self.path == "/cognition/feedback":
                 result = self.server.service.cognition_feedback(value)
             elif self.path == "/ardy/mode":
-                result = self.server.service.ardy_set_enabled(bool(value.get("enabled")))
+                if "enabled" in value:
+                    result = self.server.service.ardy_set_enabled(bool(value.get("enabled")))
+                    if "living_idle" in value and result.get("ok"):
+                        result = self.server.service.ardy_set_living_idle(bool(value.get("living_idle")))
+                elif "living_idle" in value:
+                    result = self.server.service.ardy_set_living_idle(bool(value.get("living_idle")))
+                else:
+                    result = self.server.service.ardy_set_enabled(False)
             elif self.path == "/ardy/prompt":
                 result = self.server.service.ardy_set_prompt(
                     value.get("prompt"),

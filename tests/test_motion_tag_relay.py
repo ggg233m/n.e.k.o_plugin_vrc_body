@@ -295,6 +295,71 @@ class BackendInlineMotionYieldTests(unittest.TestCase):
             sanitize_inline_motion_prompt("smile warmly and blush"),
             (None, "facial_only_prompt"),
         )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("blink in confusion"),
+            (None, "facial_only_prompt"),
+        )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("blink once curiously"),
+            (None, "facial_only_prompt"),
+        )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("squint at the screen"),
+            (None, "facial_only_prompt"),
+        )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("nod slowly with a wry look"),
+            ("nod slowly", None),
+        )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("point at the screen"),
+            ("point forward", None),
+        )
+
+    def test_relay_coalesces_back_to_back_same_turn_tags(self) -> None:
+        mono = [100.0]
+        wall = [2000.0]
+        dispatched: list[str] = []
+
+        def fake_dispatch(evt: MotionTagEvent) -> dict:
+            dispatched.append(evt.prompt)
+            return {"accepted": True, "motion_prompt": evt.prompt}
+
+        relay = MotionTagRelay(
+            dispatch=fake_dispatch,
+            same_turn_cooldown_s=1.5,
+            clock=lambda: mono[0],
+            wall_clock=lambda: wall[0],
+        )
+        self.assertTrue(relay.handle_record({
+            "type": "motion_tag",
+            "event_id": "t1-a",
+            "content": "lean forward and look ahead",
+            "turn_id": "turn-42",
+            "timestamp": 2001.0,
+        }))
+        # 15 ms later in the same turn -> must NOT overwrite the first motion!
+        mono[0] = 100.015
+        self.assertFalse(relay.handle_record({
+            "type": "motion_tag",
+            "event_id": "t1-b",
+            "content": "cross arms and nod",
+            "turn_id": "turn-42",
+            "timestamp": 2001.015,
+        }))
+        # Different turn immediately after -> allowed.
+        mono[0] = 100.05
+        self.assertTrue(relay.handle_record({
+            "type": "motion_tag",
+            "event_id": "t2-a",
+            "content": "wave right hand high",
+            "turn_id": "turn-43",
+            "timestamp": 2001.05,
+        }))
+        self.assertEqual(dispatched, ["lean forward and look ahead", "wave right hand high"])
+        snap = relay.snapshot()
+        self.assertEqual(snap["skipped_count"], 1)
+        self.assertEqual(snap["dispatched_count"], 2)
 
 
 if __name__ == "__main__":

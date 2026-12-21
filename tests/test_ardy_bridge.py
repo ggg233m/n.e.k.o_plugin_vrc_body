@@ -1435,3 +1435,79 @@ def test_atomic_yaw_handoff_bridge_composite_and_scheduler_end_to_end():
     w_done = _tick_world()
     assert abs(math.degrees(sched._yaw_rad) - 65.0) < 1e-3
     assert _quat_angle_deg(w_before.devices["hip"].rotation, w_done.devices["hip"].rotation) < 1e-2
+
+
+def test_living_idle_interleaves_ambient_motion_and_returns_calmly():
+    from neko_anyadance_body.backend.ardy_bridge import DEFAULT_ARDY_PROMPT, LIVING_IDLE_PROMPTS
+
+    now = [100.0]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(
+            enabled=True,
+            living_idle=True,
+            living_idle_interval_s=4.0,
+            prefetch_lead_s=0.90,
+        ),
+        BodyProfile(),
+        SafetyConfig(),
+        context_provider=lambda: MotionContext(),
+        client=client,
+        clock=lambda: now[0],
+    )
+    bridge._living_idle_rng.seed(7)
+    bridge._next_living_idle_wait_s = 4.0
+
+    # Chunk 1: initial calm idle.
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["prompt"] == DEFAULT_ARDY_PROMPT
+    assert bridge.latest_frame() is not None
+
+    # Chunk 2 (at +1.5 s): still calm idle; starts calm-idle timer at t=101.5.
+    now[0] += 1.5
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["prompt"] == DEFAULT_ARDY_PROMPT
+
+    # Promote chunk 2 and advance past living_idle_interval_s (4.0 s).
+    now[0] += 0.6
+    assert bridge.latest_frame() is not None
+    # Simulate calm chunks until calm timer exceeds 4.0 s.
+    triggered_prompt = None
+    for _ in range(5):
+        now[0] += 1.3
+        assert bridge.latest_frame() is not None
+        if bridge.step_once_for_test():
+            last_call = client.calls[-1]
+            if last_call["prompt"] in LIVING_IDLE_PROMPTS:
+                triggered_prompt = last_call["prompt"]
+                assert last_call["constraint_mode"] == "free"
+                assert last_call["cfg_text"] == 2.0
+                break
+        now[0] += 0.65
+        assert bridge.latest_frame() is not None
+    assert triggered_prompt in LIVING_IDLE_PROMPTS
+    assert bridge.snapshot()["living_idle_count"] == 1
+
+    # Promote the living-idle chunk and verify it is NOT interrupted mid-chunk!
+    now[0] += 0.85
+    assert bridge.latest_frame() is not None
+    assert bridge.snapshot()["living_idle_active"] is True
+    now[0] += 0.25
+    assert bridge.step_once_for_test() is False  # does not trigger regime_changed!
+
+    # Near end of living-idle chunk -> seamlessly prefetches calm standing idle again.
+    now[0] += 1.00
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["prompt"] == DEFAULT_ARDY_PROMPT
+
+    # Disabling living_idle suppresses future ambient triggers.
+    snap_off = bridge.set_living_idle(False)
+    assert snap_off["living_idle"] is False
+    for _ in range(6):
+        now[0] += 1.3
+        assert bridge.latest_frame() is not None
+        bridge.step_once_for_test()
+        now[0] += 0.7
+        assert bridge.latest_frame() is not None
+    assert bridge.snapshot()["living_idle_count"] == 1
+

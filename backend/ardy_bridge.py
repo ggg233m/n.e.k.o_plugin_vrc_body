@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
+import random
 import re
 import threading
 import time
@@ -39,6 +40,17 @@ from .ardy_retarget import (
 
 
 DEFAULT_ARDY_PROMPT = "A person stands calmly with relaxed arms."
+# 活人待机微动作池（Living Idle）：静止站立满一定间隔后自然穿插 1 段（2 s），
+# 全为 ARDY Core40 表现自然柔和、不跑位不深蹲的站立律动，播完无缝接回平静待机。
+LIVING_IDLE_PROMPTS: tuple[str, ...] = (
+    "A person shifts their weight gently from one foot to the other while standing relaxed.",
+    "A person looks around the room curiously with relaxed posture.",
+    "A person stretches both arms gently and relaxes back into a comfortable stance.",
+    "A person puts hands lightly behind their back and sways gently in place.",
+    "A person rests hands loosely on their hips and looks forward comfortably.",
+    "A person gently tilts their head and adjusts their posture calmly.",
+    "A person rolls their shoulders softly and lets their arms relax at their sides.",
+)
 _CANONICAL_HIP_Y = float(neutral_frame().devices["hip"].position[1])
 _LOW_HIP_RISE_MAX_CHAIN = 2
 _OPEN_HAND_KEYWORDS = ("wave", "waving", "clap", "clapping", "high five", "high-five", "salute", "open hand", "palm", "jumping jack")
@@ -49,19 +61,26 @@ _FIST_HAND_KEYWORDS = ("box", "punch", "fist", "jab", "uppercut", "martial", "ka
 # 若整条提示词仅包含面部表情则返回 (None, "facial_only_prompt")，避免浪费一次 GPU 推理。
 _FACIAL_MODIFIER_RE = re.compile(
     r"\b(?:"
-    r"with\s+(?:a\s+)?(?:(?:warm|gentle|soft|bright|shy|sweet|slight|happy|playful|big|small|little|cute|friendly|kind|softly|sly)\s+)*"
-    r"(?:smile|grin|smirk|wink|blush|pout|frown|expression)"
-    r"|(?:while\s+)?(?:smiling|blinking|winking|blushing|pouting|frowning|grinning|smirking|giggling)"
-    r"(?:\s+(?:warmly|gently|softly|brightly|shyly|sweetly|slightly|happily|playfully|cutely|lightly|briefly))*"
+    r"with\s+(?:a\s+)?(?:(?:warm|gentle|soft|bright|shy|sweet|slight|happy|playful|big|small|little|cute|friendly|kind|softly|sly|wry|smug|curious|confused|blank|puzzled|amused)\s+)*"
+    r"(?:smile|grin|smirk|wink|blush|pout|frown|expression|look|gaze|stare)"
+    r"|(?:while\s+)?(?:smiling|blinking|winking|blushing|pouting|frowning|grinning|smirking|giggling|squinting)"
+    r"(?:\s+(?:warmly|gently|softly|brightly|shyly|sweetly|slightly|happily|playfully|cutely|lightly|briefly|curiously|confusedly))*"
     r")\b",
+    re.IGNORECASE,
+)
+_SCREEN_PHRASE_RE = re.compile(
+    r"\b(?:at|to|toward|towards|on)\s+(?:the\s+)?(?:computer\s+|monitor\s+)?screen\b",
     re.IGNORECASE,
 )
 _FACIAL_ADVERBS = frozenset({
     "warmly", "gently", "softly", "brightly", "shyly", "sweetly", "slightly",
     "happily", "playfully", "cutely", "lightly", "quickly", "slowly", "briefly",
+    "curiously", "confusedly", "blankly", "once", "twice", "again",
     "a", "the", "with", "while", "then", "also", "very", "so", "really",
+    "in", "at", "to", "on", "of", "for", "confusion", "surprise", "amusement",
     "warm", "gentle", "soft", "bright", "shy", "sweet", "slight", "happy",
-    "playful", "big", "small", "little", "cute", "friendly", "kind", "eyes",
+    "playful", "big", "small", "little", "cute", "friendly", "kind", "wry",
+    "smug", "curious", "confused", "eyes", "face", "forward", "ahead",
 })
 _FACIAL_VERBS = frozenset({
     "smile", "smiles", "smiling",
@@ -74,6 +93,23 @@ _FACIAL_VERBS = frozenset({
     "smirk", "smirks", "smirking",
     "giggle", "giggles", "giggling",
     "squint", "squints", "squinting",
+    "glare", "glares", "glaring",
+    "stare", "stares", "staring",
+})
+_BODY_ACTION_HINTS = frozenset({
+    "head", "neck", "hand", "hands", "arm", "arms", "shoulder", "shoulders",
+    "elbow", "wrist", "hip", "hips", "waist", "torso", "chest", "back",
+    "body", "knee", "knees", "leg", "legs", "foot", "feet", "cheek", "chin",
+    "wave", "waves", "waving", "nod", "nods", "nodding", "shake", "shakes",
+    "tilt", "tilts", "tilting", "turn", "turns", "turning", "spin", "spins",
+    "spinning", "jump", "jumps", "jumping", "hop", "hops", "hopping",
+    "bow", "bows", "bowing", "shrug", "shrugs", "shrugging", "clap", "claps",
+    "clapping", "point", "points", "pointing", "raise", "raises", "raising",
+    "lift", "lifts", "lifting", "stretch", "stretches", "stretching",
+    "lean", "leans", "leaning", "step", "steps", "stepping", "walk", "walks",
+    "bend", "bends", "bending", "crouch", "squat", "sit", "stand", "straighten",
+    "cross", "put", "place", "rest", "reach", "scratch", "tap", "hug", "dance",
+    "sway", "wobble", "hold", "peer", "look", "looks", "looking",
 })
 _FACIAL_ONLY_PHRASES = frozenset({
     "close eyes", "closes eyes", "closing eyes",
@@ -92,6 +128,8 @@ def _is_facial_only_clause(clause: str) -> bool:
     joined = " ".join(words)
     if joined in _FACIAL_ONLY_PHRASES:
         return True
+    if words[0] in _FACIAL_VERBS and not any(w in _BODY_ACTION_HINTS for w in words[1:]):
+        return True
     meaningful = [w for w in words if w not in _FACIAL_ADVERBS]
     if not meaningful:
         return True
@@ -99,17 +137,18 @@ def _is_facial_only_clause(clause: str) -> bool:
 
 
 def sanitize_inline_motion_prompt(prompt: str) -> tuple[str | None, str | None]:
-    """清洗内联 ``[m: ...]`` 英文动作提示词中的纯面部修饰词。
+    """清洗内联 ``[m: ...]`` 英文动作提示词中的纯面部修饰词与出戏屏幕词。
 
     返回 ``(effective_prompt, skip_reason)``：
     - 若包含可执行的肢体/全身动作，返回 ``(cleaned_prompt, None)``；
-    - 若整条提示词仅有面部动作（如 ``smile warmly`` / ``blink and wink``），
+    - 若整条提示词仅有面部动作（如 ``smile warmly`` / ``blink in confusion`` / ``squint at the screen``），
       返回 ``(None, "facial_only_prompt")``。
     """
     text = " ".join(str(prompt or "").replace("\x00", "").split()).strip()
     if not text:
         return None, "empty_prompt"
     stripped = _FACIAL_MODIFIER_RE.sub(" ", text)
+    stripped = _SCREEN_PHRASE_RE.sub(" forward", stripped)
     raw_clauses = re.split(r"\s*(?:,|\band\b|\bthen\b)\s*", stripped, flags=re.IGNORECASE)
     kept: list[str] = []
     for clause in raw_clauses:
@@ -169,6 +208,8 @@ class ArdyRuntimeSettings:
     prefetch_lead_s: float = 0.90
     stale_after_s: float = 1.50
     default_prompt: str = DEFAULT_ARDY_PROMPT
+    living_idle: bool = True
+    living_idle_interval_s: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -201,6 +242,7 @@ class _MotionChunk:
     start_offset_s: float = 0.0
     is_braking: bool = False
     is_rising: bool = False
+    is_living_idle: bool = False
     yaw_handoff_rad: float = 0.0
 
     @property
@@ -368,6 +410,36 @@ class ArdyMotionBridge:
         self._last_chunk_at: float | None = None
         self._last_prompt: str = settings.default_prompt
         self._last_stabilize_mode: str = "idle"
+        self._living_idle_enabled: bool = bool(settings.living_idle)
+        self._living_idle_rng = random.Random()
+        self._living_idle_bag: list[str] = []
+        self._living_idle_last_prompt: str | None = None
+        self._living_idle_count: int = 0
+        self._calm_idle_since: float | None = None
+        self._next_living_idle_wait_s: float = self._pick_living_idle_wait_s()
+
+    def _pick_living_idle_wait_s(self) -> float:
+        base = max(4.0, float(self.settings.living_idle_interval_s))
+        return base * self._living_idle_rng.uniform(0.85, 1.35)
+
+    def _next_living_idle_prompt_locked(self) -> str:
+        if not self._living_idle_bag:
+            bag = list(LIVING_IDLE_PROMPTS)
+            self._living_idle_rng.shuffle(bag)
+            if len(bag) > 1 and bag[-1] == self._living_idle_last_prompt:
+                bag[0], bag[-1] = bag[-1], bag[0]
+            self._living_idle_bag = bag
+        chosen = self._living_idle_bag.pop()
+        self._living_idle_last_prompt = chosen
+        return chosen
+
+    def set_living_idle(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self._living_idle_enabled = bool(enabled)
+            self._calm_idle_since = None
+            self._next_living_idle_wait_s = self._pick_living_idle_wait_s()
+        self._wakeup.set()
+        return self.snapshot()
 
     def start(self) -> None:
         with self._lock:
@@ -407,6 +479,8 @@ class ArdyMotionBridge:
                 if changed:
                     self._state = "loading" if self._service_ready else "offline"
                     self._pending_reset = True
+            self._calm_idle_since = None
+            self._next_living_idle_wait_s = self._pick_living_idle_wait_s()
         self._wakeup.set()
         return self.snapshot()
 
@@ -428,6 +502,7 @@ class ArdyMotionBridge:
             self._explicit_prompt = clean
             self._explicit_expires_at = now + dur
             self._explicit_generation += 1
+            self._calm_idle_since = None
             if immediate:
                 # 绝不清空已预取好的 _next_chunk！保留它作为断粮兜底缓冲，防止旧段剩 100-300 ms
                 # 时新段还在 GPU 推理，导致角色在切换瞬间僵死冻结数百毫秒。
@@ -542,6 +617,8 @@ class ArdyMotionBridge:
             self._urgent_cutover = False
             self._chain_len = 0
             self._rising_chain_len = 0
+            self._calm_idle_since = None
+            self._next_living_idle_wait_s = self._pick_living_idle_wait_s()
             self._session_id = uuid.uuid4().hex
         self._wakeup.set()
         return {"accepted": True, "ardy": self.snapshot()}
@@ -753,6 +830,11 @@ class ArdyMotionBridge:
                 "last_generation_ms": self._last_generation_ms,
                 "buffer_remaining_s": round(remaining, 3),
                 "last_error": self._last_error,
+                "living_idle": self._living_idle_enabled,
+                "living_idle_count": self._living_idle_count,
+                "living_idle_active": bool(
+                    self._current_chunk is not None and self._current_chunk.is_living_idle
+                ),
             }
 
     def step_once_for_test(self) -> bool:
@@ -807,6 +889,7 @@ class ArdyMotionBridge:
                     not cur.explicit
                     and not (cur.is_braking and regime == "idle")
                     and not (cur.is_rising and regime == "idle")
+                    and not (cur.is_living_idle and regime == "idle")
                     and cur.prompt != prompt
                 )
                 or speed_diverged
@@ -823,6 +906,7 @@ class ArdyMotionBridge:
                         nxt.prompt == prompt
                         or (nxt.is_braking and regime == "idle")
                         or (nxt.is_rising and regime == "idle")
+                        or (nxt.is_living_idle and regime == "idle")
                     )
                 )
             )
@@ -1005,6 +1089,28 @@ class ArdyMotionBridge:
         #   * 显式表演/起身使用服务端默认 cfg_text=3.5（预热好的强文本 2-pass 图，干脆响应动作指令）；
         # - 原地转身走 heading_only；行走与刹停减速段走稀疏路点 waypoints。
         calm_idle_free = bool(regime == "idle" and explicit is None and not braking_from_walk and not rising_to_stand)
+        living_idle_chunk = False
+        with self._lock:
+            if not calm_idle_free or do_reset:
+                self._calm_idle_since = None
+            elif cur is not None:
+                if cur.is_living_idle or (nxt is not None and nxt.is_living_idle):
+                    # 活人微动作只穿插 1 段（2 s），紧接着无缝回平静站立并重新计时。
+                    self._calm_idle_since = now
+                    self._next_living_idle_wait_s = self._pick_living_idle_wait_s()
+                elif cur.regime == "idle" and not cur.explicit and not cur.is_braking and not cur.is_rising:
+                    if self._calm_idle_since is None:
+                        self._calm_idle_since = now
+                    elif (
+                        self._living_idle_enabled
+                        and (now - self._calm_idle_since) >= self._next_living_idle_wait_s
+                    ):
+                        prompt = self._next_living_idle_prompt_locked()
+                        living_idle_chunk = True
+                        self._calm_idle_since = now
+                        self._next_living_idle_wait_s = self._pick_living_idle_wait_s()
+                else:
+                    self._calm_idle_since = None
         cfg_text_override: float | None = None
         if expressive_stationary or rising_to_stand:
             constraint_mode = "free"
@@ -1156,6 +1262,7 @@ class ArdyMotionBridge:
             target_speed_mps=live_speed,
             is_braking=braking_from_walk,
             is_rising=rising_to_stand,
+            is_living_idle=living_idle_chunk,
             yaw_handoff_rad=float(yaw_handoff_out[0]) if yaw_handoff_out else 0.0,
         )
         gen_ms = resp.get("generation_ms")
@@ -1182,6 +1289,8 @@ class ArdyMotionBridge:
             self._consecutive_failures = 0
             self._last_error = None
             self._chunks_generated += 1
+            if living_idle_chunk:
+                self._living_idle_count += 1
             if rising_to_stand:
                 self._rising_chain_len += 1
             else:

@@ -133,6 +133,8 @@ class ArdyMotionConfig:
     prefetch_lead_s: float = 0.90
     stale_after_s: float = 1.50
     default_prompt: str = "A person stands calmly with relaxed arms."
+    living_idle: bool = True
+    living_idle_interval_s: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -1194,6 +1196,14 @@ class PluginConfig:
             prefetch_lead_s=_finite_float(ardy.get("prefetch_lead_s"), 0.90, minimum=0.1, maximum=1.8, name="ardy.prefetch_lead_s"),
             stale_after_s=_finite_float(ardy.get("stale_after_s"), 1.50, minimum=0.2, maximum=10.0, name="ardy.stale_after_s"),
             default_prompt=ardy_prompt,
+            living_idle=_boolean(ardy.get("living_idle"), True, name="ardy.living_idle"),
+            living_idle_interval_s=_finite_float(
+                ardy.get("living_idle_interval_s"),
+                10.0,
+                minimum=4.0,
+                maximum=120.0,
+                name="ardy.living_idle_interval_s",
+            ),
         )
 
         backend_mode = str(backend.get("mode", "external")).strip().lower() or "external"

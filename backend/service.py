@@ -2011,6 +2011,8 @@ class BackendService:
                         prefetch_lead_s=ardy_cfg.prefetch_lead_s,
                         stale_after_s=ardy_cfg.stale_after_s,
                         default_prompt=ardy_cfg.default_prompt,
+                        living_idle=ardy_cfg.living_idle,
+                        living_idle_interval_s=ardy_cfg.living_idle_interval_s,
                     ),
                     self.config.profile,
                     self.config.safety,
@@ -5243,6 +5245,13 @@ class BackendService:
         else:
             self._clear_ardy_vel_drive_state(stop_osc=True)
         bridge.set_enabled(bool(enabled))
+        return {"ok": True, "ardy": self.ardy_status()}
+
+    def ardy_set_living_idle(self, enabled: bool) -> dict[str, Any]:
+        bridge = self.ardy
+        if bridge is None:
+            return {"ok": False, "reason": "ardy_not_initialized", "ardy": self.ardy_status()}
+        bridge.set_living_idle(bool(enabled))
         return {"ok": True, "ardy": self.ardy_status()}
 
     def ardy_set_prompt(
