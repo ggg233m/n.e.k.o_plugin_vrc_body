@@ -235,6 +235,9 @@ def inspect_aoti_package(
         if fp is not None and meta.get("ckpt_sha256") and meta.get("ckpt_sha256") != fp[0]:
             out["stale_reason"] = "ckpt_changed"
             return out
+        if meta.get("format") and meta.get("format") != AOTI_FORMAT_TAG:
+            out["stale_reason"] = f"format_mismatch({meta.get('format')}!={AOTI_FORMAT_TAG})"
+            return out
         if expected_torch_version and meta.get("torch_version") and meta.get("torch_version") != expected_torch_version:
             out["stale_reason"] = f"torch_version_mismatch({meta.get('torch_version')}!={expected_torch_version})"
             return out
@@ -416,8 +419,15 @@ def try_load_aoti_model(
     pt2_path = str(info["path"])
     try:
         # 直连 C++ AOTIModelPackageLoader：跳过 package.py::load_pt2 对 cl.exe 的探测，
-        # 在干净运行环境（无 MSVC / 无 oneAPI）下 ~1.7 s 完成加载且无 "outdated pt2" 误报。
-        loader = torch._C._aoti.AOTIModelPackageLoader(pt2_path, "model", False, 1, -1)
+        # 在干净运行环境（无 MSVC / 无 oneAPI）下 ~1.5 s 完成加载且无 "outdated pt2" 误报。
+        # ⚠️ 第 3 参数 run_single_threaded 必须为 True：
+        #    PyTorch 2.14 XPU AOTI 在 run_single_threaded=False 时，每帧 run() 末尾都会调
+        #    queue->ext_oneapi_submit_barrier() + new/delete sycl::event（model_base.h:881），
+        #    并在下帧调 get_info<command_execution_status>()；在 Arc A770 Windows Level Zero 上
+        #    与 VRChat/ARDY 同卡并发时 68–622 帧内必随机触发 UR_RESULT_ERROR_DEVICE_LOST / UNKNOWN。
+        #    改为 True 直接走 model->run_impl()（与 torch.compile 同路径，省掉每帧 barrier 事件），
+        #    而 _LAS2Adapter.compute() 已有 self._lock 串行化、stereo_worker 也是单线程，完全线程安全。
+        loader = torch._C._aoti.AOTIModelPackageLoader(pt2_path, "model", True, 1, -1)
         compiled = AOTICompiledModel(loader)
     except Exception as exc:  # noqa: BLE001 - 加载失败必须无痛回退 torch.compile
         return None, f"load_failed:{type(exc).__name__}:{exc}"[:240]
@@ -788,7 +798,7 @@ def build_aoti_package(spec: dict[str, Any]) -> int:
         )
 
         print("STAGE:verifying", file=sys.stderr, flush=True)
-        loader = torch._C._aoti.AOTIModelPackageLoader(tmp_pt2, "model", False, 1, -1)
+        loader = torch._C._aoti.AOTIModelPackageLoader(tmp_pt2, "model", True, 1, -1)
         loaded = AOTICompiledModel(loader)
         with torch.no_grad():
             got = loaded(a, b)[0, 0, pad[2]:pad[2] + h, pad[0]:pad[0] + w].float().cpu()

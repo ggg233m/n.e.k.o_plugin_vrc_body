@@ -1281,12 +1281,52 @@ class LAS2AOTITest(unittest.TestCase):
                 self.assertFalse(stale_ver["valid"])
                 self.assertIn("torch_version_mismatch", stale_ver["stale_reason"])
 
+                # 实验性非标准格式（例如旧 aoti_zebin_v1）必须自动判为过期，不得静默加载
+                Path(meta_p).write_text(_json.dumps({
+                    "format": "aoti_zebin_v1",
+                    "padded_shape": [608, 1088],
+                    "ckpt_sha256": fp[0],
+                    "torch_version": "2.14.1+xpu",
+                }), encoding="utf-8")
+                stale_fmt = las2_aoti.inspect_aoti_package(
+                    (606, 1080), ckpt_path=str(ckpt), expected_torch_version="2.14.1+xpu"
+                )
+                self.assertFalse(stale_fmt["valid"])
+                self.assertIn("format_mismatch", stale_fmt["stale_reason"])
+
+                # 恢复有效元数据供后续 build_start 断言
+                Path(meta_p).write_text(_json.dumps({
+                    "format": las2_aoti.AOTI_FORMAT_TAG,
+                    "padded_shape": [608, 1088],
+                    "ckpt_sha256": fp[0],
+                    "torch_version": "2.14.1+xpu",
+                    "size_mb": 22.8,
+                    "mae": 0.006,
+                }), encoding="utf-8")
+
                 # 未显式传 force=True 且包已有效时，build_start 直接返回 already_ready，不重复起编译
                 with mock.patch.object(las2_aoti, "aoti_toolchain_available", return_value=True):
                     res = las2_aoti.las2_aoti_build_start((606, 1080), force=False, ckpt_path=str(ckpt))
                 self.assertTrue(res["ok"])
                 self.assertTrue(res["already_ready"])
                 self.assertFalse(res["already_building"])
+
+    def test_aoti_loader_uses_run_single_threaded_true(self) -> None:
+        # 回归防线：PyTorch 2.14 XPU AOTI 在 run_single_threaded=False 时每帧会提交
+        # ext_oneapi_submit_barrier() + sycl::event，导致 Arc A770 Level-Zero 随机 DEVICE_LOST。
+        src = (ROOT / "backend" / "las2_aoti.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="las2_aoti.py")
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "AOTIModelPackageLoader"
+        ]
+        self.assertGreaterEqual(len(calls), 2)
+        for call in calls:
+            self.assertGreaterEqual(len(call.args), 3)
+            self.assertIsInstance(call.args[2], ast.Constant)
+            self.assertIs(call.args[2].value, True)
 
     def test_build_start_rejects_when_toolchain_missing(self) -> None:
         from neko_anyadance_body.backend import las2_aoti
