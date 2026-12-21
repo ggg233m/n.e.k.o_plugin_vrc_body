@@ -762,6 +762,13 @@ class BackendService:
                     "stereo_backend": self.navmesh.stereo_backend_status()}
         return self.navmesh.relaunch_las2(force=bool(force))
 
+    def navmesh_las2_aoti_build(self, force: bool = False) -> dict[str, Any]:
+        """在后台低优先级编译当前分辨率的 LAS2-M AOTInductor `.pt2` 加速包（不阻塞当前会话）。"""
+        if not self._started:
+            return {"ok": False, "reason": "backend_not_started",
+                    "stereo_backend": self.navmesh.stereo_backend_status()}
+        return self.navmesh.build_las2_aoti(force=bool(force))
+
     def navmesh_semantic_landmarks(self, query: str | None = None, category: str | None = None,
                                    navigable_only: bool = False, include_overhead: bool = False,
                                    include_props: bool = True, affordance: str | None = None) -> dict[str, Any]:

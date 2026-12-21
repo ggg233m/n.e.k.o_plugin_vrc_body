@@ -77,11 +77,12 @@ H_IX, W_IX, VERSION_IX = 6, 7, 8
 # 两个进程是父子关系、argv 完全相同。terminate() 只会杀掉包装层，真正在算的那个变孤儿。
 # 所以 worker 一进来就把自己的 pid 写进控制块，父进程按这个 pid 收尸。
 WORKER_PID = 9
-UPLOAD_MS, LAUNCH_MS, SYNC_MS, MAIN_HEARTBEAT, CTRL = 10, 11, 12, 13, 16
+UPLOAD_MS, LAUNCH_MS, SYNC_MS, MAIN_HEARTBEAT, BACKEND_MODE, CTRL = 10, 11, 12, 13, 14, 16
 ERR_OFFSET = CTRL_FLOATS * 4      # 128
 
 PHASE_EXITED, PHASE_FAILED = -2.0, -1.0
 PHASE_LOADING, PHASE_COMPILING, PHASE_READY, PHASE_EAGER, PHASE_STOPPING = 0.0, 1.0, 2.0, 3.0, 4.0
+MODE_COMPILE, MODE_AOTI, MODE_EAGER = 0.0, 1.0, 2.0
 
 # 子进程心跳间隔。父进程用它区分「在编译」和「死了」。
 HEARTBEAT_S = 0.1
@@ -120,6 +121,7 @@ class EchoEngine:
 
     compiled = True
     compile_error: str | None = None
+    accel_mode: str = "echo"
 
     def __init__(self, delay_s: float = 0.0) -> None:
         # 慢引擎：warmup 与每帧都先 sleep。用来把 worker 停在不同相位上做测试
@@ -149,16 +151,20 @@ class _LAS2Engine:
     def compile_error(self) -> str | None:
         return self._m.describe().get("compile_error")
 
+    @property
+    def accel_mode(self) -> str:
+        return str(self._m.describe().get("accel_mode") or ("eager" if self.compiled is False else "compile"))
+
     def compute(self, left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, dict[str, float]]:
         out = self._m.compute(left, right)
         return out, dict(self._m.last_timing or {})
 
 
-def _load_las2(fx: float) -> Any:
+def _load_las2(fx: float, shape_hw: tuple[int, int] | None = None) -> Any:
     """进程内 LAS2 适配器。torch 相关的一切都在这条路径上（惰性导入）。"""
     from .stereo_backend import make_stereo_backend
 
-    return _LAS2Engine(make_stereo_backend("las2", fx=fx, subprocess=False))
+    return _LAS2Engine(make_stereo_backend("las2", fx=fx, subprocess=False, shape=shape_hw))
 
 
 # ---- 主循环 ----------------------------------------------------------------------
@@ -256,22 +262,24 @@ def run(spec: dict[str, Any]) -> int:
             if engine_name == "echo":
                 engine: Any = EchoEngine(delay_s)
             else:
-                engine = _load_las2(fx)
+                engine = _load_las2(fx, shape_hw=(h, w))
 
-            # 预热：跑一帧全零图。torch.compile 的 70–330 s 冷编译就发生在这里，父进程
-            # 靠轮询 PHASE 看进度（而不是等 compute 超时）。
+            # 预热：跑一帧全零图。有匹配 AOTI .pt2 时直接跑 C++ 原生加载；无包时走 torch.compile。
             ctrl[PHASE] = PHASE_COMPILING
             _warmup(engine, h, w, alive)
+            mode = str(getattr(engine, "accel_mode", "compile"))
             if engine.compiled is False:
                 # 编译失败退回 eager（慢一倍但结果相同）。原因要留给父进程：否则 status 里只有
                 # 一个 "eager"，没人知道是缺 cl、缺 PYTHONUTF8 还是 inductor 炸了。
                 _set_error(shm_disp.buf, f"compile fallback: {engine.compile_error or 'unknown'}"[:ERR_BYTES - 1])
+                ctrl[BACKEND_MODE] = MODE_EAGER
                 ctrl[MAIN_HEARTBEAT] = float(ctrl[MAIN_HEARTBEAT]) + 1.0
                 ctrl[PHASE] = PHASE_EAGER
             else:
+                ctrl[BACKEND_MODE] = MODE_AOTI if mode == "aoti" else MODE_COMPILE
                 ctrl[MAIN_HEARTBEAT] = float(ctrl[MAIN_HEARTBEAT]) + 1.0
                 ctrl[PHASE] = PHASE_READY
-            print(f"stereo_worker: ready (engine={engine_name}, {h}x{w}, pid={os.getpid()})",
+            print(f"stereo_worker: ready (engine={engine_name}, mode={mode}, {h}x{w}, pid={os.getpid()})",
                   file=sys.stderr, flush=True)
         except _ParentGone:
             return 0

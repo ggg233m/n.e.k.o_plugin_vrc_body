@@ -1,0 +1,848 @@
+# -*- coding: utf-8 -*-
+"""LAS2-M AOTInductor（.pt2）加速包管理：按补齐尺寸缓存、启动优先加载、按钮按需后台编译。
+
+设计原则（策略 1）
+------------------
+1. **运行时零编译器依赖、零阻塞**：
+   * LAS2 子进程启动时，若目标补齐尺寸（32 倍数，如 606×1080 → 608×1088）已有对应权重与
+     PyTorch 版本的 ``.pt2``，直接用 ``torch._C._aoti.AOTIModelPackageLoader`` 加载并推理；
+     无需 ``icx-cl``/MSVC/oneAPI，无需拉起 16 个 Inductor ``spawn`` 进程（省下 ~6.9 GB 峰值内存
+     与 1–3 min 编译池开销），实测重启从 126–292 s 降至 ~60 s、全链路单帧 58–68 ms → ~44 ms。
+   * 若没有匹配 ``.pt2``、或 PyTorch 版本/权重哈希变化、或加载失败，无痛回退现有 ``torch.compile``。
+2. **构建只在用户显式点击按钮时后台执行**：
+   * 构建一次约 10 min（调用 Intel oneAPI ``icx-cl`` 打包标准 ``.spv`` 版 ``.pt2``，无需猴子补丁，
+     兼容驱动小版本升级），以 ``BELOW_NORMAL_PRIORITY_CLASS`` + Job Object（父死随灭）在独立子进程跑。
+   * 先写入 ``<stem>.tmp_<pid>.pt2`` 并做结构化双目精度自检（vs eager，``mae < 0.5 px``），通过后再
+     ``os.replace`` 原子替换目标 ``.pt2`` 与 ``.json`` 元数据，中途打断不会留下损坏包。
+
+⚠️ 模块隔离约束（见 ``tests/test_stereo_backend.py::ImportIsolationTest``）：
+主后端（``.venv``，Py3.12）没有 ``torch`` / ``timm``，所以本模块**顶层严禁 import torch / timm /
+las2_model**；一切 torch 相关导入均限制在子进程/加载函数内部。
+"""
+from __future__ import annotations
+
+import atexit
+import collections
+import contextlib
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess as _subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+import numpy as np
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LAS2_CKPT = os.path.join(PROJECT_DIR, "las_ckpt", "LAS2_M.pth")
+AOTI_FORMAT_TAG = "aoti_spv_v1"
+
+# 策略进程专属 XPU 变量（不得漏进 LAS2 / AOTI 子进程，避免 Level-Zero V2 跨进程冲突）。
+_XPU_POLICY_ONLY_ENV = (
+    "SYCL_UR_USE_LEVEL_ZERO_V2",
+    "UR_LOADER_USE_LEVEL_ZERO_V2",
+    "UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS",
+    "UR_L0_USE_RELAXED_ALLOCATION_LIMITS",
+)
+
+# 权重指纹缓存：(path, mtime_ns, size) -> (sha256_full, sha256_8)
+_CKPT_HASH_LOCK = threading.Lock()
+_CKPT_HASH_CACHE: dict[tuple[str, int, int], tuple[str, str]] = {}
+
+# oneAPI setvars.bat 环境抓取缓存（一次 ~10–13 s，进程生命周期内只抓一次）
+_ONEAPI_ENV_LOCK = threading.Lock()
+_ONEAPI_ENV_CACHE: dict[str, dict[str, str]] = {}
+
+# 后台按需构建状态（串行：同一时间只允许一个构建子进程）
+_BUILD_LOCK = threading.Lock()
+_BUILD_STATE: dict[str, Any] = {
+    "state": "idle",       # idle / building / ready / failed
+    "stage": None,         # env / loading / exporting / compiling / verifying / done
+    "shape": None,
+    "padded_shape": None,
+    "started": None,
+    "done": None,
+    "pid": None,
+    "error": None,
+    "result_path": None,
+    "size_mb": None,
+    "mae": None,
+    "log": [],
+}
+_BUILD_PROC: Any = None
+_BUILD_JOB: Any = None
+_BUILD_THREAD: threading.Thread | None = None
+_BUILD_STOP = threading.Event()
+
+
+def padded_shape(shape_hw: tuple[int, int]) -> tuple[int, int]:
+    """LAS2 网络要求长宽为 32 的倍数；不同原图只要补齐到同一尺寸即可共用同一份 .pt2。"""
+    h, w = int(shape_hw[0]), int(shape_hw[1])
+    if h <= 0 or w <= 0:
+        raise ValueError(f"invalid stereo shape: {shape_hw!r}")
+    return h + ((-h) % 32), w + ((-w) % 32)
+
+
+def aoti_dir() -> str:
+    """存放 .pt2 与 .json 元数据的目录（默认落在已 gitignore 的 `_tc_inductor_314/aoti`）。"""
+    override = os.environ.get("NEKO_LAS_AOTI_DIR")
+    if override:
+        return os.path.abspath(override)
+    cache_root = os.environ.get("TORCHINDUCTOR_CACHE_DIR") or os.path.join(PROJECT_DIR, "_tc_inductor_314")
+    return os.path.join(cache_root, "aoti")
+
+
+def aoti_tmp_dir() -> str:
+    """给 AOTIModelPackageLoader 与 Inductor 用的临时目录（避开空间紧张的 C 盘与仓库根目录）。"""
+    override = os.environ.get("NEKO_LAS_TMP_DIR")
+    if override:
+        return os.path.abspath(override)
+    return os.path.join(aoti_dir(), "_tmp")
+
+
+def cleanup_aoti_tmp(max_age_s: float = 0.0) -> int:
+    """尽最大努力清理历史残留的 AOTI 解包临时子目录（Windows 上已加载 DLL 退出后才能删掉）。"""
+    tmp = aoti_tmp_dir()
+    if not os.path.isdir(tmp):
+        return 0
+    removed = 0
+    now = time.time()
+    try:
+        entries = os.listdir(tmp)
+    except OSError:
+        return 0
+    for name in entries:
+        path = os.path.join(tmp, name)
+        try:
+            if max_age_s > 0.0 and (now - os.stat(path).st_mtime) < max_age_s:
+                continue
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.unlink(path)
+            if not os.path.exists(path):
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def ckpt_fingerprint(ckpt_path: str | None = None) -> tuple[str, str] | None:
+    """计算权重文件的 SHA-256 指纹，按 (path, mtime_ns, size) 缓存在进程内。"""
+    path = os.path.abspath(ckpt_path or LAS2_CKPT)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, int(st.st_mtime_ns), int(st.st_size))
+    with _CKPT_HASH_LOCK:
+        cached = _CKPT_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+    except OSError:
+        return None
+    full = h.hexdigest()
+    res = (full, full[:8])
+    with _CKPT_HASH_LOCK:
+        _CKPT_HASH_CACHE.clear()
+        _CKPT_HASH_CACHE[key] = res
+    return res
+
+
+def aoti_package_path(
+    shape_hw: tuple[int, int],
+    *,
+    ckpt_path: str | None = None,
+) -> tuple[str, str]:
+    """返回 ``(pt2_path, meta_json_path)``，按补齐尺寸与权重前 8 位哈希命名。"""
+    hp, wp = padded_shape(shape_hw)
+    fp = ckpt_fingerprint(ckpt_path)
+    tag = fp[1] if fp is not None else "nockpt"
+    stem = os.path.join(aoti_dir(), f"las2_m_{hp}x{wp}_{tag}")
+    return stem + ".pt2", stem + ".json"
+
+
+def inspect_aoti_package(
+    shape_hw: tuple[int, int],
+    *,
+    ckpt_path: str | None = None,
+    expected_torch_version: str | None = None,
+) -> dict[str, Any]:
+    """纯标准库检查指定尺寸的 .pt2 加速包是否存在且元数据自洽（主后端无 torch 亦可调用）。"""
+    hp, wp = padded_shape(shape_hw)
+    fp = ckpt_fingerprint(ckpt_path)
+    pt2_path, meta_path = aoti_package_path(shape_hw, ckpt_path=ckpt_path)
+    out: dict[str, Any] = {
+        "exists": False,
+        "valid": False,
+        "stale_reason": None,
+        "path": pt2_path,
+        "meta_path": meta_path,
+        "shape": [int(shape_hw[0]), int(shape_hw[1])],
+        "padded_shape": [hp, wp],
+        "size_mb": None,
+        "built_at": None,
+        "build_s": None,
+        "torch_version": None,
+        "format": None,
+        "mae": None,
+    }
+    if not os.path.isfile(pt2_path):
+        return out
+    try:
+        sz = os.path.getsize(pt2_path)
+    except OSError:
+        return out
+    if sz <= 0:
+        out["stale_reason"] = "empty_pt2_file"
+        return out
+    out["exists"] = True
+    out["size_mb"] = round(sz / (1024 * 1024), 2)
+
+    meta: dict[str, Any] = {}
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                meta = raw
+        except (OSError, ValueError):
+            out["stale_reason"] = "corrupt_metadata"
+            return out
+    out["built_at"] = meta.get("built_at")
+    out["build_s"] = meta.get("build_s")
+    out["torch_version"] = meta.get("torch_version")
+    out["format"] = meta.get("format")
+    out["mae"] = meta.get("mae")
+
+    if meta:
+        meta_ps = meta.get("padded_shape")
+        if meta_ps is not None and list(meta_ps) != [hp, wp]:
+            out["stale_reason"] = f"shape_mismatch({meta_ps}!={[hp, wp]})"
+            return out
+        if fp is not None and meta.get("ckpt_sha256") and meta.get("ckpt_sha256") != fp[0]:
+            out["stale_reason"] = "ckpt_changed"
+            return out
+        if expected_torch_version and meta.get("torch_version") and meta.get("torch_version") != expected_torch_version:
+            out["stale_reason"] = f"torch_version_mismatch({meta.get('torch_version')}!={expected_torch_version})"
+            return out
+    out["valid"] = True
+    return out
+
+
+# ---- Windows 工具链环境抓取（修掉 list 传参给 cmd /c 导致双引号被转义的问题）-----------
+def merge_env_case_insensitive(env: dict[str, str], updates: dict[str, str]) -> dict[str, str]:
+    """把 updates 合并进 env；Windows 下按大小写无关覆盖，避免同时出现 Path 与 PATH 两个键。"""
+    if os.name != "nt":
+        env.update(updates)
+        return env
+    upper_map = {k.upper(): k for k in list(env.keys())}
+    for key, val in updates.items():
+        ku = key.upper()
+        old_key = upper_map.get(ku)
+        if old_key is not None and old_key != ku:
+            env.pop(old_key, None)
+        env[ku] = val
+        upper_map[ku] = ku
+    return env
+
+
+def capture_bat_env(
+    bat_path: str,
+    keep_keys: tuple[str, ...],
+    *,
+    extra_env: dict[str, str] | None = None,
+    timeout_s: float = 90.0,
+) -> dict[str, str]:
+    """在 Windows 下执行 ``call "<bat>" && set`` 并提取指定键（大写归一化）。
+
+    ⚠️ 必须传**整串命令行字符串**给 ``subprocess.run``，不能传 ``["cmd", "/c", 'call "..."']``：
+    Python 的 ``list2cmdline`` 会把内部 ``"`` 转义成 ``\\"``，而 ``cmd.exe`` 不认反斜杠转义，
+    会把 ``\\"C:\\Program Files\\...\\"`` 当成不存在的命令直接 rc=1 静默失败。
+    """
+    if os.name != "nt" or not bat_path or not os.path.isfile(bat_path):
+        return {}
+    keep = {k.upper() for k in keep_keys}
+    base_env = dict(os.environ)
+    if extra_env:
+        merge_env_case_insensitive(base_env, extra_env)
+    # cmd /c 外层再套一层引号：cmd 会剥掉首尾这对引号，内部 call "path" 保持完整可执行。
+    cmd = f'cmd /c "call "{bat_path}" >nul 2>&1 && set"'
+    try:
+        proc = _subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=max(5.0, float(timeout_s)),
+            env=base_env,
+        )
+    except Exception:  # noqa: BLE001 - 工具链探测失败不该阻断主流程
+        return {}
+    if proc.returncode != 0 or not proc.stdout:
+        return {}
+    text = proc.stdout.decode("utf-8", "replace")
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key and key.upper() in keep:
+            out[key.upper()] = value
+    return out
+
+
+def find_oneapi_setvars() -> str | None:
+    """定位 Intel oneAPI ``setvars.bat``（AOTInductor XPU 编译需要 ``icx-cl`` + LevelZeroSDK）。"""
+    if os.name != "nt":
+        return None
+    explicit = os.environ.get("NEKO_ONEAPI_SETVARS")
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    candidates: list[str] = []
+    oneapi_root = os.environ.get("ONEAPI_ROOT")
+    if oneapi_root:
+        candidates.append(os.path.join(oneapi_root, "setvars.bat"))
+    candidates.extend([
+        r"D:\Program Files (x86)\Intel\oneAPI\setvars.bat",
+        r"C:\Program Files (x86)\Intel\oneAPI\setvars.bat",
+        r"D:\Program Files\Intel\oneAPI\setvars.bat",
+        r"C:\Program Files\Intel\oneAPI\setvars.bat",
+    ])
+    return next((p for p in candidates if os.path.isfile(p)), None)
+
+
+def aoti_toolchain_available() -> bool:
+    """当前环境是否具备一次性编译 AOTInductor XPU `.pt2` 的工具链。"""
+    if os.name != "nt":
+        return shutil.which("icpx") is not None or shutil.which("g++") is not None
+    if os.environ.get("NEKO_LAS_SKIP_ONEAPI") == "1":
+        return False
+    if shutil.which("icx-cl") and os.environ.get("LEVEL_ZERO_V1_SDK_PATH"):
+        return True
+    return find_oneapi_setvars() is not None
+
+
+def _capture_oneapi_env() -> dict[str, str]:
+    if os.name != "nt" or os.environ.get("NEKO_LAS_SKIP_ONEAPI") == "1":
+        return {}
+    if shutil.which("icx-cl") and os.environ.get("LEVEL_ZERO_V1_SDK_PATH"):
+        return {}
+    bat = find_oneapi_setvars()
+    if not bat:
+        return {}
+    with _ONEAPI_ENV_LOCK:
+        cached = _ONEAPI_ENV_CACHE.get(bat)
+    if cached is not None:
+        return dict(cached)
+    captured = capture_bat_env(
+        bat,
+        ("PATH", "INCLUDE", "LIB", "LIBPATH", "LEVEL_ZERO_V1_SDK_PATH", "ONEAPI_ROOT"),
+        extra_env={"VSLANG": "1033"},
+        timeout_s=90.0,
+    )
+    with _ONEAPI_ENV_LOCK:
+        _ONEAPI_ENV_CACHE[bat] = dict(captured)
+    return dict(captured)
+
+
+def aoti_build_env() -> dict[str, str]:
+    """组装 AOTInductor XPU 打包子进程环境：oneAPI setvars + `CXX=icx-cl` + 独立临时目录。"""
+    env = dict(os.environ)
+    for key in _XPU_POLICY_ONLY_ENV:
+        env.pop(key, None)
+    oneapi = _capture_oneapi_env()
+    if oneapi:
+        merge_env_case_insensitive(env, oneapi)
+    tmp_dir = aoti_tmp_dir()
+    os.makedirs(tmp_dir, exist_ok=True)
+    os.makedirs(aoti_dir(), exist_ok=True)
+    cache_ind = os.environ.get("TORCHINDUCTOR_CACHE_DIR") or os.path.join(PROJECT_DIR, "_tc_inductor_314")
+    cache_tri = os.environ.get("TRITON_CACHE_DIR") or os.path.join(PROJECT_DIR, "_tc_triton_314")
+    merge_env_case_insensitive(env, {
+        "PYTHONUTF8": "1",
+        "CXX": os.environ.get("NEKO_LAS_AOTI_CXX") or "icx-cl",
+        "TORCHINDUCTOR_COMPILE_THREADS": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS") or "16",
+        "TORCHINDUCTOR_WORKER_START": "spawn",
+        "TORCHINDUCTOR_CACHE_DIR": cache_ind,
+        "TRITON_CACHE_DIR": cache_tri,
+        "TMP": tmp_dir,
+        "TEMP": tmp_dir,
+    })
+    parent = os.path.dirname(PROJECT_DIR)
+    old_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = parent if not old_pp else parent + os.pathsep + old_pp
+    return env
+
+
+# ---- 运行时加载（仅在 .venv_las worker 内部调用，惰性 import torch）---------------------
+def try_load_aoti_model(
+    shape_hw: tuple[int, int],
+    *,
+    ckpt_path: str | None = None,
+) -> tuple[Any, dict[str, Any]] | tuple[None, str]:
+    """尝试直接加载匹配尺寸的 .pt2 加速包。失败不抛异常，返回 ``(None, reason)`` 供回退。"""
+    if os.environ.get("NEKO_LAS_AOTI", "1").strip().lower() in ("0", "false", "off", "no"):
+        return None, "disabled_by_env"
+    import torch
+    from torch.export.pt2_archive._package import AOTICompiledModel
+
+    info = inspect_aoti_package(
+        shape_hw,
+        ckpt_path=ckpt_path,
+        expected_torch_version=str(torch.__version__),
+    )
+    if not info["exists"]:
+        return None, "pt2_missing"
+    if not info["valid"]:
+        return None, str(info.get("stale_reason") or "pt2_invalid")
+
+    tmp_dir = aoti_tmp_dir()
+    os.makedirs(tmp_dir, exist_ok=True)
+    # 先清掉上次进程退出后留下的旧临时目录（上次进程在运行期间锁住了 .pyd，删不掉）
+    cleanup_aoti_tmp(max_age_s=30.0)
+    # 确保 C++ AOTIModelPackageLoader 把 .pyd 解包到专属 _tmp 而不是 C 盘或仓库根
+    os.environ["TMP"] = tmp_dir
+    os.environ["TEMP"] = tmp_dir
+
+    pt2_path = str(info["path"])
+    try:
+        # 直连 C++ AOTIModelPackageLoader：跳过 package.py::load_pt2 对 cl.exe 的探测，
+        # 在干净运行环境（无 MSVC / 无 oneAPI）下 ~1.7 s 完成加载且无 "outdated pt2" 误报。
+        loader = torch._C._aoti.AOTIModelPackageLoader(pt2_path, "model", False, 1, -1)
+        compiled = AOTICompiledModel(loader)
+    except Exception as exc:  # noqa: BLE001 - 加载失败必须无痛回退 torch.compile
+        return None, f"load_failed:{type(exc).__name__}:{exc}"[:240]
+    return compiled, info
+
+
+# ---- 后台按需构建管理器（供 UI 按钮调用，跑在独立 .venv_las 低优先级子进程）---------------
+def _build_view_locked(shape_hw: tuple[int, int] | None, *, ckpt_path: str | None) -> dict[str, Any]:
+    target = shape_hw or tuple(_BUILD_STATE["shape"] or (606, 1080))
+    info = inspect_aoti_package(target, ckpt_path=ckpt_path)
+    st = str(_BUILD_STATE["state"] or "idle")
+    t0 = _BUILD_STATE.get("started")
+    t1 = _BUILD_STATE.get("done")
+    elapsed = None if t0 is None else round((t1 if t1 is not None else time.perf_counter()) - t0, 1)
+    building = st == "building" and _BUILD_THREAD is not None and _BUILD_THREAD.is_alive()
+    if st == "building" and not building:
+        st = "ready" if info["valid"] else "failed"
+    effective_state = "building" if building else ("ready" if info["valid"] else (st if st == "failed" else "idle"))
+    tc_ok = aoti_toolchain_available()
+    disabled = os.environ.get("NEKO_LAS_DISABLE") == "1"
+    return {
+        "ready": bool(info["valid"]),
+        "state": effective_state,
+        "stage": _BUILD_STATE.get("stage") if building else None,
+        "shape": list(info["shape"]),
+        "padded_shape": list(info["padded_shape"]),
+        "path": info["path"] if info["exists"] else None,
+        "size_mb": info["size_mb"],
+        "built_at": info["built_at"],
+        "build_s": info["build_s"],
+        "torch_version": info["torch_version"],
+        "format": info["format"],
+        "mae": info["mae"],
+        "stale_reason": info["stale_reason"],
+        "elapsed_s": elapsed if (building or st in ("ready", "failed")) else None,
+        "pid": _BUILD_STATE.get("pid") if building else None,
+        "error": _BUILD_STATE.get("error") if effective_state == "failed" else None,
+        "toolchain_available": tc_ok,
+        "can_build": bool(tc_ok and not disabled and os.path.isfile(ckpt_path or LAS2_CKPT)),
+        "log": list(_BUILD_STATE.get("log") or [])[-8:],
+    }
+
+
+def las2_aoti_status(
+    shape_hw: tuple[int, int] | None = None,
+    *,
+    ckpt_path: str | None = None,
+) -> dict[str, Any]:
+    """查询 LAS2 AOTInductor 加速包当前状态（是否已就绪 / 是否正在后台编译 / 工具链是否可用）。"""
+    with _BUILD_LOCK:
+        return _build_view_locked(shape_hw, ckpt_path=ckpt_path)
+
+
+def las2_aoti_build_start(
+    shape_hw: tuple[int, int],
+    *,
+    force: bool = False,
+    python_exe: str | None = None,
+    ckpt_path: str | None = None,
+    timeout_s: float = 1800.0,
+) -> dict[str, Any]:
+    """在后台低优先级独立子进程中编译指定尺寸的 LAS2-M `.pt2` 加速包（非阻塞）。"""
+    global _BUILD_THREAD
+    h, w = int(shape_hw[0]), int(shape_hw[1])
+    hp, wp = padded_shape((h, w))
+    ckpt = os.path.abspath(ckpt_path or LAS2_CKPT)
+
+    if os.environ.get("NEKO_LAS_DISABLE") == "1":
+        st = las2_aoti_status((h, w), ckpt_path=ckpt)
+        return {"ok": False, "reason": "las2_disabled", "aoti": st}
+    if not os.path.isfile(ckpt):
+        st = las2_aoti_status((h, w), ckpt_path=ckpt)
+        return {"ok": False, "reason": "ckpt_missing", "error": f"找不到权重文件：{ckpt}", "aoti": st}
+    if not aoti_toolchain_available():
+        st = las2_aoti_status((h, w), ckpt_path=ckpt)
+        return {
+            "ok": False,
+            "reason": "oneapi_toolchain_missing",
+            "error": "未找到 Intel oneAPI (setvars.bat / icx-cl + LevelZeroSDK)，无法编译 .pt2 加速包",
+            "aoti": st,
+        }
+
+    with _BUILD_LOCK:
+        if _BUILD_STATE["state"] == "building" and _BUILD_THREAD is not None and _BUILD_THREAD.is_alive():
+            st = _build_view_locked((h, w), ckpt_path=ckpt)
+            return {"ok": True, "already_building": True, "aoti": st}
+        if not force:
+            info = inspect_aoti_package((h, w), ckpt_path=ckpt)
+            if info["valid"]:
+                st = _build_view_locked((h, w), ckpt_path=ckpt)
+                return {"ok": True, "already_ready": True, "already_building": False, "aoti": st}
+
+        _BUILD_STOP.clear()
+        _BUILD_STATE.update(
+            state="building",
+            stage="env",
+            shape=[h, w],
+            padded_shape=[hp, wp],
+            started=time.perf_counter(),
+            done=None,
+            pid=None,
+            error=None,
+            result_path=None,
+            size_mb=None,
+            mae=None,
+            log=[],
+        )
+        py = python_exe or _default_las2_python()
+        th = threading.Thread(
+            target=_run_aoti_build_worker,
+            name="las2-aoti-build",
+            daemon=True,
+            args=((h, w), ckpt, py, float(timeout_s)),
+        )
+        _BUILD_THREAD = th
+        th.start()
+        st = _build_view_locked((h, w), ckpt_path=ckpt)
+        return {"ok": True, "already_building": False, "already_ready": False, "aoti": st}
+
+
+def _default_las2_python() -> str:
+    explicit = os.environ.get("NEKO_LAS_PYTHON")
+    if explicit:
+        return explicit
+    for rel in (
+        os.path.join(".venv_las", "Scripts", "python.exe"),
+        os.path.join(".venv_las", "bin", "python"),
+    ):
+        cand = os.path.join(PROJECT_DIR, rel)
+        if os.path.isfile(cand):
+            return cand
+    return sys.executable
+
+
+def _run_aoti_build_worker(
+    shape_hw: tuple[int, int],
+    ckpt_path: str,
+    python_exe: str,
+    timeout_s: float,
+) -> None:
+    global _BUILD_PROC, _BUILD_JOB
+    h, w = shape_hw
+    pt2_path, meta_path = aoti_package_path((h, w), ckpt_path=ckpt_path)
+    spec = {
+        "h": h,
+        "w": w,
+        "ckpt": ckpt_path,
+        "pt2": pt2_path,
+        "meta": meta_path,
+        "parent_pid": os.getpid(),
+    }
+    proc = None
+    job = None
+    log_ring: collections.deque[str] = collections.deque(maxlen=40)
+    try:
+        env = aoti_build_env()
+        if _BUILD_STOP.is_set():
+            raise RuntimeError("构建已取消")
+        creationflags = 0
+        if os.name == "nt":
+            creationflags |= getattr(_subprocess, "CREATE_NO_WINDOW", 0)
+            # 低优先级后台编译，尽量不抢占 VRChat / SteamVR / ARDY 主循环
+            creationflags |= getattr(_subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+        proc = _subprocess.Popen(
+            [python_exe, "-m", "backend.las2_aoti", json.dumps(spec, ensure_ascii=False)],
+            cwd=PROJECT_DIR,
+            env=env,
+            stdin=_subprocess.DEVNULL,
+            stdout=_subprocess.DEVNULL,
+            stderr=_subprocess.PIPE,
+            creationflags=creationflags,
+        )
+        # 用 Job Object (KILL_ON_JOB_CLOSE) 兜底：后端退出或取消构建时连带 16 个编译池子进程一起清光。
+        from .stereo_backend import _job_for_pid
+        job = _job_for_pid(int(proc.pid))
+        with _BUILD_LOCK:
+            _BUILD_PROC = proc
+            _BUILD_JOB = job
+            _BUILD_STATE["pid"] = int(proc.pid)
+            _BUILD_STATE["stage"] = "loading"
+
+        deadline = time.monotonic() + max(60.0, timeout_s)
+        stream = proc.stderr
+        if stream is not None:
+            for raw in iter(stream.readline, b""):
+                if _BUILD_STOP.is_set():
+                    break
+                line = raw.decode("utf-8", "replace").rstrip()
+                if not line:
+                    continue
+                if line.startswith("STAGE:"):
+                    stage = line.split(":", 1)[1].strip()
+                    with _BUILD_LOCK:
+                        _BUILD_STATE["stage"] = stage
+                else:
+                    log_ring.append(line)
+                    with _BUILD_LOCK:
+                        _BUILD_STATE["log"] = list(log_ring)[-12:]
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"AOTI 编译超过上限 {timeout_s:.0f}s")
+
+        remaining = max(1.0, deadline - time.monotonic())
+        if _BUILD_STOP.is_set():
+            raise RuntimeError("构建已取消")
+        rc = proc.wait(timeout=remaining)
+        if rc != 0:
+            tail = " | ".join(list(log_ring)[-3:]) if log_ring else f"rc={rc}"
+            raise RuntimeError(f"AOTI 编译子进程失败（rc={rc}）：{tail}")
+        info = inspect_aoti_package((h, w), ckpt_path=ckpt_path)
+        if not info["valid"]:
+            raise RuntimeError(f"AOTI 打包产物校验未通过：{info.get('stale_reason') or 'missing'}")
+        with _BUILD_LOCK:
+            _BUILD_STATE.update(
+                state="ready",
+                stage="done",
+                done=time.perf_counter(),
+                error=None,
+                result_path=info["path"],
+                size_mb=info["size_mb"],
+                mae=info["mae"],
+            )
+    except Exception as exc:  # noqa: BLE001
+        with _BUILD_LOCK:
+            _BUILD_STATE.update(
+                state="failed",
+                done=time.perf_counter(),
+                error=f"{type(exc).__name__}: {exc}"[:300],
+            )
+    finally:
+        _cleanup_build_handles(proc, job)
+
+
+def _cleanup_build_handles(proc: Any, job: Any) -> None:
+    global _BUILD_PROC, _BUILD_JOB
+    with _BUILD_LOCK:
+        if _BUILD_PROC is proc:
+            _BUILD_PROC = None
+        if _BUILD_JOB is job:
+            _BUILD_JOB = None
+    if proc is not None:
+        if proc.stderr is not None:
+            with contextlib.suppress(Exception):
+                proc.stderr.close()
+        if proc.poll() is None:
+            if job is not None:
+                with contextlib.suppress(Exception):
+                    import ctypes
+                    from .stereo_backend import _kernel32
+                    _kernel32(ctypes).CloseHandle(job)
+                job = None
+            with contextlib.suppress(Exception):
+                from .stereo_backend import _kill_tree
+                _kill_tree(int(proc.pid), wait_s=2.0)
+            with contextlib.suppress(Exception):
+                proc.kill()
+                proc.wait(timeout=1.0)
+    if job is not None:
+        with contextlib.suppress(Exception):
+            import ctypes
+            from .stereo_backend import _kernel32
+            _kernel32(ctypes).CloseHandle(job)
+
+
+def stop_las2_aoti_build() -> None:
+    """取消并回收后台 AOTI 编译子进程树（后端退出路径 / atexit 调用）。"""
+    _BUILD_STOP.set()
+    with _BUILD_LOCK:
+        proc = _BUILD_PROC
+        job = _BUILD_JOB
+    _cleanup_build_handles(proc, job)
+
+
+atexit.register(stop_las2_aoti_build)
+
+
+# ---- 子进程 CLI：实际执行导出 + AOTInductor 打包 + 精度校验 + 原子落盘 -------------------
+def _make_verify_stereo(h: int, w: int, shift: int = 12) -> tuple[np.ndarray, np.ndarray]:
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    base = (
+        127.5
+        + 60.0 * np.sin(xx * 0.045) * np.cos(yy * 0.035)
+        + 40.0 * np.sin((xx + yy) * 0.09)
+        + 20.0 * np.cos(xx * 0.17 - yy * 0.11)
+    )
+    left = np.stack([
+        np.clip(base, 0, 255),
+        np.clip(base * 0.9 + 15.0 * np.sin(yy * 0.05), 0, 255),
+        np.clip(base * 0.8 + 25.0 * np.cos(xx * 0.03), 0, 255),
+    ], axis=-1).astype(np.uint8)
+    right = np.roll(left, -shift, axis=1)
+    return np.ascontiguousarray(left), np.ascontiguousarray(right)
+
+
+def build_aoti_package(spec: dict[str, Any]) -> int:
+    """在 `.venv_las` 子进程内把 LAS2-M 编译打包成标准 `.spv` 版 `.pt2` 并原子落盘。"""
+    t0 = time.perf_counter()
+    h, w = int(spec["h"]), int(spec["w"])
+    hp, wp = padded_shape((h, w))
+    ckpt_path = os.path.abspath(str(spec.get("ckpt") or LAS2_CKPT))
+    pt2_path = os.path.abspath(str(spec["pt2"]))
+    meta_path = os.path.abspath(str(spec["meta"]))
+
+    print("STAGE:loading", file=sys.stderr, flush=True)
+    import torch
+    import torch.nn.functional as F
+    import timm  # noqa: F401 - 确保 FasterNet-T0 主干可用
+    from torch.export.pt2_archive._package import AOTICompiledModel
+    from .las2_model import LiteAnyStereoV2M
+
+    if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
+        raise RuntimeError("torch.xpu.is_available() is False")
+    if hasattr(torch.xpu, "set_per_process_memory_fraction"):
+        try:
+            mem_frac = float(os.environ.get("NEKO_LAS_XPU_MEM_FRACTION", "0.25"))
+            if 0.0 < mem_frac <= 1.0:
+                torch.xpu.set_per_process_memory_fraction(mem_frac)
+        except Exception:  # noqa: BLE001
+            pass
+
+    fp = ckpt_fingerprint(ckpt_path)
+    if fp is None:
+        raise FileNotFoundError(f"LAS2 checkpoint missing: {ckpt_path}")
+    sd = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    sd = sd.get("model", sd)
+    sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
+    model = LiteAnyStereoV2M()
+    model.load_state_dict(sd, strict=True)
+    dev = torch.device("xpu")
+    model = model.to(dev).eval().half()
+    torch.xpu.synchronize()
+
+    ph, pw = (-h) % 32, (-w) % 32
+    pad = [pw // 2, pw - pw // 2, ph // 2, ph - ph // 2]
+    img_l, img_r = _make_verify_stereo(h, w, shift=12)
+    a = F.pad(torch.from_numpy(img_l).to(dev).permute(2, 0, 1)[None].float(), pad, mode="replicate").half().contiguous()
+    b = F.pad(torch.from_numpy(img_r).to(dev).permute(2, 0, 1)[None].float(), pad, mode="replicate").half().contiguous()
+
+    class _LAS2ExportWrapper(torch.nn.Module):
+        def __init__(self, inner: Any) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, x: Any, y: Any) -> Any:
+            return self.inner(x, y)
+
+    wrap = _LAS2ExportWrapper(model).eval()
+    with torch.no_grad():
+        ref = wrap(a, b)[0, 0, pad[2]:pad[2] + h, pad[0]:pad[0] + w].float().cpu()
+        torch.xpu.synchronize()
+
+    print("STAGE:exporting", file=sys.stderr, flush=True)
+    ep = torch.export.export(wrap, (a, b))
+
+    os.makedirs(os.path.dirname(pt2_path), exist_ok=True)
+    tmp_pt2 = f"{os.path.splitext(pt2_path)[0]}.tmp_{os.getpid()}.pt2"
+    tmp_meta = f"{os.path.splitext(meta_path)[0]}.tmp_{os.getpid()}.json"
+    try:
+        print("STAGE:compiling", file=sys.stderr, flush=True)
+        # Windows + torch-xpu 的 AOTI 链接器默认漏了 c10_xpu.lib（三个 c10::xpu::* 符号），
+        # 通过官方配置项 aot_inductor.custom_op_libs 显式补齐即可，不修改 site-packages。
+        torch._inductor.aoti_compile_and_package(
+            ep,
+            package_path=tmp_pt2,
+            inductor_configs={
+                "max_autotune": False,
+                "aot_inductor.custom_op_libs": ["c10_xpu"],
+            },
+        )
+
+        print("STAGE:verifying", file=sys.stderr, flush=True)
+        loader = torch._C._aoti.AOTIModelPackageLoader(tmp_pt2, "model", False, 1, -1)
+        loaded = AOTICompiledModel(loader)
+        with torch.no_grad():
+            got = loaded(a, b)[0, 0, pad[2]:pad[2] + h, pad[0]:pad[0] + w].float().cpu()
+            torch.xpu.synchronize()
+        diff = (got - ref).abs()
+        mae = float(diff.mean())
+        max_diff = float(diff.max())
+        if not np.isfinite(mae) or mae > 0.5:
+            raise RuntimeError(f"AOTI 精度自检失败：mae={mae:.4f}, max_diff={max_diff:.4f}")
+        del loaded, loader
+
+        build_s = round(time.perf_counter() - t0, 1)
+        size_mb = round(os.path.getsize(tmp_pt2) / (1024 * 1024), 2)
+        dev_name = ""
+        with contextlib.suppress(Exception):
+            dev_name = str(torch.xpu.get_device_name(0))
+        meta = {
+            "format": AOTI_FORMAT_TAG,
+            "padded_shape": [hp, wp],
+            "source_shape": [h, w],
+            "ckpt_sha256": fp[0],
+            "torch_version": str(torch.__version__),
+            "device_name": dev_name,
+            "built_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "build_s": build_s,
+            "size_mb": size_mb,
+            "mae": round(mae, 5),
+            "max_diff": round(max_diff, 5),
+        }
+        with open(tmp_meta, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_pt2, pt2_path)
+        os.replace(tmp_meta, meta_path)
+        print("STAGE:done", file=sys.stderr, flush=True)
+        print(
+            f"las2_aoti: built {pt2_path} ({size_mb:.1f} MB, {build_s:.1f} s, mae={mae:.5f})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 0
+    finally:
+        for leftover in (tmp_pt2, tmp_meta):
+            if os.path.isfile(leftover):
+                with contextlib.suppress(OSError):
+                    os.unlink(leftover)
+
+
+if __name__ == "__main__":
+    import traceback
+    try:
+        raw_spec = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
+        raise SystemExit(build_aoti_package(raw_spec))
+    except SystemExit:
+        raise
+    except BaseException:  # noqa: BLE001
+        traceback.print_exc(file=sys.stderr)
+        raise SystemExit(1)

@@ -1229,6 +1229,134 @@ class StereoWorkerST12ContractTest(unittest.TestCase):
         self.assertTrue(sr3.closed and sd3.closed)
 
 
+class LAS2AOTITest(unittest.TestCase):
+    """AOTInductor .pt2 加速包路径、元数据校验、按钮按需构建与 worker 模式上报。"""
+
+    def test_padded_shape_and_inspect_validation(self) -> None:
+        from neko_anyadance_body.backend import las2_aoti
+        import json as _json
+
+        self.assertEqual(las2_aoti.padded_shape((606, 1080)), (608, 1088))
+        self.assertEqual(las2_aoti.padded_shape((608, 1088)), (608, 1088))
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "LAS2_M.pth"
+            ckpt.write_bytes(b"fake-las2-weights-v1")
+            aoti_d = Path(td) / "aoti"
+            aoti_d.mkdir()
+            with mock.patch.dict(
+                os.environ, {"NEKO_LAS_AOTI_DIR": str(aoti_d), "NEKO_LAS_DISABLE": "0"}, clear=False
+            ):
+                miss = las2_aoti.inspect_aoti_package((606, 1080), ckpt_path=str(ckpt))
+                self.assertFalse(miss["exists"])
+                self.assertFalse(miss["valid"])
+
+                pt2_p, meta_p = las2_aoti.aoti_package_path((606, 1080), ckpt_path=str(ckpt))
+                Path(pt2_p).write_bytes(b"")
+                empty = las2_aoti.inspect_aoti_package((606, 1080), ckpt_path=str(ckpt))
+                self.assertFalse(empty["valid"])
+                self.assertEqual(empty["stale_reason"], "empty_pt2_file")
+
+                Path(pt2_p).write_bytes(b"PK\x03\x04fake-pt2")
+                fp = las2_aoti.ckpt_fingerprint(str(ckpt))
+                assert fp is not None
+                Path(meta_p).write_text(_json.dumps({
+                    "format": las2_aoti.AOTI_FORMAT_TAG,
+                    "padded_shape": [608, 1088],
+                    "ckpt_sha256": fp[0],
+                    "torch_version": "2.14.1+xpu",
+                    "size_mb": 22.8,
+                    "mae": 0.006,
+                }), encoding="utf-8")
+                ok = las2_aoti.inspect_aoti_package(
+                    (606, 1080), ckpt_path=str(ckpt), expected_torch_version="2.14.1+xpu"
+                )
+                self.assertTrue(ok["exists"])
+                self.assertTrue(ok["valid"])
+                self.assertEqual(ok["mae"], 0.006)
+
+                # PyTorch 升级后版本不匹配必须自动判为过期，回退 torch.compile
+                stale_ver = las2_aoti.inspect_aoti_package(
+                    (606, 1080), ckpt_path=str(ckpt), expected_torch_version="2.15.0+xpu"
+                )
+                self.assertFalse(stale_ver["valid"])
+                self.assertIn("torch_version_mismatch", stale_ver["stale_reason"])
+
+                # 未显式传 force=True 且包已有效时，build_start 直接返回 already_ready，不重复起编译
+                with mock.patch.object(las2_aoti, "aoti_toolchain_available", return_value=True):
+                    res = las2_aoti.las2_aoti_build_start((606, 1080), force=False, ckpt_path=str(ckpt))
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["already_ready"])
+                self.assertFalse(res["already_building"])
+
+    def test_build_start_rejects_when_toolchain_missing(self) -> None:
+        from neko_anyadance_body.backend import las2_aoti
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "LAS2_M.pth"
+            ckpt.write_bytes(b"fake-las2-weights")
+            with mock.patch.dict(
+                os.environ,
+                {"NEKO_LAS_AOTI_DIR": td, "NEKO_LAS_SKIP_ONEAPI": "1", "NEKO_LAS_DISABLE": "0"},
+                clear=False,
+            ):
+                res = las2_aoti.las2_aoti_build_start((606, 1080), ckpt_path=str(ckpt))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "oneapi_toolchain_missing")
+            self.assertFalse(res["aoti"]["can_build"])
+
+    def test_merge_env_case_insensitive_replaces_mixed_case_path(self) -> None:
+        from neko_anyadance_body.backend import las2_aoti
+
+        env = {"Path": r"C:\Windows", "OTHER": "1"}
+        las2_aoti.merge_env_case_insensitive(env, {"PATH": r"C:\MSVC;C:\Windows", "Include": r"C:\Inc"})
+        if os.name == "nt":
+            self.assertNotIn("Path", env)
+            self.assertEqual(env["PATH"], r"C:\MSVC;C:\Windows")
+            self.assertEqual(env["INCLUDE"], r"C:\Inc")
+        self.assertEqual(env["OTHER"], "1")
+
+    def test_worker_reports_aoti_accel_mode_in_control_block(self) -> None:
+        h, w = 4, 8
+        shm_l = _MmapShm(h * w * 3)
+        shm_r = _MmapShm(h * w * 3)
+        shm_d = _MmapShm(stereo_worker.CTRL_BYTES + h * w * 4)
+        sem_ready, sem_done = _FakeSem(), _FakeSem()
+        ctrl = stereo_worker.control(shm_d.buf)  # type: ignore[arg-type]
+        ctrl[stereo_worker.CTRL] = 1.0
+        del ctrl
+        sem_ready.release()
+
+        class _AotiEngine:
+            compiled = True
+            compile_error = None
+            accel_mode = "aoti"
+
+            def compute(self, left, right):
+                return np.zeros((h, w), np.float32), {"upload": 0.1, "launch": 1.0, "sync": 0.2}
+
+        with mock.patch.object(
+            stereo_worker, "_open_bus", return_value=(shm_l, shm_r, shm_d, sem_ready, sem_done)
+        ), mock.patch.object(stereo_worker, "_load_las2", return_value=_AotiEngine()) as load_spy:
+            rc = stereo_worker.run({"h": h, "w": w, "engine": "las2", "parent_pid": 0})
+        self.assertEqual(rc, 0)
+        load_spy.assert_called_once()
+        self.assertEqual(load_spy.call_args.kwargs.get("shape_hw"), (h, w))
+        ctrl_snap = np.frombuffer(shm_d.snapshot, np.float32, stereo_worker.CTRL_FLOATS, 0)
+        self.assertEqual(float(ctrl_snap[stereo_worker.BACKEND_MODE]), stereo_worker.MODE_AOTI)
+
+    def test_nav_online_exposes_aoti_status_only_in_las2_mode(self) -> None:
+        h_sgbm = Harness(armed=False, vz=0.0)
+        h_sgbm.nav.cfg.stereo_backend = "sgbm"
+        self.assertNotIn("aoti", h_sgbm.nav.stereo_backend_status())
+
+        h_las2 = Harness(armed=False, vz=0.0)
+        h_las2.nav.cfg.stereo_backend = "las2"
+        sb = h_las2.nav.stereo_backend_status()
+        self.assertIn("aoti", sb)
+        self.assertIn("state", sb["aoti"])
+        self.assertIn("can_build", sb["aoti"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -145,8 +145,14 @@ def _force_exit(code: int, *, reason: str) -> None:
     try:
         stereo = importlib.import_module(f"{PACKAGE_NAME}.backend.stereo_backend")
         closer = getattr(stereo, "close_las2", None)
-        if callable(closer):
-            worker = threading.Thread(target=closer, name="backend-las2-close", daemon=True)
+        stop_aoti = getattr(stereo, "stop_las2_aoti_build", None)
+        def _close_all() -> None:
+            if callable(closer):
+                closer()
+            if callable(stop_aoti):
+                stop_aoti()
+        if callable(closer) or callable(stop_aoti):
+            worker = threading.Thread(target=_close_all, name="backend-las2-close", daemon=True)
             worker.start()
             # 硬退路径只给它很短的时间：超时就带着子进程一起走。stereo_worker 自己
             # 有心跳看门狗（父进程消失后自行退出），所以这里不值得再拖。
@@ -687,6 +693,8 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.service.navmesh_stop()
             elif self.path == "/worldmodel/navmesh/las2/restart":
                 result = self.server.service.navmesh_las2_restart(force=value.get("force") is True)
+            elif self.path == "/worldmodel/navmesh/las2/aoti/build":
+                result = self.server.service.navmesh_las2_aoti_build(force=value.get("force") is True)
             elif self.path == "/worldmodel/navmesh/goto":
                 result = self.server.service.navmesh_goto(
                     value.get("x"), value.get("y"), clamp=value.get("clamp") is True,

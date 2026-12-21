@@ -75,9 +75,10 @@ from .nav_mapping import (
     frontiers, major_frontiers, open_zones, stereo_points,
 )
 from .pacing import Gate, Pacer, sleep_until
-from .stereo_backend import (StereoBusy, StereoWorkerError, close_las2, las2_prewarm,
-                             las2_prewarm_status, las2_restart, las2_worker_status,
-                             make_stereo_backend, wait_prewarm_thread)
+from .stereo_backend import (StereoBusy, StereoWorkerError, close_las2, las2_aoti_build_start,
+                             las2_aoti_status, las2_prewarm, las2_prewarm_status, las2_restart,
+                             las2_worker_status, make_stereo_backend, stop_las2_aoti_build,
+                             wait_prewarm_thread)
 
 # 列 = base 的 x/y/z 轴在 SteamVR 站立系（x 右 y 上 z 后）中的坐标。
 C_BASE = np.array([[0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]])
@@ -2724,6 +2725,10 @@ class OnlineNavigator:
         except Exception as exc:  # noqa: BLE001 - 关闭失败只留痕，不能挡住退出
             self._fail("stereo_close", exc)
         try:
+            stop_las2_aoti_build()
+        except Exception as exc:  # noqa: BLE001 - 关闭失败只留痕，不能挡住退出
+            self._fail("aoti_build_close", exc)
+        try:
             prewarm_wait = min(_SHUTDOWN_PREWARM_MAX_S, max(0.0, deadline - time.monotonic()))
             wait_prewarm_thread(prewarm_wait)
         except Exception as exc:  # noqa: BLE001 - 关闭失败只留痕，不能挡住退出
@@ -3989,6 +3994,23 @@ class OnlineNavigator:
             "stereo_backend": self.stereo_backend_status(),
         }
 
+    def build_las2_aoti(self, *, force: bool = False) -> dict[str, Any]:
+        """按当前双目尺寸在后台低优先级独立子进程编译 AOTInductor `.pt2` 加速包（不阻塞建图与推理）。"""
+        c = self.cfg
+        if c.stereo_backend != "las2" or not c.decoupled or not c.stereo_subprocess:
+            return {
+                "ok": False,
+                "reason": "las2_subprocess_not_enabled",
+                "stereo_backend": self.stereo_backend_status(),
+            }
+        with self._state_lock:
+            shape = self._last_stereo_shape or self.prewarm_shape()
+        res = las2_aoti_build_start(shape, force=bool(force))
+        out = dict(res)
+        out["shape"] = [int(shape[0]), int(shape[1])]
+        out["stereo_backend"] = self.stereo_backend_status()
+        return out
+
     def _stage_summary(self) -> dict[str, Any] | None:
         """最近 ≤64 帧解耦双目的分段 [中位, p90]（ms；``*_cpu`` 是 [均值, p90]）。
 
@@ -4021,6 +4043,7 @@ class OnlineNavigator:
             out["degraded"] = bool(self._stereo_degraded)
             out["relaunching"] = bool(self._las2_relaunch_pending)
             out["can_relaunch"] = bool(self.cfg.decoupled and self.cfg.stereo_subprocess)
+            out["aoti"] = las2_aoti_status(self._last_stereo_shape or self.prewarm_shape())
         if m is None:
             out["active"] = None          # 还没收到第一帧
         else:

@@ -7,7 +7,8 @@ const headers = token ? {"X-Neko-Backend-Token": token} : {};
 const $ = (id) => document.getElementById(id);
 const num = (v, d = 2) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : "—";
 
-let meta = null, view = null, pending = null, lastPng = null, pollBusy = false, las2RestartBusy = false;
+let meta = null, view = null, pending = null, lastPng = null, pollBusy = false, las2RestartBusy = false, las2AotiBuildBusy = false;
+let lastStereoBackend = null;
 let semData = {entities: [], frontiers: [], active_landmark: null}, semRev = -1, semInitChecked = false, navRunning = false;
 const SEM_COLORS = {hazard_zone: "#f54137", soft_ground: "#6baf73", mirror: "#28dcf5",
   portal: "#d75feb", doorway: "#6ee137", furniture: "#ffa523", prop: "#37e6e1", decor: "#5a9bfa"};
@@ -234,6 +235,33 @@ if ($("relaunchLas2")) {
     }
   };
 }
+if ($("buildLas2Aoti")) {
+  $("buildLas2Aoti").onclick = async () => {
+    if (las2AotiBuildBusy) return;
+    const aoti = lastStereoBackend && lastStereoBackend.aoti;
+    const isRebuild = Boolean(aoti && aoti.ready);
+    if (isRebuild && !window.confirm("当前分辨率的 AOTInductor .pt2 加速包已存在，重新编译约需 10 分钟并占用较高 CPU，确定重编吗？")) {
+      return;
+    }
+    las2AotiBuildBusy = true;
+    $("buildLas2Aoti").disabled = true;
+    try {
+      const res = await act(isRebuild ? "重编 LAS2 加速包" : "编译 LAS2 加速包", "/worldmodel/navmesh/las2/aoti/build", {force: isRebuild});
+      if (res && res.ok !== false) {
+        if (res.already_building) {
+          $("msg").textContent = "LAS2 AOTInductor 加速包正在后台编译中，请稍候查看进度。";
+        } else if (res.already_ready) {
+          $("msg").textContent = "当前分辨率的 AOTI 加速包已就绪；重启后端或点「重新拉起 LAS2」即可生效。";
+        } else {
+          $("msg").textContent = "已启动后台低优先级编译 LAS2 AOTI 加速包（约需 10 分钟，不中断当前导航；完成后点「重新拉起 LAS2」或下次启动自动生效）。";
+        }
+      }
+    } finally {
+      las2AotiBuildBusy = false;
+      poll();
+    }
+  };
+}
 $("arm").onclick = () => act("武装", "/autonomy/arm", {ttl_s: 1800});
 $("disarm").onclick = () => act("解除武装", "/autonomy/disarm", {reason: "navmesh_ui_disarm"});
 $("estop").onclick = async () => {
@@ -246,6 +274,24 @@ function flag(el, text, cls) { el.textContent = text; el.className = `flag ${cls
 // 双目后端 + LAS2 启动预热（`stereo_backend_status`）。预热跑完前开会话，首帧会在适配器锁上等它。
 const WARM_LABEL = {idle: "未预热", loading: "载入模型", compiling: "预热编译中", ready: "已就绪",
                     eager: "已就绪（未编译，较慢）", failed: "载入失败"};
+const AOTI_STAGE_LABEL = {env: "准备工具链", loading: "载入权重", exporting: "导出计算图",
+                          compiling: "编译打包", verifying: "精度校验", done: "完成"};
+function aotiSuffix(sb) {
+  const mode = sb.accel_mode || (sb.worker && sb.worker.accel_mode) || (sb.prewarm && sb.prewarm.accel_mode);
+  const aoti = sb.aoti;
+  const parts = [];
+  if (mode === "aoti") parts.push("AOTI");
+  if (aoti && aoti.state === "building") {
+    const stg = AOTI_STAGE_LABEL[aoti.stage] || aoti.stage || "编译中";
+    const et = aoti.elapsed_s == null ? "" : ` ${Math.round(aoti.elapsed_s)} s`;
+    parts.push(`编包中:${stg}${et}`);
+  } else if (aoti && aoti.state === "failed" && aoti.error) {
+    parts.push(`编包失败:${aoti.error}`);
+  } else if (aoti && aoti.ready && mode !== "aoti") {
+    parts.push("AOTI包已就绪");
+  }
+  return parts.length ? ` · ${parts.join(" · ")}` : "";
+}
 function stereoBackendText(sb) {
   if (!sb || !sb.configured) return {text: "—", cls: "warn"};
   const active = sb.active ? ` · 当前 ${sb.active}` : "";
@@ -253,20 +299,21 @@ function stereoBackendText(sb) {
   if (sb.configured !== "las2" || !w) return {text: `${sb.configured}${active}`, cls: "ok"};
   const t = w.elapsed_s == null ? "" : ` ${Math.round(w.elapsed_s)} s`;
   const err = w.error ? ` · ${w.error}` : "";
+  const aoti = aotiSuffix(sb);
   if (sb.relaunching) {
-    return {text: `las2 · 重拉中（${WARM_LABEL[w.state] || w.state}${t}）${active}`, cls: "warn"};
+    return {text: `las2 · 重拉中（${WARM_LABEL[w.state] || w.state}${t}）${active}${aoti}`, cls: "warn"};
   }
   if (sb.degraded) {
-    return {text: `las2 · 已降级${active}${err}`, cls: "bad"};
+    return {text: `las2 · 已降级${active}${err}${aoti}`, cls: "bad"};
   }
   if (sb.active === "las2" && sb.alive === false) {
-    return {text: `las2 · 子进程已退出${sb.compile_error ? " · " + sb.compile_error : ""}`, cls: "bad"};
+    return {text: `las2 · 子进程已退出${sb.compile_error ? " · " + sb.compile_error : ""}${aoti}`, cls: "bad"};
   }
   if ((w.state === "ready" || w.state === "eager") && sb.can_relaunch && sb.worker == null && sb.active !== "las2") {
-    return {text: `las2 · 子进程未运行${active}（可重新拉起）`, cls: "bad"};
+    return {text: `las2 · 子进程未运行${active}（可重新拉起）${aoti}`, cls: "bad"};
   }
   const cls = w.state === "ready" ? "ok" : (w.state === "failed" || w.state === "eager") ? "bad" : "warn";
-  return {text: `las2 · ${WARM_LABEL[w.state] || w.state}${t}${active}${err}`, cls};
+  return {text: `las2 · ${WARM_LABEL[w.state] || w.state}${t}${active}${aoti}${err}`, cls};
 }
 
 function render(s, auto) {
@@ -301,6 +348,7 @@ function render(s, auto) {
     || (ho.max_legit_gap_s || 0) > (ho.zoh_max_s || 2.5) ? "bad" : "ok");
   const sen = s.sensors;
   $("sensors").textContent = sen && sen.size ? `${sen.size[0]}×${sen.size[1]} fx ${num(sen.fx, 1)} 基线 ${num(sen.baseline_m, 3)}` : "未打开";
+  lastStereoBackend = s.stereo_backend || null;
   const sbv = stereoBackendText(s.stereo_backend);
   flag($("stereoBackend"), sbv.text, sbv.cls);
   const lasBtn = $("relaunchLas2");
@@ -316,6 +364,31 @@ function render(s, auto) {
       lasBtn.disabled = starting;
       lasBtn.textContent = starting ? "LAS2 拉起中…" : "重新拉起 LAS2";
       lasBtn.classList.toggle("primary", !starting && needRecovery);
+    }
+  }
+  const aotiBtn = $("buildLas2Aoti");
+  if (aotiBtn) {
+    const sb = s.stereo_backend || {};
+    const aoti = sb.aoti;
+    const show = Boolean(sb.configured === "las2" && sb.can_relaunch !== false && aoti);
+    aotiBtn.style.display = show ? "" : "none";
+    if (show) {
+      const building = Boolean(las2AotiBuildBusy || aoti.state === "building");
+      const canBuild = aoti.can_build !== false;
+      aotiBtn.disabled = building || !canBuild;
+      if (building) {
+        const et = aoti.elapsed_s == null ? "" : ` ${Math.round(aoti.elapsed_s)}s`;
+        aotiBtn.textContent = `编包中${et}…`;
+      } else {
+        aotiBtn.textContent = aoti.ready ? "重编加速包" : "编译加速包";
+      }
+      if (!canBuild && aoti.toolchain_available === false) {
+        aotiBtn.title = "未检测到 Intel oneAPI (setvars.bat / icx-cl)，无法编译 AOTInductor .pt2 加速包";
+      } else if (aoti.ready) {
+        aotiBtn.title = `当前尺寸已有 .pt2（${aoti.size_mb ?? "?"} MB，mae ${aoti.mae ?? "—"}）；点击可重编（约 10 分钟，后台低优先级）`;
+      } else {
+        aotiBtn.title = "按当前分辨率在后台低优先级编译 AOTInductor .pt2 加速包（约需 10 分钟，不中断当前会话；完成后重启或点重新拉起生效）";
+      }
     }
   }
   $("stereo").textContent = `${s.stereo_ms == null ? "—" : num(s.stereo_ms, 0) + " ms"} / ${s.stereo_age_s == null ? "—" : num(s.stereo_age_s, 1) + " s"}`;

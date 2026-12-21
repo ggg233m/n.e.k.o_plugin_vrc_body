@@ -38,17 +38,27 @@ from typing import Any
 
 import numpy as np
 
+from .las2_aoti import (
+    aoti_tmp_dir,
+    capture_bat_env,
+    las2_aoti_build_start,
+    las2_aoti_status,
+    merge_env_case_insensitive,
+    padded_shape as las2_padded_shape,
+    stop_las2_aoti_build,
+    try_load_aoti_model,
+)
 from .nav_mapping import disparity_range_px, make_sgbm, stereo_disparity
 from .stereo_worker import (
-    CTRL, CTRL_BYTES, H_IX, LAUNCH_MS, LAST_MS, MAIN_HEARTBEAT, PHASE, PHASE_COMPILING, PHASE_EAGER,
-    PHASE_EXITED, PHASE_FAILED, PHASE_LOADING, PHASE_READY, PROTOCOL_VERSION, SEQ_DONE, SEQ_REQ,
-    SYNC_MS, FRAMES, HEARTBEAT, UPLOAD_MS, VERSION_IX, W_IX, WORKER_PID, control, disparity,
-    read_error,
+    BACKEND_MODE, CTRL, CTRL_BYTES, H_IX, LAUNCH_MS, LAST_MS, MAIN_HEARTBEAT, MODE_AOTI, MODE_EAGER,
+    PHASE, PHASE_COMPILING, PHASE_EAGER, PHASE_EXITED, PHASE_FAILED, PHASE_LOADING, PHASE_READY,
+    PROTOCOL_VERSION, SEQ_DONE, SEQ_REQ, SYNC_MS, FRAMES, HEARTBEAT, UPLOAD_MS, VERSION_IX, W_IX,
+    WORKER_PID, control, disparity, read_error,
 )
 
 __all__ = ("STEREO_BACKENDS", "NamedSemaphore", "StereoBusy", "StereoWorkerError", "close_las2",
-           "las2_prewarm", "las2_prewarm_status", "las2_restart", "las2_worker_status",
-           "make_stereo_backend")
+           "las2_aoti_build_start", "las2_aoti_status", "las2_prewarm", "las2_prewarm_status",
+           "las2_restart", "las2_worker_status", "make_stereo_backend", "stop_las2_aoti_build")
 
 STEREO_BACKENDS = ("sgbm", "las2")
 LAS2_CKPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "las_ckpt", "LAS2_M.pth")
@@ -269,7 +279,7 @@ def make_stereo_backend(kind: str = "sgbm", *, fx: float = 202.5, subprocess: bo
         global _las2
         with _las2_lock:
             if _las2 is None:
-                _las2 = _las2_adapter()
+                _las2 = _las2_adapter(shape_hw=shape)
             return _las2
     raise ValueError(f"unknown stereo backend {kind!r} (expected one of {STEREO_BACKENDS})")
 
@@ -335,17 +345,19 @@ def _las2_env() -> dict[str, str]:
     env["TORCHINDUCTOR_WORKER_START"] = "spawn"
     env.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(PROJECT_DIR, "_tc_inductor_314"))
     env.setdefault("TRITON_CACHE_DIR", os.path.join(PROJECT_DIR, "_tc_triton_314"))
-    # 编译中间产物落到仓库根（C 盘只剩 1 GB，inductor 的临时目录很容易把它写满）。
-    env.setdefault("TMP", PROJECT_DIR)
-    env.setdefault("TEMP", PROJECT_DIR)
+    # 编译与 AOTI 解包中间产物落到专属临时目录（避开空间紧张的 C 盘与仓库根；
+    # 之前用 setdefault 会被 Windows 默认 TMP/TEMP 盖住，改成显式指向专属 _tmp）。
+    tmp_dir = aoti_tmp_dir()
+    os.makedirs(tmp_dir, exist_ok=True)
+    merge_env_case_insensitive(env, {"TMP": tmp_dir, "TEMP": tmp_dir})
     # 子进程要从仓库根 import `backend.stereo_worker`，cwd 已经是仓库根；再加一份保险。
     parent = os.path.dirname(PROJECT_DIR)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = parent if not old else parent + os.pathsep + old
-    # MSVC cl：inductor 找不到编译器就退回 eager（慢一倍，但结果相同）。找到就并进 PATH。
+    # MSVC cl：inductor 找不到编译器就退回 eager（慢一倍，但结果相同）。找到就按大小写无关并进 PATH。
     msvc = _msvc_env()
     if msvc:
-        env.update(msvc)
+        merge_env_case_insensitive(env, msvc)
     return env
 
 
@@ -382,22 +394,13 @@ def _msvc_env() -> dict[str, str]:
     bat = next((p for p in candidates if os.path.isfile(p)), None)
     if bat is None:
         return _MSVC_CACHE
-    try:
-        # `call bat && set` 是把 vcvars 的环境导出的标准做法；输出是 UTF-8（PYTHONUTF8 在 cmd 里不管用，
-        # 但 set 只打 ASCII 变量名，值里的中文路径用 utf-8 解一般也对；解不了就退回 replace）。
-        proc = _subprocess.run(["cmd", "/c", f'call "{bat}" >nul && set'], capture_output=True,
-                               timeout=90, env=dict(os.environ, VSLANG="1033"))
-        text = proc.stdout.decode("utf-8", "replace")
-        out: dict[str, str] = {}
-        for line in text.splitlines():
-            key, sep, value = line.partition("=")
-            if sep and key and key.upper() not in ("PATH", "INCLUDE", "LIB", "LIBPATH"):
-                continue
-            if sep and key:
-                out[key] = value
-        _MSVC_CACHE = out
-    except Exception:  # noqa: BLE001 - 抓不到就让 inductor 自己去试
-        _MSVC_CACHE = {}
+    # 用整串 cmd /c 命令行（见 capture_bat_env 注释），修复 list 形式把内部双引号转义导致 rc=1 失灵的问题。
+    _MSVC_CACHE = capture_bat_env(
+        bat,
+        ("PATH", "INCLUDE", "LIB", "LIBPATH"),
+        extra_env={"VSLANG": "1033"},
+        timeout_s=90.0,
+    )
     return _MSVC_CACHE
 
 
@@ -454,7 +457,7 @@ def _prewarm_run(h: int, w: int, subprocess: bool, fx: float, engine: str | None
         if d.get("alive") is False:
             raise StereoWorkerError(d.get("compile_error") or "worker exited")
         _prewarm_set(gen=gen, state="ready" if d.get("compiled") else "eager", error=d.get("compile_error"),
-                     pid=d.get("pid"))
+                     pid=d.get("pid"), accel_mode=d.get("accel_mode"))
     except Exception as exc:  # noqa: BLE001 - 缺 torch / XPU / 权重：如实报，会话照常退回 SGBM
         _prewarm_set(gen=gen, state="failed", error=f"{type(exc).__name__}: {exc}"[:300])
     finally:
@@ -631,14 +634,29 @@ class _SGBMAdapter:
         return {"kind": "sgbm", "num_disparities": int(self._m.getNumDisparities())}
 
 
-def _las2_adapter() -> Any:
-    """载权重、搬上 XPU、包编译。缺 torch / timm / 权重 / XPU 都在这里抛错。"""
+def _las2_load_pytorch_model(dev: Any) -> Any:
+    """惰性加载 PyTorch 版 LiteAnyStereoV2M（无匹配 .pt2 或 .pt2 回退时调用）。"""
     import torch
     try:
         import timm  # noqa: F401 - FasterNet-T0 主干
     except ImportError as exc:
         raise RuntimeError("LAS2 backend needs timm; the release package (Py3.11) has neither torch "
                            "nor timm, run from .venv_las") from exc
+    if not os.path.isfile(LAS2_CKPT):
+        raise FileNotFoundError(f"LAS2 checkpoint missing: {LAS2_CKPT}")
+    from .las2_model import LiteAnyStereoV2M
+
+    sd = torch.load(LAS2_CKPT, map_location="cpu", weights_only=True)
+    sd = sd.get("model", sd)
+    sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
+    m = LiteAnyStereoV2M()
+    m.load_state_dict(sd, strict=True)
+    return m.to(dev).eval().half()
+
+
+def _las2_adapter(*, shape_hw: tuple[int, int] | None = None) -> Any:
+    """载入 LAS2：优先直载匹配尺寸的 AOTInductor .pt2，缺包/失配时无缝回退 PyTorch + torch.compile。"""
+    import torch
     if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
         raise RuntimeError("LAS2 backend needs an XPU device (torch.xpu.is_available() is False)")
     if not os.path.isfile(LAS2_CKPT):
@@ -659,20 +677,32 @@ def _las2_adapter() -> Any:
             except Exception:  # noqa: BLE001 - 旧版 torch-xpu / 无效设备索引时忽略
                 pass
 
-    from .las2_model import LiteAnyStereoV2M
-
-    sd = torch.load(LAS2_CKPT, map_location="cpu", weights_only=True)
-    sd = sd.get("model", sd)
-    sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
-    m = LiteAnyStereoV2M()
-    m.load_state_dict(sd, strict=True)
     dev = torch.device("xpu")
-    model = m.to(dev).eval().half()
-    return _LAS2Adapter(model, dev)
+    aoti_model = None
+    aoti_padded: tuple[int, int] | None = None
+    aoti_fallback: str | None = None
+    if shape_hw is not None:
+        loaded, info_or_reason = try_load_aoti_model(shape_hw, ckpt_path=LAS2_CKPT)
+        if loaded is not None and isinstance(info_or_reason, dict):
+            aoti_model = loaded
+            aoti_padded = las2_padded_shape(shape_hw)
+        else:
+            aoti_fallback = str(info_or_reason)
+
+    # 策略 1：命中 .pt2 时连 timm 和 .pth 权重都省掉（权重已内嵌在 .pt2 内）；
+    # 没命中时立刻载入 PyTorch 模型走原有 torch.compile 路径。
+    model = None if aoti_model is not None else _las2_load_pytorch_model(dev)
+    return _LAS2Adapter(
+        model,
+        dev,
+        aoti_model=aoti_model,
+        aoti_padded_shape=aoti_padded,
+        aoti_fallback_reason=aoti_fallback,
+    )
 
 
 class _LAS2Adapter:
-    """RGB → replicate pad 到 32 的倍数 → 网络（half）→ 去 pad → float32。
+    """RGB → replicate pad 到 32 的倍数 → 网络（half，优先 AOTI .pt2，其次 torch.compile，最末 eager）→ 去 pad → float32。
 
     ⚠️ **LAS2 喂 RGB 比 gray3 更准**（2026-10-25，Middlebury 10 场 eager half，
     `.tmp/las2_color_probe.py`）：RGB 比 gray3 EPE 720 档 −5.5%（10/10 场胜）、1080 档 −9.5%
@@ -682,19 +712,35 @@ class _LAS2Adapter:
     （镜像读回已按 DXGI 格式转成 RGB，`openvr_mirror.map_rgb`）；拿不到 RGB 时收灰度，照旧复制。
     VRChat 镜像上的收益还没测。
 
-    ``dynamic=False``：每个新尺寸编一次（采集尺寸会话内不变）。某尺寸的首次编译失败（没有 cl、
-    没设 PYTHONUTF8 …）就**永久**退回 eager 并把原因留在 ``describe()``——eager 720 档约 105 ms，
-    慢一倍但结果相同，比整条双目断掉好。``compute`` 持锁：编译期与跨会话复用都只有一个线程在跑。
+    ``dynamic=False``：每个新尺寸编一次（采集尺寸会话内不变）。若匹配尺寸的 AOTI ``.pt2`` 存在，
+    首帧直接走原生 C++ ``AOTIModelPackageLoader``（免 16 进程编译池，~44 ms/帧）；若 ``.pt2``
+    缺失、运行期出错或输入补齐尺寸变化，自动惰性加载 PyTorch ``torch.compile``；编译失败再退回 eager。
     """
 
-    __slots__ = ("_model", "_dev", "_compiled", "_ok_shapes", "compile_error", "_shape", "_pad", "_lock",
-                 "last_timing")
+    __slots__ = ("_model", "_dev", "_compiled", "_aoti", "_aoti_padded", "_aoti_ok", "aoti_fallback_reason",
+                 "_ok_shapes", "compile_error", "_shape", "_pad", "_lock", "last_timing")
 
-    def __init__(self, model: Any, device: Any) -> None:
+    def __init__(
+        self,
+        model: Any,
+        device: Any,
+        *,
+        aoti_model: Any = None,
+        aoti_padded_shape: tuple[int, int] | None = None,
+        aoti_fallback_reason: str | None = None,
+    ) -> None:
         import torch
         self._model = model
         self._dev = device
-        self._compiled = torch.compile(lambda a, b: model(a.half(), b.half()), dynamic=False)
+        self._compiled = (
+            torch.compile(lambda a, b: model(a.half(), b.half()), dynamic=False)
+            if model is not None
+            else None
+        )
+        self._aoti = aoti_model
+        self._aoti_padded = aoti_padded_shape
+        self._aoti_ok = False
+        self.aoti_fallback_reason = aoti_fallback_reason
         self._ok_shapes: set[tuple[int, int]] = set()
         self.compile_error: str | None = None
         self._shape: tuple[int, int] | None = None
@@ -705,7 +751,15 @@ class _LAS2Adapter:
         # 只用 perf_counter，不加任何 XPU 同步/算子。
         self.last_timing: dict[str, float] | None = None
 
+    def _ensure_pytorch_model(self) -> None:
+        if self._model is not None:
+            return
+        import torch
+        self._model = _las2_load_pytorch_model(self._dev)
+        self._compiled = torch.compile(lambda a, b: self._model(a.half(), b.half()), dynamic=False)
+
     def _eager(self, a: Any, b: Any) -> Any:
+        self._ensure_pytorch_model()
         return self._model(a.half(), b.half())
 
     def compute(self, left_rgb: np.ndarray, right_rgb: np.ndarray) -> np.ndarray:
@@ -721,6 +775,7 @@ class _LAS2Adapter:
             self._pad = [pw // 2, pw - pw // 2, ph // 2, ph - ph // 2]
             self._shape = (H, W)
         pad = self._pad
+        padded_hw = (H + pad[2] + pad[3], W + pad[0] + pad[1])
 
         def to_dev(img: np.ndarray) -> Any:
             # (H, W, 3) RGB → (1, 3, H, W)；(H, W) 灰度 → 复制成 3 通道（没有 RGB 时的退路）。
@@ -732,17 +787,32 @@ class _LAS2Adapter:
         with torch.no_grad():
             a, b = to_dev(left_rgb), to_dev(right_rgb)
             t1 = time.perf_counter()
-            if self.compile_error is not None:
-                d = self._eager(a, b)
-            elif (H, W) in self._ok_shapes:
-                d = self._compiled(a, b)          # 已编译过的尺寸：运行期错误照常抛
-            else:
+            d = None
+            if self._aoti is not None and self._aoti_padded == padded_hw:
                 try:
-                    d = self._compiled(a, b)
+                    d = self._aoti(a.half().contiguous(), b.half().contiguous())
+                    self._aoti_ok = True
                     self._ok_shapes.add((H, W))
-                except Exception as exc:  # noqa: BLE001 - 只兜编译期
-                    self.compile_error = f"{type(exc).__name__}: {exc}"[:300]
+                except Exception as exc:  # noqa: BLE001 - AOTI 运行失败自动降级回 torch.compile
+                    if self._aoti_ok:
+                        raise
+                    self.aoti_fallback_reason = f"aoti_runtime:{type(exc).__name__}:{exc}"[:240]
+                    self._aoti = None
+                    self._aoti_padded = None
+                    d = None
+            if d is None:
+                self._ensure_pytorch_model()
+                if self.compile_error is not None:
                     d = self._eager(a, b)
+                elif (H, W) in self._ok_shapes:
+                    d = self._compiled(a, b)          # 已编译过的尺寸：运行期错误照常抛
+                else:
+                    try:
+                        d = self._compiled(a, b)
+                        self._ok_shapes.add((H, W))
+                    except Exception as exc:  # noqa: BLE001 - 只兜编译期
+                        self.compile_error = f"{type(exc).__name__}: {exc}"[:300]
+                        d = self._eager(a, b)
             t2 = time.perf_counter()
         d = d[0, 0, pad[2]:pad[2] + H, pad[0]:pad[0] + W]
         out = d.float().cpu().numpy()
@@ -751,9 +821,17 @@ class _LAS2Adapter:
         return out
 
     def describe(self) -> dict[str, Any]:
-        """``compiled``：None = 还没跑过首帧（正在编译或没帧），True = 编译版，False = 退回 eager。"""
+        """``compiled``：None = 还没跑过首帧（正在编译或没帧），True = 编译/AOTI 版，False = 退回 eager。"""
+        if self._aoti is not None and self._aoti_ok:
+            return {"kind": "las2", "compiled": True, "accel_mode": "aoti", "compile_error": None}
         compiled = False if self.compile_error else (True if self._ok_shapes else None)
-        return {"kind": "las2", "compiled": compiled, "compile_error": self.compile_error}
+        accel_mode = "eager" if compiled is False else ("compile" if compiled is True else None)
+        return {
+            "kind": "las2",
+            "compiled": compiled,
+            "accel_mode": accel_mode,
+            "compile_error": self.compile_error,
+        }
 
 class _LAS2SubprocessAdapter:
     """LAS2 独立进程适配器：主进程只负责搬图和等信号，torch 全在子进程里。
@@ -911,11 +989,30 @@ class _LAS2SubprocessAdapter:
         # loading（或子进程还没来得及写 PHASE）
         return {"state": "loading", "error": None}
 
+    def _accel_mode(self, state: str | None = None) -> str | None:
+        if self._closed or self._ctrl is None:
+            return None
+        st = state if state is not None else self.prewarm_state().get("state")
+        if st == "eager":
+            return "eager"
+        if st != "ready":
+            return None
+        try:
+            raw = float(self._ctrl[BACKEND_MODE]) if len(self._ctrl) > BACKEND_MODE else 0.0
+        except Exception:  # noqa: BLE001
+            return "compile"
+        if raw == MODE_AOTI:
+            return "aoti"
+        if raw == MODE_EAGER:
+            return "eager"
+        return "compile"
+
     def worker_status(self) -> dict[str, Any]:
         if self._closed:
             return {"alive": False, "pid": self.pid, "frames": self.frames, "timeouts": self.timeouts,
                     "last_ms": None, "shape": list(self.shape_hw), "state": "exited",
-                    "error": "adapter closed", "engine": self.engine, "log": list(self._log)[-8:]}
+                    "accel_mode": None, "error": "adapter closed", "engine": self.engine,
+                    "log": list(self._log)[-8:]}
         try:
             frames = int(self._ctrl[FRAMES])
         except Exception:  # noqa: BLE001 - 共享内存已关
@@ -927,16 +1024,16 @@ class _LAS2SubprocessAdapter:
             last_ms = None
         return {"alive": self.alive(), "pid": self.pid, "frames": max(frames, self.frames),
                 "timeouts": self.timeouts, "last_ms": last_ms, "shape": list(self.shape_hw),
-                "state": st["state"], "error": st["error"], "engine": self.engine,
-                "log": list(self._log)[-8:]}
+                "state": st["state"], "accel_mode": self._accel_mode(st["state"]), "error": st["error"],
+                "engine": self.engine, "log": list(self._log)[-8:]}
 
     def describe(self) -> dict[str, Any]:
         st = self.prewarm_state()
         compiled = True if st["state"] == "ready" else (False if st["state"] == "eager" else None)
         return {"kind": "las2", "subprocess": True, "alive": self.alive(), "compiled": compiled,
-                "compile_error": st["error"], "pid": self.pid, "frames": self.frames,
-                "timeouts": self.timeouts, "last_ms": self.last_timing and self.last_timing.get("launch"),
-                "engine": self.engine}
+                "accel_mode": self._accel_mode(st["state"]), "compile_error": st["error"], "pid": self.pid,
+                "frames": self.frames, "timeouts": self.timeouts,
+                "last_ms": self.last_timing and self.last_timing.get("launch"), "engine": self.engine}
 
     # -- 一帧 --
     def compute(self, left_rgb: np.ndarray, right_rgb: np.ndarray) -> np.ndarray:

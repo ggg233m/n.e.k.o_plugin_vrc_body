@@ -237,6 +237,32 @@ class StandaloneHttpUiTests(unittest.TestCase):
             with urlopen(self.base + path, timeout=2.0) as resp:
                 self.assertTrue(resp.headers["Content-Type"].startswith(ctype), path)
 
+    def test_las2_aoti_build_http_endpoint_requires_token_and_forwards_force(self) -> None:
+        calls = []
+
+        class Service:
+            def navmesh_las2_aoti_build(self, force=False):
+                calls.append(bool(force))
+                return {"ok": True, "already_building": False, "aoti": {"state": "building"}}
+
+            def record_control_dispatch(self, operation, started_at):
+                return 0.1
+
+        self.server.service = Service()
+        with self.assertRaises(HTTPError) as raised:
+            urlopen(Request(self.base + "/worldmodel/navmesh/las2/aoti/build", method="POST", data=b"{}"), timeout=2.0)
+        self.assertEqual(raised.exception.code, 401)
+
+        req = Request(
+            self.base + "/worldmodel/navmesh/las2/aoti/build",
+            method="POST",
+            headers={"X-Neko-Backend-Token": "test-token", "Content-Type": "application/json"},
+            data=json.dumps({"force": True}).encode("utf-8"),
+        )
+        resp = json.loads(urlopen(req, timeout=2.0).read())
+        self.assertTrue(resp["ok"])
+        self.assertEqual(calls, [True])
+
 
 class UiAssetSyntaxTests(unittest.TestCase):
     """standalone_ui 的 JS 必须能解析。
@@ -453,6 +479,9 @@ class UiAssetSyntaxTests(unittest.TestCase):
             self.assertIn("/worldmodel/navmesh/las2/restart", js, f"{js_name} 没接重拉接口")
             self.assertIn("sb.relaunching", js, f"{js_name} 未处理重拉中状态")
             self.assertIn("sb.degraded", js, f"{js_name} 未处理已降级状态")
+            self.assertIn('id="buildLas2Aoti"', html, f"{html_name} 少了 buildLas2Aoti 按钮")
+            self.assertIn("/worldmodel/navmesh/las2/aoti/build", js, f"{js_name} 没接 AOTI 编译接口")
+            self.assertIn("AOTI_STAGE_LABEL", js, f"{js_name} 未处理 AOTI 编译阶段文本")
 
 
 class ScriptModeImportTests(unittest.TestCase):
