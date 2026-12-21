@@ -7,8 +7,8 @@ const headers = token ? {"X-Neko-Backend-Token": token} : {};
 const $ = (id) => document.getElementById(id);
 const num = (v, d = 2) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : "—";
 
-let meta = null, view = null, pending = null, lastPng = null, pollBusy = false, las2RestartBusy = false, las2AotiBuildBusy = false;
-let lastStereoBackend = null;
+let meta = null, view = null, pending = null, lastPng = null, pollBusy = false, las2RestartBusy = false, las2AotiBuildBusy = false, ardyToggleBusy = false;
+let lastStereoBackend = null, lastArdyStatus = null;
 let semData = {entities: [], frontiers: [], active_landmark: null}, semRev = -1, semInitChecked = false, navRunning = false;
 const SEM_COLORS = {hazard_zone: "#f54137", soft_ground: "#6baf73", mirror: "#28dcf5",
   portal: "#d75feb", doorway: "#6ee137", furniture: "#ffa523", prop: "#37e6e1", decor: "#5a9bfa"};
@@ -268,6 +268,20 @@ $("estop").onclick = async () => {
   await act("急停：取消目标", "/worldmodel/navmesh/cancel");
   await act("急停：停止自主", "/autonomy/stop", {reason: "navmesh_ui_estop"});
 };
+if ($("toggleArdy")) {
+  $("toggleArdy").onclick = async () => {
+    if (ardyToggleBusy) return;
+    const nextEnabled = !(lastArdyStatus && lastArdyStatus.enabled);
+    ardyToggleBusy = true;
+    $("toggleArdy").disabled = true;
+    try {
+      await act(nextEnabled ? "启用 ARDY" : "关闭 ARDY", "/ardy/mode", {enabled: nextEnabled});
+    } finally {
+      ardyToggleBusy = false;
+      if ($("toggleArdy")) $("toggleArdy").disabled = false;
+    }
+  };
+}
 
 function flag(el, text, cls) { el.textContent = text; el.className = `flag ${cls}`; }
 
@@ -316,9 +330,28 @@ function stereoBackendText(sb) {
   return {text: `las2 · ${WARM_LABEL[w.state] || w.state}${t}${active}${aoti}${err}`, cls};
 }
 
-function render(s, auto) {
+function render(s, auto, ardy) {
   const running = !!s.running;
   navRunning = running;
+  lastArdyStatus = ardy || null;
+  if ($("ardyState")) {
+    if (!ardy) {
+      flag($("ardyState"), "未读取", "warn");
+    } else if (!ardy.enabled) {
+      flag($("ardyState"), ardy.service_ready ? "已关闭（服务在线）" : "已关闭", "warn");
+    } else if (ardy.service_ready) {
+      const promptSuffix = ardy.active_prompt ? ` · ${ardy.active_prompt}` : "";
+      flag($("ardyState"), `运行中（${ardy.state || "active"}）${promptSuffix}`, "ok");
+    } else {
+      flag($("ardyState"), `已启用 · 等待服务${ardy.last_error ? " · " + ardy.last_error : ""}`, "warn");
+    }
+  }
+  if ($("toggleArdy")) {
+    const enabled = Boolean(ardy && ardy.enabled);
+    $("toggleArdy").textContent = enabled ? "关闭 ARDY" : "启用 ARDY";
+    $("toggleArdy").classList.toggle("primary", !enabled);
+    $("toggleArdy").disabled = ardyToggleBusy;
+  }
   $("state").textContent = running ? "运行中" : "未运行";
   $("state").className = `state ${running ? "running" : "stopped"}`;
   $("start").disabled = running; $("stop").disabled = !running; $("explore").disabled = !running;
@@ -628,9 +661,18 @@ async function poll() {
   pollBusy = true;
   try {
     const layer = ($("layer") && $("layer").value) || "tristate";
-    const [nav, auto] = await Promise.allSettled([
-      api(`/worldmodel/navmesh?grid=1&layer=${encodeURIComponent(layer)}`), api("/autonomy")]);
-    if (nav.status === "fulfilled") render(nav.value, auto.status === "fulfilled" ? auto.value : null);
+    const [nav, auto, ardy] = await Promise.allSettled([
+      api(`/worldmodel/navmesh?grid=1&layer=${encodeURIComponent(layer)}`),
+      api("/autonomy"),
+      api("/ardy/status"),
+    ]);
+    if (nav.status === "fulfilled") {
+      render(
+        nav.value,
+        auto.status === "fulfilled" ? auto.value : null,
+        ardy.status === "fulfilled" ? ardy.value : null,
+      );
+    }
     else { $("state").textContent = "后端不可达"; $("state").className = "state lost"; $("msg").textContent = String(nav.reason); }
   } finally { pollBusy = false; }
 }

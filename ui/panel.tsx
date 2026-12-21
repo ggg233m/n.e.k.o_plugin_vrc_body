@@ -53,6 +53,10 @@ type DebugState = {
   chatbox_relay?: Record<string, any>
   driver_log?: Record<string, any>
   host_vmc?: Record<string, any>
+  ardy?: Record<string, any>
+  backend_connection?: Record<string, any>
+  motion_tag_relay?: Record<string, any>
+  permissions?: Record<string, any>
   world?: Record<string, any>
   vision_frame?: Record<string, any>
   vision_worker?: Record<string, any>
@@ -148,6 +152,10 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
   const driverLog = state.driver_log || {}
   const idleRelay = body.idle_relay || awareness.idle_relay || {}
   const hostVmc = state.host_vmc || {}
+  const ardy = state.ardy || {}
+  const ardyVelDrive = ardy.vel_drive || {}
+  const backendConnection = state.backend_connection || {}
+  const motionTagRelay = state.motion_tag_relay || {}
   // 手腕朝向和手指弯曲的零点。锁错之后每一帧都带着同样的偏移，而中转一个错误
   // 都不报——所以这段状态必须显式渲染出来，否则用户只能看着动作歪着干瞪眼。
   const calibration = idleRelay.calibration || {}
@@ -366,6 +374,9 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
           <StatusBadge tone={hostVmc.active ? "success" : "warning"}>
             宿主 VMC {hostVmc.active ? "enabled" : "disabled"}
           </StatusBadge>
+          <StatusBadge tone={ardy.enabled ? (ardy.service_ready ? "success" : "warning") : "info"}>
+            ARDY {ardy.enabled ? (ardy.service_ready ? (ardy.state || "running") : "未就绪") : "关闭"}
+          </StatusBadge>
           <StatusBadge tone="info">行为 {behavior.mode || "disabled"}</StatusBadge>
           <StatusBadge tone={autonomy.armed ? "success" : "warning"}>
             自主 {autonomy.state || "disarmed"}
@@ -380,6 +391,12 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
 
       {!debugAction ? <Alert tone="danger">调试 action 不可用。请确认插件已经重启并加载 0.13.24。</Alert> : null}
       {debugAction && !panelAction ? <Alert tone="danger">开关 action（panel_command）不可用。能力开关需要 0.13.24 及以上版本，请重启插件。</Alert> : null}
+      {backendConnection.external && backendConnection.reachable === false ? (
+        <Alert tone="warning">
+          独立身体后端未连接（{backendConnection.url || "未配置"}），后端启动后将自动重连。
+        </Alert>
+      ) : null}
+      {ardy.enabled && ardy.last_error ? <Alert tone="warning">ARDY：{String(ardy.last_error)}</Alert> : null}
       {osc.last_error ? <Alert tone="warning">OSC：{String(osc.last_error)}</Alert> : null}
       {idleRelay.last_error ? <Alert tone="warning">VMC 待机中转：{String(idleRelay.last_error)}</Alert> : null}
       {idleRelay.frame_error ? <Alert tone="warning">VMC 待机帧：{String(idleRelay.frame_error)}</Alert> : null}
@@ -536,6 +553,13 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
         <Card title="连接诊断">
           <KeyValue
             items={[
+              {
+                key: "backendConnection",
+                label: "身体后端",
+                value: backendConnection.url
+                  ? `${backendConnection.mode || "external"} · ${backendConnection.url} · ${backendConnection.reachable ? "已连通" : "未连接"}`
+                  : (backendConnection.mode || "—"),
+              },
               { key: "udp", label: "AnyaDance UDP", value: udp.target || state.config?.anyadance_target || "—" },
               { key: "driverLog", label: "驱动遥测", value: driverLog.enabled === false ? "已禁用" : `${driverLog.connection || "unknown"} @ ${driverLog.listen_address || state.config?.driver_log_address || "—"}` },
               { key: "driverAck", label: "驱动确认", value: udp.connected === "detected" ? `已确认（接受 ${driverLog.accepted_commands || 0} / 拒绝 ${driverLog.rejected_commands || 0}）` : (udp.connected === "stale" ? "曾确认，已过期" : "无法确认") },
@@ -597,6 +621,73 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
             <ButtonGroup>
               <Button tone="warning" disabled={busy || !autonomy.armed} onClick={() => run("body_stop", { scope: "navigation" })}>停止自主目标</Button>
             </ButtonGroup>
+          </Stack>
+        </Card>
+
+        <Card title="ARDY 全身动作">
+          <Stack>
+            <Switch
+              checked={Boolean(ardy.enabled)}
+              disabled={busy || !panelAction}
+              label={ardy.enabled ? "ARDY 生成式全身动作：已启用" : "ARDY 生成式全身动作：已关闭"}
+              onChange={toggle("ardy_enable", "ardy_disable")}
+            />
+            <ButtonGroup>
+              <Button tone="info" disabled={busy || !panelAction || !ardy.enabled} onClick={() => runSwitch("ardy_reset")}>重置 ARDY 会话</Button>
+            </ButtonGroup>
+            <Text>
+              启用后由 ARDY 神经动作服务驱动全身待机、行走步态与对话内联 [m: ...] 动作标签；关闭时回退常规待机与 VMD。
+            </Text>
+            <KeyValue
+              items={[
+                {
+                  key: "ardyService",
+                  label: "ARDY 服务",
+                  value: `${ardy.service_ready ? "已连接" : "未就绪"}${ardy.service_url ? ` · ${ardy.service_url}` : ""}`,
+                },
+                {
+                  key: "ardyState",
+                  label: "运行状态",
+                  value: `${ardy.state || "disabled"}${ardy.text_encoder_mode ? ` · ${ardy.text_encoder_mode}` : ""}`,
+                },
+                {
+                  key: "ardyPrompt",
+                  label: "当前提示词",
+                  value: ardy.active_prompt
+                    ? `${ardy.active_prompt}${ardy.explicit_prompt ? "（显式）" : ""}`
+                    : (ardy.explicit_prompt || "无"),
+                },
+                {
+                  key: "ardyChunks",
+                  label: "生成与缓冲",
+                  value: `${ardy.chunks_generated ?? 0} 段 · 耗时 ${fixed(ardy.last_generation_ms, 0)} ms · 缓冲 ${fixed(ardy.buffer_remaining_s, 2)} s`,
+                },
+                {
+                  key: "ardyVelDrive",
+                  label: "速度联动",
+                  value: ardyVelDrive.active
+                    ? "联动行走中"
+                    : (ardyVelDrive.enabled ? "已开启" : "关闭"),
+                },
+                {
+                  key: "motionTagRelay",
+                  label: "内联标签转发",
+                  value: `${motionTagRelay.thread_alive ? (motionTagRelay.mode || "running") : "未运行"} · 已发 ${motionTagRelay.dispatched_count ?? 0} / 让权 ${motionTagRelay.yielded_count ?? 0} / 跳过 ${motionTagRelay.skipped_count ?? 0}`,
+                },
+                {
+                  key: "lastMotionTag",
+                  label: "最近动作标签",
+                  value: motionTagRelay.last_prompt
+                    ? `${motionTagRelay.last_prompt}${motionTagRelay.last_reason ? `（${motionTagRelay.last_reason}）` : ""}`
+                    : "暂无",
+                },
+              ]}
+            />
+            {ardy.enabled && ardy.service_ready === false ? (
+              <Alert tone="warning">ARDY 已启用但动作服务尚未就绪，请确认 motion-service（{ardy.service_url || "http://127.0.0.1:2346"}）正在运行。</Alert>
+            ) : null}
+            {ardy.error ? <Alert tone="danger">ARDY 状态读取失败：{String(ardy.error)}</Alert> : null}
+            {motionTagRelay.last_error ? <Alert tone="warning">内联动作标签转发异常：{String(motionTagRelay.last_error)}</Alert> : null}
           </Stack>
         </Card>
       </Grid>

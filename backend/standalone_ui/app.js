@@ -13,6 +13,7 @@ const state = {
   shuttingDown: false,
   las2RestartBusy: false,
   las2AotiBuildBusy: false,
+  ardyBusy: false,
 };
 
 const byId = (id) => document.getElementById(id);
@@ -120,6 +121,62 @@ function setConnection(ok, detail = "") {
   badge.className = `badge ${ok ? "ok" : "bad"}`;
 }
 
+function renderArdy(ardy) {
+  const info = ardy && typeof ardy === "object" ? ardy : {};
+  const enabled = Boolean(info.enabled);
+  const ready = Boolean(info.service_ready);
+  const stateLabel = info.state || (enabled ? "running" : "disabled");
+  const vel = info.vel_drive || {};
+
+  const badge = byId("ardyStateBadge");
+  if (badge) {
+    if (!enabled) {
+      badge.textContent = "已关闭";
+      badge.className = "badge muted";
+    } else if (ready) {
+      badge.textContent = `运行中 · ${stateLabel}`;
+      badge.className = "badge ok";
+    } else {
+      badge.textContent = "已启用 · 等待服务";
+      badge.className = "badge starting";
+    }
+  }
+
+  const summary = !enabled
+    ? `已关闭${ready ? "（服务在线）" : ""}`
+    : `${ready ? "运行中" : "未就绪"} · ${stateLabel}${info.active_prompt ? ` · ${info.active_prompt}` : ""}`;
+  text("ardyFact", summary);
+  text("ardyServiceFact", `${ready ? "已连接" : "未就绪"}${info.service_url ? ` · ${info.service_url}` : ""}${info.text_encoder_mode ? ` · ${info.text_encoder_mode}` : ""}`);
+  text(
+    "ardyPromptFact",
+    info.active_prompt
+      ? `${info.active_prompt}${info.explicit_prompt ? "（显式）" : ""}`
+      : (info.explicit_prompt || "无"),
+  );
+  text(
+    "ardyStatsFact",
+    `${info.chunks_generated ?? 0} 段 · 耗时 ${number(info.last_generation_ms, 0)} ms · 缓冲 ${number(info.buffer_remaining_s, 2)} s`,
+  );
+  text(
+    "ardyVelDriveFact",
+    vel.active
+      ? `联动行走中（v_fwd ${number(vel.last_ardy_v_fwd_mps, 2)} m/s）`
+      : (vel.enabled ? "已开启" : "关闭"),
+  );
+  text("ardyErrorFact", info.last_error || info.error || "无");
+
+  const enableBtn = byId("enableArdy");
+  const disableBtn = byId("disableArdy");
+  const resetBtn = byId("resetArdy");
+  const sendPromptBtn = byId("sendArdyPrompt");
+  const clearPromptBtn = byId("clearArdyPrompt");
+  if (enableBtn) enableBtn.disabled = state.ardyBusy || enabled;
+  if (disableBtn) disableBtn.disabled = state.ardyBusy || !enabled;
+  if (resetBtn) resetBtn.disabled = state.ardyBusy || !enabled;
+  if (sendPromptBtn) sendPromptBtn.disabled = state.ardyBusy || !enabled;
+  if (clearPromptBtn) clearPromptBtn.disabled = state.ardyBusy || !enabled;
+}
+
 function renderOverview() {
   const snapshot = state.snapshot || {};
   const perception = state.perception || {};
@@ -131,6 +188,7 @@ function renderOverview() {
   const mainLlmSemantic = vision.main_llm_semantic || {};
   const navigation = perception.navigation || snapshot.navigation || {};
   const autonomy = snapshot.autonomy || {};
+  const ardy = snapshot.ardy || {};
   const worker = perception.worker || snapshot.vision_worker || {};
   const memory = world.memory || {};
 
@@ -145,6 +203,7 @@ function renderOverview() {
 
   text("anyadanceFact", `${get(body, "udp.target", "—")} · ${get(body, "udp.connected", "unknown")}`);
   text("oscFact", `${get(snapshot, "vrchat_osc.connection", "unknown")} · ${get(snapshot, "vrchat_osc.send_target", "—")}`);
+  renderArdy(ardy);
   text("latencyFact", `${number(get(snapshot, "control_latency.last_latency_ms"), 1)} ms`);
   text("stereoFact", stereoBackendText(snapshot.stereo_backend).text);
   const lasBtn = byId("relaunchLas2");
@@ -204,6 +263,7 @@ function renderOverview() {
 
   const lines = [
     `后端：${get(snapshot, "backend.started", false) ? "running" : "unknown"}`,
+    `ARDY：${ardy.enabled ? (ardy.service_ready ? (ardy.state || "running") : "waiting_service") : "disabled"}${ardy.active_prompt ? ` / ${ardy.active_prompt}` : ""}`,
     `视觉：${worker.last_error || get(vision, "last_error", "ok") || "ok"}`,
     `导航：${get(navigation, "last_decision.state", "idle")} / ${get(navigation, "last_decision.reason", "—")}`,
     `授权：${autonomy.state || "disarmed"} / ${autonomy.reason || "—"}`,
@@ -507,6 +567,26 @@ async function command(label, path, payload = {}) {
   }
 }
 
+async function ardyCommand(label, path, payload = {}) {
+  if (state.ardyBusy) return null;
+  state.ardyBusy = true;
+  renderArdy(get(state.snapshot, "ardy", {}));
+  try {
+    const result = await post(path, payload);
+    const failed = result.ok === false || result.accepted === false;
+    const detail = result.reason || result.error || "";
+    toast(`${label}：${failed ? (detail || "被拒绝") : "成功"}`, failed);
+    await refresh();
+    return result;
+  } catch (error) {
+    toast(`${label}：${error.message || error}`, true);
+    return null;
+  } finally {
+    state.ardyBusy = false;
+    renderArdy(get(state.snapshot, "ardy", {}));
+  }
+}
+
 function stopPolling() {
   if (state.timer == null) return;
   window.clearInterval(state.timer);
@@ -596,6 +676,44 @@ function bind() {
   byId("enableBody").addEventListener("click", () => command("启用身体", "/action", { kind: "enable", params: {} }));
   byId("disableBody").addEventListener("click", () => command("禁用身体", "/action", { kind: "disable", params: {} }));
   byId("emergencyStop").addEventListener("click", () => command("急停", "/action", { kind: "stop", params: {} }));
+  const enableArdyBtn = byId("enableArdy");
+  if (enableArdyBtn) {
+    enableArdyBtn.addEventListener("click", () => ardyCommand("启用 ARDY", "/ardy/mode", { enabled: true }));
+  }
+  const disableArdyBtn = byId("disableArdy");
+  if (disableArdyBtn) {
+    disableArdyBtn.addEventListener("click", () => ardyCommand("关闭 ARDY", "/ardy/mode", { enabled: false }));
+  }
+  const resetArdyBtn = byId("resetArdy");
+  if (resetArdyBtn) {
+    resetArdyBtn.addEventListener("click", () => ardyCommand("重置 ARDY 会话", "/ardy/reset", {}));
+  }
+  const sendArdyPrompt = () => {
+    const prompt = value("ardyPromptInput");
+    if (!prompt) {
+      toast("请先输入英文动作提示词", true);
+      return;
+    }
+    void ardyCommand("下发 ARDY 提示词", "/ardy/prompt", { prompt, duration_s: 4.0, immediate: true });
+  };
+  const sendArdyPromptBtn = byId("sendArdyPrompt");
+  if (sendArdyPromptBtn) sendArdyPromptBtn.addEventListener("click", sendArdyPrompt);
+  const ardyPromptInput = byId("ardyPromptInput");
+  if (ardyPromptInput) {
+    ardyPromptInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        sendArdyPrompt();
+      }
+    });
+  }
+  const clearArdyPromptBtn = byId("clearArdyPrompt");
+  if (clearArdyPromptBtn) {
+    clearArdyPromptBtn.addEventListener("click", () => {
+      if (ardyPromptInput) ardyPromptInput.value = "";
+      void ardyCommand("清空 ARDY 提示词", "/ardy/prompt", { prompt: null });
+    });
+  }
   const relaunchBtn = byId("relaunchLas2");
   if (relaunchBtn) {
     relaunchBtn.addEventListener("click", async () => {

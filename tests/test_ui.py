@@ -59,6 +59,9 @@ class HostedUiTests(unittest.TestCase):
                 "body_chatbox_relay_enable",
                 "body_chatbox_relay_disable",
                 "vmc_recalibrate",
+                "ardy_enable",
+                "ardy_disable",
+                "ardy_reset",
             },
         )
         self.assertEqual(set(switches) & set(debug_commands), set())
@@ -99,6 +102,10 @@ class HostedUiTests(unittest.TestCase):
         # 只会让它在看不见的状态上乱按，而每按一次角色都可能停在最后一帧。
         self.assertIn("vmc_recalibrate", switches)
         self.assertNotIn("vmc_recalibrate", debug_commands)
+        # ARDY 生成式全身动作启停与重置属于底层运行模式切换，仅由面板手动控制。
+        for ardy_switch in ("ardy_enable", "ardy_disable", "ardy_reset"):
+            self.assertIn(ardy_switch, switches)
+            self.assertNotIn(ardy_switch, debug_commands)
         # 读取刻意留给 Agent，否则它无从知道能力关着，也就没法提示用户去面板打开。
         # 三份状态已经并进 body_status(include=…)，共用表里只剩这一个入口。
         self.assertIn("body_status", debug_commands)
@@ -207,6 +214,9 @@ class HostedUiTests(unittest.TestCase):
         self.assertIn(".catalog()", context_source)
         self.assertIn("driver_log", context_source)
         self.assertIn("world_bridge", context_source)
+        self.assertIn("ardy.status", context_source)
+        self.assertIn("backend_connection", context_source)
+        self.assertIn("motion_tag_relay", context_source)
         self.assertIn("semantic_push_rejected", context_source)
         self.assertIn("_world_bridge_thread", context_source)
         self.assertNotIn(".list()", context_source)
@@ -260,6 +270,12 @@ class HostedUiTests(unittest.TestCase):
         recalibrate_source = ast.unparse(methods["vmc_recalibrate"])
         self.assertIn("_boolean('accept_current_pose'", recalibrate_source)
         self.assertIn("recalibrate", recalibrate_source)
+        ardy_enable_source = ast.unparse(methods["ardy_enable"])
+        ardy_disable_source = ast.unparse(methods["ardy_disable"])
+        ardy_reset_source = ast.unparse(methods["ardy_reset"])
+        self.assertIn("ardy.set_enabled", ardy_enable_source)
+        self.assertIn("ardy.set_enabled", ardy_disable_source)
+        self.assertIn("ardy.reset", ardy_reset_source)
 
         world_observe_source = ast.unparse(methods["world_observe"])
         navigate_source = ast.unparse(methods["navigate_vrchat_world"])
@@ -339,6 +355,8 @@ class HostedUiTests(unittest.TestCase):
         # 聊天框转发是隐私开关：关掉它等于停止把她说的话广播给周围玩家，
         # 所以必须走 panel_command，Agent 不能自行开关。
         self.assertIn('toggle("body_chatbox_relay_enable", "body_chatbox_relay_disable")', source)
+        self.assertIn('toggle("ardy_enable", "ardy_disable")', source)
+        self.assertIn('runSwitch("ardy_reset")', source)
         # 默认允许，所以只有显式 false 才算关闭：写成 Boolean(...) 会让旧版本
         # 后端（没有 permissions 段）把「默认允许」显示成「已禁止」。
         self.assertIn("permissions.llm_freeze !== false", source)
@@ -364,6 +382,9 @@ class HostedUiTests(unittest.TestCase):
             "body_chatbox_relay_enable",
             "body_chatbox_relay_disable",
             "vmc_recalibrate",
+            "ardy_enable",
+            "ardy_disable",
+            "ardy_reset",
         ):
             self.assertNotIn(f'run("{switch}"', source)
         self.assertIn("wrist_pitch_deg: wristPitch", source)

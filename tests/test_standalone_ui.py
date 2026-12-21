@@ -483,6 +483,38 @@ class UiAssetSyntaxTests(unittest.TestCase):
             self.assertIn("/worldmodel/navmesh/las2/aoti/build", js, f"{js_name} 没接 AOTI 编译接口")
             self.assertIn("AOTI_STAGE_LABEL", js, f"{js_name} 未处理 AOTI 编译阶段文本")
 
+    def test_ui_exposes_ardy_controls_and_status(self) -> None:
+        """总览页与在线 navmesh 页都必须提供 ARDY 启用/关闭控制与状态显示。"""
+        ui = Path(__file__).resolve().parents[1] / "backend" / "standalone_ui"
+        index_html = (ui / "index.html").read_text(encoding="utf-8")
+        app_js = (ui / "app.js").read_text(encoding="utf-8")
+        for el_id in (
+            "ardyPanel",
+            "ardyStateBadge",
+            "enableArdy",
+            "disableArdy",
+            "resetArdy",
+            "ardyPromptInput",
+            "sendArdyPrompt",
+            "clearArdyPrompt",
+            "ardyFact",
+            "ardyServiceFact",
+            "ardyPromptFact",
+            "ardyStatsFact",
+            "ardyVelDriveFact",
+            "ardyErrorFact",
+        ):
+            self.assertIn(f'id="{el_id}"', index_html, f"index.html 少了 {el_id}")
+        for route in ("/ardy/mode", "/ardy/reset", "/ardy/prompt"):
+            self.assertIn(route, app_js, f"app.js 没接 {route}")
+
+        nav_html = (ui / "navmesh.html").read_text(encoding="utf-8")
+        nav_js = (ui / "navmesh.js").read_text(encoding="utf-8")
+        self.assertIn('id="toggleArdy"', nav_html)
+        self.assertIn('id="ardyState"', nav_html)
+        self.assertIn("/ardy/status", nav_js)
+        self.assertIn("/ardy/mode", nav_js)
+
 
 class ScriptModeImportTests(unittest.TestCase):
     """process.py 必须同时支持「宿主包导入」与「脚本直跑」（``python backend/process.py``）。

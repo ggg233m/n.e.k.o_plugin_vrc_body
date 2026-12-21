@@ -52,6 +52,8 @@ code { color: var(--cyan); }
 .metric small { margin-top: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .panel { margin-top: 14px; padding: 22px; border-radius: 18px; }
 .panel h2 { font-size: 20px; }
+#ardyPanel .panel-heading + .button-row { margin-top: 14px; }
+#ardyPanel .form-grid + .button-row { margin-top: 12px; }
 .two-column { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 
 .badge { display: inline-flex; align-items: center; min-height: 29px; padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 750; color: var(--muted); background: rgba(255,255,255,.06); border: 1px solid var(--line); }

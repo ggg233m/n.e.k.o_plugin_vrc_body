@@ -151,6 +151,11 @@ _PANEL_SWITCH_NAMES = (
     # （零点锁错，动作一直是歪的）只有人眼看得出来——中转不报错、帧也在正常收，
     # 模型手里没有任何能判断「歪没歪」的信号，给它这个开关只会让它乱按。
     "vmc_recalibrate",
+    # ARDY 生成式全身动作开关与会话重置。启用/关闭底层运动生成服务属于运行模式
+    # 切换，由用户在面板显式操作，不暴露给 Agent 自动调用。
+    "ardy_enable",
+    "ardy_disable",
+    "ardy_reset",
 )
 
 # 动作与读取：Agent 和面板共用。能力状态的读取刻意留在这里——摘掉它，
@@ -1968,6 +1973,42 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             "semantic_push_rejected": self._semantic_push_rejected,
             "semantic_push_last_reason": self._semantic_push_last_reason,
         }
+        ardy = (
+            await asyncio.to_thread(backend_client.ardy.status)
+            if backend_client
+            else {
+                "enabled": False,
+                "state": "backend_unavailable",
+                "service_ready": False,
+            }
+        )
+        backend_connection = (
+            backend_client.connection_info()
+            if backend_client
+            else {
+                "mode": self._backend_config.mode,
+                "external": self._backend_config.mode == "external",
+                "url": self._backend_config.url,
+                "reachable": False,
+                "managed_pid": None,
+            }
+        )
+        motion_tag_relay = (
+            self._motion_tag_relay.snapshot()
+            if self._motion_tag_relay
+            else {
+                "thread_alive": False,
+                "mode": "stopped",
+                "dispatched_count": 0,
+                "yielded_count": 0,
+                "skipped_count": 0,
+                "error_count": 0,
+                "last_prompt": None,
+                "last_dispatched_at_unix": None,
+                "last_reason": None,
+                "last_error": None,
+            }
+        )
         return {
             "version": _plugin_version(),
             "updated_at_unix": time.time(),
@@ -1980,6 +2021,9 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 "active": False,
                 "last_error": "host VMC controller is not initialized",
             },
+            "ardy": ardy,
+            "backend_connection": backend_connection,
+            "motion_tag_relay": motion_tag_relay,
             "world": world,
             "world_bridge": bridge,
             # 转发器真值。开关滑块不保留本地乐观态，checked 直接绑这份快照；
@@ -2101,7 +2145,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         name="AnyaDance 能力开关（仅调试台）",
         description=(
             "只有用户能操作的能力开关：身体输出启停与复位、立即急停与「是否允许模型急停」、"
-            "自主移动授权、视觉采集启停、聊天框转发、重新校准 VMC 静止基准。"
+            "自主移动授权、视觉采集启停、聊天框转发、重新校准 VMC 静止基准、ARDY 全身动作开关与重置。"
             "metadata.agent_auto=False 使本入口对 Agent 自动路由不可见且不可分派——"
             "这是 plugin.toml 的 manual_arm=true 在插件侧的落点，也是「这次急停是用户"
             "下的」唯一不可伪造的来源，不要绕开它。"
@@ -2898,6 +2942,49 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             return Ok({"accepted": True, "enabled": False, "reason": None})
         relay.set_enabled(False)
         return Ok({"accepted": True, "enabled": False, "reason": None})
+
+    async def ardy_enable(self, **_: Any):
+        """启用后端 ARDY 生成式全身动作桥接。"""
+        client = self._backend_client
+        if client is None:
+            return Ok({"accepted": False, "enabled": False, "reason": "backend_unavailable"})
+        result = await asyncio.to_thread(client.ardy.set_enabled, True)
+        accepted = bool(result.get("ok", False))
+        ardy_state = result.get("ardy") if isinstance(result.get("ardy"), dict) else {}
+        return Ok({
+            "accepted": accepted,
+            "enabled": bool(ardy_state.get("enabled", accepted)),
+            "reason": result.get("reason") or result.get("error"),
+            "ardy": ardy_state,
+        })
+
+    async def ardy_disable(self, **_: Any):
+        """关闭后端 ARDY 生成式全身动作桥接并回退常规待机。"""
+        client = self._backend_client
+        if client is None:
+            return Ok({"accepted": False, "enabled": False, "reason": "backend_unavailable"})
+        result = await asyncio.to_thread(client.ardy.set_enabled, False)
+        accepted = bool(result.get("ok", False))
+        ardy_state = result.get("ardy") if isinstance(result.get("ardy"), dict) else {}
+        return Ok({
+            "accepted": accepted,
+            "enabled": bool(ardy_state.get("enabled", False)),
+            "reason": result.get("reason") or result.get("error"),
+            "ardy": ardy_state,
+        })
+
+    async def ardy_reset(self, **_: Any):
+        """重置 ARDY 动作生成会话与缓冲队列。"""
+        client = self._backend_client
+        if client is None:
+            return Ok({"accepted": False, "reason": "backend_unavailable"})
+        result = await asyncio.to_thread(client.ardy.reset)
+        accepted = bool(result.get("ok", False))
+        return Ok({
+            "accepted": accepted,
+            "reason": result.get("reason") or result.get("error"),
+            **{k: v for k, v in result.items() if k != "ok"},
+        })
 
     @llm_tool(**VRC_VISION_FRAME)
     async def vrc_vision_frame(self, *, max_age_ms: Any = 3000, overlay: Any = False, **_: Any):
