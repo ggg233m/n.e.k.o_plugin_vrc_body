@@ -47,7 +47,8 @@ from .stereo_worker import (
 )
 
 __all__ = ("STEREO_BACKENDS", "NamedSemaphore", "StereoBusy", "StereoWorkerError", "close_las2",
-           "las2_prewarm", "las2_prewarm_status", "las2_worker_status", "make_stereo_backend")
+           "las2_prewarm", "las2_prewarm_status", "las2_restart", "las2_worker_status",
+           "make_stereo_backend")
 
 STEREO_BACKENDS = ("sgbm", "las2")
 LAS2_CKPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "las_ckpt", "LAS2_M.pth")
@@ -226,10 +227,13 @@ _closing_lock = threading.Lock()
 _closing_depth = 0
 
 # 启动预热（`las2_prewarm`）：热缓存下首帧仍要 ~80 s（AOT 反序列化 + 载 Triton 内核），新尺寸
-# 冷编译 ~5 min。挪到后端启动时的后台线程里做，会话首帧就不用等。每进程只成功一次。
+# 冷编译 ~5 min。挪到后端启动时的后台线程里做，会话首帧就不用等。每进程只成功一次（除非 force=True 重拉）。
 # state：idle 没起过 / loading 载权重 / compiling 跑首帧 / ready 编译版 / eager 编译失败退回 eager / failed 载不起来。
 _warm_lock = threading.Lock()
+_warm_gen = 0
 _warm: dict[str, Any] = {"state": "idle"}
+# 串行化「重新拉起 LAS2」：防止并发点击把 close_las2 与新 prewarm 交错打架。
+_restart_lock = threading.Lock()
 
 # 总闸（只给测试/CI 用）：设 NEKO_LAS_DISABLE=1 ⇒ 一切 LAS2 请求立刻失败，调用方退回 SGBM。
 # 为什么需要：service.start() 会顺手 prewarm，任何「真起服务」的用例都会拉起一个 3.14 子进程
@@ -398,56 +402,63 @@ def _msvc_env() -> dict[str, str]:
 
 
 def las2_prewarm(shape: tuple[int, int], *, subprocess: bool = True, fx: float = 202.5,
-                 engine: str | None = None, spec_extra: dict[str, Any] | None = None) -> dict[str, Any]:
+                 engine: str | None = None, spec_extra: dict[str, Any] | None = None,
+                 force: bool = False) -> dict[str, Any]:
     """后台线程载 LAS2 并按 `shape = (H, W)` 跑一帧空图，把 torch.compile 的开销挪到启动时。
 
     编译缓存按**补到 32 倍数后的**尺寸命中（606 → 608），所以 shape 只要落在同一档就有效。
     预热和会话首帧共用同一个适配器（工厂单例 + 适配器锁）：会话在预热中途开起来，
-    首帧就在锁上等预热编完，不会编两次。重复调用直接返回当前状态；只有 failed 会重试。
+    首帧就在锁上等预热编完，不会编两次。重复调用直接返回当前状态；只有 failed 会重试，
+    或传 ``force=True``（由 ``las2_restart`` 在关闭旧子进程后调用）强制开启新一轮预热。
 
     子进程模式下预热跑在**子进程里**（PHASE 从 loading 走到 compiling/ready），主进程只轮询。
     """
+    global _warm_gen
     h, w = int(shape[0]), int(shape[1])
     with _warm_lock:
-        if _warm["state"] not in ("idle", "failed"):
+        if not force and _warm["state"] not in ("idle", "failed"):
             return _warm_view()
+        _warm_gen += 1
+        gen = _warm_gen
         _warm.clear()
         _warm.update(state="loading", shape=[h, w], error=None, started=time.perf_counter(),
-                     subprocess=bool(subprocess))
+                     subprocess=bool(subprocess), gen=gen)
         first = _warm_view()
     threading.Thread(target=_prewarm_run, name="las2-prewarm", daemon=True,
-                     args=(h, w, bool(subprocess), float(fx), engine, spec_extra)).start()
+                     args=(h, w, bool(subprocess), float(fx), engine, spec_extra, gen)).start()
     return first
 
 
-def _prewarm_set(**kv: Any) -> None:
+def _prewarm_set(*, gen: int | None = None, **kv: Any) -> None:
     with _warm_lock:
+        if gen is not None and gen != _warm_gen:
+            return
         _warm.update(kv)
 
 
 def _prewarm_run(h: int, w: int, subprocess: bool, fx: float, engine: str | None,
-                 spec_extra: dict[str, Any] | None) -> None:
+                 spec_extra: dict[str, Any] | None, gen: int | None = None) -> None:
     try:
         if _closing.is_set():
             raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
         m = make_stereo_backend("las2", fx=fx, subprocess=subprocess, shape=(h, w),
                                 engine=engine, spec_extra=spec_extra)
-        _prewarm_set(state="compiling")
+        _prewarm_set(gen=gen, state="compiling")
         z = np.zeros((h, w, 3), np.uint8)
         try:
             m.compute(z, z)
         except StereoBusy:
             # 子进程还在自己预热（PHASE=loading/compiling）：轮询它，别当失败。
-            _poll_prewarm(m, h, w)
+            _poll_prewarm(m, h, w, gen=gen)
         d = m.describe()
         if d.get("alive") is False:
             raise StereoWorkerError(d.get("compile_error") or "worker exited")
-        _prewarm_set(state="ready" if d.get("compiled") else "eager", error=d.get("compile_error"),
+        _prewarm_set(gen=gen, state="ready" if d.get("compiled") else "eager", error=d.get("compile_error"),
                      pid=d.get("pid"))
     except Exception as exc:  # noqa: BLE001 - 缺 torch / XPU / 权重：如实报，会话照常退回 SGBM
-        _prewarm_set(state="failed", error=f"{type(exc).__name__}: {exc}"[:300])
+        _prewarm_set(gen=gen, state="failed", error=f"{type(exc).__name__}: {exc}"[:300])
     finally:
-        _prewarm_set(done=time.perf_counter())
+        _prewarm_set(gen=gen, done=time.perf_counter())
 
 
 def _read_heartbeat(m: Any) -> float | None:
@@ -463,7 +474,7 @@ def _read_heartbeat(m: Any) -> float | None:
         return None
 
 
-def _poll_prewarm(m: Any, h: int, w: int) -> None:
+def _poll_prewarm(m: Any, h: int, w: int, *, gen: int | None = None) -> None:
     """等子进程把 PHASE 走到终态；期间把 loading/compiling 同步进 `_warm` 给 status 看。
 
     受 `_closing` 闸门、子进程存活、`HEARTBEAT` 停跳与 `HANDSHAKE_HARD_TIMEOUT_S` 硬上限约束。
@@ -505,10 +516,39 @@ def _poll_prewarm(m: Any, h: int, w: int) -> None:
             raise StereoWorkerError(
                 f"LAS2 worker 预热超过硬上限 {HANDSHAKE_HARD_TIMEOUT_S:.0f}s 仍未完成（state={state}）")
         if state in ("loading", "compiling") and state != last_state:
-            _prewarm_set(state=state)
+            _prewarm_set(gen=gen, state=state)
             last_state = state
         if _closing.wait(0.05):
             raise StereoWorkerError("LAS2 已关闭（后端正在退出）")
+
+
+def _has_alive_prewarm_thread() -> bool:
+    return any(th.name == "las2-prewarm" and th.is_alive() for th in threading.enumerate())
+
+
+def las2_restart(shape: tuple[int, int], *, subprocess: bool = True, fx: float = 202.5,
+                 engine: str | None = None, spec_extra: dict[str, Any] | None = None,
+                 force: bool = False) -> dict[str, Any]:
+    """关闭旧 LAS2 子进程并重新在后台拉起预热（非阻塞，不卡 HTTP 请求）。
+
+    ``force=False`` 时若当前已有预热线程正在 ``loading`` / ``compiling``，直接返回当前状态
+    并标 ``already_starting=True``，避免误连点把已经编了一半的进度杀掉重来；
+    ``force=True`` 会强制收掉旧进程与预热线程后重新拉起。
+    """
+    with _restart_lock:
+        if not force:
+            with _warm_lock:
+                cur_state = _warm.get("state")
+                cur_view = _warm_view()
+            if cur_state in ("loading", "compiling") and _has_alive_prewarm_thread():
+                cur_view["already_starting"] = True
+                return cur_view
+        close_las2()
+        wait_prewarm_thread(timeout_s=3.0)
+        res = las2_prewarm(shape, subprocess=subprocess, fx=fx, engine=engine,
+                           spec_extra=spec_extra, force=True)
+        res["already_starting"] = False
+        return res
 
 
 def wait_prewarm_thread(timeout_s: float = 10.0) -> bool:
@@ -734,7 +774,7 @@ class _LAS2SubprocessAdapter:
                  "_err_thread", "_log", "_closed", "_released", "_registered", "_lock", "timeouts",
                  "_consec_timeouts", "frames", "last_timing", "job", "_compile_since", "_last_hb",
                  "_last_hb_at", "_last_main_hb", "_last_main_hb_at", "_last_seq_done",
-                 "_inflight_since")
+                 "_inflight_since", "_need_drain_done")
 
     def __init__(self, shape_hw: tuple[int, int], fx: float, proc: Any, shm_left: Any,
                  shm_right: Any, shm_disp: Any, sem_ready: NamedSemaphore, sem_done: NamedSemaphore,
@@ -769,6 +809,7 @@ class _LAS2SubprocessAdapter:
         self._last_main_hb_at: float = now
         self._last_seq_done: int = int(self._ctrl[SEQ_DONE])
         self._inflight_since: float | None = None
+        self._need_drain_done: bool = False
         self._err_thread = threading.Thread(target=self._drain_stderr, name="las2-worker-stderr",
                                             daemon=True)
         self._err_thread.start()
@@ -906,15 +947,23 @@ class _LAS2SubprocessAdapter:
             if self._closed:
                 self._detach_global()
 
+    def _log_tail(self, limit: int = 2) -> str:
+        lines = list(self._log)[-limit:]
+        if not lines:
+            return ""
+        return "；worker 输出：" + " | ".join(lines)
+
     def _fail_and_close(self, message: str) -> Any:
+        tail = self._log_tail()
+        full = message if (not tail or tail in message) else f"{message}{tail}"
         self._close_locked()
-        raise StereoWorkerError(message)
+        raise StereoWorkerError(full)
 
     def _record_timeout(self, message: str) -> Any:
         self._consec_timeouts += 1
         if self._consec_timeouts >= MAX_CONSEC_TIMEOUTS:
             self._fail_and_close(
-                f"{message}（连续超时/在途阻塞 {self._consec_timeouts}/{MAX_CONSEC_TIMEOUTS} 次，已关闭 worker）")
+                f"{message}（连续超时 {self._consec_timeouts}/{MAX_CONSEC_TIMEOUTS} 次，已关闭 worker）")
         raise StereoBusy(message)
 
     def _compute(self, left_rgb: np.ndarray, right_rgb: np.ndarray) -> np.ndarray:
@@ -966,19 +1015,28 @@ class _LAS2SubprocessAdapter:
                 self._fail_and_close(f"LAS2 worker 主线程心跳停滞超过 {stall_budget:.1f}s")
 
         # 单缓冲共享内存保护：上一帧仍在途时绝不覆写 shm_left/shm_right，也不重复 release。
+        # ⚠️ 在途期间不再递增 _consec_timeouts：否则 10 Hz 轮询下，单帧偶发抖动 ~1.4 s 就会
+        # 打满 MAX_CONSEC_TIMEOUTS=10 并误杀预热 ~2 分钟的 LAS2 worker，导致下面的 MAIN_STALL_S
+        # （10 s）永远走不到。单帧挂死由 stall_budget（墙钟）兜底；只有连续多帧真正等满 timeout_s
+        # 超时，才由 _consec_timeouts 触发降级。
         if seq_done < seq_req:
             if self._inflight_since is None:
                 self._inflight_since = now
             elif now - self._inflight_since > stall_budget:
                 self._fail_and_close(
                     f"LAS2 worker 在途帧（seq={seq_req}）超过 {stall_budget:.1f}s 未推进")
-            self._record_timeout(f"LAS2 subprocess busy（in-flight seq={seq_req}, done={seq_done}）")
+            raise StereoBusy(f"LAS2 subprocess busy（in-flight seq={seq_req}, done={seq_done}）")
         self._inflight_since = None
 
         h, w = self.shape_hw
         if left_rgb.shape[:2] != (h, w):
             raise StereoWorkerError(f"LAS2 worker 尺寸错：共享内存 {h}x{w}，收到 {left_rgb.shape[:2]}"
                                     "（shape 变了要 close 重建，见 make_stereo_backend）")
+        # 若上一帧超时后已于刚才迟到完成，排空它留在 sem_done 上的旧令牌（此刻子进程空闲）。
+        if self._need_drain_done:
+            self._need_drain_done = False
+            with contextlib.suppress(Exception):
+                self.sem_done.acquire(0.0)
         self._left[:] = left_rgb
         self._right[:] = right_rgb
         seq = seq_req + 1
@@ -995,6 +1053,7 @@ class _LAS2SubprocessAdapter:
                 if self._closed or self._ctrl is None:
                     raise StereoWorkerError("LAS2 worker 已关闭")
                 self.timeouts += 1
+                self._need_drain_done = True
                 # 进程在等的时候死了：报「死了」，不是「慢」。
                 if not self.alive():
                     raise StereoWorkerError(

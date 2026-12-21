@@ -5767,5 +5767,142 @@ class ExtremeHmdPoseGuardTest(unittest.TestCase):
         self.assertIsNone(st["extreme_pose_reason"])
 
 
+class StereoWorkerFallbackAndRelaunchTest(unittest.TestCase):
+    """回归：LAS2 抛 StereoWorkerError 时不得因缺 contextlib 杀死双目线程；
+    且手动 relaunch_las2 在运行中应先走 SGBM 兜底，预热就绪后自动热切回 LAS2。"""
+
+    def test_stereo_worker_error_falls_back_to_sgbm_and_relaunch_hot_switches(self) -> None:
+        import queue as _queue
+
+        nav = OnlineNavigator(
+            cfg=OnlineNavConfig(
+                decoupled=True,
+                loop_closure=False,
+                stereo_backend="las2",
+                stereo_subprocess=True,
+                stereo_prewarm=False,
+                stereo_min_period_s=0.0,
+            ),
+            motion_history=lambda: (),
+            send_move=lambda *a, **kw: None,
+            send_turn=lambda *a, **kw: None,
+            stop_motion=lambda: None,
+            drive_block_reason=lambda: None,
+        )
+
+        closed_bad: list[bool] = []
+        sgbm_calls = [0]
+        las2_good_calls = [0]
+
+        class _BadLas2:
+            def describe(self):
+                return {"kind": "las2", "subprocess": True, "alive": False}
+
+            def compute(self, left, right):
+                raise nav_online.StereoWorkerError("LAS2 worker stalled")
+
+            def close(self):
+                closed_bad.append(True)
+
+        class _FakeSgbm:
+            def describe(self):
+                return {"kind": "sgbm", "num_disparities": 64}
+
+            def compute(self, left, right):
+                sgbm_calls[0] += 1
+                return np.full(left.shape[:2], 8.0, np.float32)
+
+        class _GoodLas2:
+            def describe(self):
+                return {"kind": "las2", "subprocess": True, "alive": True, "compiled": True}
+
+            def compute(self, left, right):
+                las2_good_calls[0] += 1
+                return np.full(left.shape[:2], 12.0, np.float32)
+
+        las2_builds = [0]
+
+        def fake_make_backend(kind, **kw):
+            if kind == "sgbm":
+                return _FakeSgbm()
+            las2_builds[0] += 1
+            return _BadLas2() if las2_builds[0] == 1 else _GoodLas2()
+
+        warm_state = {"state": "compiling", "gen": 2, "error": None}
+        worker_state: list[dict | None] = [None]
+
+        def fake_restart(shape, **kw):
+            self.assertEqual(shape, (16, 24))
+            return {"state": "compiling", "gen": 2, "already_starting": False}
+
+        stop_ev = threading.Event()
+        stereo_q: _queue.Queue = _queue.Queue(maxsize=4)
+        map_ev = threading.Event()
+        nav._stop = stop_ev
+        nav._stereo_q = stereo_q
+        nav._map_event = map_ev
+        gen = nav._gen
+
+        def _make_job(seq_i: int):
+            g = np.zeros((16, 24), np.uint8)
+            rgb = (np.zeros((16, 24, 3), np.uint8), np.zeros((16, 24, 3), np.uint8))
+            return (seq_i, float(seq_i), g, g, g, rgb, np.eye(3), 200.0, 12.0, 8.0, 0.06, None, np.eye(4), 0.0)
+
+        with mock.patch.object(nav_online, "make_stereo_backend", side_effect=fake_make_backend), \
+                mock.patch.object(nav_online, "las2_restart", side_effect=fake_restart), \
+                mock.patch.object(nav_online, "las2_prewarm_status", side_effect=lambda: dict(warm_state)), \
+                mock.patch.object(nav_online, "las2_worker_status", side_effect=lambda: worker_state[0]), \
+                mock.patch.object(nav_online, "stereo_points", return_value=np.zeros((0, 3), np.float32)), \
+                mock.patch.object(nav_online, "near_obstacle", return_value=(False, 0)), \
+                mock.patch.object(nav_online, "local_clearance", return_value=(9.0, 9.0, 9.0)), \
+                mock.patch.object(nav_online, "forward_floor_safe", return_value=(True, 0, 0, True)):
+            th = threading.Thread(target=nav._stereo_worker_loop, args=(gen, stop_ev, stereo_q, map_ev), daemon=True)
+            nav._threads = [th]
+            th.start()
+            try:
+                # 1) 帧 1：LAS2 抛 StereoWorkerError → 关闭旧 matcher 且双目线程绝不崩溃
+                stereo_q.put(_make_job(1))
+                # 2) 帧 2：自动退回 SGBM 正常出帧
+                stereo_q.put(_make_job(2))
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and sgbm_calls[0] < 1:
+                    time.sleep(0.01)
+                self.assertTrue(th.is_alive(), "双目线程处理 StereoWorkerError 后意外退出")
+                self.assertEqual(closed_bad, [True], "失效 LAS2 matcher 未被关闭回收")
+                self.assertGreaterEqual(sgbm_calls[0], 1, "降级后未切到 SGBM 出帧")
+                sb_deg = nav.stereo_backend_status()
+                self.assertEqual(sb_deg["active"], "sgbm")
+                self.assertTrue(sb_deg["degraded"])
+                self.assertFalse(sb_deg["relaunching"])
+
+                # 3) 用户点击「重新拉起 LAS2」：编译期继续跑 SGBM（零停机）
+                r = nav.relaunch_las2()
+                self.assertTrue(r["ok"])
+                self.assertTrue(r["relaunching"])
+                before_sgbm = sgbm_calls[0]
+                stereo_q.put(_make_job(3))
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and sgbm_calls[0] <= before_sgbm:
+                    time.sleep(0.01)
+                self.assertGreater(sgbm_calls[0], before_sgbm)
+                self.assertEqual(las2_good_calls[0], 0)
+
+                # 4) 后台预热就绪 + worker 存活 → 下一帧自动热切回 LAS2
+                warm_state["state"] = "ready"
+                worker_state[0] = {"alive": True, "state": "ready", "pid": 999}
+                stereo_q.put(_make_job(4))
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and las2_good_calls[0] < 1:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(las2_good_calls[0], 1, "新 LAS2 就绪后未自动热切回")
+                sb_ok = nav.stereo_backend_status()
+                self.assertEqual(sb_ok["active"], "las2")
+                self.assertFalse(sb_ok["degraded"])
+                self.assertFalse(sb_ok["relaunching"])
+            finally:
+                stop_ev.set()
+                th.join(timeout=3.0)
+
+
 if __name__ == "__main__":
     unittest.main()

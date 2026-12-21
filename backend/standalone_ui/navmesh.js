@@ -7,7 +7,7 @@ const headers = token ? {"X-Neko-Backend-Token": token} : {};
 const $ = (id) => document.getElementById(id);
 const num = (v, d = 2) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : "—";
 
-let meta = null, view = null, pending = null, lastPng = null, pollBusy = false;
+let meta = null, view = null, pending = null, lastPng = null, pollBusy = false, las2RestartBusy = false;
 let semData = {entities: [], frontiers: [], active_landmark: null}, semRev = -1, semInitChecked = false, navRunning = false;
 const SEM_COLORS = {hazard_zone: "#f54137", soft_ground: "#6baf73", mirror: "#28dcf5",
   portal: "#d75feb", doorway: "#6ee137", furniture: "#ffa523", prop: "#37e6e1", decor: "#5a9bfa"};
@@ -212,6 +212,28 @@ $("record").onchange = () => { $("recordImages").disabled = !$("record").checked
 $("stop").onclick = () => act("停止", "/worldmodel/navmesh/stop");
 $("explore").onclick = () => act("探索", "/worldmodel/navmesh/explore");
 $("cancel").onclick = () => act("取消目标", "/worldmodel/navmesh/cancel");
+if ($("relaunchLas2")) {
+  $("relaunchLas2").onclick = async () => {
+    if (las2RestartBusy) return;
+    las2RestartBusy = true;
+    $("relaunchLas2").disabled = true;
+    try {
+      const res = await act("重新拉起 LAS2", "/worldmodel/navmesh/las2/restart", {});
+      if (res && res.ok !== false) {
+        if (res.already_starting) {
+          $("msg").textContent = "LAS2 正在拉起/预热中，请稍候查看进度。";
+        } else {
+          $("msg").textContent = res.relaunching
+            ? "已触发后台重新拉起 LAS2：编译期间暂由 SGBM 兜底，就绪后自动切回 LAS2。"
+            : "已触发后台重新拉起 LAS2（载入与编译需数十秒，可在「双目后端 / 预热」行查看进度）。";
+        }
+      }
+    } finally {
+      las2RestartBusy = false;
+      poll();
+    }
+  };
+}
 $("arm").onclick = () => act("武装", "/autonomy/arm", {ttl_s: 1800});
 $("disarm").onclick = () => act("解除武装", "/autonomy/disarm", {reason: "navmesh_ui_disarm"});
 $("estop").onclick = async () => {
@@ -231,6 +253,18 @@ function stereoBackendText(sb) {
   if (sb.configured !== "las2" || !w) return {text: `${sb.configured}${active}`, cls: "ok"};
   const t = w.elapsed_s == null ? "" : ` ${Math.round(w.elapsed_s)} s`;
   const err = w.error ? ` · ${w.error}` : "";
+  if (sb.relaunching) {
+    return {text: `las2 · 重拉中（${WARM_LABEL[w.state] || w.state}${t}）${active}`, cls: "warn"};
+  }
+  if (sb.degraded) {
+    return {text: `las2 · 已降级${active}${err}`, cls: "bad"};
+  }
+  if (sb.active === "las2" && sb.alive === false) {
+    return {text: `las2 · 子进程已退出${sb.compile_error ? " · " + sb.compile_error : ""}`, cls: "bad"};
+  }
+  if ((w.state === "ready" || w.state === "eager") && sb.can_relaunch && sb.worker == null && sb.active !== "las2") {
+    return {text: `las2 · 子进程未运行${active}（可重新拉起）`, cls: "bad"};
+  }
   const cls = w.state === "ready" ? "ok" : (w.state === "failed" || w.state === "eager") ? "bad" : "warn";
   return {text: `las2 · ${WARM_LABEL[w.state] || w.state}${t}${active}${err}`, cls};
 }
@@ -269,6 +303,21 @@ function render(s, auto) {
   $("sensors").textContent = sen && sen.size ? `${sen.size[0]}×${sen.size[1]} fx ${num(sen.fx, 1)} 基线 ${num(sen.baseline_m, 3)}` : "未打开";
   const sbv = stereoBackendText(s.stereo_backend);
   flag($("stereoBackend"), sbv.text, sbv.cls);
+  const lasBtn = $("relaunchLas2");
+  if (lasBtn) {
+    const sb = s.stereo_backend || {};
+    const canRelaunch = sb.configured === "las2" && sb.can_relaunch !== false;
+    lasBtn.style.display = canRelaunch ? "" : "none";
+    if (canRelaunch) {
+      const ws = sb.prewarm && sb.prewarm.state;
+      const starting = Boolean(las2RestartBusy || ws === "loading" || ws === "compiling");
+      const needRecovery = Boolean(sb.degraded || sb.alive === false || ws === "failed" ||
+        ((ws === "ready" || ws === "eager") && sb.worker == null && sb.active !== "las2"));
+      lasBtn.disabled = starting;
+      lasBtn.textContent = starting ? "LAS2 拉起中…" : "重新拉起 LAS2";
+      lasBtn.classList.toggle("primary", !starting && needRecovery);
+    }
+  }
   $("stereo").textContent = `${s.stereo_ms == null ? "—" : num(s.stereo_ms, 0) + " ms"} / ${s.stereo_age_s == null ? "—" : num(s.stereo_age_s, 1) + " s"}`;
   $("kf").textContent = `${s.keyframes ?? 0} / ${s.map_updates ?? 0}`;
   // 建图耗时：总数 + 最贵的那一段。29551 ms 这种量级光看总数不知道卡在哪，

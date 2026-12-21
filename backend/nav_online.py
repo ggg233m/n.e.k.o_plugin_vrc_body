@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import ctypes
 import inspect
@@ -75,8 +76,8 @@ from .nav_mapping import (
 )
 from .pacing import Gate, Pacer, sleep_until
 from .stereo_backend import (StereoBusy, StereoWorkerError, close_las2, las2_prewarm,
-                             las2_prewarm_status, las2_worker_status, make_stereo_backend,
-                             wait_prewarm_thread)
+                             las2_prewarm_status, las2_restart, las2_worker_status,
+                             make_stereo_backend, wait_prewarm_thread)
 
 # 列 = base 的 x/y/z 轴在 SteamVR 站立系（x 右 y 上 z 后）中的坐标。
 C_BASE = np.array([[0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]])
@@ -2168,9 +2169,16 @@ class OnlineNavigator:
         # busy = LAS2 子进程还在编译/上一帧没回来（StereoBusy）——丢帧，但不记错误。
         self._stereo_drops = {"kf": 0, "frame": 0, "replaced": 0, "busy": 0}
         # 上一次 las2 子进程在**运行期**崩过：子进程是会话级的，重建只会再崩一次，
-        # 所以本会话直接走 SGBM，下次 start()（_reset 复位）再试。载入失败不进这里 ——
-        # 它本来就在 _make_matcher 里退回 SGBM，不需要额外的会话级标记。
+        # 所以本会话直接走 SGBM，下次 start()（_reset 复位）或手动触发 relaunch_las2() 再切回。
+        # 载入失败不进这里 —— 它本来就在 _make_matcher 里退回 SGBM，不需要额外的会话级标记。
         self._stereo_degraded = False
+        # 用户手动触发「重新拉起 LAS2」时的热切状态：编译/载入期间继续跑 SGBM 不停机，
+        # 待对应预热代号（_las2_relaunch_warm_gen）走到 ready/eager 且子进程存活后再热切回 LAS2。
+        self._las2_relaunch_pending = False
+        self._las2_relaunch_warm_gen: int | None = None
+        self._matcher_reload_seq = 0
+        self._last_stereo_shape: tuple[int, int] | None = None
+        self._last_stereo_fx: float | None = None
         self._kf_next_id = 0
         #: 最近一个**已入队**的关键帧号（-1 = 还没有）。trail 挂它。
         self._last_committed_kf = -1
@@ -3869,11 +3877,12 @@ class OnlineNavigator:
             if kind == "sgbm":
                 m = make_stereo_backend("sgbm", fx=fx)
             elif degraded:
-                # 本会话的 las2 子进程已经崩过一次：同一个子进程重建只会再崩一次，直接建 SGBM。
-                # 崩溃现场由 _stereo_worker_loop 记在 stereo_worker 下，这里只补"为什么降级"；
+                # 本会话的 las2 子进程已经崩过一次（或正在后台重拉编译中，暂由 SGBM 兜底不停机）：
+                # 崩溃现场由 _stereo_worker_loop 记在 stereo_worker 下，这里只在非主动重拉时补记降级提示；
                 # 建出来的就是 SGBM，matcher 不再为 None，所以本会话只会记这一次。
-                self._fail_if_current("stereo_backend",
-                                      StereoWorkerError("las2 子进程本会话崩过，改用 SGBM"), gen, stop_ev)
+                if not self._las2_relaunch_pending:
+                    self._fail_if_current("stereo_backend",
+                                          StereoWorkerError("las2 子进程本会话崩过，改用 SGBM"), gen, stop_ev)
                 m = make_stereo_backend("sgbm", fx=fx)
             else:
                 m = make_stereo_backend(kind, fx=fx, subprocess=subproc, shape=shape)
@@ -3912,6 +3921,74 @@ class OnlineNavigator:
         fx = float(c.capture_width) * 0.28125
         return las2_prewarm(self.prewarm_shape(), subprocess=c.stereo_subprocess, fx=fx)
 
+    def relaunch_las2(self, *, force: bool = False) -> dict[str, Any]:
+        """关闭旧 LAS2 子进程并重新在后台拉起预热；若 navmesh 正在运行，编译期间暂跑 SGBM，
+        待新 LAS2 子进程就绪后由双目线程自动热切回 LAS2（不中断当前建图会话）。"""
+        c = self.cfg
+        if c.stereo_backend != "las2" or not c.decoupled or not c.stereo_subprocess:
+            return {
+                "ok": False,
+                "reason": "las2_subprocess_not_enabled",
+                "stereo_backend": self.stereo_backend_status(),
+            }
+        with self._state_lock:
+            running = any(t.is_alive() for t in self._threads) and not self._stop.is_set()
+            shape = self._last_stereo_shape or self.prewarm_shape()
+            fx = (
+                float(self._last_stereo_fx)
+                if (self._last_stereo_fx is not None and math.isfinite(float(self._last_stereo_fx)))
+                else float(c.capture_width) * 0.28125
+            )
+            already_pending = bool(self._las2_relaunch_pending)
+        if not force and already_pending and las2_prewarm_status().get("state") in ("loading", "compiling"):
+            return {
+                "ok": True,
+                "already_starting": True,
+                "relaunching": True,
+                "prewarm": las2_prewarm_status(),
+                "stereo_backend": self.stereo_backend_status(),
+            }
+        with self._state_lock:
+            running = any(t.is_alive() for t in self._threads) and not self._stop.is_set()
+            if running:
+                # 运行期先切 SGBM 兜底，避免 80–130 s 预热编译期间每帧抛 StereoBusy 触发 stereo_stale。
+                # _las2_relaunch_warm_gen 先置 -1 占位，防止 las2_restart() 返回前双目线程误把旧 worker 的
+                # ready 状态当成新 worker 已就绪而提前退出重拉态。
+                self._stereo_degraded = True
+                self._las2_relaunch_pending = True
+                self._las2_relaunch_warm_gen = -1
+                self._matcher_reload_seq += 1
+            else:
+                self._stereo_degraded = False
+                self._las2_relaunch_pending = False
+                self._las2_relaunch_warm_gen = None
+        try:
+            res = las2_restart(shape, subprocess=c.stereo_subprocess, fx=fx, force=bool(force))
+        except Exception as exc:  # noqa: BLE001
+            with self._state_lock:
+                self._las2_relaunch_pending = False
+                self._las2_relaunch_warm_gen = None
+                self._fail_locked("las2_relaunch", exc)
+            return {
+                "ok": False,
+                "reason": "las2_restart_failed",
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+                "stereo_backend": self.stereo_backend_status(),
+            }
+        with self._state_lock:
+            if self._las2_relaunch_pending:
+                got_gen = res.get("gen")
+                self._las2_relaunch_warm_gen = int(got_gen) if isinstance(got_gen, int) else 0
+            relaunching = bool(self._las2_relaunch_pending)
+        return {
+            "ok": True,
+            "already_starting": bool(res.get("already_starting")),
+            "relaunching": relaunching,
+            "shape": [int(shape[0]), int(shape[1])],
+            "prewarm": res,
+            "stereo_backend": self.stereo_backend_status(),
+        }
+
     def _stage_summary(self) -> dict[str, Any] | None:
         """最近 ≤64 帧解耦双目的分段 [中位, p90]（ms；``*_cpu`` 是 [均值, p90]）。
 
@@ -3941,6 +4018,9 @@ class OnlineNavigator:
             # 子进程是另一条命：它活没活、编没编成、累计帧数/超时数都只能从这里看，
             # 而父进程侧 active 只反映当前用的适配器（子进程崩了就会显示 sgbm）。
             out["worker"] = las2_worker_status()
+            out["degraded"] = bool(self._stereo_degraded)
+            out["relaunching"] = bool(self._las2_relaunch_pending)
+            out["can_relaunch"] = bool(self.cfg.decoupled and self.cfg.stereo_subprocess)
         if m is None:
             out["active"] = None          # 还没收到第一帧
         else:
@@ -5012,6 +5092,7 @@ class OnlineNavigator:
         s = c.world_scale
         matcher = None
         matcher_key: tuple[float | None, tuple[int, int]] | None = None
+        reload_seq = self._matcher_reload_seq
         orb = None
         while not self._is_stale(gen, stop_ev):
             try:
@@ -5033,7 +5114,44 @@ class OnlineNavigator:
             kf_failed = False
             try:
                 fx_key = float(fx) if math.isfinite(float(fx)) else None
-                cur_key = (fx_key, (int(left.shape[0]), int(left.shape[1])))
+                cur_shape = (int(left.shape[0]), int(left.shape[1]))
+                cur_key = (fx_key, cur_shape)
+                if self._last_stereo_shape != cur_shape or self._last_stereo_fx != fx_key:
+                    with self._state_lock:
+                        if not self._is_stale(gen, stop_ev):
+                            self._last_stereo_shape = cur_shape
+                            self._last_stereo_fx = fx_key
+                # 手动「重新拉起 LAS2」后台预热完成后，自动从临时 SGBM 热切回 LAS2（零停机）。
+                if self._las2_relaunch_pending:
+                    want_gen = self._las2_relaunch_warm_gen
+                    if want_gen is None or want_gen >= 0:
+                        pw = las2_prewarm_status()
+                        pw_gen = pw.get("gen")
+                        gen_ok = (want_gen is None or want_gen == 0 or pw_gen is None or pw_gen >= want_gen)
+                        if gen_ok:
+                            pw_state = pw.get("state")
+                            ws = las2_worker_status()
+                            if pw_state in ("ready", "eager") and ws is not None and ws.get("alive"):
+                                with self._state_lock:
+                                    if not self._is_stale(gen, stop_ev) and self._las2_relaunch_pending:
+                                        self._stereo_degraded = False
+                                        self._las2_relaunch_pending = False
+                                        self._las2_relaunch_warm_gen = None
+                                        self._matcher_reload_seq += 1
+                            elif pw_state == "failed":
+                                with self._state_lock:
+                                    if not self._is_stale(gen, stop_ev) and self._las2_relaunch_pending:
+                                        self._las2_relaunch_pending = False
+                                        self._las2_relaunch_warm_gen = None
+                                        self._fail_locked(
+                                            "las2_relaunch",
+                                            StereoWorkerError(pw.get("error") or "LAS2 重新拉起失败"),
+                                        )
+                cur_reload = self._matcher_reload_seq
+                if cur_reload != reload_seq:
+                    reload_seq = cur_reload
+                    matcher = None
+                    matcher_key = None
                 if matcher is None or matcher_key != cur_key:
                     if self._is_stale(gen, stop_ev):
                         return
@@ -5160,16 +5278,24 @@ class OnlineNavigator:
                     self._stereo_drops["busy"] += 1
                 kf_failed = True
             except StereoWorkerError as exc:
-                # 子进程起不来 / 崩了 / 预热失败：本会话不再重建（重建只会再崩），下一帧走 SGBM；
-                # 同时立刻回收已降级的 LAS2 子进程，避免僵尸进程在退回 SGBM 后继续占着 ~2.3 GB 显存。
+                # 子进程起不来 / 崩了 / 预热失败：本会话暂退 SGBM，下一帧切到 SGBM；
+                # 只关闭当前失效的 matcher 实例，避免误杀用户刚通过 relaunch_las2() 拉起的新子进程，
+                # 同时回收已降级子进程的 ~2.3 GB 显存。
+                failed_matcher = matcher
                 with self._state_lock:
                     if self._is_stale(gen, stop_ev):
                         return
-                    self._fail_locked("stereo_worker", exc)
+                    intentional_relaunch = bool(self._las2_relaunch_pending)
+                    if not intentional_relaunch:
+                        self._fail_locked("stereo_worker", exc)
                     self._stereo_degraded = True
                 if self.cfg.stereo_backend == "las2" and self.cfg.stereo_subprocess:
-                    with contextlib.suppress(Exception):
-                        close_las2()
+                    if failed_matcher is not None and hasattr(failed_matcher, "close"):
+                        with contextlib.suppress(Exception):
+                            failed_matcher.close()
+                    elif not intentional_relaunch:
+                        with contextlib.suppress(Exception):
+                            close_las2()
                 matcher = None
                 matcher_key = None
                 kf_failed = True

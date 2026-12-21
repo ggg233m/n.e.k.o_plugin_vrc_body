@@ -11,6 +11,7 @@ const state = {
   timer: null,
   // 已经点过「关停后端」：进程正在退出，轮询要停，连接失败也不再当错误喊（见 shutdownBackend）。
   shuttingDown: false,
+  las2RestartBusy: false,
 };
 
 const byId = (id) => document.getElementById(id);
@@ -36,6 +37,18 @@ function stereoBackendText(sb) {
   if (sb.configured !== "las2" || !w) return {text: `${sb.configured}${active}`, cls: "ok"};
   const t = w.elapsed_s == null ? "" : ` ${Math.round(w.elapsed_s)} s`;
   const err = w.error ? ` · ${w.error}` : "";
+  if (sb.relaunching) {
+    return {text: `las2 · 重拉中（${WARM_LABEL[w.state] || w.state}${t}）${active}`, cls: "warn"};
+  }
+  if (sb.degraded) {
+    return {text: `las2 · 已降级${active}${err}`, cls: "bad"};
+  }
+  if (sb.active === "las2" && sb.alive === false) {
+    return {text: `las2 · 子进程已退出${sb.compile_error ? " · " + sb.compile_error : ""}`, cls: "bad"};
+  }
+  if ((w.state === "ready" || w.state === "eager") && sb.can_relaunch && sb.worker == null && sb.active !== "las2") {
+    return {text: `las2 · 子进程未运行${active}（可重新拉起）`, cls: "bad"};
+  }
   const cls = w.state === "ready" ? "ok" : (w.state === "failed" || w.state === "eager") ? "bad" : "warn";
   return {text: `las2 · ${WARM_LABEL[w.state] || w.state}${t}${active}${err}`, cls};
 }
@@ -114,6 +127,18 @@ function renderOverview() {
   text("oscFact", `${get(snapshot, "vrchat_osc.connection", "unknown")} · ${get(snapshot, "vrchat_osc.send_target", "—")}`);
   text("latencyFact", `${number(get(snapshot, "control_latency.last_latency_ms"), 1)} ms`);
   text("stereoFact", stereoBackendText(snapshot.stereo_backend).text);
+  const lasBtn = byId("relaunchLas2");
+  if (lasBtn) {
+    const sb = snapshot.stereo_backend || {};
+    const canRelaunch = sb.configured === "las2" && sb.can_relaunch !== false;
+    lasBtn.classList.toggle("hidden", !canRelaunch);
+    if (canRelaunch) {
+      const ws = sb.prewarm && sb.prewarm.state;
+      const starting = Boolean(state.las2RestartBusy || ws === "loading" || ws === "compiling");
+      lasBtn.disabled = starting;
+      lasBtn.textContent = starting ? "LAS2 拉起中…" : "重新拉起 LAS2";
+    }
+  }
   text("diskFact", `${get(memory, "persistence_write_count", 0)} 次 · 帧不持久化`);
   text("revisionFact", get(world, "status.revision", 0));
   text("entityCountFact", get(world, "status.entity_count", 0));
@@ -526,6 +551,32 @@ function bind() {
   byId("enableBody").addEventListener("click", () => command("启用身体", "/action", { kind: "enable", params: {} }));
   byId("disableBody").addEventListener("click", () => command("禁用身体", "/action", { kind: "disable", params: {} }));
   byId("emergencyStop").addEventListener("click", () => command("急停", "/action", { kind: "stop", params: {} }));
+  const relaunchBtn = byId("relaunchLas2");
+  if (relaunchBtn) {
+    relaunchBtn.addEventListener("click", async () => {
+      if (state.las2RestartBusy) return;
+      state.las2RestartBusy = true;
+      relaunchBtn.disabled = true;
+      try {
+        const result = await post("/worldmodel/navmesh/las2/restart", {});
+        if (result.ok === false) {
+          toast(`重新拉起 LAS2：${result.reason || result.error || "失败"}`, true);
+        } else if (result.already_starting) {
+          toast("LAS2 正在拉起/预热中，请稍候。");
+        } else {
+          toast(result.relaunching
+            ? "已触发后台重新拉起 LAS2：编译期间暂由 SGBM 兜底，就绪后自动切回。"
+            : "已触发后台重新拉起 LAS2，可在「双目后端」查看预热进度。");
+        }
+        await refresh();
+      } catch (error) {
+        toast(`重新拉起 LAS2：${error.message || error}`, true);
+      } finally {
+        state.las2RestartBusy = false;
+        renderOverview();
+      }
+    });
+  }
   byId("startVision").addEventListener("click", () => command("启动视觉", "/vision/start"));
   byId("stopVision").addEventListener("click", () => command("停止视觉", "/vision/stop", { reason: "standalone_ui" }));
   byId("wmStart").addEventListener("click", () => command("启动世界模型", "/worldmodel/start"));

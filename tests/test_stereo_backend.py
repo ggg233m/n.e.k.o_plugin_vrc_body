@@ -593,20 +593,98 @@ class LAS2LifecycleGuardsTest(unittest.TestCase):
         self.assertEqual(m.sem_ready.releases, rel_before)
 
     def test_st2_consecutive_timeouts_close_worker_and_raise(self) -> None:
-        m = _make_fake_adapter(phase=stereo_backend.PHASE_READY, timeout_s=0.03)
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_READY, timeout_s=0.02)
+        self.addCleanup(m.close)
+        m._registered = True
+        m._log.append("xpu slow warn")
+        stereo_backend._sub = m
+        img = np.zeros((8, 12, 3), np.uint8)
+        with mock.patch.object(stereo_backend, "MAX_CONSEC_TIMEOUTS", 3):
+            for seq_i in (1, 2):
+                with self.assertRaises(stereo_backend.StereoBusy):
+                    m.compute(img, img)
+                self.assertFalse(m._closed)
+                # 模拟上一帧在超时之后迟到完成，下一帧继续派发并再次真实超时
+                m._ctrl[stereo_backend.SEQ_DONE] = float(seq_i)
+                m.sem_done.release()
+            with self.assertRaises(stereo_backend.StereoWorkerError) as ctx:
+                m.compute(img, img)
+        self.assertIn("xpu slow warn", str(ctx.exception))
+        self.assertTrue(m._closed)
+        self.assertIsNone(stereo_backend._sub)
+
+    def test_single_frame_inflight_jitter_does_not_trip_consec_timeouts(self) -> None:
+        """单帧偶发抖动期间的高频 in-flight 轮询不得刷爆 MAX_CONSEC_TIMEOUTS 误杀 worker。"""
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_READY, timeout_s=0.02)
         self.addCleanup(m.close)
         m._registered = True
         stereo_backend._sub = m
         img = np.zeros((8, 12, 3), np.uint8)
-        with mock.patch.object(stereo_backend, "MAX_CONSEC_TIMEOUTS", 3):
-            for _ in range(2):
+        with mock.patch.object(stereo_backend, "MAX_CONSEC_TIMEOUTS", 3), \
+                mock.patch.object(stereo_backend, "MAIN_STALL_S", 5.0):
+            # 第 1 帧真实超时一次
+            with self.assertRaises(stereo_backend.StereoBusy):
+                m.compute(img, img)
+            self.assertEqual(m.timeouts, 1)
+            self.assertEqual(m._consec_timeouts, 1)
+            # 后续 15 次在途轮询全部只报 StereoBusy，不得累加 _consec_timeouts 或误杀 worker
+            for _ in range(15):
                 with self.assertRaises(stereo_backend.StereoBusy):
                     m.compute(img, img)
                 self.assertFalse(m._closed)
-            with self.assertRaises(stereo_backend.StereoWorkerError):
-                m.compute(img, img)
-        self.assertTrue(m._closed)
-        self.assertIsNone(stereo_backend._sub)
+            self.assertEqual(m.timeouts, 1)
+            self.assertEqual(m._consec_timeouts, 1)
+
+            # 第 1 帧迟到完成，紧接着第 2 帧正常秒出 → 自动恢复、计数器清零
+            m._ctrl[stereo_backend.SEQ_DONE] = 1.0
+            m.sem_done.release()
+
+            def _complete_next(count: int = 1) -> bool:
+                m._disp[:] = 4.25
+                m._ctrl[stereo_backend.SEQ_DONE] = m._ctrl[stereo_backend.SEQ_REQ]
+                m.sem_done.release()
+                return True
+
+            m.sem_ready.release = _complete_next  # type: ignore[method-assign]
+            out = m.compute(img, img)
+        self.assertFalse(m._closed)
+        self.assertEqual(m._consec_timeouts, 0)
+        self.assertEqual(m.frames, 1)
+        self.assertAlmostEqual(float(out[0, 0]), 4.25)
+
+    def test_las2_restart_closes_old_worker_and_restarts_prewarm(self) -> None:
+        """las2_restart 应关闭旧子进程、重置 ready 态预热并防并发重复重启。"""
+        old = _make_fake_adapter(phase=stereo_backend.PHASE_READY, timeout_s=0.05)
+        old._registered = True
+        stereo_backend._sub = old
+        with stereo_backend._warm_lock:
+            stereo_backend._warm.clear()
+            stereo_backend._warm.update(state="ready", shape=[606, 1080], error=None)
+        self.addCleanup(stereo_backend.close_las2)
+        self.addCleanup(stereo_backend._warm.clear)
+        self.addCleanup(stereo_backend._warm.update, state="idle")
+
+        gate = threading.Event()
+        fake = _FakeLAS2(gate=gate)
+        with mock.patch.object(stereo_backend, "make_stereo_backend", return_value=fake) as mk:
+            r1 = stereo_backend.las2_restart((606, 1080), subprocess=True)
+            self.assertTrue(old._closed)
+            self.assertFalse(r1.get("already_starting"))
+            self.assertIn(r1["state"], ("loading", "compiling"))
+            # 等待进入 compiling 后，非强制重复点击应返回 already_starting=True 且不再重启
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and stereo_backend.las2_prewarm_status()["state"] != "compiling":
+                time.sleep(0.01)
+            r2 = stereo_backend.las2_restart((606, 1080), subprocess=True, force=False)
+            self.assertTrue(r2.get("already_starting"))
+            self.assertEqual(mk.call_count, 1)
+            gate.set()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and stereo_backend.las2_prewarm_status()["state"] != "ready":
+                time.sleep(0.01)
+        st = stereo_backend.las2_prewarm_status()
+        self.assertEqual(st["state"], "ready")
+        self.assertIsNotNone(st.get("gen"))
 
     def test_fatal_level_zero_frame_error_closes_worker_to_reclaim_vram(self) -> None:
         """子进程报 Level-Zero / XPU 致命错误时必须立刻关闭并摘除全局单例，避免残留进程霸占 2.3 GB 显存。"""

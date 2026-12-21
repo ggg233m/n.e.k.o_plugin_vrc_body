@@ -755,6 +755,13 @@ class BackendService:
             res = self.navmesh.start(record=record, record_images=record_images, semantic=semantic)
             return {"ok": True, **res}
 
+    def navmesh_las2_restart(self, force: bool = False) -> dict[str, Any]:
+        """关闭旧 LAS2 子进程并在后台重新预热；navmesh 运行中时暂跑 SGBM，就绪后自动热切回 LAS2。"""
+        if not self._started:
+            return {"ok": False, "reason": "backend_not_started",
+                    "stereo_backend": self.navmesh.stereo_backend_status()}
+        return self.navmesh.relaunch_las2(force=bool(force))
+
     def navmesh_semantic_landmarks(self, query: str | None = None, category: str | None = None,
                                    navigable_only: bool = False, include_overhead: bool = False,
                                    include_props: bool = True, affordance: str | None = None) -> dict[str, Any]:

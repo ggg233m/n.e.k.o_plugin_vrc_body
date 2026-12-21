@@ -443,6 +443,17 @@ class UiAssetSyntaxTests(unittest.TestCase):
         self.assertIn("xs.recent", js, "用后端已经在报的 recent，别另造数据源")
         self.assertIn("位移", js, "位移是「认出同一个地方」的直接证据")
 
+    def test_ui_exposes_las2_relaunch_button_and_degraded_state(self) -> None:
+        """总览页与在线 navmesh 页都必须提供「重新拉起 LAS2」按钮，并准确显示降级/重拉状态。"""
+        ui = Path(__file__).resolve().parents[1] / "backend" / "standalone_ui"
+        for html_name, js_name in (("navmesh.html", "navmesh.js"), ("index.html", "app.js")):
+            html = (ui / html_name).read_text(encoding="utf-8")
+            js = (ui / js_name).read_text(encoding="utf-8")
+            self.assertIn('id="relaunchLas2"', html, f"{html_name} 少了 relaunchLas2 按钮")
+            self.assertIn("/worldmodel/navmesh/las2/restart", js, f"{js_name} 没接重拉接口")
+            self.assertIn("sb.relaunching", js, f"{js_name} 未处理重拉中状态")
+            self.assertIn("sb.degraded", js, f"{js_name} 未处理已降级状态")
+
 
 class ScriptModeImportTests(unittest.TestCase):
     """process.py 必须同时支持「宿主包导入」与「脚本直跑」（``python backend/process.py``）。

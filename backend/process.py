@@ -685,6 +685,8 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                                                            semantic=sem_opt)
             elif self.path == "/worldmodel/navmesh/stop":
                 result = self.server.service.navmesh_stop()
+            elif self.path == "/worldmodel/navmesh/las2/restart":
+                result = self.server.service.navmesh_las2_restart(force=value.get("force") is True)
             elif self.path == "/worldmodel/navmesh/goto":
                 result = self.server.service.navmesh_goto(
                     value.get("x"), value.get("y"), clamp=value.get("clamp") is True,
