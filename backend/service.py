@@ -55,6 +55,7 @@ from .ardy_bridge import (
     ArdyRuntimeSettings,
     CompositeIdleSource,
     MotionContext,
+    sanitize_inline_motion_prompt,
 )
 from .time_alignment import TimeAlignmentBuffer
 from .nav_memory import NavMemoryStore, config_from_plugin as nav_memory_config, world_dir_name
@@ -5140,6 +5141,67 @@ class BackendService:
             nav_mode=nav_mode,
         )
 
+    def _record_ardy_prompt_event(
+        self,
+        *,
+        source: str,
+        raw_prompt: str | None,
+        prompt: str | None,
+        accepted: bool,
+        reason: str | None = None,
+        duration_s: float | None = None,
+        replace_recent_api: bool = False,
+    ) -> None:
+        lock = getattr(self, "_ardy_prompt_history_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._ardy_prompt_history_lock = lock
+        history = getattr(self, "_ardy_prompt_history", None)
+        if history is None:
+            history = deque(maxlen=12)
+            self._ardy_prompt_history = history
+        now_unix = round(time.time(), 3)
+        entry = {
+            "at_unix": now_unix,
+            "source": str(source or "api"),
+            "raw_prompt": raw_prompt,
+            "prompt": prompt,
+            "accepted": bool(accepted),
+            "reason": reason or ("ok" if accepted else "rejected"),
+            "duration_s": round(float(duration_s), 2) if isinstance(duration_s, (int, float)) else None,
+        }
+        with lock:
+            if (
+                replace_recent_api
+                and history
+                and history[-1].get("source") == "api"
+                and history[-1].get("prompt") == prompt
+                and abs(now_unix - float(history[-1].get("at_unix") or 0.0)) <= 0.5
+            ):
+                history[-1] = entry
+            else:
+                history.append(entry)
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            logger.info(
+                "ARDY prompt [%s] accepted=%s raw=%r effective=%r reason=%s",
+                entry["source"],
+                entry["accepted"],
+                raw_prompt,
+                prompt,
+                entry["reason"],
+            )
+
+    def _ardy_recent_prompts_snapshot(self) -> list[dict[str, Any]]:
+        lock = getattr(self, "_ardy_prompt_history_lock", None)
+        history = getattr(self, "_ardy_prompt_history", None)
+        if history is None:
+            return []
+        if lock is None:
+            return list(history)
+        with lock:
+            return list(history)
+
     def ardy_status(self) -> dict[str, Any]:
         bridge = self.ardy
         if bridge is None:
@@ -5148,8 +5210,10 @@ class BackendService:
                 "state": "disabled",
                 "service_url": self.config.ardy.service_url,
                 "service_ready": False,
+                "recent_prompts": self._ardy_recent_prompts_snapshot(),
             }
         snap = bridge.snapshot()
+        snap["recent_prompts"] = self._ardy_recent_prompts_snapshot()
         with self._vel_drive_lock:
             intent = self._locomotion_intent
             snap["vel_drive"] = {
@@ -5190,14 +5254,46 @@ class BackendService:
     ) -> dict[str, Any]:
         bridge = self.ardy
         if bridge is None:
+            self._record_ardy_prompt_event(
+                source="api",
+                raw_prompt=prompt,
+                prompt=prompt,
+                accepted=False,
+                reason="ardy_not_initialized",
+                duration_s=duration_s,
+            )
             return {"ok": False, "accepted": False, "reason": "ardy_not_initialized"}
         if prompt is None or not str(prompt).strip():
             res = bridge.clear_prompt()
+            self._record_ardy_prompt_event(
+                source="api",
+                raw_prompt=None,
+                prompt=None,
+                accepted=True,
+                reason="cleared",
+            )
             return {"ok": True, **res}
+        clean_prompt = str(prompt).strip()
         try:
-            res = bridge.set_prompt(str(prompt), duration_s=float(duration_s), immediate=bool(immediate))
+            res = bridge.set_prompt(clean_prompt, duration_s=float(duration_s), immediate=bool(immediate))
         except ValueError as exc:
+            self._record_ardy_prompt_event(
+                source="api",
+                raw_prompt=clean_prompt,
+                prompt=clean_prompt,
+                accepted=False,
+                reason=str(exc),
+                duration_s=duration_s,
+            )
             return {"ok": False, "accepted": False, "reason": str(exc)}
+        self._record_ardy_prompt_event(
+            source="api",
+            raw_prompt=clean_prompt,
+            prompt=res.get("prompt") or clean_prompt,
+            accepted=bool(res.get("accepted", True)),
+            reason=res.get("reason") or "ok",
+            duration_s=res.get("duration_s", duration_s),
+        )
         return {"ok": True, **res}
 
     def ardy_reset(self) -> dict[str, Any]:
@@ -5208,7 +5304,8 @@ class BackendService:
 
     def semantic_express(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """在后端选择 VMD，然后提交生成的动作；若提供英文 motion_prompt 且 ARDY 在线则优先交由 ARDY 生成。"""
-        motion_prompt = str(params.get("motion_prompt") or "").strip()
+        raw_motion_prompt = str(params.get("motion_prompt") or "").strip()
+        motion_prompt = raw_motion_prompt
         is_inline_tag = str(params.get("source") or "").strip().lower() == "inline_motion_tag"
         if is_inline_tag:
             with self._vel_drive_lock:
@@ -5224,12 +5321,35 @@ class BackendService:
                 except Exception:
                     pass
             if locomotion_busy:
+                self._record_ardy_prompt_event(
+                    source="inline_motion_tag",
+                    raw_prompt=raw_motion_prompt,
+                    prompt=None,
+                    accepted=False,
+                    reason="yielded_to_locomotion",
+                )
                 return {
                     "accepted": False,
                     "source": "inline_motion_tag",
                     "reason": "yielded_to_locomotion",
-                    "motion_prompt": motion_prompt,
+                    "motion_prompt": raw_motion_prompt,
                 }
+            sanitized, skip_reason = sanitize_inline_motion_prompt(raw_motion_prompt)
+            if sanitized is None:
+                self._record_ardy_prompt_event(
+                    source="inline_motion_tag",
+                    raw_prompt=raw_motion_prompt,
+                    prompt=None,
+                    accepted=False,
+                    reason=skip_reason or "facial_only_prompt",
+                )
+                return {
+                    "accepted": False,
+                    "source": "inline_motion_tag",
+                    "reason": skip_reason or "facial_only_prompt",
+                    "motion_prompt": raw_motion_prompt,
+                }
+            motion_prompt = sanitized
         if motion_prompt:
             bridge = self.ardy
             if bridge is not None:
@@ -5245,21 +5365,38 @@ class BackendService:
                         dur_s = 4.0
                     res = self.ardy_set_prompt(motion_prompt, duration_s=dur_s, immediate=True)
                     if res.get("accepted"):
+                        self._record_ardy_prompt_event(
+                            source="inline_motion_tag" if is_inline_tag else "semantic_express",
+                            raw_prompt=raw_motion_prompt,
+                            prompt=motion_prompt,
+                            accepted=True,
+                            reason="ok",
+                            duration_s=res.get("duration_s", dur_s),
+                            replace_recent_api=True,
+                        )
                         return {
                             "accepted": True,
                             "source": "ardy",
                             "intent": str(params.get("intent") or "").strip() or "custom",
                             "motion_prompt": motion_prompt,
+                            "raw_motion_prompt": raw_motion_prompt,
                             "duration_s": res.get("duration_s"),
                             "ardy": res.get("ardy"),
                         }
         if is_inline_tag:
             # 内联说话伴随动作标签仅在 ARDY 在线且静止时驱动，不回退到生硬的 VMD 片段打断待机。
+            self._record_ardy_prompt_event(
+                source="inline_motion_tag",
+                raw_prompt=raw_motion_prompt,
+                prompt=motion_prompt,
+                accepted=False,
+                reason="ardy_unavailable",
+            )
             return {
                 "accepted": False,
                 "source": "inline_motion_tag",
                 "reason": "ardy_unavailable",
-                "motion_prompt": motion_prompt,
+                "motion_prompt": raw_motion_prompt,
             }
         # 只 strip 不 lower：EXPRESSION_PROFILES 的键全是小写，lower 对行为路径没有
         # 增益，却可能改变 VMD 目录里按原样登记的 intent 名的匹配结果。

@@ -165,6 +165,30 @@ function renderArdy(ardy) {
   );
   text("ardyErrorFact", info.last_error || info.error || "无");
 
+  const historyEl = byId("ardyHistoryLog");
+  if (historyEl) {
+    const recent = Array.isArray(info.recent_prompts) ? info.recent_prompts : [];
+    if (!recent.length) {
+      historyEl.textContent = "暂无动作提示词记录。";
+    } else {
+      historyEl.textContent = recent
+        .slice(-8)
+        .reverse()
+        .map((item) => {
+          const ts = Number.isFinite(Number(item.at_unix))
+            ? new Date(Number(item.at_unix) * 1000).toLocaleTimeString()
+            : "—";
+          const status = item.accepted ? "OK" : `SKIP(${item.reason || "rejected"})`;
+          const raw = item.raw_prompt || item.prompt || "—";
+          const eff = item.prompt;
+          const desc = eff && eff !== raw ? `${raw} → ${eff}` : String(raw);
+          const src = item.source ? `[${item.source}] ` : "";
+          return `${ts}  ${status}  ${src}${desc}`;
+        })
+        .join("\n");
+    }
+  }
+
   const enableBtn = byId("enableArdy");
   const disableBtn = byId("disableArdy");
   const resetBtn = byId("resetArdy");

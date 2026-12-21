@@ -154,8 +154,22 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
   const hostVmc = state.host_vmc || {}
   const ardy = state.ardy || {}
   const ardyVelDrive = ardy.vel_drive || {}
+  const ardyRecentPrompts: Array<Record<string, any>> = Array.isArray(ardy.recent_prompts) ? ardy.recent_prompts : []
   const backendConnection = state.backend_connection || {}
   const motionTagRelay = state.motion_tag_relay || {}
+  const motionTagRecent: Array<Record<string, any>> = Array.isArray(motionTagRelay.recent) ? motionTagRelay.recent : []
+  const ardyHistoryLines = (ardyRecentPrompts.length ? ardyRecentPrompts : motionTagRecent)
+    .slice(-8)
+    .reverse()
+    .map((item) => {
+      const status = item.accepted ? "OK" : `SKIP(${item.reason || "rejected"})`
+      const raw = item.raw_prompt || item.prompt || "—"
+      const eff = item.effective_prompt || item.prompt
+      const textPrompt = eff && eff !== raw ? `${raw} → ${eff}` : String(raw)
+      const src = item.source ? `[${item.source}] ` : ""
+      return `${timestamp(item.at_unix)}  ${status}  ${src}${textPrompt}`
+    })
+  const ardyHistoryText = ardyHistoryLines.join("\n") || "暂无动作提示词记录。"
   // 手腕朝向和手指弯曲的零点。锁错之后每一帧都带着同样的偏移，而中转一个错误
   // 都不报——所以这段状态必须显式渲染出来，否则用户只能看着动作歪着干瞪眼。
   const calibration = idleRelay.calibration || {}
@@ -677,12 +691,13 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
                 {
                   key: "lastMotionTag",
                   label: "最近动作标签",
-                  value: motionTagRelay.last_prompt
-                    ? `${motionTagRelay.last_prompt}${motionTagRelay.last_reason ? `（${motionTagRelay.last_reason}）` : ""}`
+                  value: (motionTagRelay.last_observed_prompt || motionTagRelay.last_prompt)
+                    ? `${motionTagRelay.last_observed_prompt || motionTagRelay.last_prompt}${motionTagRelay.last_reason ? `（${motionTagRelay.last_reason}）` : ""}`
                     : "暂无",
                 },
               ]}
             />
+            <LogViewer text={ardyHistoryText} deps={[ardyHistoryText]} />
             {ardy.enabled && ardy.service_ready === false ? (
               <Alert tone="warning">ARDY 已启用但动作服务尚未就绪，请确认 motion-service（{ardy.service_url || "http://127.0.0.1:2346"}）正在运行。</Alert>
             ) : null}

@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
+import re
 import threading
 import time
 from typing import Any, Callable, Mapping
@@ -42,6 +43,88 @@ _CANONICAL_HIP_Y = float(neutral_frame().devices["hip"].position[1])
 _LOW_HIP_RISE_MAX_CHAIN = 2
 _OPEN_HAND_KEYWORDS = ("wave", "waving", "clap", "clapping", "high five", "high-five", "salute", "open hand", "palm", "jumping jack")
 _FIST_HAND_KEYWORDS = ("box", "punch", "fist", "jab", "uppercut", "martial", "karate", "kung fu", "kick", "fight", "flex")
+
+# ARDY Core40 仅驱动 27 个身体骨架关节，没有面部 blendshape。
+# 剥离对全身骨架无意义还会稀释文本向量注意力的纯面部修饰（如 "and smile" / "blink and ..."），
+# 若整条提示词仅包含面部表情则返回 (None, "facial_only_prompt")，避免浪费一次 GPU 推理。
+_FACIAL_MODIFIER_RE = re.compile(
+    r"\b(?:"
+    r"with\s+(?:a\s+)?(?:(?:warm|gentle|soft|bright|shy|sweet|slight|happy|playful|big|small|little|cute|friendly|kind|softly|sly)\s+)*"
+    r"(?:smile|grin|smirk|wink|blush|pout|frown|expression)"
+    r"|(?:while\s+)?(?:smiling|blinking|winking|blushing|pouting|frowning|grinning|smirking|giggling)"
+    r"(?:\s+(?:warmly|gently|softly|brightly|shyly|sweetly|slightly|happily|playfully|cutely|lightly|briefly))*"
+    r")\b",
+    re.IGNORECASE,
+)
+_FACIAL_ADVERBS = frozenset({
+    "warmly", "gently", "softly", "brightly", "shyly", "sweetly", "slightly",
+    "happily", "playfully", "cutely", "lightly", "quickly", "slowly", "briefly",
+    "a", "the", "with", "while", "then", "also", "very", "so", "really",
+    "warm", "gentle", "soft", "bright", "shy", "sweet", "slight", "happy",
+    "playful", "big", "small", "little", "cute", "friendly", "kind", "eyes",
+})
+_FACIAL_VERBS = frozenset({
+    "smile", "smiles", "smiling",
+    "blink", "blinks", "blinking",
+    "wink", "winks", "winking",
+    "blush", "blushes", "blushing",
+    "pout", "pouts", "pouting",
+    "frown", "frowns", "frowning",
+    "grin", "grins", "grinning",
+    "smirk", "smirks", "smirking",
+    "giggle", "giggles", "giggling",
+    "squint", "squints", "squinting",
+})
+_FACIAL_ONLY_PHRASES = frozenset({
+    "close eyes", "closes eyes", "closing eyes",
+    "open eyes", "opens eyes", "opening eyes",
+    "widen eyes", "widens eyes",
+    "raise eyebrows", "raises eyebrows",
+    "furrow brow", "furrows brow",
+})
+
+
+def _is_facial_only_clause(clause: str) -> bool:
+    cleaned = re.sub(r"[^a-zA-Z\s]", " ", clause).lower()
+    words = [w for w in cleaned.split() if w]
+    if not words:
+        return True
+    joined = " ".join(words)
+    if joined in _FACIAL_ONLY_PHRASES:
+        return True
+    meaningful = [w for w in words if w not in _FACIAL_ADVERBS]
+    if not meaningful:
+        return True
+    return all(w in _FACIAL_VERBS for w in meaningful)
+
+
+def sanitize_inline_motion_prompt(prompt: str) -> tuple[str | None, str | None]:
+    """清洗内联 ``[m: ...]`` 英文动作提示词中的纯面部修饰词。
+
+    返回 ``(effective_prompt, skip_reason)``：
+    - 若包含可执行的肢体/全身动作，返回 ``(cleaned_prompt, None)``；
+    - 若整条提示词仅有面部动作（如 ``smile warmly`` / ``blink and wink``），
+      返回 ``(None, "facial_only_prompt")``。
+    """
+    text = " ".join(str(prompt or "").replace("\x00", "").split()).strip()
+    if not text:
+        return None, "empty_prompt"
+    stripped = _FACIAL_MODIFIER_RE.sub(" ", text)
+    raw_clauses = re.split(r"\s*(?:,|\band\b|\bthen\b)\s*", stripped, flags=re.IGNORECASE)
+    kept: list[str] = []
+    for clause in raw_clauses:
+        c = " ".join(clause.strip(" ,.;:!?").split())
+        if not c:
+            continue
+        if _is_facial_only_clause(c):
+            continue
+        kept.append(c)
+    if not kept:
+        return None, "facial_only_prompt"
+    effective = " and ".join(kept)[:320].strip()
+    if not effective:
+        return None, "facial_only_prompt"
+    return effective, None
 
 
 def _prompt_hand_pose(prompt: str) -> str:

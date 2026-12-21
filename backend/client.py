@@ -435,7 +435,8 @@ class BackendClient:
 
     def semantic_express(self, params: Mapping[str, Any]) -> dict[str, Any]:
         try:
-            return self.request("POST", "/semantic_express", params)
+            # 并发通道：实时 [m: ...] 内联动作标签不得被每秒一次的面板上下文轮询阻塞。
+            return self.request("POST", "/semantic_express", params, concurrent=True)
         except BackendUnavailable as exc:
             return {
                 "accepted": False,

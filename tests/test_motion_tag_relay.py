@@ -230,7 +230,7 @@ class BackendInlineMotionYieldTests(unittest.TestCase):
         self.assertFalse(res_off["accepted"])
         self.assertEqual(res_off["reason"], "ardy_unavailable")
 
-        # Idle + ARDY ready -> dispatches straight to ardy_set_prompt.
+        # Idle + ARDY ready -> strips meaningless facial suffix and dispatches to ardy_set_prompt.
         svc.ardy.snapshot.return_value = {"enabled": True, "service_ready": True}
         called: list[tuple[str, float, bool]] = []
         svc.ardy_set_prompt = lambda prompt, *, duration_s=4.0, immediate=True: (
@@ -245,7 +245,56 @@ class BackendInlineMotionYieldTests(unittest.TestCase):
         })
         self.assertTrue(res_ok["accepted"])
         self.assertEqual(res_ok["source"], "ardy")
-        self.assertEqual(called, [("spin around slowly and smile", 4.0, True)])
+        self.assertEqual(res_ok["motion_prompt"], "spin around slowly")
+        self.assertEqual(res_ok["raw_motion_prompt"], "spin around slowly and smile")
+        self.assertEqual(called, [("spin around slowly", 4.0, True)])
+
+        # Pure facial-only inline prompt must be skipped cleanly without burning GPU inference.
+        res_face = svc.semantic_express({
+            "intent": "custom",
+            "motion_prompt": "smile warmly and wink",
+            "source": "inline_motion_tag",
+        })
+        self.assertFalse(res_face["accepted"])
+        self.assertEqual(res_face["reason"], "facial_only_prompt")
+        self.assertEqual(len(called), 1)
+
+        # Prompt history records every outcome for UI observability.
+        history = svc._ardy_recent_prompts_snapshot()
+        self.assertGreaterEqual(len(history), 4)
+        self.assertEqual(history[-2]["raw_prompt"], "spin around slowly and smile")
+        self.assertEqual(history[-2]["prompt"], "spin around slowly")
+        self.assertTrue(history[-2]["accepted"])
+        self.assertEqual(history[-1]["reason"], "facial_only_prompt")
+        self.assertFalse(history[-1]["accepted"])
+
+    def test_sanitize_inline_motion_prompt_variants(self) -> None:
+        from neko_anyadance_body.backend.ardy_bridge import sanitize_inline_motion_prompt
+
+        self.assertEqual(
+            sanitize_inline_motion_prompt("blink and tilt head"),
+            ("tilt head", None),
+        )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("wave right hand with a warm smile"),
+            ("wave right hand", None),
+        )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("nod gently while smiling warmly"),
+            ("nod gently", None),
+        )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("raise left arm high above head"),
+            ("raise left arm high above head", None),
+        )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("blink"),
+            (None, "facial_only_prompt"),
+        )
+        self.assertEqual(
+            sanitize_inline_motion_prompt("smile warmly and blush"),
+            (None, "facial_only_prompt"),
+        )
 
 
 if __name__ == "__main__":

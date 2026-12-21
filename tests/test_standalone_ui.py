@@ -503,10 +503,12 @@ class UiAssetSyntaxTests(unittest.TestCase):
             "ardyStatsFact",
             "ardyVelDriveFact",
             "ardyErrorFact",
+            "ardyHistoryLog",
         ):
             self.assertIn(f'id="{el_id}"', index_html, f"index.html 少了 {el_id}")
         for route in ("/ardy/mode", "/ardy/reset", "/ardy/prompt"):
             self.assertIn(route, app_js, f"app.js 没接 {route}")
+        self.assertIn("recent_prompts", app_js)
 
         nav_html = (ui / "navmesh.html").read_text(encoding="utf-8")
         nav_js = (ui / "navmesh.js").read_text(encoding="utf-8")

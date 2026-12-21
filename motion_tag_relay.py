@@ -137,10 +137,12 @@ class MotionTagRelay:
         self._skipped_count = 0
         self._error_count = 0
         self._last_prompt: str | None = None
+        self._last_observed_prompt: str | None = None
         self._last_dispatched_at: float | None = None
         self._last_dispatched_mono: float | None = None
         self._last_reason: str | None = None
         self._last_error: str | None = None
+        self._recent: deque[dict[str, Any]] = deque(maxlen=10)
 
     @property
     def thread_alive(self) -> bool:
@@ -229,19 +231,49 @@ class MotionTagRelay:
 
         accepted = bool(isinstance(result, Mapping) and result.get("accepted"))
         reason = str(result.get("reason") or "") if isinstance(result, Mapping) else ""
+        effective_prompt = (
+            str(result.get("motion_prompt") or event.prompt)
+            if isinstance(result, Mapping)
+            else event.prompt
+        )
+        now_wall = self._wall_clock()
         with self._lock:
+            self._last_observed_prompt = event.prompt
             self._last_reason = reason or ("ok" if accepted else "rejected")
+            self._recent.append({
+                "at_unix": round(now_wall, 3),
+                "prompt": event.prompt,
+                "effective_prompt": effective_prompt,
+                "accepted": accepted,
+                "reason": self._last_reason,
+            })
             if accepted:
                 self._dispatched_count += 1
                 self._last_prompt = event.prompt
-                self._last_dispatched_at = self._wall_clock()
+                self._last_dispatched_at = now_wall
                 self._last_dispatched_mono = now_mono
                 self._last_error = None
             elif reason in ("yielded_to_locomotion", "ardy_unavailable"):
                 self._yielded_count += 1
+            elif reason == "facial_only_prompt":
+                self._skipped_count += 1
             else:
                 self._error_count += 1
                 self._last_error = reason or "rejected"
+        if self.logger is not None:
+            if accepted:
+                if effective_prompt != event.prompt:
+                    self.logger.info(
+                        "Motion tag -> ARDY accepted: %r -> %r",
+                        event.prompt,
+                        effective_prompt,
+                    )
+                else:
+                    self.logger.info("Motion tag -> ARDY accepted: %r", event.prompt)
+            elif reason in ("yielded_to_locomotion", "ardy_unavailable", "facial_only_prompt"):
+                self.logger.info("Motion tag skipped (%s): %r", reason, event.prompt)
+            else:
+                self.logger.warning("Motion tag rejected (%s): %r", reason or "rejected", event.prompt)
         return accepted
 
     def poll_once(self) -> int:
@@ -293,7 +325,7 @@ class MotionTagRelay:
         pending: asyncio.Queue[Any] = asyncio.Queue(maxsize=64)
         loop = asyncio.get_running_loop()
 
-        def _enqueue(record: Any) -> None:
+        def _enqueue_on_loop(record: Any) -> None:
             try:
                 pending.put_nowait(record)
             except asyncio.QueueFull:
@@ -303,10 +335,47 @@ class MotionTagRelay:
                 except Exception:
                     pass
 
+        def _enqueue(record: Any) -> None:
+            if loop.is_closed():
+                return
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                _enqueue_on_loop(record)
+            else:
+                try:
+                    loop.call_soon_threadsafe(_enqueue_on_loop, record)
+                except RuntimeError:
+                    pass
+
         def _on_delta(delta: Any) -> None:
             added = getattr(delta, "added", None) or ()
             for rec in added:
                 _enqueue(rec)
+
+        async def _poll_once_async() -> int:
+            if self._source is not None:
+                return await asyncio.to_thread(self.poll_once)
+            client = self._bus_events_getter() if self._bus_events_getter is not None else None
+            if client is None:
+                return 0
+            with self._lock:
+                since_ts = self._last_seen_ts or self._started_at_ts
+            try:
+                records = client.get(max_count=32, since_ts=since_ts)
+                if asyncio.iscoroutine(records):
+                    records = await records
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = str(exc)[:300]
+                return 0
+            handled = 0
+            for rec in list(records or ()):
+                if await asyncio.to_thread(self.handle_record, rec):
+                    handled += 1
+            return handled
 
         async def _try_attach_watcher() -> Any:
             if self._bus_events_getter is None:
@@ -355,11 +424,9 @@ class MotionTagRelay:
                 else:
                     with self._lock:
                         self._mode = "poll"
-                    await asyncio.to_thread(self.poll_once)
+                    await _poll_once_async()
                     # 用短周期 sleep 响应 stop_event。
                     await asyncio.sleep(self._poll_interval_s)
-                    # 保活 loop 引用检查。
-                    _ = loop
         finally:
             if watcher is not None:
                 try:
@@ -377,7 +444,9 @@ class MotionTagRelay:
                 "skipped_count": self._skipped_count,
                 "error_count": self._error_count,
                 "last_prompt": self._last_prompt,
+                "last_observed_prompt": self._last_observed_prompt,
                 "last_dispatched_at_unix": self._last_dispatched_at,
                 "last_reason": self._last_reason,
                 "last_error": self._last_error,
+                "recent": list(self._recent),
             }
