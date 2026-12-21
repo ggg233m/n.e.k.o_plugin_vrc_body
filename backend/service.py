@@ -4590,6 +4590,21 @@ class BackendService:
         with self._vel_drive_lock:
             self._locomotion_decel_tail = None
 
+        # 若同轮内联 [m: ...]（如 turn around）抢先几毫秒到达，再由 body_turn 启动真实转向，
+        # 立即清掉显式动作词，避免 ARDY 局部旋转与调度器朝向旋转叠加成双倍“转过头”。
+        try:
+            if self.ardy.snapshot().get("explicit_prompt"):
+                self.ardy.clear_prompt()
+                self._record_ardy_prompt_event(
+                    source="body_turn",
+                    raw_prompt=None,
+                    prompt=None,
+                    accepted=True,
+                    reason="cleared_for_turn",
+                )
+        except Exception:
+            pass
+
         speed_dps = float(self._ardy_standing_turn_speed_dps)
         yaw_rate_rps = math.copysign(min(2.0, max(1.5, math.radians(speed_dps))), delta_deg)
         now = time.monotonic()

@@ -137,29 +137,34 @@ def _is_facial_only_clause(clause: str) -> bool:
 
 
 def sanitize_inline_motion_prompt(prompt: str) -> tuple[str | None, str | None]:
-    """清洗内联 ``[m: ...]`` 英文动作提示词中的纯面部修饰词与出戏屏幕词。
+    """轻量清洗内联 ``[m: ...]`` 英文动作提示词中的纯面部修饰词与出戏屏幕词。
 
-    返回 ``(effective_prompt, skip_reason)``：
-    - 若包含可执行的肢体/全身动作，返回 ``(cleaned_prompt, None)``；
-    - 若整条提示词仅有面部动作（如 ``smile warmly`` / ``blink in confusion`` / ``squint at the screen``），
-      返回 ``(None, "facial_only_prompt")``。
+    原则：绝不强行改写或自动造句。若原句不含纯面部/屏幕词，原样保留全部标点与语序；
+    仅在存在纯面部修饰或纯面部子句时精准剥离，若整条仅剩面部动作则返回
+    ``(None, "facial_only_prompt")``。
     """
     text = " ".join(str(prompt or "").replace("\x00", "").split()).strip()
     if not text:
         return None, "empty_prompt"
     stripped = _FACIAL_MODIFIER_RE.sub(" ", text)
     stripped = _SCREEN_PHRASE_RE.sub(" forward", stripped)
-    raw_clauses = re.split(r"\s*(?:,|\band\b|\bthen\b)\s*", stripped, flags=re.IGNORECASE)
-    kept: list[str] = []
-    for clause in raw_clauses:
-        c = " ".join(clause.strip(" ,.;:!?").split())
-        if not c:
-            continue
-        if _is_facial_only_clause(c):
-            continue
-        kept.append(c)
-    if not kept:
+    stripped = re.sub(r"\s+([,.;:!?])", r"\1", stripped)
+    stripped = " ".join(stripped.split()).strip()
+    if not stripped:
         return None, "facial_only_prompt"
+
+    # 若原句不含任何纯面部子句，直接原样返回（保留原始逗号、then、句号等完整英语语法）。
+    raw_clauses = re.split(r"\s*(?:,|\band\b|\bthen\b)\s*", stripped, flags=re.IGNORECASE)
+    non_empty_clauses = [c.strip(" ,.;:!?") for c in raw_clauses if c.strip(" ,.;:!?")]
+    if not non_empty_clauses:
+        return None, "facial_only_prompt"
+    facial_flags = [_is_facial_only_clause(c) for c in non_empty_clauses]
+    if not any(facial_flags):
+        return stripped[:320], None
+    if all(facial_flags):
+        return None, "facial_only_prompt"
+
+    kept = [" ".join(c.split()) for c, is_facial in zip(non_empty_clauses, facial_flags) if not is_facial]
     effective = " and ".join(kept)[:320].strip()
     if not effective:
         return None, "facial_only_prompt"

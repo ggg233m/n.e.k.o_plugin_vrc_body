@@ -315,6 +315,43 @@ class BackendInlineMotionYieldTests(unittest.TestCase):
             sanitize_inline_motion_prompt("point at the screen"),
             ("point forward", None),
         )
+        # Rich full HumanML3D-style English sentences must preserve punctuation & clause grammar verbatim!
+        rich = "A person bends their knees and jumps cheerfully straight up with both arms raised wide, then lands steadily."
+        self.assertEqual(sanitize_inline_motion_prompt(rich), (rich, None))
+        # Stripping trailing facial modifier preserves sentence period without extra space.
+        self.assertEqual(
+            sanitize_inline_motion_prompt("A person tilts their head curiously to one side with a playful grin."),
+            ("A person tilts their head curiously to one side.", None),
+        )
+
+    def test_prepare_ardy_standing_turn_clears_preexisting_explicit_prompt(self) -> None:
+        from neko_anyadance_body.backend.service import BackendService
+
+        svc = BackendService.__new__(BackendService)
+        svc._vel_drive_lock = threading.Lock()
+        svc._locomotion_intent = None
+        svc._locomotion_decel_tail = None
+        svc._locomotion_start_anticipation_ms = 0
+        svc._ardy_standing_turn_speed_dps = 95.0
+        svc._turn_prewarm = None
+        svc.osc = None
+        svc._has_active_locomotion_intent = lambda: False
+
+        cleared: list[bool] = []
+        notified: list[bool] = []
+        ardy = MagicMock()
+        ardy.is_active.return_value = True
+        ardy.is_standing_idle.return_value = False
+        ardy.snapshot.return_value = {"explicit_prompt": "A person turns around quickly."}
+        ardy.clear_prompt.side_effect = lambda: cleared.append(True) or {"accepted": True}
+        ardy.notify_context_changed.side_effect = lambda: notified.append(True)
+        svc.ardy = ardy
+
+        proceed, speed = svc._prepare_ardy_standing_turn(180.0)
+        self.assertTrue(proceed)
+        self.assertEqual(speed, 95.0)
+        self.assertEqual(cleared, [True])
+        self.assertEqual(notified, [True])
 
     def test_relay_coalesces_back_to_back_same_turn_tags(self) -> None:
         mono = [100.0]
