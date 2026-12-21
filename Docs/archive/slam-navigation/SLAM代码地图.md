@@ -1,6 +1,6 @@
 # SLAM 代码地图（2026-09-30 重写）
 
-> ⚠️ **2026-12-22 已过时：本文为 10-09 代码地图，在线链路已在 11–12 月重构；现行见 [NavMesh-Agent工具面与当前能力（现行）](NavMesh-Agent工具面与当前能力（现行）.md)。**
+> ⚠️ **2026-12-22 已过时：本文为 10-09 代码地图，在线链路已在 11–12 月重构；现行见 [NavMesh-Agent工具面与当前能力（现行）](../../NavMesh-Agent工具面与当前能力（现行）.md)。**
 > 以下保留 2026-10 初的代码地图作历史溯源；在线部分多处已变化，凡与现行文档/代码冲突以现行文档和代码为准。
 > 特别提醒：在线深度默认已是 LAS2-M（XPU；不可用才回退 SGBM），新增 `nav_obb.py` / `nav_semantic.py` / `nav_semantic_vlm.py` / `las2_aoti.py` / `stereo_backend.py` / `stereo_worker.py` / `vrchat_log.py` / `ardy_bridge.py` / `ardy_retarget.py` 等链路；`.slam_probe/offline_probe/` 已于 2026-12-18 不存在。
 
@@ -10,7 +10,7 @@
 > `relocalization_observer.py` —— 源码已删，仅剩孤儿 `.pyc`，因此原版多处已失效）。
 > 原版全文见 git `688e420` 之前的历史。
 >
-> **本文为 2026-10-09 历史快照**（原先“本文只描述现状”的说法已不成立）；当前索引、权威矩阵与冲突登记见 [`Docs/README.md`](README.md) 与 [`Docs/CONFLICTS.md`](CONFLICTS.md)。
+> **本文为 2026-10-09 历史快照**（原先“本文只描述现状”的说法已不成立）；当前索引、权威矩阵与冲突登记见 [`Docs/README.md`](../../README.md) 与 [`Docs/CONFLICTS.md`](../../CONFLICTS.md)。
 > 2026-10-04 曾复核补入 `nav_xsession.py`、`nav_bow.py`、`nav_memory.py`；这些仍属于历史记录。
 
 ---
@@ -40,7 +40,7 @@
 | 状态 | 主样本 `20260920-233456` 验收 **pass**（21 节点 / 20 边），manifest 为 `degraded` | 局部建图跑通；跨会话检索、自动采纳与下游消费已接通（10-04 的旧记法见 `Docs/CONFLICTS.md` **C18**） |
 
 **两条路线各有坐标系与尺度、没有绑定** —— 这是 2026-10-09 当时的判断；现行在线导航已可用语义地标/区域/前沿/玩家入口做地点级 goto，详见新文档。
-详见历史文档 [`Docs/自动到达能力差距清单.md`](自动到达能力差距清单.md)（顶部已加历史横幅）。
+详见历史文档 [`Docs/archive/slam-navigation/自动到达能力差距清单.md`](自动到达能力差距清单.md)（顶部已加历史横幅）。
 
 ---
 
@@ -153,7 +153,7 @@
 
 | 目录 / 文件 | 结论 |
 |---|---|
-| `ORB_SLAM3/`、`deps/`（Pangolin/glew/libepoxy）、`orbslam3_run*`、`run_mono_tum.sh`、`analyze_orbslam3.py` | **单目**：走—停全败，直接喂录像不可行。**双目**（2026-09-26）已重新评估：几何与尺度成立，但**因 GPLv3 + 30 Hz 做不到而不采用**，只做参照 → `Docs/archive/ORB-SLAM3双目参照评估（2026-09-26）.md` |
+| `ORB_SLAM3/`、`deps/`（Pangolin/glew/libepoxy）、`orbslam3_run*`、`run_mono_tum.sh`、`analyze_orbslam3.py` | **单目**：走—停全败，直接喂录像不可行。**双目**（2026-09-26）已重新评估：几何与尺度成立，但**因 GPLv3 + 30 Hz 做不到而不采用**，只做参照 → `Docs/archive/slam-navigation/ORB-SLAM3双目参照评估（2026-09-26）.md` |
 | `depth_scale/*`（`vio_new`、`osc_odometry`、`pose_graph_opt`、`loop_closure_check`、`metric_scale`、`umeyama_check`、`batch_scale`、`overlap_new`…） | VO 闭合误差 12–14% ❌，不用它替代 OSC 里程 |
 | `sfm_ba/`、`triangulation/triangulate_check.py` | 增量几何已止损：单帧墙 0.0098 m → 融合 0.071 m，瓶颈在**跨帧位姿** |
 | `loop_probe/`、`learned_probe/` | 学习描述子替 BoW、全局指纹：**判别力不足** |
@@ -165,7 +165,7 @@
 
 ## 七、建议（按价值排序）
 
-> 以下是 2026-10-09 的历史建议，不是当前待办；跨会话检索等已落地，现行工作在 [NavMesh-Agent工具面与当前能力（现行）](NavMesh-Agent工具面与当前能力（现行）.md)。
+> 以下是 2026-10-09 的历史建议，不是当前待办；跨会话检索等已落地，现行工作在 [NavMesh-Agent工具面与当前能力（现行）](../../NavMesh-Agent工具面与当前能力（现行）.md)。
 
 1. **P0：跨会话重定位** —— 给 `nav_loop.LoopCloser` 补**全局地点检索入口**
    （`_candidates()` 现在只按会话内路径距离取候选）。**保留** ORB+PnP 与 HMD 一致性门。

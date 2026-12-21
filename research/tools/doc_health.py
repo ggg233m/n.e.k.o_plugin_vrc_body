@@ -193,6 +193,8 @@ def check_archive_paths(files: list[Path]) -> list[str]:
     """E 类：指向已归档文档、但漏写 `archive/` 前缀的**路径引用**。
 
     分层改造后最容易漏的一类：文件在 `Docs/archive/`，而别处仍写 `Docs/xxx.md`。
+    2026-12-22 起归档层又按主题分到子目录，因此同时检测旧归档路径
+    `Docs/archive/xxx.md`（缺少分类子目录）。
     纯文本搜索看不出来（裸文件名到处都是，包括索引表本身），
     所以判据必须收紧到**带 `Docs/` 前缀的路径**。
 
@@ -201,7 +203,14 @@ def check_archive_paths(files: list[Path]) -> list[str]:
       ② **归档件之间互引** —— 历史层内部引用旧路径是**合法的**
          （本仓规矩：历史报告不回改，只在其内部自洽即可）。
     """
-    arch = {p.name for p in (REPO / "Docs" / "archive").glob("*.md")}
+    archive_root = REPO / "Docs" / "archive"
+    # 2026-12-22：归档层按主题分成子目录；按 basename 建立到新路径的映射，
+    # 同时识别旧写法 Docs/foo.md 与旧归档路径 Docs/archive/foo.md。
+    archived = {
+        p.name: p.relative_to(REPO / "Docs").as_posix()
+        for p in archive_root.rglob("*.md")
+        if p.name != "README.md"
+    }
     bad: list[str] = []
     for p in files:
         rel = p.relative_to(REPO).as_posix()
@@ -213,11 +222,18 @@ def check_archive_paths(files: list[Path]) -> list[str]:
             continue
         for m in re.finditer(r"Docs/([^`\s\)\]、，]*?\.md)", text):
             name = m.group(1)
-            if name.startswith("archive/") or name not in arch:
-                continue
-            if name == "README.md":
+            if name == "README.md" or name == "archive/README.md":
                 continue  # 豁免 ①
-            bad.append(f"{rel} 引用了 Docs/{name}，但该文件已在 Docs/archive/{name}")
+            if name.startswith("archive/"):
+                if (REPO / "Docs" / name).exists():
+                    continue
+                actual = archived.get(Path(name).name)
+                if actual:
+                    bad.append(f"{rel} 引用了旧归档路径 Docs/{name}，应为 Docs/{actual}")
+                continue
+            actual = archived.get(Path(name).name)
+            if actual:
+                bad.append(f"{rel} 引用了 Docs/{name}，但该文件已在 Docs/{actual}")
     return sorted(set(bad))
 
 
@@ -406,6 +422,10 @@ def check_index_coverage() -> list[str]:
     结果是 建图刷新率… / 深度扰动… / 跨帧可重复性… 三份 2026-10-18 文档
     **从未进 §三，本门却报"一致"**（现役 49 份 vs 登记 46 份）。
     ⇒ **登记项必须只在 §三 的两个小节里取**，不能全文扫。
+
+    2026-12-22：归档层改为按主题分文件夹。`actual_arch` 使用相对
+    `Docs/archive/` 的路径（如 `vla/foo.md`）；§3.2 表首列写 `vla/foo.md`
+    （也兼容 `archive/vla/foo.md`，`_names` 会剥掉 `archive/` 前缀）。
     """
     readme = REPO / "Docs" / "README.md"
     if not readme.exists():
@@ -437,23 +457,23 @@ def check_index_coverage() -> list[str]:
     # 2026-11-06：只对「已跟踪但未登记」报错。
     # 日期化过程稿按 README §四 规矩 11 留本地、不入库，不应逼着登记进 §三；
     # 否则每写一份草稿就会让门禁 FAIL，反而逼人把过程稿交进版本库。
+    archive_root = REPO / "Docs" / "archive"
     try:
         import subprocess
-        tracked = set(
-            subprocess.run(
-                ["git", "-c", "core.quotepath=false", "ls-files", "Docs/*.md", "Docs/archive/*.md"],
-                cwd=str(REPO), capture_output=True, text=True, timeout=30,
-            ).stdout.splitlines()
-        )
-        tracked_base = {p.rsplit("/", 1)[-1] for p in tracked}
-        tracked_full = set(tracked)
-        actual = {p.name for p in (REPO / "Docs").glob("*.md") if p.name in tracked_base}
-        actual_arch = {p.name for p in (REPO / "Docs" / "archive").glob("*.md")
-                       if ("Docs/archive/" + p.name) in tracked_full}
+        raw = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-files", "-z", "Docs"],
+            cwd=str(REPO), capture_output=True, timeout=30,
+        ).stdout.decode("utf-8", "replace")
+        tracked = {x for x in raw.split("\0") if x}
+        actual = {p.name for p in (REPO / "Docs").glob("*.md")
+                  if p.relative_to(REPO).as_posix() in tracked}
+        actual_arch = {p.relative_to(archive_root).as_posix()
+                       for p in archive_root.rglob("*.md")
+                       if p.relative_to(REPO).as_posix() in tracked}
     except Exception:
         # git 不可用 / 超时时退回全量（旧行为），不静默放过。
         actual = {p.name for p in (REPO / "Docs").glob("*.md")}
-        actual_arch = {p.name for p in (REPO / "Docs" / "archive").glob("*.md")}
+        actual_arch = {p.relative_to(archive_root).as_posix() for p in archive_root.rglob("*.md")}
     actual.discard("README.md")  # 索引自身不必登记
     actual_arch.discard("README.md")
 

@@ -16,7 +16,7 @@ my own searches and are flagged. No Arc A770 benchmark exists for any model here
 
 The project's existing naming is already ambiguous and will collide: `backend/world_model.py` is
 **W1 world identity** ("which world am I in"), while `recorder/world_model_build.py` produces the
-**map** artifact `world_model.json`. `Docs/SLAM代码地图.md` documents this collision explicitly.
+**map** artifact `world_model.json`. `Docs/archive/slam-navigation/SLAM代码地图.md` documents this collision explicitly.
 Adopting the ML meaning of "world model" on top of both would make the term unusable in-repo.
 
 ---

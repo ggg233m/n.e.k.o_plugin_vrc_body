@@ -6,7 +6,7 @@
 > 1. **启动与推理加速**：将 LAS2-M 从每次重启重新拉起 16 进程 `torch.compile`（126–292 s、峰值 ~6.9 GB 内存）升级为优先直载 **AOTInductor `.pt2`**（启动 ~60–69 s、零编译池内存峰、实机推理 `las2_launch p50 = 32–34 ms`）。
 > 2. **随机崩溃根治**：定位并解决 PyTorch 2.14 XPU AOTI 在并发负载下每 68–622 帧随机触发 `UR_RESULT_ERROR_DEVICE_LOST (20)` / `UR_RESULT_ERROR_UNKNOWN (2147483646)` 的真正根因（`run_single_threaded=False` 每帧提交 `ext_oneapi_submit_barrier()` + `sycl::event`），修复后实测离线 4,500 帧 + 实机 7,200+ 帧零崩溃。
 >
-> 前置 XPU 文档：`Docs/XPU训练崩溃与16档编码（2026-11-23）.md`、`Docs/CPU派发开销剖析-2026-11-01.md`、`Docs/双目解耦线程与学习型立体取舍实测（2026-10-24）.md`。
+> 前置 XPU 文档：`Docs/archive/vla/XPU训练崩溃与16档编码（2026-11-23）.md`、`Docs/archive/vla/CPU派发开销剖析-2026-11-01.md`、`Docs/双目解耦线程与学习型立体取舍实测（2026-10-24）.md`。
 
 ---
 

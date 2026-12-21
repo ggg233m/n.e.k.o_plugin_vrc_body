@@ -138,4 +138,4 @@
 ## 7. 相关文档（历史 vs 现行）
 
 - 现行：本文；[在线3D语义OBB与云端VLM运维（现行）](在线3D语义OBB与云端VLM运维（现行）.md)；根 `README.md` 的在线建图章节；`backend/README.md` 的接口章节。
-- 历史：`Docs/SLAM代码地图.md`（2026-10-09 代码地图，已过时）；`Docs/自动到达能力差距清单.md`（2026-10-09 历史清单，已被本工具面覆盖）；`Docs/FACTS.md` §五/§六（当前值优先；语义 OBB 条已同步修正，见语义文档说明）。
+- 历史：`Docs/archive/slam-navigation/SLAM代码地图.md`（2026-10-09 代码地图，已过时）；`Docs/archive/slam-navigation/自动到达能力差距清单.md`（2026-10-09 历史清单，已被本工具面覆盖）；`Docs/FACTS.md` §五/§六（当前值优先；语义 OBB 条已同步修正，见语义文档说明）。

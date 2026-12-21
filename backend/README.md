@@ -91,7 +91,7 @@ URL fragment 中，不会作为 HTTP 请求参数发送；页面只把它保存�
 旧的后端 VLA 策略头（`/policy/state`、`/policy/prompt`、`[policy]` 配置与 `.venv_xpu` worker）
 已由提交 `9db1696`（2026-12-21）退役；独立控制台不再提供 VLA 配置或状态入口，也不能再按旧命令
 调用 `/policy/*`。当前路线（G5-v5/v7、G6 运行时、Qwen3.5 选型）以及“研究候选、尚未接入发行面”
-的边界，见 [`VLA 当前路线与 G5 运行时（2026-12-22）`](<../Docs/VLA当前路线与G5运行时（2026-12-22）.md>)。
+的边界，见 [`VLA 当前路线与 G5 运行时（2026-12-22）`](../Docs/VLA当前路线与G5运行时（2026-12-22）.md)。
 
 独立控制台分为五页——**总览、视觉与语义、自主控制、配置、世界模型**，支持：
 
@@ -196,7 +196,7 @@ default_prompt = "A person stands calmly with relaxed arms."  # ≤320 字符
   `idle_relay` 字段显示 `enabled`、`service_ready`、`active_source`（`ardy`/`vmc`/`none`）和错误原因。
 - 启用 ARDY 且服务就绪时，`body_express(..., motion_prompt="...")` 优先使用 ARDY 生成；否则仍走
   原有动作目录或程序化表达。完整启用步骤、依赖/健康检查、VMC 回退和偏航所有权说明见
-  [`ARDY 接入与 VMC 回退（现行）`](<../Docs/ARDY接入与VMC回退（现行）.md>)。
+  [`ARDY 接入与 VMC 回退（现行）`](../Docs/ARDY接入与VMC回退（现行）.md)。
 
 ## 低延迟路径
 
@@ -530,7 +530,7 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 地标、玩家名单、可选 3D SoM/俯视图与历史记忆检索）和 `vrc_nav_act`（`POST /worldmodel/navmesh/act`，
 统一 `goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`；支持 `mark`、
 `query`、`zone`、`frontier`、`direction`、`player` 等定位）。参数、权限与终态见
-[NavMesh Agent 工具面与当前能力（现行）](<../Docs/NavMesh-Agent工具面与当前能力（现行）.md>)。
+[NavMesh Agent 工具面与当前能力（现行）](../Docs/NavMesh-Agent工具面与当前能力（现行）.md)。
 
 其它读接口：
 `GET /worldmodel/navmesh/{frontiers,zones,context,events,som,recall_kf,coverage,landmarks,memory}`
@@ -542,7 +542,7 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 `POST /worldmodel/navmesh/memory/{update,delete,prune}`，以及 LAS2 的
 `POST /worldmodel/navmesh/las2/restart`、`POST /worldmodel/navmesh/las2/aoti/build`。
 3D 语义 OBB / 云端 VLM 的环境变量（`G6_VLM_*`、`OPENAI_*`、`VRC_SEMANTIC_VLM_*` 或根 `.env`）、
-限流与危险区护栏见 [在线 3D 语义 OBB 与云端 VLM 运维（现行）](<../Docs/在线3D语义OBB与云端VLM运维（现行）.md>)。
+限流与危险区护栏见 [在线 3D 语义 OBB 与云端 VLM 运维（现行）](../Docs/在线3D语义OBB与云端VLM运维（现行）.md)。
 
 #### 内置 VRChat 日志玩家名单
 
@@ -701,7 +701,7 @@ OSC 接收器保存每个 `VelocityX/Z` 样本的接收单调时间，光流处�
 新子进程就绪后自动切回。首次编译/重编完成后，按页面提示重启后端或重新拉起 LAS2 使其生效。
 
 完整选型、实测数字、Windows 工具链坑与 6 条并发守则见
-[LAS2-M 在 Intel Arc A770 上的 AOTInductor 加速包与 Level-Zero 崩溃根治（2026-12-22）](<../Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md>)。
+[LAS2-M 在 Intel Arc A770 上的 AOTInductor 加速包与 Level-Zero 崩溃根治（2026-12-22）](../Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md)。
 
 ### 解释器怎么选
 
