@@ -5209,6 +5209,27 @@ class BackendService:
     def semantic_express(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """在后端选择 VMD，然后提交生成的动作；若提供英文 motion_prompt 且 ARDY 在线则优先交由 ARDY 生成。"""
         motion_prompt = str(params.get("motion_prompt") or "").strip()
+        is_inline_tag = str(params.get("source") or "").strip().lower() == "inline_motion_tag"
+        if is_inline_tag:
+            with self._vel_drive_lock:
+                locomotion_busy = (
+                    self._locomotion_intent is not None
+                    or self._locomotion_decel_tail is not None
+                )
+            if not locomotion_busy:
+                try:
+                    ctx = self._ardy_motion_context()
+                    if ctx.nav_mode in ("walking", "turning"):
+                        locomotion_busy = True
+                except Exception:
+                    pass
+            if locomotion_busy:
+                return {
+                    "accepted": False,
+                    "source": "inline_motion_tag",
+                    "reason": "yielded_to_locomotion",
+                    "motion_prompt": motion_prompt,
+                }
         if motion_prompt:
             bridge = self.ardy
             if bridge is not None:
@@ -5232,6 +5253,14 @@ class BackendService:
                             "duration_s": res.get("duration_s"),
                             "ardy": res.get("ardy"),
                         }
+        if is_inline_tag:
+            # 内联说话伴随动作标签仅在 ARDY 在线且静止时驱动，不回退到生硬的 VMD 片段打断待机。
+            return {
+                "accepted": False,
+                "source": "inline_motion_tag",
+                "reason": "ardy_unavailable",
+                "motion_prompt": motion_prompt,
+            }
         # 只 strip 不 lower：EXPRESSION_PROFILES 的键全是小写，lower 对行为路径没有
         # 增益，却可能改变 VMD 目录里按原样登记的 intent 名的匹配结果。
         intent = str(params.get("intent") or "").strip()

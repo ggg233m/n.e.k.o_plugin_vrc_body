@@ -27,6 +27,7 @@ from .config import PluginConfig
 from .frame_budget import FrameBudget
 from .instructions import BODY_AI_INSTRUCTIONS
 from .motion import GESTURE_NAMES
+from .motion_tag_relay import MotionTagEvent, MotionTagRelay
 from .osc import normalize_parameter_value, validate_parameter_name
 from .world_salience import classify as classify_world_delta, delta_signature, describe_entities
 from .tool_defs import (
@@ -224,6 +225,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 把宿主对话轮里「她说出口的那句」转成 VRChat 聊天框。它跨会话存活，
         # 且不随身体调度器重启而重建；开关由面板的 panel_command 控制。
         self._chatbox_relay: ChatboxRelay | None = None
+        # 宿主实时流式抽出的内联 [m: ...] 动作标签转发器。
+        self._motion_tag_relay: MotionTagRelay | None = None
         # 视觉状态独立于 60 Hz 身体调度器；后端可以发布观测而不改变 VMC 待机路径。
         self._vision: Any | None = None
         self._navmesh: Any | None = None
@@ -283,6 +286,33 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         self._chatbox_relay = None
         if relay is not None:
             relay.stop()
+
+    def _start_motion_tag_relay(self) -> None:
+        if self._motion_tag_relay is not None:
+            return
+        self._motion_tag_relay = MotionTagRelay(
+            bus_events_getter=lambda: getattr(self.bus, "events", None),
+            dispatch=self._dispatch_motion_tag,
+            logger=self.logger,
+        )
+        self._motion_tag_relay.start()
+
+    def _stop_motion_tag_relay(self) -> None:
+        relay = self._motion_tag_relay
+        self._motion_tag_relay = None
+        if relay is not None:
+            relay.stop()
+
+    def _dispatch_motion_tag(self, event: MotionTagEvent) -> Mapping[str, Any]:
+        client = self._backend_client
+        if client is None:
+            return {"accepted": False, "reason": "backend_unavailable"}
+        return client.semantic_express({
+            "intent": "custom",
+            "motion_prompt": event.prompt,
+            "source": "inline_motion_tag",
+            "duration_s": 4.0,
+        })
 
     def _fetch_conversation_turns(self, max_count: int, since_ts: float | None) -> Any:
         """从宿主的对话总线拉取最近的对话轮。
@@ -490,6 +520,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         self._start_llm_tool_reassert_loop()
         # 转发器依赖 self._osc，必须放在后端连接建立之后。
         self._start_chatbox_relay()
+        self._start_motion_tag_relay()
         return Ok({"status": "ready", "output_enabled": False})
 
     @lifecycle(id="shutdown")
@@ -497,6 +528,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         await self._stop_llm_tool_reassert_loop()
         # 先停转发器再断后端：反过来的话，最后几轮轮询会拿到一个已经关掉的
         # OSC 代理，白白记一串发送失败。
+        await asyncio.to_thread(self._stop_motion_tag_relay)
         await asyncio.to_thread(self._stop_chatbox_relay)
         await self._stop_world_context_bridge()
         self._unregister_agent_entries()
@@ -2374,7 +2406,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         )
         return Ok(result)
 
-    @llm_tool(**BODY_GESTURE)
+    # 表达动作改由主对话句首内联 [m: ...] 标签实时驱动，避免额外工具回合延迟与双触发冲突；
+    # 保留方法本体继续供调试面板 debug_command 与 Agent 入口调用。
     async def body_gesture(
         self,
         *,
@@ -2393,7 +2426,6 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             return Ok(await self._invalid(str(exc)))
         return Ok(await self._submit_async("gesture", params))
 
-    @llm_tool(**BODY_EXPRESS)
     async def body_express(
         self,
         *,

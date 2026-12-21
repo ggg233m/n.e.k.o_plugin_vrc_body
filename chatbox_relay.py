@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable, Mapping
 
 from .config import ChatboxRelayConfig
+from .motion_tag_relay import strip_inline_motion_tags
 
 
 # 只有角色真正说出口的记录才允许进聊天框。宿主的 proactive 链路一次性写两条：
@@ -84,14 +85,15 @@ def _record_id(record: Any, *, text: str, timestamp: Any) -> str | None:
 
 
 def _normalize_text(value: Any) -> str:
-    """把记录正文压成单行。
+    """把记录正文压成单行，并防御性剥离可能残余的 ``[m: ...]`` 动作标签。
 
     VRChat 的聊天框不渲染换行——多行文本会被折成一长条，而且换行符照样吃掉
     144 字符的额度。合并空白比让它们原样发出去更接近「她想说一句话」。
     """
     if not isinstance(value, str):
         return ""
-    return " ".join(value.replace("\x00", "").split())
+    cleaned = strip_inline_motion_tags(value.replace("\x00", ""))
+    return " ".join(cleaned.split())
 
 
 class ChatboxRelay:
