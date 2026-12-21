@@ -429,11 +429,19 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         self._body_config = await self._load_config()
         # 预算随配置重建，顺便把上一轮的用量清掉——重载插件不该继承旧窗口。
         self._frame_budget = FrameBudget(self._body_config.vision.frame_max_per_minute)
-        # 重载插件会启动新的感知周期，同时重新建立后端运行时。
+        # 重载插件会启动新的感知周期，同时重新建立后端连接（external 模式下只连不拉起）。
         if self._backend_client:
             await asyncio.to_thread(self._backend_client.stop)
+        client_config = dict(self._raw_config)
+        if not isinstance(client_config.get("backend"), Mapping):
+            client_config["backend"] = {
+                "mode": self._body_config.backend.mode,
+                "url": self._body_config.backend.url,
+                "token": self._body_config.backend.token,
+                "health_timeout_s": self._body_config.backend.health_timeout_s,
+            }
         self._backend_client = BackendClient(
-            self._raw_config,
+            client_config,
             self.config_dir,
             # config_dir 是只读的安装载荷（模型、片段都在里面）；运行时状态必须
             # 落到 SDK 给的数据目录，否则安装目录的文件集会和 plugin.meta.json
@@ -521,7 +529,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 转发器依赖 self._osc，必须放在后端连接建立之后。
         self._start_chatbox_relay()
         self._start_motion_tag_relay()
-        return Ok({"status": "ready", "output_enabled": False})
+        conn = self._backend_client.connection_info() if self._backend_client else {"mode": "none", "reachable": False}
+        return Ok({"status": "ready", "output_enabled": False, "backend": conn})
 
     @lifecycle(id="shutdown")
     async def on_shutdown(self, **_: Any):
@@ -2767,6 +2776,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             "safety_state": snapshot["safety_state"],
             "queue_length": snapshot["queue_length"],
             **snapshot["awareness"],
+            "backend_connection": self._backend_client.connection_info() if self._backend_client else None,
+            "motion_tag_relay": self._motion_tag_relay.snapshot() if self._motion_tag_relay else None,
             "driver_delivery": self._driver_delivery_awareness(snapshot, driver_log),
             "driver_log": driver_log,
             "vrchat_osc": await asyncio.to_thread(self._osc.awareness) if self._osc else {

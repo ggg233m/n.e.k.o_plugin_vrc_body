@@ -89,6 +89,16 @@ enabled = true
 auto_start = false
 timeout = 60.0
 
+# 插件外壳与身体/导航后端完全解耦：默认 external 模式直接连向独立运行的后端服务
+# （如 `backend/process.py --port 48912 --token dev`），插件不拉起、不关闭后端进程，
+# 且后端可任意先后启停自动重连。环境变量 NEKO_VRC_BODY_BACKEND_MODE /
+# NEKO_VRC_BODY_BACKEND_URL / NEKO_VRC_BODY_BACKEND_TOKEN 可覆盖此处配置。
+[backend]
+mode = "external"
+url = "http://127.0.0.1:48912"
+token = "dev"
+health_timeout_s = 1.5
+
 [anyadance]
 host = "127.0.0.1"
 port = 39570

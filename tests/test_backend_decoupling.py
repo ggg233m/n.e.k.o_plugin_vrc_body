@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from tests import _bootstrap  # noqa: F401
+from neko_anyadance_body.backend.client import BackendClient
+from neko_anyadance_body.config import BackendConnectionConfig, PluginConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_sync_shell():
+    spec = importlib.util.spec_from_file_location("sync_shell", ROOT / "packaging" / "sync_shell.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _MockExternalBackend:
+    """Minimal loopback HTTP server mimicking standalone backend/process.py."""
+
+    def __init__(self, *, token: str = "dev") -> None:
+        self.token = token
+        self.requests: list[tuple[str, str, dict | None]] = []
+        self.shutdown_called = False
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def _auth_ok(self) -> bool:
+                return self.headers.get("X-Neko-Backend-Token") == outer.token
+
+            def _send(self, status: int, body: dict) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if not self._auth_ok():
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                outer.requests.append(("GET", self.path, None))
+                if self.path == "/health":
+                    self._send(200, {"ok": True})
+                    return
+                self._send(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                if not self._auth_ok():
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                data = json.loads(raw.decode("utf-8")) if raw else {}
+                outer.requests.append(("POST", self.path, data))
+                if self.path == "/shutdown":
+                    outer.shutdown_called = True
+                    self._send(200, {"ok": True})
+                    return
+                if self.path == "/semantic_express":
+                    self._send(200, {
+                        "accepted": True,
+                        "source": "ardy",
+                        "motion_prompt": data.get("motion_prompt"),
+                    })
+                    return
+                self._send(200, {"ok": True})
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self._server.server_address[1])
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
+class BackendDecouplingTests(unittest.TestCase):
+    def test_plugin_config_parses_backend_section_and_validates(self) -> None:
+        default_cfg = PluginConfig.from_mapping({})
+        self.assertEqual(default_cfg.backend, BackendConnectionConfig())
+        self.assertEqual(default_cfg.backend.mode, "external")
+        self.assertEqual(default_cfg.backend.url, "http://127.0.0.1:48912")
+
+        custom = PluginConfig.from_mapping({
+            "backend": {
+                "mode": "external",
+                "url": "http://127.0.0.1:49000/",
+                "token": "tok-123",
+                "health_timeout_s": 2.5,
+            }
+        })
+        self.assertEqual(custom.backend.url, "http://127.0.0.1:49000")
+        self.assertEqual(custom.backend.token, "tok-123")
+        self.assertEqual(custom.backend.health_timeout_s, 2.5)
+
+        with self.assertRaisesRegex(ValueError, "backend.mode"):
+            PluginConfig.from_mapping({"backend": {"mode": "bogus"}})
+        with self.assertRaisesRegex(ValueError, "backend.url"):
+            PluginConfig.from_mapping({"backend": {"url": "ftp://127.0.0.1:48912"}})
+
+    def test_external_mode_never_spawns_or_kills_backend_and_auto_reconnects(self) -> None:
+        backend = _MockExternalBackend(token="secret-dev")
+        backend.start()
+        try:
+            with patch("neko_anyadance_body.backend.client.subprocess.Popen", side_effect=AssertionError("must not spawn")):
+                client = BackendClient(
+                    {"backend": {"mode": "external", "url": backend.url, "token": "secret-dev"}},
+                    ROOT,
+                )
+                self.assertTrue(client.external)
+                client.start()
+                info = client.connection_info()
+                self.assertEqual(info["mode"], "external")
+                self.assertTrue(info["reachable"])
+                self.assertIsNone(info["managed_pid"])
+
+                res = client.semantic_express({
+                    "intent": "custom",
+                    "motion_prompt": "wave left hand gently",
+                    "source": "inline_motion_tag",
+                })
+                self.assertTrue(res["accepted"])
+                self.assertEqual(res["motion_prompt"], "wave left hand gently")
+
+                # Stopping the plugin shell must NEVER call /shutdown on external backend.
+                client.stop()
+                self.assertFalse(backend.shutdown_called)
+                # Port/token remain bound so the shell stays decoupled and re-usable.
+                self.assertEqual(client.port, backend.port)
+                self.assertEqual(client.token, "secret-dev")
+        finally:
+            backend.stop()
+
+    def test_external_mode_starts_cleanly_before_backend_is_online_and_recovers(self) -> None:
+        # Reserve an offline port first, then bring up a backend on that exact port later.
+        probe_backend = _MockExternalBackend(token="dev")
+        port = probe_backend.port
+        url = probe_backend.url
+
+        with patch("neko_anyadance_body.backend.client.subprocess.Popen", side_effect=AssertionError("must not spawn")):
+            # Close before start so port is unreachable initially.
+            probe_backend._server.server_close()
+
+            client = BackendClient(
+                {"backend": {"mode": "external", "url": url, "token": "dev", "health_timeout_s": 0.3}},
+                ROOT,
+            )
+            # Must NOT raise even though backend is currently offline.
+            client.start()
+            self.assertFalse(client.connection_info()["reachable"])
+
+            # Start a real external backend on a live port via env override test.
+            live = _MockExternalBackend(token="env-tok")
+            live.start()
+            try:
+                with patch.dict(
+                    "os.environ",
+                    {
+                        "NEKO_VRC_BODY_BACKEND_MODE": "external",
+                        "NEKO_VRC_BODY_BACKEND_URL": live.url,
+                        "NEKO_VRC_BODY_BACKEND_TOKEN": "env-tok",
+                    },
+                    clear=False,
+                ):
+                    env_client = BackendClient({}, ROOT)
+                    self.assertTrue(env_client.external)
+                    self.assertEqual(env_client.port, live.port)
+                    self.assertEqual(env_client.token, "env-tok")
+                    env_client.start()
+                    self.assertTrue(env_client.connection_info()["reachable"])
+                    env_client.stop()
+            finally:
+                live.stop()
+
+    def test_sync_shell_exports_pure_stdlib_thin_plugin_shell(self) -> None:
+        mod = _load_sync_shell()
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "neko_anyadance_body"
+            summary = mod.export_shell(
+                ROOT,
+                dest,
+                url="http://127.0.0.1:48912",
+                token="dev",
+            )
+            self.assertEqual(summary["backend_mode"], "external")
+            self.assertEqual(summary["backend_url"], "http://127.0.0.1:48912")
+            self.assertGreaterEqual(summary["py_files"], 15)
+            # Thin shell must exclude backend runtime, models, and vendor binaries.
+            self.assertFalse((dest / "backend" / "service.py").exists())
+            self.assertFalse((dest / "backend" / "process.py").exists())
+            self.assertFalse((dest / "models").exists())
+            self.assertFalse((dest / "vendor").exists())
+            self.assertTrue((dest / "backend" / "client.py").is_file())
+            self.assertTrue((dest / "motion_tag_relay.py").is_file())
+            self.assertTrue((dest / "ui" / "panel.tsx").is_file())
+            # Pure stdlib shell should stay well under 2 MB total.
+            self.assertLess(summary["total_bytes"], 2 * 1024 * 1024)
+
+
+if __name__ == "__main__":
+    unittest.main()

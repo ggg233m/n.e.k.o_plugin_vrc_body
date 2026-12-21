@@ -164,6 +164,21 @@ class VrchatOscConfig:
 
 
 @dataclass(frozen=True)
+class BackendConnectionConfig:
+    """插件外壳连接独立身体后端的配置。
+
+    - ``external``：插件外壳与后端完全解耦，仅通过 HTTP 连向已独立运行的
+      ``backend/process.py``，不拉起也不关闭后端进程，支持后端随时重启自动重连。
+    - ``managed``：旧式托管模式，由插件在启动时自行拉起本地子进程。
+    """
+
+    mode: str = "external"
+    url: str = "http://127.0.0.1:48912"
+    token: str = "dev"
+    health_timeout_s: float = 1.5
+
+
+@dataclass(frozen=True)
 class ChatboxRelayConfig:
     """把宿主对话轮转发到 VRChat 聊天框。
 
@@ -590,6 +605,7 @@ class PluginConfig:
     clip_max_frames: int = 18000
     clip_max_duration_seconds: float = 300.0
     behavior: BehaviorConfig = BehaviorConfig()
+    backend: BackendConnectionConfig = BackendConnectionConfig()
     vmc_idle: VmcIdleConfig = VmcIdleConfig()
     ardy: ArdyMotionConfig = ArdyMotionConfig()
     vrchat_osc: VrchatOscConfig = VrchatOscConfig()
@@ -612,6 +628,7 @@ class PluginConfig:
         motion = _section(root, "motion")
         clips = _section(root, "clips")
         behavior = _section(root, "behavior")
+        backend = _section(root, "backend")
         vmc_idle = _section(root, "vmc_idle")
         ardy = _section(root, "ardy")
         vrchat_osc = _section(root, "vrchat_osc")
@@ -1179,6 +1196,28 @@ class PluginConfig:
             default_prompt=ardy_prompt,
         )
 
+        backend_mode = str(backend.get("mode", "external")).strip().lower() or "external"
+        if backend_mode not in {"external", "managed"}:
+            raise ValueError("backend.mode must be 'external' or 'managed'")
+        backend_url = str(backend.get("url", "http://127.0.0.1:48912")).strip().rstrip("/")
+        if not backend_url.lower().startswith(("http://", "https://")) or "\x00" in backend_url:
+            raise ValueError("backend.url must be an http(s) URL")
+        backend_token = str(backend.get("token", "dev")).strip()
+        if not backend_token or "\x00" in backend_token:
+            raise ValueError("backend.token must not be empty")
+        backend_config = BackendConnectionConfig(
+            mode=backend_mode,
+            url=backend_url,
+            token=backend_token,
+            health_timeout_s=_finite_float(
+                backend.get("health_timeout_s"),
+                1.5,
+                minimum=0.2,
+                maximum=15.0,
+                name="backend.health_timeout_s",
+            ),
+        )
+
         return cls(
             host=host,
             port=_bounded_int(anyadance.get("port"), 39570, minimum=1, maximum=65535, name="anyadance.port"),
@@ -1190,6 +1229,7 @@ class PluginConfig:
             clip_max_frames=_bounded_int(clips.get("max_frames"), 18000, minimum=1, maximum=100000, name="clips.max_frames"),
             clip_max_duration_seconds=_finite_float(clips.get("max_duration_seconds"), 300.0, minimum=0.1, maximum=3600.0, name="clips.max_duration_seconds"),
             behavior=behavior_config,
+            backend=backend_config,
             vmc_idle=vmc_idle_config,
             ardy=ardy_config,
             vrchat_osc=osc_config,

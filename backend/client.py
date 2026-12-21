@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 
@@ -40,6 +40,23 @@ def _free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _parse_backend_url(url: str) -> tuple[str, str, int, str]:
+    parsed = urlparse(str(url or "").strip())
+    scheme = (parsed.scheme or "http").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"unsupported backend URL scheme: {scheme!r}")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError(f"backend URL missing host: {url!r}")
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    if not (1 <= int(port) <= 65535):
+        raise ValueError(f"invalid backend URL port: {port!r}")
+    base_path = (parsed.path or "").rstrip("/")
+    return scheme, host, int(port), base_path
+
+
 @dataclass(frozen=True)
 class RemoteOscConfig:
     enabled: bool = True
@@ -47,7 +64,13 @@ class RemoteOscConfig:
 
 
 class BackendClient:
-    """启动一个后端子进程并与其通信。"""
+    """连接独立运行或本机托管的身体后端服务。
+
+    - ``external`` 模式（推荐解耦形态）：仅作为纯 HTTP 客户端连接到已经独立运行
+      的后端（如 ``http://127.0.0.1:48912``），不拉起子进程、不在插件退出时关闭
+      后端，且支持后端任意先后启停自动重连。
+    - ``managed`` 模式（兼容旧行为）：由客户端自行拉起并托管一个本地后端子进程。
+    """
 
     def __init__(
         self,
@@ -63,8 +86,50 @@ class BackendClient:
         # 被迫改走隔离扫描 worker。详见 BackendService.__init__ 的注释。
         self.state_dir = str(state_dir) if state_dir is not None else str(config_dir)
         self.logger = logger
-        self.port = 0
-        self.token = ""
+
+        backend_raw = self.config_data.get("backend")
+        backend_cfg = backend_raw if isinstance(backend_raw, Mapping) else {}
+        env_mode = os.environ.get("NEKO_VRC_BODY_BACKEND_MODE", "").strip().lower()
+        env_url = os.environ.get("NEKO_VRC_BODY_BACKEND_URL", "").strip()
+        env_token = os.environ.get("NEKO_VRC_BODY_BACKEND_TOKEN", "").strip()
+
+        cfg_mode = str(backend_cfg.get("mode") or "").strip().lower()
+        cfg_url = str(backend_cfg.get("url") or "").strip()
+        cfg_token = str(backend_cfg.get("token") or "").strip()
+        try:
+            raw_health_timeout = float(backend_cfg.get("health_timeout_s", 1.5))
+        except (TypeError, ValueError):
+            raw_health_timeout = 1.5
+        self.health_timeout_s = min(15.0, max(0.2, raw_health_timeout))
+
+        if env_mode in {"external", "managed"}:
+            resolved_mode = env_mode
+        elif env_url:
+            resolved_mode = "external"
+        elif cfg_mode in {"external", "managed"}:
+            resolved_mode = cfg_mode
+        elif cfg_url:
+            resolved_mode = "external"
+        else:
+            # 保持空配置单元测试的托管子进程默认语义不变；实际插件通过 plugin.toml
+            # 里的 [backend] mode="external" 走完全解耦路径。
+            resolved_mode = "managed"
+
+        self.mode: str = resolved_mode
+        self.external: bool = resolved_mode == "external"
+        self.scheme: str = "http"
+        self.host: str = "127.0.0.1"
+        self.base_path: str = ""
+        self.port: int = 0
+        self.token: str = ""
+        self._last_health_ok: bool = False
+
+        if self.external:
+            resolved_url = env_url or cfg_url or "http://127.0.0.1:48912"
+            resolved_token = env_token or cfg_token or "dev"
+            self.scheme, self.host, self.port, self.base_path = _parse_backend_url(resolved_url)
+            self.token = resolved_token
+
         self.process: subprocess.Popen[Any] | None = None
         self._stderr_lines: deque[str] = deque(maxlen=64)
         self._stderr_thread: threading.Thread | None = None
@@ -95,9 +160,54 @@ class BackendClient:
         self.ardy = RemoteArdy(self)
         self._request_lock = threading.RLock()
 
+    @property
+    def base_url(self) -> str:
+        if not self.port:
+            return ""
+        return f"{self.scheme}://{self.host}:{self.port}{self.base_path}"
+
+    def connection_info(self) -> dict[str, Any]:
+        proc = self.process
+        managed_pid = proc.pid if (proc is not None and proc.poll() is None) else None
+        return {
+            "mode": self.mode,
+            "external": self.external,
+            "url": self.base_url,
+            "host": self.host,
+            "port": self.port,
+            "reachable": bool(self._last_health_ok),
+            "managed_pid": managed_pid,
+        }
+
     def start(self, *, timeout_s: float = 10.0, _retry: int = 0) -> None:
+        if self.external:
+            # 外部独立后端模式：绝不拉起子进程；做一次非阻断健康探测，即使后端尚未启动
+            # 也保留客户端与代理绑定，等后端启动或重启后自动连通。
+            probe_timeout = min(max(0.2, float(self.health_timeout_s)), max(0.2, float(timeout_s)))
+            try:
+                response = self.request("GET", "/health", timeout_s=probe_timeout)
+                self._last_health_ok = bool(response.get("ok") is True)
+                if self.logger is not None:
+                    self.logger.info(
+                        "Connected to external AnyaDance backend at %s (ok=%s)",
+                        self.base_url,
+                        self._last_health_ok,
+                    )
+            except Exception as exc:
+                self._last_health_ok = False
+                if self.logger is not None:
+                    self.logger.warning(
+                        "External AnyaDance backend not ready yet at %s (%s); will auto-connect once online",
+                        self.base_url,
+                        exc,
+                    )
+            return
+
         if self.process is not None and self.process.poll() is None:
             return
+        self.scheme = "http"
+        self.host = "127.0.0.1"
+        self.base_path = ""
         self.port = _free_loopback_port()
         self.token = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii")
         encoded_config = base64.urlsafe_b64encode(
@@ -150,6 +260,7 @@ class BackendClient:
             try:
                 response = self.request("GET", "/health", timeout_s=0.5)
                 if response.get("ok") is True:
+                    self._last_health_ok = True
                     return
             except Exception as exc:
                 last_error = exc
@@ -197,6 +308,11 @@ class BackendClient:
             return
 
     def stop(self) -> None:
+        if self.external:
+            # 解耦约束：插件关闭或重载时只释放本侧连接，绝不向外部独立后端发 /shutdown。
+            self._close_fast_connection()
+            self._last_health_ok = False
+            return
         process = self.process
         self.process = None
         if process is None:
@@ -271,15 +387,20 @@ class BackendClient:
                 try:
                     connection = self._fast_connection
                     if connection is None:
-                        connection = http.client.HTTPConnection(
-                            "127.0.0.1",
+                        conn_cls = (
+                            http.client.HTTPSConnection
+                            if self.scheme == "https"
+                            else http.client.HTTPConnection
+                        )
+                        connection = conn_cls(
+                            self.host,
                             self.port,
                             timeout=timeout_s,
                         )
                         self._fast_connection = connection
                     else:
                         connection.timeout = timeout_s
-                    connection.request(method, path, body=body, headers=headers)
+                    connection.request(method, f"{self.base_path}{path}", body=body, headers=headers)
                     response = connection.getresponse()
                     raw = response.read()
                     try:
@@ -295,6 +416,7 @@ class BackendClient:
                         raise BackendUnavailable(str(message))
                     if "error" in value and len(value) == 1:
                         raise BackendUnavailable(str(value["error"]))
+                    self._last_health_ok = True
                     return value
                 except BackendUnavailable:
                     raise
@@ -348,7 +470,7 @@ class BackendClient:
             raise BackendUnavailable("backend is not started")
         body = None if payload is None else json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
         request = Request(
-            f"http://127.0.0.1:{port}{path}",
+            f"{self.scheme}://{self.host}:{port}{self.base_path}{path}",
             data=body,
             method=method,
             headers={
@@ -392,6 +514,7 @@ class BackendClient:
             raise BackendUnavailable("backend returned a non-object response")
         if "error" in value and len(value) == 1:
             raise BackendUnavailable(str(value["error"]))
+        self._last_health_ok = True
         return value
 
 
