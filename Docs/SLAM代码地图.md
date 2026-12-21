@@ -1,24 +1,28 @@
 # SLAM 代码地图（2026-09-30 重写）
 
-> **本文已重写。** 原版（2026-09-23）描述的"两条 SLAM 路线"里，**在线单目 SLAM 那一条的实现在
+> ⚠️ **2026-12-22 已过时：本文为 10-09 代码地图，在线链路已在 11–12 月重构；现行见 [NavMesh-Agent工具面与当前能力（现行）](NavMesh-Agent工具面与当前能力（现行）.md)。**
+> 以下保留 2026-10 初的代码地图作历史溯源；在线部分多处已变化，凡与现行文档/代码冲突以现行文档和代码为准。
+> 特别提醒：在线深度默认已是 LAS2-M（XPU；不可用才回退 SGBM），新增 `nav_obb.py` / `nav_semantic.py` / `nav_semantic_vlm.py` / `las2_aoti.py` / `stereo_backend.py` / `stereo_worker.py` / `vrchat_log.py` / `ardy_bridge.py` / `ardy_retarget.py` 等链路；`.slam_probe/offline_probe/` 已于 2026-12-18 不存在。
+
+> **本文已重写（历史说明）。** 原版（2026-09-23）描述的"两条 SLAM 路线"里，**在线单目 SLAM 那一条的实现在
 > 之后的重构中被整体删除**（`slam_core.py` / `live_mapping.py` / `relocalization.py` /
 > `online_pose.py` / `nav_plan.py` / `nav_target.py` / `route_executor.py` / `realtime_depth.py` /
 > `relocalization_observer.py` —— 源码已删，仅剩孤儿 `.pyc`，因此原版多处已失效）。
 > 原版全文见 git `688e420` 之前的历史。
 >
-> **权威口径与 21 组冲突登记见 [`Docs/README.md`](README.md)。** 本文只描述**现状**。
-> ⚠️ 2026-10-04 复核：§三「活跃链」表**漏了** 2026-10 起上线的 `nav_xsession.py`（跨会话 P0 主体，默认开）、
-> `nav_bow.py`、`nav_memory.py`，已补入 `Docs/README.md` §二 权威矩阵。
+> **本文为 2026-10-09 历史快照**（原先“本文只描述现状”的说法已不成立）；当前索引、权威矩阵与冲突登记见 [`Docs/README.md`](README.md) 与 [`Docs/CONFLICTS.md`](CONFLICTS.md)。
+> 2026-10-04 曾复核补入 `nav_xsession.py`、`nav_bow.py`、`nav_memory.py`；这些仍属于历史记录。
 
 ---
 
-## 一、一句话结论
+## 一、一句话结论（2026-10-09 时点）
 
-1. **现在不是"两套 SLAM"**，是**一条离线 2.5D 流水线 + 一条在线 navmesh**，
-   而且两者的产物**至今没有绑定**（"去某地点"因此无入口）。
-2. **`.slam_probe` 不能删 —— 但理由变了**：**不是** backend 运行期 `import` 它
+1. **当时不是"两套 SLAM"**，是**一条离线 2.5D 流水线 + 一条在线 navmesh**，
+   而且两者的产物在当时**没有绑定**（当时“去某地点”因此无入口；2026-12 已有新工具面，见顶部横幅）。
+2. **当时记录 `.slam_probe` 不能删 —— 但理由变了**：**不是** backend 运行期 `import` 它
    （实扫证明那个依赖是 **0**），而是**未迁移的半条流水线 + 全部录制素材都在里面，且它被 gitignore**。
-3. **项目自有目录内的文件重名只剩 2 组**，其中 **1 组是真隐患**（见 §四）。
+   （2026-12-22：`.slam_probe/offline_probe/` 已不在磁盘，详见顶部横幅与 §五更新。）
+3. **项目自有目录内的文件重名只剩 2 组**，其中 **1 组是真隐患**（见 §四；均为当时快照）。
 4. **`world model` 一词在本仓库有三个含义**，新增代码**不要再用它**（见 §四）。
 
 ---
@@ -27,16 +31,16 @@
 
 | | **路线 A：离线 2.5D 经验图** | **路线 B：在线 navmesh** |
 |---|---|---|
-| 代码 | `research/recorder/` + `.slam_probe/offline_probe/recorder/` | `backend/nav_online.py`、`nav_mapping.py`、`nav_loop.py`、`nav_grid.py`、`nav_follow.py` |
-| 输入 | OBS 录像 + OSC + HMD | **镜像双目 SGBM** + OSC 速度 + HMD 朝向 |
+| 代码 | `research/recorder/` + `.slam_probe/offline_probe/recorder/`（后者 2026-12-18 已不在磁盘） | `backend/nav_online.py`、`nav_mapping.py`、`nav_loop.py`、`nav_grid.py`、`nav_follow.py`；11–12 月新增 `nav_semantic.py`、`nav_semantic_vlm.py`、`nav_obb.py`、`vrchat_log.py`、`stereo_backend.py` 等 |
+| 输入 | OBS 录像 + OSC + HMD | **镜像双目（默认 LAS2-M，XPU；缺依赖回退 SGBM）** + OSC 速度 + HMD 朝向 |
 | 位姿 | 航位推算（`backend/pose_math.py`）+ 位姿图 | 20 Hz 航位推算 + `nav_loop.LoopCloser`（ORB+PnP，**只修平移**，朝向来自 HMD） |
 | 产物 | `topo_map` / `nav_map.json` / `world_model.json` / 2.5D 障碍层 | 三态栅格（free/obstacle/unknown）+ navmesh |
 | 接线 | **离线跑，人工触发**（入口 `map_from_capture.py`） | **已接进后端**：`service.py` 构造 `OnlineNavigator`，11 处调用 |
-| HTTP | 无 | `GET /worldmodel/navmesh`、`POST /worldmodel/navmesh/{start,stop,goto,explore,cancel}` |
-| 状态 | 主样本 `20260920-233456` 验收 **pass**（21 节点 / 20 边），manifest 为 `degraded` | 局部建图跑通；**跨会话检索 ✅ / 采纳下游消费 ❌**（2026-10-04 更正，见 `Docs/CONFLICTS.md` **C18**） |
+| HTTP | 无 | `GET /worldmodel/navmesh`、`POST /worldmodel/navmesh/{start,stop,goto,explore,cancel}`；12 月新增 `brief`、`act`、`context`、`events`、`som`、`recall_kf`、`find_and_goto`、`follow` 等（现行清单见新文档） |
+| 状态 | 主样本 `20260920-233456` 验收 **pass**（21 节点 / 20 边），manifest 为 `degraded` | 局部建图跑通；跨会话检索、自动采纳与下游消费已接通（10-04 的旧记法见 `Docs/CONFLICTS.md` **C18**） |
 
-**两条路线各有坐标系与尺度、没有绑定** —— 这是当前最大的结构洞。
-详见 [`Docs/自动到达能力差距清单.md`](自动到达能力差距清单.md)（2026-09-30 已重写）。
+**两条路线各有坐标系与尺度、没有绑定** —— 这是 2026-10-09 当时的判断；现行在线导航已可用语义地标/区域/前沿/玩家入口做地点级 goto，详见新文档。
+详见历史文档 [`Docs/自动到达能力差距清单.md`](自动到达能力差距清单.md)（顶部已加历史横幅）。
 
 ---
 
@@ -47,13 +51,16 @@
 | **采集（桌面/窗口）** | `backend/wgc_capture.py`（**遗留，决定移除**）、`backend/vision.py`（`WgcWindowFrameSource` / `desktop_mirror` / mss / dxcam 四种源） | 2D 帧 |
 | **采集（双目镜像）** | `backend/openvr_mirror.py`（`MirrorEye`、`read_stereo`、`projection_intrinsics`） | SteamVR 合成器镜像纹理，两眼同帧；GPU mip 降采样 |
 | **时间基准** | `backend/time_alignment.py`；`research/tools/estimate_video_offset.py`；`.slam_probe/.../recorder/time_align_check.py` | 视频↔OSC↔HMD 统一单调钟 |
-| **深度** | **在线**：`backend/nav_mapping.py` 的 `make_sgbm` / `stereo_disparity` / `stereo_points`（**backend 内没有任何深度模型**）；**离线**：`recorder/openvino_depth_probe.py` + Depth Anything V2 | 视差 → 点 → 栅格 |
+| **深度** | **在线**：`backend/stereo_backend.py`（`stereo_backend="las2"` 默认 LAS2-M，XPU；缺少 `.venv_las`/torch/权重时回退 SGBM）；`backend/stereo_worker.py` 子进程；`backend/las2_aoti.py` 优先加载 AOTInductor `.pt2`，缺失才 `torch.compile`；`backend/nav_mapping.py` 仍做 SGBM 点云/栅格处理。**离线**：`recorder/openvino_depth_probe.py` + Depth Anything V2（历史离线链，非在线）。 | 视差 → 点 → 栅格 |
 | **在线建图** | `backend/nav_mapping.py`（关键帧增量三态栅格）、`nav_grid.py`（`FREE`/`OCC`/`UNK`、`GridMeta`）、`nav_online.py`（`OnlineNavigator`：位姿 / 关键帧 / 控制 / 快照） | 首访世界边走边建 |
+| **在线语义层（11–12 月新增，默认关）** | `backend/nav_obb.py`（3D OBB 几何核心）、`nav_semantic.py`（增量 3D 语义地图）、`nav_semantic_vlm.py`（云端 VLM worker）；`nav_online.py` 的 `annotate_first_person_som` / `spatial_context` / `find_and_goto` | 3D 地标、房间区、危险区与镜面护栏；配置见语义运维现行文档 |
 | **回环** | `backend/nav_loop.py`（`LoopCloser`） | ORB 互最近邻 → 候选关键帧双目 3D 点 + 当前帧 2D → `solvePnPRansac` + LM；**HMD 相对 yaw 一致性是最强外点过滤** |
 | **航位推算数学** | `backend/pose_math.py` | **唯一实现**（纯 `math`，无 numpy）。⚠️ **在线 navmesh 不经过它**，见其 docstring |
-| **规划 / 跟随** | `backend/nav_follow.py`（跟随器）；`backend/navigator.py`（LLM 侧 10 Hz 闭环 + 卡墙判据） | 局部移动 |
+| **规划 / 跟随** | `backend/nav_online.py` 的 `follow_player`（10 Hz 社交跟随）、`find_and_goto`、`navmesh_act` 门面；`nav_follow.py`（路径跟随器，仍供 `nav_online` 使用）；`backend/navigator.py`（LLM 侧 10 Hz `LocalNavigator` 闭环，与 navmesh 驱动互斥） | 局部移动 / 跟随 |
 | **世界状态** | `backend/world_state.py`、根目录 `world_salience.py` | 实体/事件账本 + 唤醒分级 |
 | **世界身份** | `backend/world_model.py` | **W1：当前在哪个世界** + 启停骨架；按世界分区记忆路径 |
+| **世界日志 / 玩家名单** | `backend/vrchat_log.py`（`VRChatLogWatcher`，读 `output_log_*.txt`，`VRC_LOG_DIR` 可覆盖目录） | 权威房间/玩家名单与 `vrchat:player:*` 实体；供 `brief.players` 和空房误检抑制 |
+| **运动生成 / 重定向（12 月新增，默认关）** | `backend/ardy_bridge.py`（ARDY Core40 桥、VMC 回退、预取/交叉淡化）、`backend/ardy_retarget.py`（27 关节 FK → 六点重定向） | 生成式全身动作；见 ARDY 现行文档 |
 | **感知** | `backend/local_perception.py`（检测器）、`reid_embedder.py`（OSNet）、`traversability.py` | 人 / 可通行性 |
 | **可视化** | `GET /worldmodel/navmesh` → `grid_view()`（栅格 PNG + 像素↔世界米换算）、前端 `ui/navmesh.js`；离线 `recorder/map_preview.py` + HTML | 地图预览 |
 | **回归门 / 工具** | `research/tools/regression_place_identity.py`、**`import_audit.py`**（AST 跨根依赖审计）、**`doc_health.py`**（文档体检） | 防复发 |
@@ -61,6 +68,7 @@
 `map_from_capture.py` 用 **subprocess** 串起离线那一串（不是 import）：
 `estimate_video_offset → scale_calib → build_topo_map → place_group → loop_verify → pose_graph → nav_map → obstacle_map_2d → check_pointcloud_orientation → map_preview → world_model_build`。
 ⚠️ 迁移曾把它打断（两个步骤的目标脚本已迁走），已于 2026-09-29 修复并按脚本所在目录解析。
+⚠️ **2026-12-18 起 `.slam_probe/offline_probe/`（含旧 recorder）已不在磁盘**；以上离线脚本路径与演示只作为历史记录，不再作为当前可运行入口。
 
 ---
 
@@ -109,6 +117,8 @@
 
 ## 五、🔴 为什么 `.slam_probe` 不能删（理由已更正）
 
+> **2026-12-22 更新**：本节是 2026-09-29 的存档理由；2026-12-18 后 `.slam_probe/offline_probe/`（含 `ARCHIVED.md` 与旧 recorder）已从磁盘移除，仅 `.slam_probe/` 的其他外部探针目录可能仍在。当前清点见 `Docs/CONFLICTS.md` C33；不要据本节去找已不存在的离线路径。
+
 **原版的理由是错的。** 它说"`backend/` 有 4～5 个模块运行时去 `.slam_probe` import"，
 举的证据（`backend/live_mapping.py:22-31`、`backend/nav_plan.py`、`backend/realtime_depth.py`、
 `backend/offline_route_replay.py`、`backend/relocalization_observer.py`）**全部不存在**。
@@ -154,6 +164,8 @@
 ---
 
 ## 七、建议（按价值排序）
+
+> 以下是 2026-10-09 的历史建议，不是当前待办；跨会话检索等已落地，现行工作在 [NavMesh-Agent工具面与当前能力（现行）](NavMesh-Agent工具面与当前能力（现行）.md)。
 
 1. **P0：跨会话重定位** —— 给 `nav_loop.LoopCloser` 补**全局地点检索入口**
    （`_candidates()` 现在只按会话内路径距离取候选）。**保留** ORB+PnP 与 HMD 一致性门。

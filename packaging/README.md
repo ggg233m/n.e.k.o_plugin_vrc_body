@@ -19,7 +19,8 @@ uv pip install --python <Python3.11路径> --target vendor --require-hashes --on
 读取 `build/package-verification.json` 的 `installed_plugin`，再用无第三方库的 Python 3.11 验证安装结果：
 
 ```powershell
-<干净Python路径> -I -S -B packaging/verify_runtime.py <installed_plugin路径>
+<干净Python路径> -I -S -B packaging/verify_runtime.py <installed_plugin路径> `
+  --host-site-packages <宿主venv\Lib\site-packages>
 ```
 
 > ⚠️ 该目录是**临时验证产物**：下一次运行 `build_neko.py` 会被自动清理
@@ -27,5 +28,5 @@ uv pip install --python <Python3.11路径> --target vendor --require-hashes --on
 > **`verify_runtime.py` 必须在本次构建之后、下次构建之前运行**，
 > 否则 `installed_plugin` 指向的路径已经不存在。
 
-`-I -S` 禁用用户目录和系统 site-packages，只允许后端入口加载包内 vendor。
+`-I -S` 禁用用户目录和系统 site-packages；脚本随后只追加 `--host-site-packages` 指定的宿主目录。验证要求 numpy/PIL/cv2/dxcam/websocket/winrt 来自包内 `vendor/`，而 `onnxruntime` 必须来自宿主且不能出现在 vendor 中（两份 DLL 同时加载会冲突）。
 该验证不启动屏幕捕获，不输出设备控制指令；完成后停止测试后端。

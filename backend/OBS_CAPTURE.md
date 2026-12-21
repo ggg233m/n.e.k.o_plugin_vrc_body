@@ -11,7 +11,7 @@
 3. 后端选择 `ObsVirtualCameraFrameSource`，指定 `camera_index`（`-1` 会探测
    前 8 个设备）。Windows 通常优先使用 DirectShow；也可显式指定 `dshow`
    或 `msmf`。
-4. 安装可选依赖：`opencv-python`。它不会成为插件的硬依赖。
+4. 使用项目依赖中的 OpenCV（`opencv-contrib-python-headless`），不需要另行安装 `opencv-python`；OBS 桥本身是可选的采集路径。
 
 该适配器有一个独立读取线程，只保留最新帧；视觉模型慢时会丢旧帧，不会积压。
 它的延迟取决于 OBS、摄像头驱动和模型，不能保证零延迟。`status()` 中的
@@ -31,8 +31,9 @@ ObsWebSocketFrameSource(
 )
 ```
 
-它调用 `GetSourceScreenshot`，每次 `read()` 只取得一张最新截图，依赖可选的
-`websocket-client` 和 `opencv-python`（或 Pillow）解码。截图编码和 websocket
+它调用 `GetSourceScreenshot`，每次 `read()` 只取得一张最新截图，使用项目依赖的
+`websocket-client` 与 OpenCV 解码（`websocket-client` 已在 `pyproject.toml` 中声明，
+不是需要单独安装的可选件；是否启用由 OBS 桥配置决定）。截图编码和 websocket
 往返会增加延迟，因此不建议作为高频导航主链路；它更适合观察模式或虚拟摄像头
 不可用时的兼容回退。密码不会出现在 `status()` 中。
 

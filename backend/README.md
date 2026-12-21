@@ -7,7 +7,7 @@
 ## 内容
 
 - `service.py` 持有长期运行的调度器、AnyaDance UDP 输出、VMC 待机中转、
-  VRChat OSC、驱动遥测、动作片段加载和世界状态。
+  可选的 ARDY 动作桥接、VRChat OSC、VRChat 日志追踪、驱动遥测、动作片段加载和世界状态。
 - `process.py` 通过带认证的本机回环 HTTP 暴露服务。它支持 JSON/TOML 配置文件，
   可用 `--offline`/`--dry-run` 关闭 VMC、VRChat OSC、驱动遥测和 AnyaDance UDP，
   直接启动开发后端；完全省略配置时也默认使用该安全模式。
@@ -39,22 +39,21 @@
   依赖时伪造检测。外部 detector 只需实现 `status()` 与
   `observe(frame, now=...)`，再通过 `BackendService.attach_vision()` 注入。
   worker 使用有界 latest-frame 队列，掉帧优先于堆积，不进入 120 Hz 控制线程。
-- `MssFrameSource`/`DxcamFrameSource` 是可选桌面采集器，依赖懒加载；没有捕获库或
-  Pillow/numpy
-  时后端仍可启动并报告 `available=false`。不要从兄弟插件项目导入截图服务，避免
-  把 SDK 依赖带回独立后端。
+- `MssFrameSource` 保持按需懒加载（`mss` 未列入项目正式依赖）；`DxcamFrameSource` 使用
+  `pyproject.toml` 已声明的 `dxcam[winrt]`。缺少对应捕获库时后端仍可启动，并在采集
+  状态中报告 `available=false`。不要从兄弟插件项目导入截图服务，避免把 SDK 依赖带回独立后端。
 
-## 采集环境（真机实测，2026-08-21）
+## 采集环境
 
-后端必须跑在仓库根目录的 `.venv`（Python 3.11.11）。该环境里
-**`onnxruntime` 有、`mss` 和 `cv2` 没有**，因此：
+独立后端以仓库根目录 `.venv` 为准（当前解释器为 CPython 3.12.9；实际版本与已装包以
+`.venv\Scripts\python.exe` 为准）。当前 `.venv` 里 `onnxruntime`、`cv2`
+（`opencv-contrib-python-headless`）和 `dxcam` 可用，`mss` 未安装；不要用系统 Python 跑探针，
+否则采集/检测结果不可比。`onnxruntime` 由宿主 Python 环境提供、不进插件 `vendor/`
+（见 `INSTALL.md`）。
 
-- `DesktopMirrorFrameSource` 名义上是「DXcam 失败回退 MSS」，但在这个环境里
-  **实际只有 DXcam 一条腿**——MSS 那一路恒为 `ModuleNotFoundError`。
-  排查采集问题时不要假设有回退兜底。
-- 系统 python（scoop 3.11.9）能力正好相反：有 `mss`/`cv2`、没有 `onnxruntime`。
-  用它跑探针脚本会得到和后端**不一样**的结论，务必用
-  `.venv/Scripts/python.exe` 复现。
+- `DesktopMirrorFrameSource` 名义上是「DXcam 失败回退 MSS」，但当前环境里 **实际只有
+  DXcam 一条腿**——MSS 那一路会得到 `ModuleNotFoundError`。排查采集问题时不要假设有回退兜底。
+  （2026-08 的原始采集环境记录已过时；现在不再写死 Python 小版本与 cv2 缺失结论。）
 
 **不要"顺手补装 mss 恢复双后端"。** 实测过：窗口被拖出屏幕边缘时 MSS 确实能出帧，
 但越界的那部分是**纯黑填充**（`mean=0.00 / std=0.00 / unique=1`），等于把假像素喂给
@@ -87,43 +86,21 @@ $env:VRC_VLM_API_KEY="你的接口密钥" # 也可使用 OPENAI_API_KEY
 URL fragment 中，不会作为 HTTP 请求参数发送；页面只把它保存在当前浏览器会话，
 所有状态和控制 API 仍要求 `X-Neko-Backend-Token`。
 
-### 在控制台配置 VLA
+### VLA 说明
 
-独立控制台的“配置”页包含“VLA 局部控制”区块。填写基础模型目录和策略 run/checkpoint
-目录，勾选“启用 VLA 策略头”，先保持“只记录，不实际控制（dry-run）”，点击保存后重启
-独立后端。首次加载会启动 `.venv_xpu` worker，`/policy/state` 会显示模型、帧、A* 引导质量、动作块
-和启动错误。
+旧的后端 VLA 策略头（`/policy/state`、`/policy/prompt`、`[policy]` 配置与 `.venv_xpu` worker）
+已由提交 `9db1696`（2026-12-21）退役；独立控制台不再提供 VLA 配置或状态入口，也不能再按旧命令
+调用 `/policy/*`。当前路线（G5-v5/v7、G6 运行时、Qwen3.5 选型）以及“研究候选、尚未接入发行面”
+的边界，见 [`VLA 当前路线与 G5 运行时（2026-12-22）`](<../Docs/VLA当前路线与G5运行时（2026-12-22）.md>)。
 
-VLA 目前不是任务规划器。默认输入仍是当前画面、历史画面、身体速度和可失效的 A* 局部软引导，
-独立输出短时前进/横移/转向动作。调试阶段可以通过 `/policy/prompt` 追加一条场次级自然语言
-提示，观察旧 checkpoint 是否出现零样本泛化；这条提示没有参与训练，不能把有效行为当成已训练能力。
-A*、PathFollower 不得直接发送
-移动或转向，也不得作为速度下限或到点停车门；双目/近距感知仍可作为安全否决层。持久化地图、
-回环和全局路径仍由 navmesh 负责，VLA 通过视觉学局部避障，并在引导失效时继续局部控制。
-
-提示词会持续作用到下一次清除，长度限制为 96 个字符。后端启动后可用：
-
-```powershell
-$h = @{ "X-Neko-Backend-Token" = "dev" }
-Invoke-RestMethod http://127.0.0.1:48912/policy/prompt `
-  -Headers $h -Method Post -ContentType "application/json" `
-  -Body '{"text":"自由探索这个房间，看到障碍物就绕开"}'
-
-# 清除提示，恢复旧 checkpoint 的原始输入
-Invoke-RestMethod http://127.0.0.1:48912/policy/prompt `
-  -Headers $h -Method Post -ContentType "application/json" `
-  -Body '{"text":""}'
-```
-
-只有离线回放和 dry-run 结果满足预期后，才取消 dry-run 并重启；真实控制还要求 AnyaDance、
-OSC、导航会话和自主授权全部可用。
-
-控制台分为总览、视觉与语义、自主控制和配置四页，支持：
+独立控制台分为五页——**总览、视觉与语义、自主控制、配置、世界模型**，支持：
 
 - 显示 OpenVINO 实际设备、语义 worker、内存候选缓存和 revision journal；
 - 手动读取最新一张带框画面，不自动轮询图片；
 - 启停视觉、启停身体输出、手动授权、停止和提交带 selector/constraints 的目标；
-- 配置模型路径、采集窗口、推理间隔、VLM endpoint/model、OSC 和授权时长。
+- 配置模型路径、采集窗口、推理间隔、VLM endpoint/model、OSC 和授权时长；
+- 世界模型页提供 `/navmesh` 实时建图/导航、`/navmesh/memory` 记忆管理、`/worldmodel/navmesh/coverage` 覆盖页入口；
+  `/navmesh` 页面还提供 LAS2 的“重新拉起 LAS2”“编译加速包”按钮与“语义 3D (VLM)”开关。
 
 配置面板只在点击保存时原子写一次 `backend.settings.json`，不会写视觉帧、候选或
 revision 历史。模型、端口和 VLM 改动经过 `PluginConfig` 校验，保存后明确显示
@@ -191,6 +168,35 @@ python backend/debug_cli.py --port 48912 --token dev batch --json '{"commands":[
 Bool、Int 和 Float 发送；`chatbox` 默认立即显示，使用 `--deferred` 可改为仅在
 输入时显示。所有移动轴都有时限，结束时会自动归零；`stop-movement` 和
 `cancel-inputs` 可用于手动释放状态。
+
+## ARDY 生成式全身动作（可选，默认关闭）
+
+`config.py` 的 `ArdyMotionConfig` / `[ardy]` 接入外部 ARDY Core40 动作服务；后端用
+`backend/ardy_bridge.py`（`ArdyMotionBridge`、`CompositeIdleSource`）和 `backend/ardy_retarget.py`
+把生成的 27 关节动作转成 AnyaDance 六点帧。它与 VMC 待机中转组合：**ARDY 启用且服务就绪时优先，
+没有新帧、超时或未启用时回退 VMC**；切换按 `crossfade_ms` 做融合。默认 `enabled=false`，不改变
+原有 VMC 待机行为。
+
+```toml
+[ardy]
+enabled = false                         # 默认关闭；也可用 VRC_ARDY_ENABLED=1/true/yes/on 启用
+service_url = "http://127.0.0.1:2346"   # 外部 motion-service（/pcvr/step）
+timeout_s = 3.0                         # 0.3–30 s
+hmd_stabilize = true
+crossfade_ms = 300                      # 0–2000 ms
+prefetch_lead_s = 0.90                  # 0.1–1.8 s
+stale_after_s = 1.50                    # 0.2–10 s
+default_prompt = "A person stands calmly with relaxed arms."  # ≤320 字符
+```
+
+- 模型、权重与动作服务不在本仓库/发行包内；需要另行启动兼容的 `motion-service`，默认走本机回环地址。
+  `service_url` 可被 `VRC_ARDY_URL` 覆盖；`ardy.enabled` 也可由 `VRC_ARDY_ENABLED` 覆盖开启。
+- 运行控制：`GET /ardy/status`；`POST /ardy/mode`（`{"enabled": true|false}`）；`POST /ardy/prompt`
+  （临时英文动作提示；`prompt: ""` 清除）；`POST /ardy/reset`。`GET /snapshot` 的 `ardy` 与
+  `idle_relay` 字段显示 `enabled`、`service_ready`、`active_source`（`ardy`/`vmc`/`none`）和错误原因。
+- 启用 ARDY 且服务就绪时，`body_express(..., motion_prompt="...")` 优先使用 ARDY 生成；否则仍走
+  原有动作目录或程序化表达。完整启用步骤、依赖/健康检查、VMC 回退和偏航所有权说明见
+  [`ARDY 接入与 VMC 回退（现行）`](<../Docs/ARDY接入与VMC回退（现行）.md>)。
 
 ## 低延迟路径
 
@@ -506,12 +512,45 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 * 位姿：OSC `VelocityX/Z` 零阶保持积分 × HMD 朝向（航位推算，20 Hz），再由
   `nav_loop.LoopCloser` 做回环（ORB + 双目 PnP，只修平移；PnP 相对 yaw 必须与 HMD 一致）。
 * 地图：`nav_mapping.KeyframeGridMapper` 按关键帧融合双目点云，三态 free / occupied / unknown；
-  unknown 永远不当作可通行。
-* 控制：`goto`（地图系 `x/y`）、`explore`（前沿探索）、`cancel`。未 arm、双目或位姿过期、
-  其它自主目标在执行时一律不动；双目断了就停（没有近距急停不能盲走）。
+  unknown 永远不当作可通行。`[navmesh]` 的 `stereo_backend` 默认 `las2`，缺 `.venv_las`/XPU/
+  权重或加载失败时回退 `sgbm`（见下文「LAS2 双目后端」）。
+* 控制：基础入口 `goto`（地图系 `x/y`）、`explore`（前沿探索）、`cancel`；另有面向 Agent 的
+  `vrc_nav_brief` / `vrc_nav_act` 高层封装（见下）。未 arm、双目或位姿过期、其它自主目标在执行时
+  一律不动；双目断了就停（没有近距急停不能盲走）。
+* 记忆与语义：`[navmesh.memory]` 按世界保存关键帧记忆并默认开启；`[navmesh.semantic]` 为默认关闭的
+  在线增量 3D 语义 OBB / 云端 VLM 层（在 `/navmesh` 页按需开启）。VLM 输出默认只走软代价、不直接写
+  硬障碍；费用、隐私和配置边界见专题文档。
 
-`GET /worldmodel/navmesh` 返回状态，`?grid=1` 附带栅格。全部沿用后端 token 鉴权。
+`GET /worldmodel/navmesh` 返回状态（含 `vrchat_log` 字段），`?grid=1` 附带栅格。全部沿用后端 token 鉴权。
 地图坐标是自建地图系（追踪米），不是 VRChat 世界坐标。
+
+#### Agent 工具面与新增接口
+
+插件侧把在线建图同时暴露为 LLM 工具：`vrc_nav_brief`（`GET /worldmodel/navmesh/brief`，一跳读取
+地标、玩家名单、可选 3D SoM/俯视图与历史记忆检索）和 `vrc_nav_act`（`POST /worldmodel/navmesh/act`，
+统一 `goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`；支持 `mark`、
+`query`、`zone`、`frontier`、`direction`、`player` 等定位）。参数、权限与终态见
+[NavMesh Agent 工具面与当前能力（现行）](<../Docs/NavMesh-Agent工具面与当前能力（现行）.md>)。
+
+其它读接口：
+`GET /worldmodel/navmesh/{frontiers,zones,context,events,som,recall_kf,coverage,landmarks,memory}`
+以及 `GET /worldmodel/navmesh/memory/{sessions,session,thumb}`。
+
+写接口：
+`POST /worldmodel/navmesh/{start,stop,goto,goto_relative,goto_landmark,goto_frontier,goto_zone}`、
+`POST /worldmodel/navmesh/{explore,find_and_goto,follow,act,cancel}`、
+`POST /worldmodel/navmesh/memory/{update,delete,prune}`，以及 LAS2 的
+`POST /worldmodel/navmesh/las2/restart`、`POST /worldmodel/navmesh/las2/aoti/build`。
+3D 语义 OBB / 云端 VLM 的环境变量（`G6_VLM_*`、`OPENAI_*`、`VRC_SEMANTIC_VLM_*` 或根 `.env`）、
+限流与危险区护栏见 [在线 3D 语义 OBB 与云端 VLM 运维（现行）](<../Docs/在线3D语义OBB与云端VLM运维（现行）.md>)。
+
+#### 内置 VRChat 日志玩家名单
+
+独立后端在非 dry-run 时默认启动 `backend/vrchat_log.py::VRChatLogWatcher`，只读尾随 VRChat 的
+`output_log_*.txt`（`VRC_LOG_DIR` 可覆盖目录，`VRC_DISABLE_LOG_WATCHER=1` 可关闭）。它维护
+`vrchat:player:<id>` 实体、切房清理和 `vrchat_log` 来源水位，供 `vrc_nav_brief`、镜面倒影/幽灵
+玩家过滤等消费。日志目录不存在或 VRChat 未运行时只会是 inactive，不影响视觉链路；状态见
+`GET /worldmodel/navmesh` 的 `vrchat_log`。
 
 ### 合并到当前对话的主 LLM 语义任务
 
@@ -567,18 +606,15 @@ N.E.K.O 普通插件执行器可通过 `POST /autonomy/intent` 一次提交 `fin
 运行时层面 `max_age_ms <= 0` 表示不限龄，这是留给内部调用方的逃生口；`BackendService`
 和 LLM 工具都把下限抬到 250 ms，否则「要最新的画面」写成 0 反而会拿到最旧的一张。
 
-Windows 上若 DXGI 返回 `0x80070005`，可安装 `dxcam[winrt]` 启用合成器捕获回退：
+Windows 上若 DXGI 返回 `0x80070005`，`dxcam[winrt]` 已列入 `pyproject.toml` 正式依赖并随发行包提供；
+`dxcam_backend = "auto"` 会在 DXGI 被拒时尝试 WinRT 合成器捕获，不需要再手动 `pip install --user`。
+该路径不需要把后端提升为管理员；如果目标窗口属于受保护内容，仍可能不可捕获，状态会保留在
+`source.backends`。`mss` 未列入项目正式依赖，当前默认采集环境只有 DXcam 一条腿；可选 OBS 桥见
+[OBS_CAPTURE.md](OBS_CAPTURE.md)。
 
-```powershell
-python -m pip install --user "dxcam[winrt]"
-```
-
-这条路径与 OBS 的 Windows Graphics Capture 更接近，不需要把后端提升为管理员；
-如果目标窗口属于受保护内容，仍可能不可捕获，状态会保留在 `source.backends`。
-
-当前核心不内置 Contact 事件总线、Autonomy 反射规划、浏览器视觉桥或动作生成
-模型，也不会为这些未启用功能在插件里维护隐式状态。将来接入时应各自实现独立
-适配器/sidecar，并通过配置显式启用；不能改变身体调度器和世界状态协议的默认行为。
+当前核心不内置 Contact 事件总线、Autonomy 反射规划或浏览器视觉桥。ARDY 动作生成是可选的外部
+sidecar 服务（默认关闭，见上文「ARDY 生成式全身动作」），不会改变默认调度行为；VRChat 日志追踪
+由内置的 `backend/vrchat_log.py` 提供（见「内置 VRChat 日志玩家名单」），不等同于 Contact 总线。
 
 ## 世界状态动作门禁
 
@@ -628,20 +664,44 @@ OSC 接收器保存每个 `VelocityX/Z` 样本的接收单调时间，光流处�
 `available=false`，不会伪造静止速度。两轴不在同一小窗口内到达时同样按 unknown 处理。
 
 
-## LAS2 双目后端：两个解释器怎么起
+## LAS2 双目后端与 AOTInductor 加速包
 
-LAS2（学习型立体）需要 torch-xpu + timm + MSVC `cl`，这些只在 `.venv_las`（CPython 3.14）里。
-主后端跑 `.venv`（CPython 3.12），**不需要**装 torch —— 它会按需把 LAS2 拉起成一个独立进程。
+在线 navmesh 的 `stereo_backend` 默认是 `"las2"`（`backend/nav_online.py::OnlineNavConfig`）；也可在
+`[navmesh]` 设为 `"sgbm"` 做 A/B。LAS2（学习型立体）的 torch-xpu + timm 只在 `.venv_las` 里（当前仓库
+为 CPython 3.14，主 `.venv` 为 CPython 3.12；精确小版本以各自 `pyvenv.cfg` 为准）。主后端不需要装 torch
+—— 默认 `stereo_subprocess=True`，会把 `.venv_las\Scripts\python.exe -m backend.stereo_worker` 拉起成独立子进程。
 
-### 正常启动（一条命令，和以前一样）
+### AOTI 优先加载与回退
+
+启动命令不变：
 
 ```powershell
 .\.venv\Scripts\python.exe backend\process.py --standalone --open-ui
 ```
 
-后端启动时会在后台自动拉 `.venv_las\Scripts\python.exe -m backend.stereo_worker`（预热，非阻塞），
-冷编译约 70–150 s，期间 `GET /snapshot` 的 `stereo_backend.prewarm.state` 从 `loading` → `compiling` → `ready`。
-导航会话首帧就不必再等编译。
+后端启动后在后台预热（`stereo_prewarm=True`，非阻塞），看 `GET /snapshot` 的 `stereo_backend.prewarm`
+与 `stereo_backend.aoti`。加载顺序：
+
+1. **AOTInductor `.pt2`（首选）**：按补齐到 32 倍数的尺寸（如 `606×1080 → 608×1088`）、权重哈希、
+   PyTorch 版本与格式 `aoti_spv_v1` 查找匹配缓存；命中时直接用 `AOTIModelPackageLoader` 加载，
+   **不需要编译器，也不拉起 16 进程编译池**。`run_single_threaded=True` 是并发稳定的前提（否则
+   XPU AOTI 在 VRChat/ARDY 并发下会随机 `DEVICE_LOST`）。实机数据与根因排查见下方专题文档。
+2. **回退 `torch.compile`**：无 `.pt2`、元数据过期/失配、加载失败或设了 `NEKO_LAS_AOTI=0` 时走
+   16 线程编译路径（热缓存约 126–292 s，需要 MSVC `cl` 等构建环境；`_las2_env()` 会自动找 vcvars64）。
+3. 编译失败退 **eager**（慢但结果相同）；缺少 `.venv_las`/XPU/权重或其它 LAS2 启动失败则**退回 SGBM**，
+   后端保持可用。
+
+**构建加速包（按需，约 10–15 分钟）**：在 `/navmesh` 页面点“编译加速包”，或调用
+`POST /worldmodel/navmesh/las2/aoti/build`（JSON `{"force": true}` 可强编），后台低优先级子进程先写临时
+文件并用结构化双目做 `mae < 0.5 px` 自检，通过后原子替换 `.pt2` 和 `.json`。默认缓存在
+`_tc_inductor_314/aoti`（`NEKO_LAS_AOTI_DIR` 可覆盖；`TORCHINDUCTOR_CACHE_DIR` 会改变其根目录）。
+编译需要 `.venv_las` 中的 torch-xpu 与 Intel oneAPI 工具链（`setvars.bat`/`icx-cl`）。
+
+**重新拉起**：页面“重新拉起 LAS2”或 `POST /worldmodel/navmesh/las2/restart`；导航运行中会先由 SGBM 兜底，
+新子进程就绪后自动切回。首次编译/重编完成后，按页面提示重启后端或重新拉起 LAS2 使其生效。
+
+完整选型、实测数字、Windows 工具链坑与 6 条并发守则见
+[LAS2-M 在 Intel Arc A770 上的 AOTInductor 加速包与 Level-Zero 崩溃根治（2026-12-22）](<../Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md>)。
 
 ### 解释器怎么选
 
@@ -653,33 +713,37 @@ LAS2（学习型立体）需要 torch-xpu + timm + MSVC `cl`，这些只在 `.ve
 
 所以：**没有 `.venv_las` 的机器照常能跑，只是双目退回 SGBM**（精度低一些，功能不断）。
 
-### 关掉子进程（A/B 或排障）
-
-配置里加一条，或改 `plugin.toml`：
+### 关掉子进程、强制回退与 A/B
 
 ```toml
 [navmesh]
 stereo_subprocess = false   # 回到进程内后端（此时必须用 .venv_las 启动整个后端）
+stereo_backend = "sgbm"     # 直接禁用 LAS2，走 CPU SGBM
 ```
 
-临时全局禁用（测试/CI 用）：`$env:NEKO_LAS_DISABLE="1"`。
+- 临时禁用 AOTI、改走 `torch.compile`：`$env:NEKO_LAS_AOTI="0"`。
+- 临时全局禁用 LAS2（测试/CI）：`$env:NEKO_LAS_DISABLE="1"`。
 
-### 环境要求（缺了就退回 SGBM，不会崩）
+### 环境要求与缺失时的去向
 
-| 条件 | 缺了会怎样 |
+| 条件 | 缺失时的行为 |
 |---|---|
-| `.venv_las` 里有 torch-xpu | `StereoWorkerError` → 退回 SGBM |
+| `.venv_las` 里有 torch-xpu + timm | 启动失败 → 退回 SGBM |
 | XPU 设备可用 | 同上 |
 | `las_ckpt/LAS2_M.pth` | 同上 |
-| MSVC `cl`（vcvars64） | 编译失败 → 退回 eager（慢一倍，结果相同），`prewarm.error` 里写明原因 |
-| `PYTHONUTF8=1` | 同上（inductor 用 gbk 解 cl 输出会 UnicodeDecodeError） |
+| 匹配的 `.pt2` 缓存 | 缺失/失配/加载失败 → 回退 `torch.compile` |
+| AOTI 构建所需的 oneAPI `icx-cl` 工具链 | 不能新编 `.pt2`；已有 `.pt2` 的运行时加载不需要它 |
+| `torch.compile` 所需的 MSVC `cl`（vcvars64） | compile 失败 → eager（慢但结果同）；`_las2_env()` 会自动找 vcvars64 |
+| `PYTHONUTF8=1` | `_las2_env()` 自动补，避免 inductor 用 gbk 解 cl 输出报 UnicodeDecodeError |
 
-后两条 `stereo_backend._las2_env()` 会自动补（会去找 vcvars64.bat），不用手动设。
+### 单独验证与状态
 
-### 单独验证
+启动后看 `GET /snapshot` 的 `stereo_backend`：`prewarm.state`（预热状态/错误）、`worker`（子进程存活与帧统计）
+以及 `aoti`（`state` = `idle` / `building` / `ready` / `failed`，另含 `ready`、`stale_reason`、`build_s`、
+`toolchain_available` 等字段）。也可单独触发预热：
 
 ```powershell
-.\.venv\Scripts\python.exe -c "import sys;sys.path.insert(0,'.');from backend import stereo_backend as sb;import time;print(sb.las2_prewarm((606,1080),subprocess=True));time.sleep(90);print(sb.las2_prewarm_status())"
+.\.venv\Scripts\python.exe -c "import sys;sys.path.insert(0,'.');from backend import stereo_backend as sb;print(sb.las2_prewarm((606,1080),subprocess=True))"
 ```
 
 ### 进程数为什么是 2 倍

@@ -133,3 +133,59 @@ torch_python.dll!torch::inductor::AOTIModelContainerRunnerXpu::~AOTIModelContain
 4. **AOTInductor 在 XPU 上必须传 `run_single_threaded=True`**：跳过 `ext_oneapi_submit_barrier()` 每帧事件生命周期，由调用方锁或单线程 worker 保证串行化（`backend/las2_aoti.py`）。
 5. **在途超时与崩溃隔离 + 不停机热重载（`9fe932d`）**：`stereo_worker` 推理走独立子进程 + 共享内存 + 命名信号量；单帧偶发慢帧不得误杀在途帧（`in-flight busy` 仅跳过新提交、连续 10 次才判定卡死关闭并自动降级 SGBM），恢复时通过 `POST /worldmodel/navmesh/las2/restart`（UI「重新拉起 LAS2」按钮）在 SGBM 保底的同时后台预热并热切回 LAS2，且新拉起的子进程自动加载最新 `backend/las2_aoti.py` 无需重启主后端。
 6. **保留 `NEKO_LAS_AOTI=0` 一键回退开关**：任何时候若新驱动/新 PyTorch 导致 `.pt2` 异常，设 `NEKO_LAS_AOTI=0` 或删除 `.pt2` 即可无缝退回已验证 2,000+ 帧零崩溃的 `torch.compile`。
+
+---
+
+## 6. 运维速查（2026-12-22）
+
+> 适用于 HEAD `1320cbe`；按钮与字段均以 `backend/standalone_ui/navmesh.html`、`backend/standalone_ui/navmesh.js`、`backend/nav_online.py::OnlineNavigator.stereo_backend_status`、`backend/las2_aoti.py::las2_aoti_status` 为准。
+
+### 6.1 控制台操作步骤
+
+1. 启动独立后端并打开 `/navmesh`（地址带 token）。在「导航状态」区域确认「双目后端 / 预热」显示的是 `las2`，并查看其状态后缀。
+2. **首次编包**：点击「编译加速包」。浏览器调用 `POST /worldmodel/navmesh/las2/aoti/build`（首次 `force=false`；若已就绪再点则确认后 `force=true`），后台在低优先级子进程中运行，不阻塞当前导航。UI 状态会显示 `编包中:准备工具链/载入权重/导出计算图/编译打包/精度校验`；并发负载下报告耗时约 10–14 分钟（另有 865.6 s 实测）。
+3. **等待落盘**：编包经过精度自检（`mae < 0.5 px`）后写入 `.pt2`；只有成功后才原子替换正式包。成功时 `aoti.state=ready`。不要把 `.tmp_*` 临时文件当作可用包。
+4. **使新包生效**：两种方式任选其一——重启后端（下次启动自动优先加载），或在 `/navmesh` 点击「重新拉起 LAS2」。后者调用 `POST /worldmodel/navmesh/las2/restart`；若当前正在导航，**先由 SGBM 兜底**，新子进程预热就绪后自动热切回 LAS2，不需要重启主后端。
+5. **看是否真的在用 AOTI**：不能只看按钮或 `.pt2` 存在。看 UI 状态后缀是否出现 `AOTI`（在 `accel_mode == "aoti"` 时才有），并核对下节状态字段。若看到「AOTI包已就绪」但没有 `AOTI` 后缀，表示包存在但当前 worker 尚未用它（常见于包生成后还没重新拉起）；点「重新拉起 LAS2」。
+
+可用后端接口核对（带现有 token）：`GET /snapshot` 的 `stereo_backend` 字段，或 `GET /worldmodel/navmesh` 返回中的同一结构。`lastStereoBackend` 是前端 JS 中保存的最近一份 `s.stereo_backend`，不是后端字段名。
+
+### 6.2 状态字段与判定
+
+| 字段 | 取值/含义 |
+|---|---|
+| `stereo_backend.configured` | 配置的后端（应为 `las2`）。 |
+| `stereo_backend.active` | 当前帧实际用的后端（`las2` 或 `sgbm`）；还没收到首帧时可为 `null`。 |
+| `stereo_backend.accel_mode` | **实际生效模式**：`aoti` / `compile` / `eager` / `null`；由当前适配器或 `worker`/`prewarm` 上报。检查 AOTI 是否真正生效以它为准。 |
+| `stereo_backend.prewarm.state` | `idle` / `loading` / `compiling` / `ready` / `eager` / `failed`；`prewarm.elapsed_s` 是耗时、`prewarm.error` 是失败原因。 |
+| `stereo_backend.worker.state` | 子进程窗口：`loading` / `compiling` / `ready` / `eager` / `failed`；`worker.accel_mode` 同步显示 `aoti` / `compile` / `eager`。未启动过时 `worker=null`。 |
+| `stereo_backend.worker.frames` / `timeouts` / `last_ms` | 累计帧数、超时计数、最近时序；用于确认是否真的在出帧。 |
+| `stereo_backend.degraded` / `relaunching` / `can_relaunch` | 是否降级到 SGBM、是否正在后台重新拉起、当前配置是否允许重拉。 |
+| `stereo_backend.aoti.ready` / `state` | 当前目标尺寸是否有**校验通过的包** / 管理状态 `idle`、`building`、`ready`、`failed`。 |
+| `stereo_backend.aoti.shape` / `padded_shape` | 原始双目尺寸与补齐到 32 倍数后的包尺寸；不同尺寸的包不能互用。 |
+| `stereo_backend.aoti.path` / `format` / `torch_version` / `mae` / `built_at` / `build_s` | 已校验包的位置、格式（应为 `aoti_spv_v1`）、PyTorch 版本、自检精度、构建时间与耗时。 |
+| `stereo_backend.aoti.stage` / `elapsed_s` / `error` / `log` | 正在编包时的阶段和已用秒数；失败时的错误及最近日志（最多保留末尾若干行）。 |
+| `stereo_backend.aoti.toolchain_available` / `can_build` | 当前环境能否找到 oneAPI 工具链 / 是否具备构建条件；缺工具链或缺权重时不能只靠点按钮解决。 |
+| `stereo_backend.aoti.stale_reason` | 现有包不被采用的原因：`shape_mismatch(...)`、`torch_version_mismatch(...)`、`ckpt_changed`、`format_mismatch(...)`、`corrupt_metadata`、`empty_pt2_file` 等。 |
+
+**快速判读**：`accel_mode == "aoti"` 且 `aoti.ready == true` → 已实际使用 AOTI；`aoti.ready == true` 但 `accel_mode != "aoti"` → 包在但没生效（重拉或检查 `NEKO_LAS_AOTI=0`）；`aoti.state == "building"` → 继续等；`aoti.state == "failed"` → 看 `error`/`log`；`stereo_backend.degraded == true` 或 `active == "sgbm"` → LAS2 当前不可用，系统在兜底，不是 AOTI 成功。
+
+### 6.3 什么时候需要重编
+
+- 修改双目采集尺寸/分辨率，导致 `aoti.shape` 变化（尺寸补齐后不同则不能用旧包）。
+- 更换 LAS2 权重（`ckpt_changed`）、升级 PyTorch/XPU/oneAPI 工具链（`torch_version_mismatch`）。
+- 包损坏（`empty_pt2_file` / `corrupt_metadata`）或格式不匹配（旧实验格式如 `aoti_zebin_v1` 会被判 `format_mismatch`）。
+- 只改常规导航/安全参数不要求重编；若只是重启后没有自动用上，先判断是「没重拉」还是「`stale_reason` 失配」，后者才需要重编。
+
+### 6.4 回退与常见故障
+
+| 现象 | 检查 | 处理 |
+|---|---|---|
+| 按钮显示「AOTI包已就绪」，但状态无 `AOTI` 后缀 | `accel_mode`、`worker.accel_mode`、`prewarm.accel_mode` | 包已存在但当前 worker 未加载；点「重新拉起 LAS2」或重启后端。 |
+| 想完全回退到 `torch.compile` | 环境变量是否传入后端进程 | 在后端启动环境中设 `NEKO_LAS_AOTI=0`（可同时删除 `.pt2`）再重启/重新拉起；`aoti.ready` 仍可能为 true（文件存在），以 `accel_mode == "compile"` 为准。 |
+| 点击编包立即失败 | `aoti.error`、`toolchain_available`、`can_build`、`aoti.stage` | `oneapi_toolchain_missing`：安装/定位 Intel oneAPI（`setvars.bat`、`icx-cl`、LevelZeroSDK）；`ckpt_missing`：确认 `las_ckpt/LAS2_M.pth`；`las2_disabled`：检查 `NEKO_LAS_DISABLE=1`。 |
+| 编包失败但曾有过可用包 | `aoti.error`、`aoti.stale_reason`、`state` | 看是否新分辨率/新版本导致失配；匹配到当前权重和版本后重编，或先用旧可用配置。不要手工删除/替换正式 `.pt2` 来“修”。 |
+| 编包成功后实际仍是 SGBM 或卡在重拉 | `degraded`、`relaunching`、`worker.alive`、`worker.state`、`prewarm.state`、`aoti.ready` | 等后台预热完成；若 `worker.alive=false` 或 `prewarm.state=failed`，看 `worker.error`/`prewarm.error` 与 `worker.log`；必要时修复环境后重启后端。 |
+| 主后端没装 oneAPI/没有 `.venv_las` | `prewarm.state=failed` / `worker=null` | 这是**运行环境限制**，不是 AOTI 包本身问题；独立后端/发行包会回退 SGBM。只在准备好的 A770 + `.venv_las` 开发机编包/验收。 |
+
+> 说明：`NEKO_LAS_DISABLE=1` 是禁用整个 LAS2、退回 SGBM 的总闸，不是 AOTI 专用回退；只想回到 `torch.compile` 请用 `NEKO_LAS_AOTI=0`。重启/重拉涉及主进程与新子进程环境继承，改环境变量后请重启后端再操作。

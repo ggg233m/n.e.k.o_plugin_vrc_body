@@ -8,9 +8,11 @@
 目标电脑仍需安装并配置 VRChat、SteamVR 和 AnyaDance 驱动，并启用 VRChat OSC。身体输出默认禁用，自主移动仍需面板手动授权。
 允许与 `yui_npc_controller` 共存。不应同时启动另一份 AnyaDance 独立后端占用相同端口。
 
-视觉使用自带模型，包内提供 ONNX Runtime CPU 推理，无需 CUDA；宿主已有兼容 OpenVINO/CUDA 运行库时仍使用项目原来的自动选择逻辑。不同设备上的捕获权限、多屏布局及推理速度需实际检查。
+可选：ARDY 生成式全身动作是外部 `motion-service`（默认 `http://127.0.0.1:2346`），默认关闭，不在安装包内；启用后作为待机/行走/表达的主生成源，服务超时、断流或未启用时自动回退 VMC 待机中转。启用方式、配置键和排障见 [ARDY 接入与 VMC 回退（现行）](Docs/ARDY接入与VMC回退（现行）.md)。
+
+视觉使用包内模型；**ONNX Runtime 不随包（不进 `vendor/`），由 N.E.K.O 宿主环境提供**（与宿主共用同一份，避免 DLL 冲突），不需要另装 CUDA。宿主已有兼容 OpenVINO/CUDA 运行库时仍使用项目原来的自动选择逻辑。不同设备上的捕获权限、多屏布局及推理速度需实际检查。
 宿主主多模态 LLM 可继续处理语义识别；独立 VLM 接口及密钥需在目标电脑自行配置。
 本仓库没有 `motions/` 预制素材，不包含额外 VMD/NYA 动作；程序化动作仍可使用。
 
-包内 `DEPENDENCIES.json` 列出实际依赖版本；各依赖的许可保留在 `vendor/*.dist-info/`。包外 `.sha256` 用于校验下载完整性。
+包内 `DEPENDENCIES.json` 由发行构建生成，列出该安装包实际随包的依赖版本；各依赖的许可保留在 `vendor/*.dist-info/`。包外 `.sha256` 用于校验下载完整性。若它与当前 `pyproject.toml`/`vendor/` 不一致，应按 [发行包重建](packaging/README.md) 重新构建后再交付。
 发行验证包含宿主包检查器、隔离目录安装、干净 Python 依赖导入、真实模型推理和后端 HTTP/UI 启动；不替代目标设备的 VRChat 实机联调。

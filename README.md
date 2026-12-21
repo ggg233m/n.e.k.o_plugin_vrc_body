@@ -1,15 +1,17 @@
 ## 此项目正在开发中功能尚未完善
 
-- [N.E.K.O 宿主一键安装包说明](INSTALL.md)：导入 `.neko-plugin` 即可安装模型和运行依赖，不需要手动解压或运行 pip。
+- [N.E.K.O 宿主一键安装包说明](INSTALL.md)：导入 `.neko-plugin` 即可安装模型和包内运行依赖，不需要手动解压或运行 pip；ONNX Runtime 由宿主提供，见下文「安装与验证」。
 - 🔴 **[读文档前先读这个：Docs 索引与权威性](Docs/README.md)** —— `Docs/` 下**多数是日期化实验记录**，描述的是**当时**的代码，彼此存在互相冲突的陈述。该索引给出权威矩阵、冲突登记表与三层检索协议；**任何文档与代码不符时以代码为准**。
-- [开发进度](ROADMAP.md)：方向、能力阶梯与下一步。
+- 🧭 **2026-12-22 现行专题**：[ARDY 接入与 VMC 回退（现行）](Docs/ARDY接入与VMC回退（现行）.md) · [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md) · [在线 3D 语义 OBB 与云端 VLM 运维（现行）](Docs/在线3D语义OBB与云端VLM运维（现行）.md) · [VLA 当前路线与 G5 运行时（2026-12-22）](Docs/VLA当前路线与G5运行时（2026-12-22）.md) · [LAS2 XPU AOTI 加速包与 Level-Zero 崩溃根治（2026-12-22）](Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md)
+- [开发进度](ROADMAP.md)：方向、能力阶梯与下一步（含 **2026-12-22 状态补丁**；更早正文是历史快照）。
 - [独立后端](backend/README.md)：后端进程、控制台页面、采集与在线建图接口。插件侧与后端侧的**职责分工**见正文同名小节。
 - [发行包重建](packaging/README.md)：vendor 同步、profile-safe 打包与装后验证。
 
+> ⚠️ **当前发行包尚未追上源码（2026-12-22）**：`dist/neko_anyadance_body-0.13.30-windows-x64-py311-profile-safe.neko-plugin` 构建于 **2026-09-18**，不包含 11–12 月新增的 ARDY、LAS2 AOTI、在线 3D 语义 OBB 与 `vrc_nav_brief` / `vrc_nav_act` 等能力。需要按 [发行包重建](packaging/README.md) 重新构建并升级版本后，安装版才具备这些能力。
 
 # N.E.K.O VRC Body
 
-这是一个独立的 N.E.K.O 插件：待机时把宿主公开的 VMC 骨骼流转换为 AnyaDance 六点姿态，显式动作时由 LLM 通过受控语义工具接管；VRChat 移动和 Index 控制器输入优先走 AnyaDance 虚拟设备，Avatar 参数、聊天和兼容回退继续走 VRChat OSC。
+这是一个独立的 N.E.K.O 插件：待机姿态优先来自显式启用且可用的 ARDY 生成式全身动作服务（默认关闭；不可用时回退到宿主公开的 VMC 骨骼流），显式动作由 LLM 通过受控语义工具接管；VRChat 移动和 Index 控制器输入优先走 AnyaDance 虚拟设备，Avatar 参数、聊天和兼容回退继续走 VRChat OSC。
 
 ## 姿态能力
 
@@ -18,7 +20,7 @@
 - 把手移动到相对 HMD、胸口或髋部的局部 XYZ 目标。
 - 开掌、握拳、抓握和指向；`body_gesture` 另可播放十二种受控短手势并在结束后恢复动作前姿态。
 - 向腰部、胸部或头部高度伸手，并在轨迹末段发送 grip。
-- 用 `body_express` 提交“问候、同意、解释、思考、庆祝”等语义意图，由分层状态机选择自然表达动作。
+- 用 `body_express` 提交“问候、同意、解释、思考、庆祝”等语义意图；提供英文 `motion_prompt` 且 ARDY 在线时优先交给 ARDY 生成连续全身动作，否则由分层状态机选择 VMD 目录或程序化表达。
 - `motions/` 目录中的白名单 AnyaDance `.nya` 预制动作由 `body_express` 的状态机自动选片，不再单独暴露枚举/播放入口。
 - 用 `body_status` 读取 LLM 可理解的当前/上一动作、切换关系、完成状态、剩余时间和实际语义姿态；`include` 可只取 `body`/`autonomy`/`vision` 中的某几段。
 - 用 `body_vrchat_input` 安全脉冲 Grab、Use 或 Drop，并自动发送释放值。
@@ -27,9 +29,10 @@
 - 把 N.E.K.O 对话里**角色说出口的那句**自动转发到 VRChat 聊天框（`[chatbox_relay]`，默认开启）。只转 `proactive_reply`，不转承载用户原话的 `proactive_instruction`。
 - 用 `body_status(include=["autonomy"])`、`vrc_autonomy_goal`、`vrc_wander_step`、`body_stop(scope="navigation")` 管理当前实例内的自主目标；授权必须从调试面板或 `/autonomy/arm` 手动启用。
 - 向 N.E.K.O 后台 Agent 暴露正式的“观察当前 VRChat 世界”和“寻找或走向 VRChat 目标”入口；自然语言里的“找 NPC / 走过去 / 跟着它”会进入同一个安全导航接口，而不是被误判成仅有身体姿态能力。唯一语义目标可自动绑定稳定 ID，多个候选仍必须交回主 LLM 选择。
+- 在线 NavMesh 建图运行中，用 `vrc_nav_brief` 一跳读取全局简报、地标/历史记忆及可选的 3D 语义标号图（3D SoM），再用 `vrc_nav_act` 执行 `goto`、`find_and_goto`、`follow`、`approach_player`、`explore`、`cancel`；具体门禁见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)。
 - 用 `body_turn(degrees=360, wait_complete=true)` 执行并校验一次 360° 原地转向；它只证明转向完成，不会把沿途未送入 VLM 的画面伪装成“已经检查”。普通 Agent 的拒绝结果会提升为 failed run，避免 `accepted=false` 被宿主误说成动作完成。
 - 监听 VRChat 的 Avatar 切换和参数回传，把白名单动作状态加入 `body_status`。
-- 在 `idle` 状态监听 N.E.K.O VMC 2.0 OSC，完成 Humanoid FK 后中转头、双手、髋和双脚六点姿态。
+- 在 `idle` 状态，默认监听 N.E.K.O VMC 2.0 OSC，完成 Humanoid FK 后中转头、双手、髋和双脚六点姿态；启用 ARDY 时优先使用 ARDY 动作帧，ARDY 未就绪或断流时自动回退 VMC。
 - 单一发送线程以配置的发送频率向 `127.0.0.1:39570` 发送完整 UDP 帧，控制器叠加与六点姿态共用同一帧。`config.py` 的 `[anyadance].rate_hz` 默认 60 Hz，**随插件部署的 `plugin.toml` 设为 120 Hz**。
 
 > 本地避障是 2.5D 增量栅格（需双目深度可用、且本地导航已启用），只覆盖走过的地方，不承诺跨遮挡推理，“绕到墙后”会明确返回 `unsupported_spatial_navigation`。它只管**局部安全**；整图建图与跨会话记忆是另一条链路，见下方「在线建图与跨会话记忆」。
@@ -104,7 +107,7 @@ body_express(intent="celebrate", side="both", intensity=0.7)
 | 谁 | 负责什么 |
 |---|---|
 | **Hosted 插件**<br>（宿主进程内）<br>`__init__.py`、`tool_defs.py`、`ui/panel.tsx`、`chatbox_relay.py`、`frame_budget.py`、`instructions.py` | LLM 工具的 schema 与参数校验；两个入口的注册与权限（`panel_command` 的面板专属开关、`debug_command` 的 agent 可用命令）；系统提示注入；Hosted TSX 调试面板；拉起并监督后端进程、维护 IPC；把后端的世界 delta 与取证图片转成宿主的 `push_message`；聊天框转发（轮询宿主对话存储）；取图预算（`frame_max_per_minute`） |
-| **独立后端**<br>（自己的进程）<br>`backend/service.py`、`process.py`、`vision.py`、`world_state.py`、`navigator.py`、`nav_*.py` | `BodyScheduler` 与 AnyaDance UDP 发送（120 Hz）、VMC 待机中转、VRChat OSC 收发、AnyaDance 驱动遥测、控制器输入、动作片段加载；视觉采集与本地检测；世界状态与持久化；自主导航（`LocalNavigator`）；在线建图与跨会话记忆；Web 控制台与全部 HTTP 接口 |
+| **独立后端**<br>（自己的进程）<br>`backend/service.py`、`process.py`、`vision.py`、`world_state.py`、`navigator.py`、`nav_*.py`、`ardy_*.py`、`vrchat_log.py` | `BodyScheduler` 与 AnyaDance UDP 发送（120 Hz）、VMC 待机中转与 ARDY 动作桥接（默认关闭；启用且可用时优先，失败回退 VMC）、VRChat OSC 收发、驱动遥测、控制器输入、动作片段加载；视觉采集与本地检测；VRChat 日志追踪；世界状态与持久化；自主导航（`LocalNavigator`）；在线建图（含按需 3D 语义 OBB）与跨会话记忆；Web 控制台与全部 HTTP 接口 |
 
 判断依据是**生命周期，不是文件位置**：需要跨插件重载存活、或要长期跑 120 Hz 与端口监听的东西放后端；要用宿主 API（`push_message`、对话存储、调试面板、工具注册）的只能在插件侧。所以 `scheduler.py` / `osc.py` / `vmc_idle.py` / `driver_log.py` / `host_vmc.py` / `nya.py` 这些模块虽然躺在插件包里，运行时却由对面的 `backend/adapters.py` 实例化 —— **换宿主项目时只需要替换这一个适配器**，`service.py` 与视觉/世界/建图各模块都不用动。
 
@@ -135,7 +138,7 @@ API key 只从环境变量读取。完整说明见 [独立后端](backend/README
 
 发行配置从插件内加载三个模型：`models/person_detect_v1.3_s/` 的人物检测 ONNX 与标签文件；`models/osnet_x0_25_msmt17/` 的人物重识别（ReID）嵌入 ONNX，`identity_reid_enabled` 默认开启，模型缺失或 onnxruntime 不可用时自动回落颜色直方图（此时生效阈值换成 `identity_reid_similarity`）；以及 `models/bow_vocab.npz` 的 ORB 词袋词表，离线训练、供在线建图的回环使用（见下方「在线建图与跨会话记忆」）。
 
-各目录都带原始模型说明、参考阈值和 SHA-256 清单，详见 [模型说明](models/person_detect_v1.3_s/README.md)。模型路径相对于插件配置目录解析；**复制插件时应保留整个 `models/` 目录**。DXcam/MSS、OpenVINO 和 OpenAI-compatible VLM 仍使用可选适配器；缺少依赖时明确报告不可用。
+各目录都带原始模型说明、参考阈值和 SHA-256 清单，详见 [模型说明](models/person_detect_v1.3_s/README.md)。模型路径相对于插件配置目录解析；**复制插件时应保留整个 `models/` 目录**。`dxcam[winrt]`（含 WinRT 采集）、`opencv-contrib-python-headless` 和 `websocket-client` 已由 `pyproject.toml` 声明为正式依赖；OpenVINO、MSS 与 OpenAI-compatible VLM 仍是按部署加载的可选后端，缺少时明确报告不可用。`onnxruntime` 由宿主提供，不打进 `vendor/`。
 
 ### 采集路径
 
@@ -143,13 +146,9 @@ API key 只从环境变量读取。完整说明见 [独立后端](backend/README
 
 **改成 `capture = "desktop_mirror"`（或 `"dxcam"`/`"mss"`）才退到桌面镜像**：采集区域取窗口的屏幕矩形而不是整块显示器。这条路径抓的是**合成后的桌面**，VRChat 被别的窗口压住时采集照样“成功”，拿到的却是上层窗口的像素——那正是遮挡检测必须存在的原因（实测同一时刻两者相关系数仅 0.065）。窗口矩形也不是一次性的：窗口被拖动、改分辨率或全屏切换后，启动时解析的坐标就会一直抓错位置，而 DXcam/MSS 的区域在构造时固定、没有改区域的接口。因此后端按 `window_track_interval_ms`（默认 5000 ms）重新解析，只在矩形真的变化时重建采集源；窗口暂时找不到时（最小化、Alt-Tab）保留上一次的矩形，不回退全屏——把整个桌面喂给检测器比暂时抓一块过期区域危险得多。设为 0 可恢复“只在启动时解析一次”的旧行为。该参数对 `wgc` 无效。
 
-桌面镜像采集会自动探测 DXGI 的 GPU/显示输出，并在失败时逐个尝试 MSS 物理显示器；`/perception` 会保留每个候选输出的错误，便于区分权限、显卡和 BitBlt 问题。可在 `[vision]` 中设置 `monitor_index`、`dxcam_device_idx`、`dxcam_output_idx`，或把 `dxcam_backend` 固定为 `dxgi`/`winrt` 进行排查。要启用接近 OBS 窗口捕获的 Windows Graphics Capture 路径，可在后端使用的 Python 环境中安装可选组件：
+桌面镜像采集会自动探测 DXGI 的 GPU/显示输出，并在失败时逐个尝试 MSS 物理显示器；`/perception` 会保留每个候选输出的错误，便于区分权限、显卡和 BitBlt 问题。可在 `[vision]` 中设置 `monitor_index`、`dxcam_device_idx`、`dxcam_output_idx`，或把 `dxcam_backend` 固定为 `dxgi`/`winrt` 进行排查。
 
-```powershell
-python -m pip install --user "dxcam[winrt]"
-```
-
-安装后保持 `dxcam_backend = "auto"`；DXGI 被拒绝时会自动切换到 WinRT。该依赖仍是可选的，未安装时插件会继续使用 DXGI/MSS，并在 `/perception` 报告缺失原因。
+`dxcam[winrt]`、`opencv-contrib-python-headless` 和 `websocket-client` 已由 `pyproject.toml` 声明为正式依赖，不需要再执行 `pip install --user`。保持 `dxcam_backend = "auto"` 即可在 DXGI 被拒绝时自动尝试 WinRT；若可选的 MSS 或其他组件缺失，`/perception` 会报告具体原因，不会伪造帧。
 
 ### 检测与不确定度
 
@@ -185,7 +184,7 @@ python -m pip install --user "dxcam[winrt]"
 
 ### 世界日志与持久化边界
 
-世界日志若以后启用，只能作为低置信度辅助来源。玩家实体应使用 `vrchat:player:<user_id>` 这样的稳定 ID；收到 `player_left` 时，适配器必须在同一批次提交 `remove_entity_ids` 和离开事件，并用 `remove_source` 限制删除范围。这样玩家退出后不会残留幽灵实体，也不会误删视觉检测器发布的同名对象；后端还会用接收水位拒绝保留窗口内迟到的旧帧，避免删除后幽灵复活。换世界时只清理日志来源的玩家实体；若适配器会积压超长离线队列，应提高视觉水位上限。当前仓库不接入世界日志解析器或 Contact 总线，也不安装动作生成模型；自主运行时只管理手动授权、世界新鲜度和安全释放，不自动执行好友、邀请或世界切换。模型通过独立 detector 或 sidecar 接口接入，并由配置显式启用，不把未启用功能的状态塞进插件主流程。
+世界日志已接入后端：`backend/vrchat_log.py` 以增量方式只读尾随 VRChat 本地 `output_log_*.txt`，将进房、换房、玩家加入与离开同步为 `vrchat:player:<user_id>` 实体及事件，并让迟到旧帧按接收水位失效。非 dry-run 下默认开启（`VRC_DISABLE_LOG_WATCHER=1` 可关闭）；换房或离开时同时移除日志来源的玩家实体与事件，避免幽灵玩家，也不会误删视觉检测器发布的同名对象。它主要提供权威房间玩家名单，尤其在单人房里门控纯视觉幽灵人物；其余实体仍由视觉等来源发布。Contact 总线、自动好友/邀请/世界切换仍不在接入范围；ARDY 作为显式启用的可选生成式动作服务接入，模型服务在仓库外运行，见下节。
 
 `world_memory.persist_world` 只保存可跨进程复用的世界事实。逐帧检测轨迹、`avatar:session:*`、synthetic 实体以及显式标记 `attributes.memory_scope="observation"` 的外部观测不会写盘；旧版本已经保存的此类实体会在下次启动时自动清除。持久化负载使用稳定格式，内容没有变化时不会随 10 Hz 感知循环重复写文件。**这是“当前世界有哪些实体”的存储，与下面按世界分区的关键帧记忆是两套东西**，不要互相套用。
 
@@ -193,11 +192,15 @@ python -m pip install --user "dxcam[winrt]"
 
 上面那条 2.5D 增量栅格只管**局部安全**；这条链路是**显式开启**的整图建图：边走边建一张三态栅格，并把“来过的地方”按世界分区记住，供下一次会话认出来。它**默认不占用 SteamVR**——必须显式 `start`（控制台 `/navmesh` 的按钮，或 `POST /worldmodel/navmesh/start`）才打开 OpenVR 会话。
 
+> 2026-12-22 的现行能力、Agent 工具入口与安全门见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)；在线 3D 语义 OBB 与云端 VLM 见 [在线 3D 语义 OBB 与云端 VLM 运维（现行）](Docs/在线3D语义OBB与云端VLM运维（现行）.md)。
+
 - **位姿**：OSC `VelocityX/Z` 零阶保持积分 × HMD 朝向（航位推算 20 Hz），再由 `nav_loop.LoopCloser` 做回环（ORB + 双目 PnP，**只修平移**；朝向始终来自 HMD）。两次回环之间是纯航位推算，实测漂移约 2.8% 路程。
+- **双目/深度**：开发与独立后端的在线视差后端默认优先 **LAS2**（Intel XPU，独立 `.venv_las` 子进程；有匹配的 AOTInductor `.pt2` 缓存时优先加载）。没有 XPU/torch 或 LAS2 失败时会自动回退 SGBM；启动时间、缓存与排障见 [LAS2 XPU AOTI 加速包与 Level-Zero 崩溃根治（2026-12-22）](Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md)。
 - **地图**：`nav_mapping.KeyframeGridMapper` 按关键帧融合双目点云，成 free / occupied / unknown 三态。**unknown 永远不当可通行**；free 只来自看见的地面，不做自由空间射线追踪。障碍判定按观测距离分层——视差深度误差随距离平方增长，1.5 m 以外的抖动会把真地面推进障碍带。
-- **控制**：`goto`（地图系 `x/y`）、`explore`（前沿探索）、`cancel`。未授权、双目或位姿过期、已有其它自主目标在执行时一律不动；双目断了就停（没有近距急停不能盲走）。
+- **控制**：后端控制台 / API 仍支持 `goto`（地图系 `x/y`）、`explore`、`cancel`；LLM 工具面已注册 `vrc_nav_brief`（全局简报、地标/历史记忆、可选 3D SoM 或俯视标号图）与 `vrc_nav_act`（`goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`，目标可用 3D SoM 标号、地标词、区域、前沿、方向或玩家）。授权、双目/位姿新鲜度、近距急停和其它自主目标的安全门沿用；双目断了就停，没有近距急停不能盲走。
 - **坐标**：地图系是**会话自建**的（原点 = 会话起点，追踪米），**不是 VRChat 世界坐标**；对外 `goto`/`status` 一律是世界米 = 追踪米 × `world_scale`。写长度时必须标明是**追踪米**还是**世界米**，这是登记在案的口径规矩。
-- **它是控制台面，不是 LLM 工具面**：驾驶入口是后端控制台的 `/navmesh`。Agent 侧的自主移动仍走 `vrc_autonomy_goal` 与本地导航器，插件调试面板里没有任何建图界面。
+- **它同时是控制台面与 LLM 工具面**：驾驶入口是后端控制台 `/navmesh` 及其 API；在线建图运行中，Agent 优先用 `vrc_nav_brief` 了解环境，再用 `vrc_nav_act` 执行寻路避障或社交跟随（旧的 `vrc_autonomy_goal` / `vrc_wander_step` 仍服务本地视觉导航）。插件调试面板仍不含建图界面，地图/记忆入口在独立后端控制台（`/navmesh`、`/navmesh/memory`、`/coverage`）。
+- **在线 3D 语义 OBB（默认关）**：`[navmesh.semantic]` 的增量 3D 语义 OBB 默认 `enabled = false`（防止误消耗云端 VLM 额度），可在 `/navmesh` 按需开启或配置启用；配置键、云端 VLM 的 `.env`/环境变量、限流、费用/隐私和清理见 [在线 3D 语义 OBB 与云端 VLM 运维（现行）](Docs/在线3D语义OBB与云端VLM运维（现行）.md)。
 
 ### 跨会话记忆：她认得以前来过的地方
 
@@ -215,6 +218,9 @@ expected_baseline_m = 0.126    # 启动自检的期望双目基线；0 = 不检�
 baseline_tol_m = 0.01
 loop_closure = true
 xsession_world_tree = true     # 会话末自动并树；关掉就得手动跑 research/tools/xsession_align.py --world <世界目录> --world-tree
+radius_m = 0.32               # A* 贴墙余量（世界米）
+stop_ahead_m = 0.70           # 近距急停距离（世界米）
+local_avoid = true             # 近距渐变减速与避障
 
 [navmesh.mapper]
 range_m = 5.0
@@ -234,6 +240,13 @@ max_sessions_per_world = 30
 max_session_mb = 512
 min_session_keyframes = 20
 pose_flush_s = 10
+
+[navmesh.semantic]              # 在线增量 3D 语义 OBB，默认关闭；完整键见 config.py / 专题文档
+enabled = false
+max_in_flight = 6
+max_landmarks = 15
+dim_far = true
+revisit_ttl_s = 0.0
 ```
 
 `world_scale` 是唯一真值源，而且**随 avatar 缩放**：在线会话开头按本场眼高自动乘（会话中途缩放偏离 >1% 且稳住 2 s 会重开会话——旧图按旧尺度建，不能续用）。换一个不同身高的 avatar 要重标基准值。
@@ -242,7 +255,15 @@ pose_flush_s = 10
 
 录制与记忆目录都在后端状态目录下（`navmesh_recordings/`、`navmesh_memory/`），可用环境变量 `VRC_NAVMESH_RECORD_DIR` / `VRC_NAVMESH_MEMORY_DIR` 覆盖；**录制默认关闭**，且两者都不写插件安装目录。
 
-接口清单见 [独立后端](backend/README.md) 的「在线 navmesh」一节；架构定位与实测边界见 `Docs/README.md` §二 权威矩阵与 `Docs/FACTS.md` §五。
+接口清单见 [独立后端](backend/README.md) 的「在线 navmesh」一节；现行工具面与能力地图见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)，语义层运维见 [在线 3D 语义 OBB 与云端 VLM 运维（现行）](Docs/在线3D语义OBB与云端VLM运维（现行）.md)，双目 LAS2/AOTI 见 [LAS2 XPU AOTI 加速包与 Level-Zero 崩溃根治（2026-12-22）](Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md)。
+
+## ARDY 生成式全身动作（默认关闭）
+
+待机姿态由 `CompositeIdleSource` 统一选择来源：**显式启用且就绪的 ARDY 优先；ARDY 未启用、未就绪或断流时自动回退到 VMC**。ARDY 默认关闭（`config.py` 的 `ArdyMotionConfig.enabled=false`，`plugin.toml` 当前没有 `[ardy]` 默认段），不会自动启动外部生成服务。
+
+启用时在配置中提供 `[ardy]`（如 `enabled = true`、`service_url = "http://127.0.0.1:2346"`），或使用 `VRC_ARDY_ENABLED` / `VRC_ARDY_URL` 环境变量（后者覆盖服务地址）。`backend/ardy_bridge.py` 与 `backend/ardy_retarget.py` 把外部 ARDY Core40 的 27 关节动作经 CoreSkeleton27 重定向为 AnyaDance 六点帧，在待机、行走和表达时接管；`body_express(motion_prompt="...")` 在 ARDY 在线时优先走生成动作，否则回退到 VMD/程序化表达。服务未就绪、超时或断流时自动回退 VMC。
+
+运行态看后端 `GET /snapshot` 的 `ardy` 字段与 `GET /ardy/status`；`POST /ardy/mode`、`/ardy/prompt`、`/ardy/reset` 提供运行时控制。外部 `motion-service` 的启动、8 个配置键、偏航接管与排障见 [ARDY 接入与 VMC 回退（现行）](Docs/ARDY接入与VMC回退（现行）.md)。
 
 ## N.E.K.O VMC 待机中转
 
@@ -262,7 +283,7 @@ host_output_host = "127.0.0.1"
 host_send_rate_hz = 60
 ```
 
-只有调度器处于 `idle` 且 VMC 帧未过期时才应用中转。精确动作、VMD、序列、保持姿态和急停不会被 VMC 覆盖；动作结束回到 `idle` 后自动恢复最新宿主姿态。急停解除也走这条路：`body_reset` 与 `body_stop(scope="unfreeze")` 提交的 `reset` 以 `completion="idle"` 收尾，滑回 T Pose 后状态变回 `idle`，VMC 待机中继随即自动接管，无需另外恢复。`body_status` 的 `body.idle_relay` 会报告监听状态、帧龄和当前是否正在应用。
+只有调度器处于 `idle`、VMC 帧未过期且 ARDY 当前没有提供帧时才应用中转。精确动作、VMD、序列、保持姿态和急停不会被 VMC 覆盖；动作结束回到 `idle` 后自动恢复最新宿主姿态。急停解除也走这条路：`body_reset` 与 `body_stop(scope="unfreeze")` 提交的 `reset` 以 `completion="idle"` 收尾，滑回 T Pose 后状态变回 `idle`，VMC 待机中继随即自动接管，无需另外恢复。`body_status` 的 `body.idle_relay` 会报告监听状态、帧龄和当前是否正在应用。
 
 ### 重新校准（动作一直是歪的时候）
 
@@ -324,15 +345,19 @@ body_chatbox(text="你好", immediate=true)
 - Grab/Use/Drop 输入脉冲测试。
 - 每秒自动刷新、身体状态/OSC JSON 快照和最近调试命令日志。
 
-**建图与记忆不在这里**：这个面板只驱动身体与视觉开关；地图、点云和关键帧记忆的界面在独立后端控制台（`/navmesh`、`/navmesh/memory`、`/coverage`），见上方「在线建图与跨会话记忆」。
+**建图与记忆不在这里**：这个面板只驱动身体与视觉开关；地图、记忆与在线语义开关在独立后端控制台（`/navmesh`、`/navmesh/memory`、`/coverage`）。`/navmesh` 同时提供「语义 3D (VLM)」开关以及 LAS2「重新拉起 LAS2」「编译加速包」按钮。ARDY 由配置文件/环境变量启用，当前没有专属面板区块（见 [ARDY 接入与 VMC 回退（现行）](Docs/ARDY接入与VMC回退（现行）.md)）。
 
 调试面板调用的是与 LLM 工具相同的校验和调度实现，因此仍受启用状态、范围、安全锁定和动作时长限制。面板按下的急停必须点击“复位 T Pose”解除锁定；LLM 自己下的急停由它自己 `body_stop(scope="unfreeze")` 解除。能力开关（身体输出、复位、立即急停、允许模型急停、自主授权、视觉采集、重新校准 VMC）走独立的 `panel_command` 入口，`metadata.agent_auto=false` 由宿主保证 Agent 既看不到也分派不了。
 
 面板每秒刷新时只扫描动作文件名、大小和修改时间，不读取或解析 `.nya` 正文。新动作在首次播放时由后台线程完成完整校验；首次解析期间命令按钮会显示执行中，但状态刷新和其他插件事件不会被同步文件读取占住。解析结果按文件签名缓存，文件内容变更后会自动失效。当前最多保留两个已解析动作，便于重复播放和动作切换。
 
+## VLA / G5 研究路线（现状入口）
+
+旧 VLA 策略头与 `/policy/*` 控制接口已在 `9db1696` 退役，旧版“在控制台配置 VLA”的说明不再适用。2026-12-16 的 G6 定案停止在 0.8B + 旧漫游数据上继续 SFT，转向本地 2B–4B 零样本 VLM + 60Hz 确定性控制器；2026-12-17 的 Qwen3.5-2B/4B 实验属于**研究选型，尚未接入生产运行时**。G5-v5、G5-v7 与 G6 的关系、推理运行时和独立测试 UI 见 [VLA 当前路线与 G5 运行时（2026-12-22）](Docs/VLA当前路线与G5运行时（2026-12-22）.md)。
+
 ## 安装与验证
 
-发行包（`dist/neko_anyadance_body-<版本>-windows-x64-py311-profile-safe.neko-plugin`，当前版本 `0.13.30`）自带模型与第三方 Python 依赖，**使用者不需要手动装依赖或运行 pip**；导入方式见 [N.E.K.O 宿主一键安装包说明](INSTALL.md)。包内 `DEPENDENCIES.json` 列出实际依赖版本，各依赖的许可保留在 `vendor/*.dist-info/`，包外 `.sha256` 用于校验下载完整性。
+发行包（`dist/neko_anyadance_body-<版本>-windows-x64-py311-profile-safe.neko-plugin`）**当前仓库文件为 `0.13.30`，构建于 2026-09-18**，早于 11–12 月新增的 ARDY、LAS2 AOTI、在线 3D 语义 OBB 与 `vrc_nav_brief` / `vrc_nav_act` 等源码能力；安装版需按 [发行包重建](packaging/README.md) 重新构建并升级版本后才会包含这些能力。包内自带模型与第三方依赖，**使用者不需要手动装依赖或运行 pip**；`onnxruntime` 由 N.E.K.O 宿主提供，按设计不进入 `vendor/`（避免 DLL 冲突）。导入方式见 [N.E.K.O 宿主一键安装包说明](INSTALL.md)。包内 `DEPENDENCIES.json` 列出依赖版本，各依赖的许可保留在 `vendor/*.dist-info/`，包外 `.sha256` 用于校验下载完整性。
 
 开发期用 N.E.K.O 仓库自带 CLI 对此目录执行检查与构建：
 
@@ -346,11 +371,11 @@ python -m plugin.neko_plugin_cli.cli build H:\AI\neko-music\vrc\pc-vr\n.e.k.o_pl
 
 若系统 Python 缺少 N.E.K.O 宿主依赖，请使用该仓库配置的 `uv run python` 执行同样命令。
 
-**要出正式发行包，走 [发行包重建](packaging/README.md)**：先把 `uv.lock` 同步进本项目 `vendor/`（`uv export` 出锁文件，再 `uv pip install --target vendor --require-hashes`），然后跑 `packaging/build_neko.py --host <N.E.K.O源码根目录>`（`build.bat` 是它的本机一键封装）。只交付文件名带 `-profile-safe` 的包：它移除打包器自动生成、无业务参数的默认 profile 并重算 payload 哈希，避免旧宿主同名 profile 归属不明时导入失败。构建后可用 `packaging/verify_runtime.py` 在干净解释器里验证安装结果（不启采集、不输出控制指令）。换 Python 小版本或平台必须重建 `vendor/`，不要混用不同 ABI 的 `.pyd`。
+**要出正式发行包，走 [发行包重建](packaging/README.md)**：先把 `uv.lock` 同步进本项目 `vendor/`（`uv export` 出锁文件，再 `uv pip install --target vendor --require-hashes`），然后跑 `packaging/build_neko.py --host <N.E.K.O源码根目录>`（`build.bat` 是它的本机一键封装）。只交付文件名带 `-profile-safe` 的包：它移除打包器自动生成、无业务参数的默认 profile 并重算 payload 哈希，避免旧宿主同名 profile 归属不明时导入失败。构建后可用 `packaging/verify_runtime.py --host-site-packages <宿主 venv 的 site-packages>` 在干净解释器里验证安装结果（不启采集、不输出控制指令；完整参数见 [发行包重建](packaging/README.md)）。换 Python 小版本或平台必须重建 `vendor/`，不要混用不同 ABI 的 `.pyd`。
 
 ## 建议调用
 
-`body_status`、`body_stop`、`body_turn`、`body_chatbox`、`body_express`、`body_gesture` 等是**独立 LLM 工具**。
+`body_status`、`body_stop`、`body_turn`、`body_chatbox`、`body_express`、`body_gesture`、`vrc_nav_brief`、`vrc_nav_act` 等是**独立 LLM 工具**。
 手臂/手部/抓取类没有独立 schema，走**共用入口** `debug_command(command="…", arguments={…})`：
 
 ```text
@@ -358,11 +383,16 @@ body_status()
 body_status(include=["body", "autonomy"])
 body_stop()
 body_gesture(name="wave")
+vrc_nav_brief(with_image="som")
+vrc_nav_act(action="explore")
+vrc_nav_act(action="follow", player="Alice")
 debug_command(command="body_arm_pose", arguments={mode="polar", side="right", elevation_deg=130, azimuth_deg=-25, reach=0.9, wrist_roll_deg=45})
 debug_command(command="body_arm_pose", arguments={mode="anchor", side="right", relative_to="chest", x_m=0.30, y_m=0.10, z_m=-0.45, palm="down"})
 debug_command(command="body_hand", arguments={side="right", pose="grip", strength=1.0})
 debug_command(command="body_vrchat_input", arguments={action="use", side="right"})
 ```
+
+在线建图运行时，优先用 `vrc_nav_brief` 了解环境，再用 `vrc_nav_act` 寻路/探索/跟随；它直转后端在线导航，与本地视觉导航的 `vrc_autonomy_goal` / `vrc_wander_step` 分工不同。参数、前置条件、终态回执与安全门见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)。
 
 `vrc_wander_step` 只在插件刚注入 `[VRChat 主模型闲逛路线任务]` 时有意义：它把本次选择绑定到那条待决路线请求，不接受 `target_id`，也不能用来接近或跟随人物。
 

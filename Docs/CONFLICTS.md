@@ -1,7 +1,7 @@
 # 冲突登记表（C1–C23 + C33–C34 详版；C24–C32 见归档件；C35–C40 为 2026-11-06 批次裁决；C41 为 2026-12-18 语义 OBB 护栏）
 
 > 本文件原为 `Docs/README.md` §三，2026-10-08 拆出 —— **它独占 750 行、是全文最大的检索噪音源**。
-> **这里没有"当前真值"**。当前值一律查 [`FACTS.md`](FACTS.md)。
+> **这里没有"当前真值"**。当前值查 [`FACTS.md`](FACTS.md)：VLA 的 §八 为 2026-11-06 历史快照，当前 VLA 路线见 §九。
 > 本文只回答一件事：**两组说法打架时，哪一组胜、为什么。**
 >
 > **2026-10-08 二次拆分**：C24–C32 的块引用（12,891 字符）已移入
@@ -16,8 +16,8 @@
 
 ## 2026-11-06 批次裁决（C35–C40）
 
-> 当前值一律查 `FACTS.md §八`；本节只回答「两组说法打架时哪一组胜」。
-> 对应过程稿**未提交**，结论已提炼进 `VLA现状定案（2026-11-06）.md`。
+> 当前值：`FACTS.md` §八 为 2026-11-06 历史快照，当前 VLA 路线见 §九；本节只回答「两组说法打架时哪一组胜」。
+> 对应过程稿**未提交**，结论已提炼进 `VLA现状定案（2026-11-06）.md`（该文与本节均为 2026-11-06 口径的历史记录）。
 
 | 编号 | 旧说法（败） | 新说法（胜） | 裁决依据 |
 |---|---|---|---|
@@ -30,6 +30,8 @@
 
 > ⚠️ `8.33 s/块`（`VLA跨会话评测勘误` §6）**无出处且与 1.2 s 块长矛盾**，
 > 正确值是 24 token × 132.1 ms = **3.17 s**（`陪伴型agent是否需要自回归` §1）—— 不单独编号，按 C38 旁注处理。
+>
+> 📌 **2026-12-22 注**：`FACTS.md` §八 现为 2026-11-06 历史快照；旧的 VLA 策略头已由 `9db1696`（2026-12-21）移除，G6（2026-12-16）已停止原 0.8B SFT 路线。**当前 VLA 路线见 `FACTS.md` §九**。C35–C40 的裁决仍作为其日期的历史依据保留。
 
 ---
 
@@ -128,16 +130,17 @@
 ➡ **约定**：第三义一律称**「地点记忆」**，**不要用"world model"**。
 （`SLAM代码地图.md` §四 已记过前两义的重名，第三义是新增的。）
 
-### C8 —— 工具数量（**2026-09-30 更正：原"20 个已注册"是错的**）
+### C8 —— 工具数量（**2026-09-30 更正；2026-12-22 复核：22 定义 / 13 注册**）
 
 | 说法 | 状态 |
 |---|---|
 | A：`tool_defs.py` 只有 4 个工具（差距清单）／"二十来个工具"（旧 ROADMAP） | 均不准确 |
 | B（**2026-09-29 原判，已在数量上出错**）：**20 个**已注册工具 | ❌ 20 是 `tool_defs.py` 的**定义数**，不是注册数 |
-| **C（现行）：`tool_defs.py` 定义 20 条；注册给主 LLM 的只有 `@llm_tool` 的 11 条** | ✅ 代码实测（`__init__.py` 11 处装饰器；`instructions.py:3` 自称"11 个工具"，与代码一致） |
+| **C（现行，2026-12-22 复核）：`tool_defs.py` 定义 22 条；注册给主 LLM 的只有 `@llm_tool` 的 13 条** | ✅ 代码实测（`__init__.py` 13 处装饰器；2026-12-20 `a5a4466` 新增 `vrc_nav_brief`、`vrc_nav_act`） |
 
-**11 条给主 LLM**：`body_gesture`、`body_express`、`body_stop`、`body_status`、`world_observe`、
-`vrc_vision_frame`、`vrc_semantic_commit`、`body_turn`、`body_chatbox`、`vrc_autonomy_goal`、`vrc_wander_step`。
+**13 条给主 LLM**：`body_gesture`、`body_express`、`body_stop`、`body_status`、`world_observe`、
+`vrc_vision_frame`、`vrc_semantic_commit`、`body_turn`、`body_chatbox`、`vrc_autonomy_goal`、`vrc_wander_step`、
+**`vrc_nav_brief`、`vrc_nav_act`**（2026-12 新增）。
 
 **另 9 条没有 `@llm_tool`，走共用入口 —— 但不是都调不到，要按入口分开看**：
 
@@ -166,9 +169,10 @@
 ➡ **B 胜但需按 C 修正数量。** **不要从文档抄工具清单**，直接读 `tool_defs.py` **并查 `@llm_tool`**；
 **再判断某动作 agent 能不能做，要查它在 `_DEBUG_COMMAND_NAMES`（`__init__.py:160-177`）还是 `_PANEL_SWITCH_NAMES` 里**。
 
-> 📌 **仍成立**：20 条定义里**没有任何一个是地图 / 地点工具**。
-> `navmesh` 的 `goto`/`explore`/`cancel` 只有 HTTP 接口（`/worldmodel/navmesh/*`），
-> **既不在 `@llm_tool` 也不在 `_DEBUG_COMMAND_NAMES`**。`world_model.status()` 恒 `places=0 / edges=0`。
+> 📌 **2026-12-22 复核**：旧的“20 条定义里没有任何地图 / 地点工具”已失效。新增的两条 `@llm_tool` 地图工具为：
+> - `vrc_nav_brief`：一跳读取 NavMesh 全局简报（地标、玩家名单、可选 3D SoM/俯视图、历史记忆检索）；
+> - `vrc_nav_act`：`goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`。
+> 非 `@llm_tool` 的 9 条仍按上表拆分（`debug_command` 4、`panel_command` 5）。`instructions.py:3` 注释仍自称“11 个工具”，该注释尚未随 13 个注册工具更新；**计数以 `__init__.py` 的 13 个 `@llm_tool` 为准**。
 
 ### C9 —— ⚠️ `cam_h`：**未定案的数被两份文档当成定案值用**
 
@@ -465,6 +469,8 @@ Read the metric baseline, intrinsics and poses out of OpenVR"）。
    **点估计落在 1.00 是巧合，不是精度**；只能说"与 1 不可区分"。
    对照 `045615` 的 CI **[1.0556, 1.4592]（不含 1.0）**才是真的显著偏离。
 
+> 🔴 **2026-10-29 后续改判（2026-12-22 补注）**：本节「6.0 m 封顶从未绑住／不要先动 `search_max_m`」只对 2026-10-05 的短场成立。长会话 `20261029_060258`（889 m / 1338 帧）实测回环需要 13.6–16.9 m；`search_max_m` 6→20 m 后回环 49→85、后半段 2→38，位姿图端到端改善 83%。**现行 `search_max_m = 20.0`**（`backend/nav_loop.py` 的 `LoopConfig.search_max_m`），见 `FACTS.md` §五与 `Docs/后半段回环失效-搜索硬上限封顶漂移（2026-10-29）.md`。**不得再按本节“不要先动 search_max_m”操作**；本节其余结论（漂移不是线性累积等）仍有效。
+
 ⚠️ 本次**没有**量 out-of-sample（留出组）残差，所以**不能**否定该文 §9.9 的
 「最大真回环 resid 4.67 m」——它与 `correction_m`（检测时残差，最大 1.236 m）**不是同一个量**。
 
@@ -540,6 +546,8 @@ Read the metric baseline, intrinsics and poses out of OpenVR"）。
 3. **guard 不是原因**：同一负载下 eager 版也同样崩（`.tmp/convoy2_py311.log` 72×，受窗长限制只是下限）。A 里「eager 只 2.3×」来自 `gil_test` 的另一组负载，不可比。
 4. 📌 **状态**：LAS2 准备上 1080（订正 B.5 的前置清单）。⚠️ **未测**：建图线程（RTAB/回环、点云栅格化，含长段纯 Python）与 LAS2 同跑。若真有影响，修法是 `sys.setswitchinterval(0.0009)`，不是放弃 LAS2。
 
+> 🔴 **2026-12-22 补充**：后续落地见 `FACTS.md` §三 的 LAS2-M AOTInductor 两条与 `Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md`。现行优先加载 AOTInductor `.pt2`（热启约 62–69 s、单帧约 44 ms，缺失或失配才回退 `torch.compile`）；AOTI 加载器设 `run_single_threaded=True` 根治并发随机 `DEVICE_LOST`（离线 4,500 帧 + 实机 7,206+ 帧零崩溃）。上面的「准备上 1080 / 未测同跑」是 2026-10-24 的状态，不代表当前；当前细节以该专题文档为准。
+
 **给 agent 的规则**：引用「GIL 争用下慢 N 倍」之前，先问**竞争线程是不是不间断持 GIL**；在 Windows 上量线程间影响时，**`switchinterval` 是 1 ms 以上还是以下要写进记录**。
 
 ---
@@ -554,6 +562,8 @@ Read the metric baseline, intrinsics and poses out of OpenVR"）。
 | **(b) 语义距离上限对齐** | 抬高上游 `MapperConfig.range_m = 5.0` 追踪米去匹配 `5.0` 世界米 | **将语义 `max_range_world_m` 向下对齐至 `3.775` 世界米**（`= 5.0 × 0.755`），上游 `range_m = 5.0` 追踪米不变 | 追踪米与世界米两套单位并存（`FACTS.md` §二）；上游 `5.0` 追踪米折合 `3.775` 世界米，上抬上游会引入高噪声远场点云（视差误差按距离平方增长） |
 | **(c) `merge_map_obbs` 漂移阈值** | 盲目把漂移阈值收紧到 `0.1 m` | **不得收紧到 `0.1 m`**（保持温和阈值并配合同帧互斥等门控） | 回环闭合后的实测 3D 残差为 **`0.34–1.14 m`**；压到 `0.1 m` 会把同一物体的跨趟观测拆碎成重复实体 |
 | **(d) `OR-15` `fast_turn` 门控** | 在 `refresh` 补帧或降级路径上绕过 `fast_turn` 屏蔽 | **保持 `OR-15` `fast_turn` 门控完整生效** | 快转超时强落帧带残留偏角，放行会污染词袋、跨会话索引与语义观测；仅允许上一帧缺特征的**静止** `refresh` 补回特征，绝不绕过本帧 `fast_turn` |
+
+> 📌 **2026-12-22 复核**：`semantic_obbs.json` 并非无消费者的只写产物——`nav_memory.world_label_summary` / `nav_memory.recall_semantic_keyframes` 会读取历史会话的 `semantic_obbs.json` 做标签摘要与关键帧召回；但当前在线地图仍不重载旧 OBB 做规划复用（`FACTS.md` §五已同步）。
 
 ---
 
