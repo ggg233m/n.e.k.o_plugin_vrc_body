@@ -327,6 +327,93 @@ class ExecutiveTests(unittest.TestCase):
         self.assertIn("VISITED", by_id["F3"]["tags"])
         self.assertIn("BLOCKED", by_id["F5"]["tags"])
 
+    def test_long_context_append_only_prefix_cache_compaction_and_world_reset(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeNavService()
+        world_box = {"name": "wrld_home"}
+        brief_calls: list[dict] = []
+
+        def _fake_brief(**kwargs):
+            brief_calls.append(dict(kwargs))
+            rev = "rev-home-1" if world_box["name"] == "wrld_home" else "rev-snow-1"
+            unchanged = kwargs.get("since_static_rev") == rev
+            return {
+                "ok": True,
+                "available": True,
+                "running": True,
+                "world": world_box["name"],
+                "static_rev": rev,
+                "static_text": None if unchanged else f"FULL_STATIC_MAP({world_box['name']}): tree(4,0), sofa(-2,3)",
+                "dynamic_text": "POSE (0,0) clear=2.5m",
+                "delta": {"new_landmarks": [], "events": []},
+                "cursors": {"static_rev": rev, "entity_seq": 3, "event_seq": 5},
+                "recovery_options": [],
+            }
+
+        svc.navmesh_brief = _fake_brief  # type: ignore[method-assign]
+        svc.vision_frame = lambda **kw: {"available": True, "data_base64": "AAAA"}  # type: ignore[method-assign]
+
+        captured_messages: list[list[dict]] = []
+        done = threading.Event()
+
+        def _llm(messages, model, effort, timeout_s):
+            captured_messages.append(messages)
+            step_n = len(captured_messages)
+            if step_n == 1:
+                return json.dumps({"action": "turn_and_look", "params": {"direction": "left", "deg": 40}, "brief_zh": "先左看"}), {}
+            if step_n == 2:
+                return json.dumps({"action": "finish", "params": {"summary_zh": "第一段逛完", "speak": False}, "brief_zh": "逛完第一段"}), {}
+            done.set()
+            return json.dumps({"action": "finish", "params": {"summary_zh": "第二段逛完", "speak": False}, "brief_zh": "逛完第二段"}), {}
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=False, max_history_turns=10, compaction_batch_turns=4),
+            llm_caller=_llm,
+        )
+        try:
+            ex.submit_goal("第一次巡游", source="neko", max_steps=3)
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and len(captured_messages) < 2:
+                time.sleep(0.05)
+            time.sleep(0.15)
+
+            # Submit second goal (new epoch) -> MUST keep full history from epoch 1!
+            ex.submit_goal("第二次巡游", source="neko", max_steps=2)
+            self.assertTrue(done.wait(timeout=4.0))
+            time.sleep(0.15)
+
+            # Verify strict system -> user -> assistant -> ... -> user alternation across 3 turns
+            self.assertEqual([m["role"] for m in captured_messages[0]], ["system", "user"])
+            self.assertEqual([m["role"] for m in captured_messages[1]], ["system", "user", "assistant", "user"])
+            self.assertEqual([m["role"] for m in captured_messages[2]], ["system", "user", "assistant", "user", "assistant", "user"])
+
+            # Verify KV Prefix Cache immutability: turn 1's historical user+assistant are byte-identical in turn 2 & turn 3, with NO base64 image in history!
+            self.assertIsInstance(captured_messages[2][1]["content"], str)
+            self.assertEqual(captured_messages[1][1], captured_messages[2][1])
+            self.assertEqual(captured_messages[1][2], captured_messages[2][2])
+            self.assertIn("FULL_STATIC_MAP(wrld_home)", captured_messages[1][1]["content"])
+            # Turn 2 skipped static_text because since_static_rev matched
+            t2_user_text = captured_messages[1][3]["content"][0]["text"]
+            self.assertNotIn("FULL_STATIC_MAP(wrld_home)", t2_user_text)
+            self.assertIn("PREV_STEP_RESULT", t2_user_text)
+
+            # Verify batch compaction when exceeding max_history_turns (10)
+            for i in range(10):
+                ex._commit_history_turn(f"user turn {i}", json.dumps({"action": "wait", "params": {"seconds": 0.2}, "brief_zh": f"步{i}"}), {})
+            self.assertGreaterEqual(ex.status()["stats"]["history_compactions"], 1)
+            self.assertLessEqual(ex.status()["stats"]["history_turns"], 10)
+            self.assertIn("EARLIER_EXPLORATION_SUMMARY", ex._history_messages[0]["content"])
+
+            # Verify world change resets history cleanly
+            world_box["name"] = "wrld_snow"
+            packet = ex._capture_fuser_packet(ex._active_goal or type("G", (), {"epoch": 9, "intent": "看雪", "source": "neko", "max_steps": 3, "context_hint": ""})(), 1, [])
+            self.assertEqual(ex.status()["stats"]["history_turns"], 0)
+            self.assertIn("FULL_STATIC_MAP(wrld_snow)", packet["static_text"])
+        finally:
+            ex.stop()
+
     def test_idle_patrol_requires_navmesh_running_and_ray_clamp_fallback(self) -> None:
         bb = BodyBlackboard()
         svc = _FakeNavService()

@@ -244,9 +244,10 @@ function renderExecutive(exec) {
       : `空闲 · epoch ${bb.goal_epoch ?? 0}`,
   );
   text("execBriefFact", bb.body_brief || "—");
+  const histK = Number(stats.history_chars || 0) / 1000;
   text(
     "execStatsFact",
-    `${stats.total_steps ?? 0} 步 · Lookahead ${stats.total_lookaheads ?? 0} · 思考升级 ${stats.total_escalations ?? 0} · 抢占丢旧 ${stats.total_stale_drops ?? 0}`,
+    `${stats.total_steps ?? 0} 步 · Lookahead ${stats.total_lookaheads ?? 0} · 思考升级 ${stats.total_escalations ?? 0} · 抢占丢旧 ${stats.total_stale_drops ?? 0} · 上下文 ${stats.history_turns ?? 0}/${stats.max_history_turns ?? 48} 轮 (${histK.toFixed(1)}k 字)`,
   );
   text("execErrorFact", info.last_error || "无");
 

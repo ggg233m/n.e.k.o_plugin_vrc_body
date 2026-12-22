@@ -128,6 +128,11 @@ def resolve_executive_config(dotenv_path: str | Path | None = None) -> dict[str,
     think_effort = _pick("VRC_EXEC_THINK_EFFORT", default="medium")
     vision_raw = _pick("VRC_EXEC_VISION", default="1").lower()
     vision_enabled = vision_raw not in ("0", "false", "no", "off")
+    raw_turns = _pick("VRC_EXEC_HISTORY_TURNS", default="48")
+    try:
+        history_turns = max(8, min(200, int(raw_turns)))
+    except ValueError:
+        history_turns = 48
     return {
         "base_url": base_url,
         "api_key": api_key,
@@ -136,6 +141,7 @@ def resolve_executive_config(dotenv_path: str | Path | None = None) -> dict[str,
         "think_model": think_model or model,
         "think_effort": think_effort,
         "vision_enabled": "1" if vision_enabled else "0",
+        "max_history_turns": str(history_turns),
     }
 
 
@@ -370,6 +376,10 @@ class ExecutiveSettings:
     vision_enabled: bool = True
     frame_max_width: int = 512
     jpeg_quality: int = 65
+    # 适配 1M 长上下文模型的持久化追加会话窗口：历史仅保留纯文字以吃满云端 KV Prefix Cache，
+    # 满窗时按 compaction_batch_turns 批量滚动压缩，避免每轮改写前缀失效缓存。
+    max_history_turns: int = 48
+    compaction_batch_turns: int = 16
 
 
 @dataclass
@@ -423,9 +433,17 @@ class EmbodiedExecutive:
         self._consecutive_llm_errors: int = 0
         self._llm_backoff_until: float = 0.0
         # 跨 epoch 空间短期记忆：防两点来回折返与重复撞窄墙；按实测 LLM 延迟自适应 Lookahead 提前量。
-        self._visited_spots: deque[tuple[float, float, float]] = deque(maxlen=24)
-        self._blocked_spots: deque[tuple[float, float, float]] = deque(maxlen=16)
+        self._visited_spots: deque[tuple[float, float, float]] = deque(maxlen=48)
+        self._blocked_spots: deque[tuple[float, float, float]] = deque(maxlen=24)
         self._llm_latency_ema_s: float = 3.5
+        # 持久化多轮会话历史（严格 system -> user -> assistant 交替，仅追加不改写旧前缀以吃满 Prefix Cache）。
+        self._history_messages: list[dict[str, str]] = []
+        self._history_world_key: str | None = None
+        self._history_compactions: int = 0
+        self._last_static_rev: str = ""
+        self._last_entity_seq: int = 0
+        self._last_event_seq: int = 0
+        self._pending_outcome_note: str = ""
         self._next_idle_mono: float = time.monotonic() + self.settings.idle_patrol_interval_s
 
         cfg = resolve_executive_config(dotenv_path)
@@ -435,8 +453,13 @@ class EmbodiedExecutive:
         self._reasoning_effort: str = cfg["reasoning_effort"]
         self._think_model: str = cfg["think_model"]
         self._think_effort: str = cfg["think_effort"]
-        if settings is None and cfg.get("vision_enabled") == "0":
-            self.settings.vision_enabled = False
+        if settings is None:
+            if cfg.get("vision_enabled") == "0":
+                self.settings.vision_enabled = False
+            try:
+                self.settings.max_history_turns = max(8, min(200, int(cfg.get("max_history_turns") or 48)))
+            except ValueError:
+                pass
 
     @property
     def configured(self) -> bool:
@@ -493,6 +516,13 @@ class EmbodiedExecutive:
                 self.settings.lookahead_enabled = bool(data["lookahead_enabled"])
             if "vision_enabled" in data:
                 self.settings.vision_enabled = bool(data["vision_enabled"])
+            if "max_history_turns" in data:
+                try:
+                    self.settings.max_history_turns = max(8, min(200, int(data["max_history_turns"])))
+                except (TypeError, ValueError):
+                    pass
+            if data.get("reset_history"):
+                self._reset_session_history("manual_reset")
             if "lookahead_progress" in data:
                 try:
                     self.settings.lookahead_progress = max(0.4, min(0.95, float(data["lookahead_progress"])))
@@ -583,6 +613,7 @@ class EmbodiedExecutive:
             epoch = self.blackboard.bump_epoch(f"stop:{reason}")
             self._pending_goal = None
             self._active_goal = None
+            self._pending_outcome_note = f"PREVIOUS_GOAL_STOPPED: reason={reason}"
             self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
             self.blackboard.set_active_goal(None)
             self._wakeup.set()
@@ -635,6 +666,11 @@ class EmbodiedExecutive:
                     "total_lookaheads": self._total_lookaheads,
                     "total_escalations": self._total_escalations,
                     "total_stale_drops": self._total_stale_drops,
+                    "history_turns": len(self._history_messages) // 2,
+                    "max_history_turns": self.settings.max_history_turns,
+                    "history_chars": sum(len(m.get("content") or "") for m in self._history_messages),
+                    "history_compactions": self._history_compactions,
+                    "world_key": self._history_world_key,
                 },
                 "blackboard": self.blackboard.snapshot(),
                 "recent_trace": list(self._trace),
@@ -735,7 +771,7 @@ class EmbodiedExecutive:
                 with self._lock:
                     self._total_escalations += 1
 
-            messages = self._build_messages(packet, escalate_note=use_think)
+            messages, user_text_only = self._build_messages(packet, escalate_note=use_think)
             t0 = time.perf_counter()
             req_timeout = self.settings.think_timeout_s if use_think else self.settings.step_timeout_s
             try:
@@ -781,6 +817,9 @@ class EmbodiedExecutive:
                                    "parse_error", None, False, f"{str(exc)[:48]} | raw={preview}", "")
                 continue
 
+            # 解析成功后将本拍纯文字 user + assistant 决策追加到长上下文前缀，并推进增量游标。
+            self._commit_history_turn(user_text_only, raw_text, packet)
+
             action = decision["action"]
             params = decision["params"]
             brief_zh = decision["brief_zh"]
@@ -824,6 +863,8 @@ class EmbodiedExecutive:
             if action == "finish":
                 summary = str(params.get("summary_zh") or speak_zh or brief_zh or f"完成了：{goal.intent}").strip()
                 should_speak = bool(params.get("speak", goal.source != "idle_patrol"))
+                with self._lock:
+                    self._pending_outcome_note = f"PREV_STEP_RESULT: finished({summary[:80]})"
                 if self._is_epoch_current(goal.epoch):
                     self.blackboard.update_brief(summary, locomotion_state="idle", segment_progress=1.0, pose=pose_capture)
                     if should_speak and summary:
@@ -837,6 +878,8 @@ class EmbodiedExecutive:
 
             if action == "ask_help":
                 help_text = str(params.get("reason_zh") or speak_zh or brief_zh or "前面过不去，需要你帮我看看路线。").strip()
+                with self._lock:
+                    self._pending_outcome_note = f"PREV_STEP_RESULT: asked_help({help_text[:80]})"
                 if self._is_epoch_current(goal.epoch):
                     self.blackboard.update_brief(help_text, locomotion_state="stuck", pose=pose_capture)
                     self.blackboard.publish_event(
@@ -881,9 +924,13 @@ class EmbodiedExecutive:
                         self._record_blocked_spot(float(target_xy[0]), float(target_xy[1]))
                     elif end_xy is not None:
                         self._record_blocked_spot(end_xy[0], end_xy[1])
-                step_history.append(
-                    f"step{step}: {action}({target_xy or params}) -> {seg_reason} moved={moved_m:.2f}m"
+                step_note = (
+                    f"E{goal.epoch}#step{step}: {action}({target_xy or params}) -> "
+                    f"{seg_reason} moved={moved_m:.2f}m end_xy={end_xy}"
                 )
+                step_history.append(step_note)
+                with self._lock:
+                    self._pending_outcome_note = f"PREV_STEP_RESULT: {step_note}"
                 if seg_reason == "superseded":
                     return
                 if last_outcome_was_lookahead:
@@ -909,7 +956,10 @@ class EmbodiedExecutive:
                     return
             else:
                 last_outcome_was_lookahead = False
-                step_history.append(f"step{step}: {action} -> ok={ok} {reason[:60]}")
+                step_note = f"E{goal.epoch}#step{step}: {action} -> ok={ok} {reason[:80]}"
+                step_history.append(step_note)
+                with self._lock:
+                    self._pending_outcome_note = f"PREV_STEP_RESULT: {step_note}"
                 if exec_res.get("is_move") and not ok:
                     consecutive_stuck += 1
                     if isinstance(target_xy, (list, tuple)) and len(target_xy) >= 2:
@@ -942,6 +992,75 @@ class EmbodiedExecutive:
         with self._lock:
             self._blocked_spots.append((round(float(x), 2), round(float(y), 2), now))
 
+    def _reset_session_history(self, reason: str, *, world_key: str | None = None) -> None:
+        with self._lock:
+            self._history_messages.clear()
+            self._history_world_key = world_key
+            self._last_static_rev = ""
+            self._last_entity_seq = 0
+            self._last_event_seq = 0
+            self._pending_outcome_note = f"SESSION_RESET: {reason}"
+            self._visited_spots.clear()
+            self._blocked_spots.clear()
+
+    def _commit_history_turn(self, user_text: str, assistant_raw: str, packet: Mapping[str, Any]) -> None:
+        """将当前轮（纯文字 user + 原始 JSON assistant）追加至持久化多轮前缀，满窗时批量滚动压缩以保护 KV Prefix Cache。"""
+        clean_asst = str(assistant_raw or "").strip()[:1200]
+        cursors = packet.get("brief_cursors") if isinstance(packet.get("brief_cursors"), Mapping) else {}
+        with self._lock:
+            self._history_messages.append({"role": "user", "content": user_text})
+            self._history_messages.append({"role": "assistant", "content": clean_asst})
+            self._pending_outcome_note = ""
+            if cursors.get("static_rev"):
+                self._last_static_rev = str(cursors["static_rev"])
+            if cursors.get("entity_seq") is not None:
+                try:
+                    self._last_entity_seq = max(self._last_entity_seq, int(cursors["entity_seq"]))
+                except (TypeError, ValueError):
+                    pass
+            if cursors.get("event_seq") is not None:
+                try:
+                    self._last_event_seq = max(self._last_event_seq, int(cursors["event_seq"]))
+                except (TypeError, ValueError):
+                    pass
+
+            max_msgs = max(16, int(self.settings.max_history_turns) * 2)
+            if len(self._history_messages) > max_msgs:
+                batch_turns = max(4, min(self.settings.compaction_batch_turns, self.settings.max_history_turns // 2))
+                drop_msgs = min(batch_turns * 2, len(self._history_messages) - 8)
+                if drop_msgs >= 2:
+                    dropped = self._history_messages[:drop_msgs]
+                    kept = self._history_messages[drop_msgs:]
+                    # 提炼被裁掉轮次的简洁世界探索锚点，维持严格 user->assistant 交替且允许重新拉取最新 static_text。
+                    briefs: list[str] = []
+                    for msg in dropped:
+                        if msg.get("role") == "assistant":
+                            try:
+                                parsed = parse_executive_decision(msg.get("content") or "")
+                                b = parsed.get("brief_zh") or parsed.get("action")
+                                if b:
+                                    briefs.append(str(b)[:48])
+                            except Exception:  # noqa: BLE001
+                                pass
+                    visited_tail = [[x, y] for (x, y, _ts) in list(self._visited_spots)[-12:]]
+                    summary_user = (
+                        f"[EARLIER_EXPLORATION_SUMMARY ({drop_msgs // 2} turns compacted)]\n"
+                        f"Visited XY trail: {json.dumps(visited_tail)}\n"
+                        f"Key earlier actions: {' -> '.join(briefs[-12:]) or 'none'}"
+                    )
+                    summary_asst = json.dumps(
+                        {"thought": "Earlier exploration summary noted.", "action": "wait", "params": {"seconds": 0.2}, "brief_zh": "已记住之前的探索路径", "speak_zh": ""},
+                        ensure_ascii=False,
+                    )
+                    self._history_messages = [
+                        {"role": "user", "content": summary_user},
+                        {"role": "assistant", "content": summary_asst},
+                        *kept,
+                    ]
+                    self._history_compactions += 1
+                    # 刷新静态地图游标，让压缩后下一拍补入最新完整世界地标表。
+                    self._last_static_rev = ""
+
     def _capture_fuser_packet(
         self,
         goal: _GoalRequest,
@@ -950,7 +1069,7 @@ class EmbodiedExecutive:
         *,
         is_lookahead: bool = False,
     ) -> dict[str, Any]:
-        """OM1 风格 Fuser：原子采样当前位姿、安全排序后的边界/地标摘要与单张低清当前帧。"""
+        """OM1 风格 Fuser：原子采样当前位姿、增量静态世界地图、房间区域、安全排序边界与单张最新帧。"""
         frame_ts = time.monotonic()
         nav_st: dict[str, Any] = {}
         try:
@@ -961,16 +1080,43 @@ class EmbodiedExecutive:
         pose_raw = nav_st.get("pose") if isinstance(nav_st.get("pose"), Mapping) else None
         pose_at_capture = normalize_pose_snapshot({**pose_raw, "ts": frame_ts}) if pose_raw else None
 
+        with self._lock:
+            since_rev = self._last_static_rev or None
+            since_ent = self._last_entity_seq
+            since_ev = self._last_event_seq
+            prev_world = self._history_world_key
+            pending_outcome = self._pending_outcome_note
+
         nav_brief: dict[str, Any] = {}
         try:
-            nav_brief = self.service.navmesh_brief(with_image="none", include_history=True) or {}
+            nav_brief = self.service.navmesh_brief(
+                since_static_rev=since_rev,
+                since_entity_seq=since_ent,
+                since_event_seq=since_ev,
+                with_image="none",
+                include_history=True,
+            ) or {}
         except Exception:  # noqa: BLE001
             nav_brief = {}
 
+        world_key = str(nav_brief.get("world") or "").strip() or None
+        if world_key and prev_world and world_key != prev_world:
+            # 切换了 VRChat 世界：清空旧世界上下文并重新拉取新世界完整 static_text。
+            self._reset_session_history(f"world_changed:{prev_world}->{world_key}", world_key=world_key)
+            pending_outcome = f"WORLD_CHANGED: entered {world_key}"
+            try:
+                nav_brief = self.service.navmesh_brief(with_image="none", include_history=True) or {}
+            except Exception:  # noqa: BLE001
+                pass
+        elif world_key and prev_world is None:
+            with self._lock:
+                self._history_world_key = world_key
+
         frontiers: list[dict[str, Any]] = []
+        zones: list[dict[str, Any]] = []
         if nav_st.get("running"):
             try:
-                fr = self.service.navmesh_frontiers(limit=10) or {}
+                fr = self.service.navmesh_frontiers(limit=12) or {}
                 raw_fr = fr.get("frontiers") if isinstance(fr, Mapping) else None
                 if isinstance(raw_fr, list):
                     with self._lock:
@@ -985,6 +1131,15 @@ class EmbodiedExecutive:
                     )
             except Exception:  # noqa: BLE001
                 frontiers = []
+            try:
+                zn_fn = getattr(self.service, "navmesh_zones", None)
+                if callable(zn_fn):
+                    zn = zn_fn(limit=10) or {}
+                    raw_zn = zn.get("zones") if isinstance(zn, Mapping) else None
+                    if isinstance(raw_zn, list):
+                        zones = [dict(z) for z in raw_zn[:10] if isinstance(z, Mapping)]
+            except Exception:  # noqa: BLE001
+                zones = []
 
         frame_b64 = ""
         if self.settings.vision_enabled:
@@ -1002,32 +1157,51 @@ class EmbodiedExecutive:
 
         now = frame_ts
         with self._lock:
-            recent_visited = [[x, y] for (x, y, ts) in self._visited_spots if (now - ts) <= 150.0][-6:]
-            recent_blocked = [[x, y] for (x, y, ts) in self._blocked_spots if (now - ts) <= 100.0][-4:]
+            recent_visited = [[x, y] for (x, y, ts) in self._visited_spots if (now - ts) <= 240.0][-16:]
+            recent_blocked = [[x, y] for (x, y, ts) in self._blocked_spots if (now - ts) <= 150.0][-8:]
+
+        delta = nav_brief.get("delta") if isinstance(nav_brief.get("delta"), Mapping) else {}
+        cursors = nav_brief.get("cursors") if isinstance(nav_brief.get("cursors"), Mapping) else {}
 
         return {
             "goal": goal,
             "step": step,
             "frame_ts": frame_ts,
             "is_lookahead": bool(is_lookahead),
+            "pending_outcome": pending_outcome,
+            "world_key": world_key,
             "pose_at_capture": pose_at_capture,
             "nav_running": bool(nav_st.get("running")),
             "nav_mode": str(nav_st.get("mode") or "idle"),
             "nav_goal_xy": nav_st.get("goal_xy_m"),
-            "dynamic_text": str(nav_brief.get("dynamic_text") or "").strip()[:1200],
+            "static_text": str(nav_brief.get("static_text") or "").strip()[:12000],
+            "dynamic_text": str(nav_brief.get("dynamic_text") or "").strip()[:4000],
+            "delta_new_landmarks": list(delta.get("new_landmarks") or [])[:12],
+            "delta_events": list(delta.get("events") or [])[-8:],
+            "players": nav_brief.get("players"),
+            "interactive_landmarks": nav_brief.get("interactive_landmarks"),
             "recovery_options": nav_brief.get("recovery_options") or [],
+            "brief_cursors": dict(cursors),
             "frontiers": frontiers,
+            "zones": zones,
             "recent_visited": recent_visited,
             "recent_blocked": recent_blocked,
-            "step_history": list(step_history[-10:]),
+            "step_history": list(step_history[-15:]),
             "frame_b64": frame_b64,
         }
 
-    def _build_messages(self, packet: dict[str, Any], *, escalate_note: bool = False) -> list[dict[str, Any]]:
+    def _build_messages(
+        self,
+        packet: dict[str, Any],
+        *,
+        escalate_note: bool = False,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """组装持久化长上下文消息列表（仅当前最新 user 轮带图，历史前缀字节恒定以吃满云端 Prefix Cache）。"""
         goal: _GoalRequest = packet["goal"]
-        lines = [
-            f"GOAL (step {packet['step']}/{goal.max_steps}, source={goal.source}): {goal.intent}",
-        ]
+        lines: list[str] = []
+        if packet.get("pending_outcome"):
+            lines.append(str(packet["pending_outcome"]))
+        lines.append(f"GOAL (epoch={goal.epoch}, step={packet['step']}/{goal.max_steps}, source={goal.source}): {goal.intent}")
         if goal.context_hint:
             lines.append(f"CONTEXT_HINT: {goal.context_hint}")
         pose = packet["pose_at_capture"]
@@ -1043,11 +1217,35 @@ class EmbodiedExecutive:
                 f"CONTINUOUS_WALK_LOOKAHEAD: currently walking toward {packet['nav_goal_xy']}; "
                 "pick the next smooth forward destination so movement stays fluid without abrupt braking."
             )
+        if packet.get("static_text"):
+            lines.append("WORLD_STATIC_MAP (cached in session prefix):\n" + packet["static_text"])
         if packet["dynamic_text"]:
             lines.append("LOCAL_MAP:\n" + packet["dynamic_text"])
+        if packet.get("delta_new_landmarks"):
+            nl = ", ".join(
+                f"{item.get('label','?')}({item.get('id','?')}, xy={item.get('xy_m') or item.get('center_xy')})"
+                for item in packet["delta_new_landmarks"]
+                if isinstance(item, Mapping)
+            )
+            if nl:
+                lines.append("NEW_LANDMARKS_DELTA: " + nl)
+        if packet.get("delta_events"):
+            ev_s = ", ".join(
+                f"{e.get('kind','?')}:{e.get('reason','')}"
+                for e in packet["delta_events"]
+                if isinstance(e, Mapping)
+            )
+            if ev_s:
+                lines.append("NAV_EVENTS_DELTA: " + ev_s)
+        if packet.get("zones"):
+            zn_s = ", ".join(
+                f"{z.get('id') or z.get('zone_id','?')}:{z.get('name') or z.get('label','')}(xy={z.get('xy_m') or z.get('center_xy')})"
+                for z in packet["zones"][:10]
+            )
+            lines.append("MAPPED_ZONES: " + zn_s)
         if packet["frontiers"]:
             fr_parts = []
-            for item in packet["frontiers"][:6]:
+            for item in packet["frontiers"][:10]:
                 fid = item.get("id") or "?"
                 xy = item.get("goal_xy_m")
                 dist = item.get("dist_m")
@@ -1064,9 +1262,7 @@ class EmbodiedExecutive:
         if packet.get("recent_blocked"):
             lines.append("BLOCKED_XY (avoid): " + json.dumps(packet["recent_blocked"]))
         if packet["recovery_options"]:
-            lines.append("RECOVERY_OPTIONS: " + json.dumps(packet["recovery_options"][:4], ensure_ascii=False))
-        if packet["step_history"]:
-            lines.append("RECENT_STEPS:\n" + "\n".join(packet["step_history"]))
+            lines.append("RECOVERY_OPTIONS: " + json.dumps(packet["recovery_options"][:6], ensure_ascii=False))
         if escalate_note:
             lines.append("ALERT: Previous move steps had very low displacement (likely stuck/blocked). Plan an alternative detour coordinate or ask_help.")
 
@@ -1082,10 +1278,16 @@ class EmbodiedExecutive:
             ]
         else:
             user_content = user_text
-        return [
+
+        with self._lock:
+            history_copy = list(self._history_messages)
+
+        messages: list[dict[str, Any]] = [
             {"role": "system", "content": EXECUTIVE_SYSTEM_PROMPT},
+            *history_copy,
             {"role": "user", "content": user_content},
         ]
+        return messages, user_text
 
     def _wait_before_sharp_reversal(
         self,
