@@ -53,7 +53,9 @@ EXECUTIVE_SYSTEM_PROMPT = (
     "6. During CONTINUOUS_WALK_LOOKAHEAD, prefer a smooth forward continuation (bearing within +-75 deg) instead of reversing 180 deg.\n"
     "7. To walk toward something visible in the camera with no listed landmark/frontier yet, use "
     "goto_relative_anchored(bearing_deg, dist_m) (bearing_deg > 0 is LEFT, < 0 is RIGHT, dist_m 2.0-4.0).\n"
-    "8. For idle_patrol, one continuous explore(duration_s=16..22) stroll is enough — then finish(speak=false) so you can linger naturally.\n\n"
+    "8. HUMAN VIEWPOINT RULE (CRITICAL): NEVER call finish while staring at a blank wall, dark surface, or tight corner "
+    "(if WARNING_FACING_WALL is shown or front_clearance < 1.3m or the camera shows mostly a blank wall, first turn_and_look toward open space or walk to an open scenic area!).\n"
+    "9. For idle_patrol, genuinely look at the camera photo: walk to an interesting open spot/landmark or explore(duration_s=12..18) if unmapped, then turn to face the open room/scenery before calling finish(speak=false).\n\n"
     "Allowed action names and params:\n"
     "- explore: {duration_s: 12-28} (continuous smooth 10 Hz autonomous exploration — BEST for strolling/wandering)\n"
     "- find_and_goto: {query, timeout_s: 15-35} (continuously explore until landmark found and walk to it)\n"
@@ -718,13 +720,13 @@ class EmbodiedExecutive:
                         self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
                 continue
 
-            # 空闲期检查：优先调用 10 Hz 连续 explore(duration_s=18) 平滑散步一段后自然驻足，避免走走停停。
+            # 空闲期检查：看画面找开阔有趣的地方散步（或未建图时连续探索），驻足前确保面向开阔空间而非白墙。
             if self._should_start_idle_patrol():
                 self.submit_goal(
-                    "自主散步观察：优先调用 explore(duration_s=18) 让底层 10 Hz 连续平滑逛一段，逛完看一眼周围再 finish(speak=false) 原地自然驻足；只有发现非常新鲜的事才简短说一句。",
+                    "自主散步观察：认真看当前画面，挑有趣或开阔的区域逛过去（未建图时可用 explore(duration_s=14) 平滑逛一段）；停下前如果正对着墙面或死角，先转身面向开阔房间再 finish(speak=false) 自然驻足，发现特别有趣的景物再简短说一句。",
                     priority="low",
                     source="idle_patrol",
-                    max_steps=2,
+                    max_steps=3,
                 )
                 continue
 
@@ -880,8 +882,20 @@ class EmbodiedExecutive:
                 self.blackboard.update_brief(brief_zh, locomotion_state=loco_state, pose=pose_capture)
 
             if action == "finish":
-                # 终态必须立刻取消底层仍在跑的 goto/escape，防止大脑已宣布“原地驻足”而底层仍持续挤墙。
+                # 终态必须立刻取消底层仍在跑的 goto/escape，并在正对近墙时自动转向开阔处，绝不面壁发呆。
+                pre_st = {}
+                try:
+                    pre_st = self.service.navmesh_status(include_grid=False) or {}
+                except Exception:  # noqa: BLE001
+                    pre_st = {}
                 self._abort_nav_safely()
+                if self._is_epoch_current(goal.epoch):
+                    self._face_open_space_if_wall(
+                        goal.epoch,
+                        pre_status=pre_st,
+                        fallback_clearance=packet.get("clearance_m"),
+                        fallback_facing_wall=bool(packet.get("facing_wall")),
+                    )
                 summary = str(params.get("summary_zh") or speak_zh or brief_zh or f"完成了：{goal.intent}").strip()
                 should_speak = bool(params.get("speak", goal.source != "idle_patrol"))
                 with self._lock:
@@ -1010,9 +1024,15 @@ class EmbodiedExecutive:
                         self._record_blocked_spot(float(target_xy[0]), float(target_xy[1]))
                 self._sleep_abortable(0.35, goal.epoch)
 
-        # 达到步数上限后平稳收尾，确保不再残留未完成的 navmesh goto 继续挤墙。
+        # 达到步数上限后平稳收尾，确保不再残留未完成的 navmesh goto 继续挤墙，也不面壁发呆。
         if self._is_epoch_current(goal.epoch):
+            pre_st = {}
+            try:
+                pre_st = self.service.navmesh_status(include_grid=False) or {}
+            except Exception:  # noqa: BLE001
+                pre_st = {}
             self._abort_nav_safely()
+            self._face_open_space_if_wall(goal.epoch, pre_status=pre_st)
             done_msg = f"先走到这附近啦（{goal.intent[:24]}）。"
             self.blackboard.update_brief(done_msg, locomotion_state="idle")
             if goal.source != "idle_patrol":
@@ -1209,6 +1229,19 @@ class EmbodiedExecutive:
         delta = nav_brief.get("delta") if isinstance(nav_brief.get("delta"), Mapping) else {}
         cursors = nav_brief.get("cursors") if isinstance(nav_brief.get("cursors"), Mapping) else {}
 
+        last_step_st = nav_st.get("last_step") if isinstance(nav_st.get("last_step"), Mapping) else {}
+        near_obs_st = nav_st.get("near_obstacle") if isinstance(nav_st.get("near_obstacle"), Mapping) else {}
+        clr_raw = last_step_st.get("clearance_m")
+        clearance_m = (
+            [round(float(clr_raw[0]), 2), round(float(clr_raw[1]), 2), round(float(clr_raw[2]), 2)]
+            if isinstance(clr_raw, (list, tuple)) and len(clr_raw) >= 3
+            else None
+        )
+        facing_wall = bool(
+            near_obs_st.get("stop")
+            or (clearance_m is not None and clearance_m[0] < 1.25)
+        )
+
         return {
             "goal": goal,
             "step": step,
@@ -1220,6 +1253,8 @@ class EmbodiedExecutive:
             "nav_running": bool(nav_st.get("running")),
             "nav_mode": str(nav_st.get("mode") or "idle"),
             "nav_goal_xy": nav_st.get("goal_xy_m"),
+            "clearance_m": clearance_m,
+            "facing_wall": facing_wall,
             "static_text": str(nav_brief.get("static_text") or "").strip()[:12000],
             "dynamic_text": str(nav_brief.get("dynamic_text") or "").strip()[:4000],
             "delta_new_landmarks": list(delta.get("new_landmarks") or [])[:12],
@@ -1258,6 +1293,16 @@ class EmbodiedExecutive:
             )
         else:
             lines.append(f"POSE_AT_CAPTURE: unavailable (nav_running={packet['nav_running']})")
+        if packet.get("facing_wall"):
+            clr = packet.get("clearance_m")
+            clr_s = f"front={clr[0]}m, left={clr[1]}m, right={clr[2]}m" if clr else "very close"
+            lines.append(
+                f"WARNING_FACING_WALL ({clr_s}): You are staring closely at a wall/obstacle! "
+                "Do NOT call finish while facing a wall — turn toward the open side or move to an open viewpoint."
+            )
+        elif packet.get("clearance_m"):
+            clr = packet["clearance_m"]
+            lines.append(f"VIEW_CLEARANCE_M: front={clr[0]}m, left={clr[1]}m, right={clr[2]}m")
         if packet.get("is_lookahead"):
             lines.append(
                 f"CONTINUOUS_WALK_LOOKAHEAD: currently walking toward {packet['nav_goal_xy']}; "
@@ -1769,7 +1814,75 @@ class EmbodiedExecutive:
             )
             self._sleep_abortable(0.25, epoch)
 
+        # 若窗口结束瞬间刚好贴墙/受阻，多给底层最多 3.0 s 转开面朝开阔处，避免直接把镜头停在白墙上。
+        grace_end = time.monotonic() + 3.0
+        while not is_find and time.monotonic() < grace_end and self._is_epoch_current(epoch):
+            try:
+                st_g = self.service.navmesh_status(include_grid=False) or {}
+            except Exception:  # noqa: BLE001
+                break
+            near_g = st_g.get("near_obstacle") if isinstance(st_g.get("near_obstacle"), Mapping) else {}
+            ls_g = st_g.get("last_step") if isinstance(st_g.get("last_step"), Mapping) else {}
+            clr_g = ls_g.get("clearance_m")
+            dc_g = float(clr_g[0]) if isinstance(clr_g, (list, tuple)) and len(clr_g) >= 1 else 2.8
+            if not near_g.get("stop") and dc_g >= 1.25:
+                break
+            self._sleep_abortable(0.25, epoch)
+
         return {"reason": "explore_window_done", "end_xy": latest_xy, "moved_m": round(total_path_m, 2)}
+
+    def _face_open_space_if_wall(
+        self,
+        epoch: int,
+        *,
+        pre_status: Mapping[str, Any] | None = None,
+        fallback_clearance: list[float] | None = None,
+        fallback_facing_wall: bool = False,
+    ) -> bool:
+        """驻足防面壁兜底：若当前正对近墙/障碍（front < 1.25 m 或 near_obstacle.stop），自动温和转身面向开阔房间。"""
+        st: Mapping[str, Any]
+        if isinstance(pre_status, Mapping) and pre_status:
+            st = pre_status
+        else:
+            try:
+                st = self.service.navmesh_status(include_grid=False) or {}
+            except Exception:  # noqa: BLE001
+                return False
+        if not st.get("running"):
+            return False
+        near_obs = st.get("near_obstacle") if isinstance(st.get("near_obstacle"), Mapping) else {}
+        last_step = st.get("last_step") if isinstance(st.get("last_step"), Mapping) else {}
+        clr = last_step.get("clearance_m")
+        if not (isinstance(clr, (list, tuple)) and len(clr) >= 3):
+            clr = fallback_clearance
+        near_stop = bool(near_obs.get("stop") or (clr is None and fallback_facing_wall))
+        if not (isinstance(clr, (list, tuple)) and len(clr) >= 3):
+            if not near_stop:
+                return False
+            dc, dl, dr = 0.5, 0.5, 0.5
+        else:
+            try:
+                dc, dl, dr = float(clr[0]), float(clr[1]), float(clr[2])
+            except (TypeError, ValueError):
+                return False
+        if (not near_stop) and dc >= 1.25:
+            return False
+        # 优先转向更开阔一侧；若正前/左/右全被墙角包住，则转约 155° 背离墙面面向房间中央。
+        if dl >= 1.3 and dl >= dr + 0.15:
+            sign, deg = -1.0, 85.0
+        elif dr >= 1.3 and dr >= dl + 0.15:
+            sign, deg = 1.0, 85.0
+        elif dl >= dr:
+            sign, deg = -1.0, 155.0
+        else:
+            sign, deg = 1.0, 155.0
+        dur_ms = int(max(450, min(2200, round((deg / 95.0) * 1000.0))))
+        try:
+            self.service.set_turn(sign * 0.7, dur_ms, source="executive:face_open_space")
+        except Exception:  # noqa: BLE001
+            return False
+        self._sleep_abortable(min(1.8, dur_ms / 1000.0), epoch)
+        return True
 
     def _sleep_abortable(self, duration_s: float, epoch: int) -> None:
         end = time.monotonic() + max(0.0, float(duration_s))

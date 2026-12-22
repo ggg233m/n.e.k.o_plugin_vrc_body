@@ -244,8 +244,8 @@ class OnlineNavConfig:
     cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
     obstacle_escape: bool = True     # goto/explore 遇到 start_obstacle/start_too_narrow 时，转向最近 center 并在双目+栅格确认安全后缓行脱困
     bump_barrier_detect: bool = True # 透明玻璃/空气墙检测：无双目障碍却持续前推零位移时，记录会话级物理碰壁障碍并触发重规划
-    explore_speed_scale: float = 0.60 # 探索闲逛时的速度倍率（~2.1 m/s 自然散步，匹配 ARDY 步态不打滑）
-    goto_speed_scale: float = 0.65    # 点到点 goto 的速度倍率（~2.3 m/s 稳健快走，避免 4 m/s 短距急冲急刹）
+    explore_speed_scale: float = 0.54 # 探索闲逛时的速度倍率（~1.95 m/s 稳态自然散步，落在单一 ARDY 步行档不切步）
+    goto_speed_scale: float = 0.58    # 点到点 goto 的速度倍率（~2.15 m/s 稳健步行，避免 4 m/s 短距急冲急刹或跨档抖动）
     explore_pause_s: float = 1.0     # 到达前沿后短暂停顿张望（秒；同时后台规划下一前沿并补帧）
     radius_m: float = 0.25
     yaw_jump_dps: float = 400.0      # 调度器转向上限 360°/s，留点余量
@@ -6814,10 +6814,12 @@ class OnlineNavigator:
                     turn_rate = 0.0
                 step_info["avoid_clear"] = True
             elif forward > 0.0 and not near_eff:
-                # 2.2 m 内提前线性减速（避免 4 m/s 满速逼近墙角来不及刹）
+                # 2.2 m 内提前线性减速；但保持步行下限 >= 0.38（~1.24 m/s），
+                # 防止 avoid_slow 把速度压成 0.22 m/s 极慢爬行导致 ARDY 行进中反复切刹车/瘸腿。
+                walk_floor = min(forward, 0.38)
                 if dc < 2.2:
                     slow = float(np.clip((dc - dyn_stop) / max(0.45, 2.2 - dyn_stop), 0.25, 1.0))
-                    forward *= slow
+                    forward = max(walk_floor, forward * slow)
                     step_info["avoid_slow"] = round(slow, 2)
                 # 窄通道限速（两侧余隙最大值 1.5 -> 0.8 m 线性过渡到 0.45，避免硬阶跃与反复停-走）
                 side_max = max(dl, dr) if (math.isfinite(dl) and math.isfinite(dr)) else math.inf
@@ -6825,7 +6827,7 @@ class OnlineNavigator:
                     frac = float(np.clip((side_max - 0.8) / (1.5 - 0.8), 0.0, 1.0))
                     narrow_cap = 0.45 + (1.0 - 0.45) * frac
                     if forward > narrow_cap:
-                        forward = narrow_cap
+                        forward = max(walk_floor, narrow_cap)
                         step_info["avoid_narrow"] = True
                 # 2.0 m 内或窄通道内：用 EMA 平滑后的左右余隙差轻柔居中，避免深度噪声引发摆头
                 narrow = (dl < 1.2 and dr < 1.2)

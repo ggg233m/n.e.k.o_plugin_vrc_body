@@ -300,9 +300,7 @@ def compile_motion_directive(
     if moving:
         if speed >= 2.35:
             return "A person jogs forward steadily with natural swinging arms.", "walking", "walking"
-        if speed >= 1.65:
-            return "A person walks forward briskly with strong swinging arms.", "walking", "walking"
-        return "A person walks forward casually with relaxed swinging arms.", "walking", "walking"
+        return "A person walks forward naturally with relaxed swinging arms.", "walking", "walking"
     if turning:
         # 搭配 heading_only 约束（只锁朝向角、放开 root_xz 自由落脚），避免侧移交叉步和侧倾。
         if ctx.yaw_rate_rps > 0.0:
@@ -883,7 +881,16 @@ class ArdyMotionBridge:
             cur is not None
             and cur.regime == "walking"
             and regime == "walking"
-            and abs(live_speed - cur.target_speed_mps) >= 0.90
+            and abs(live_speed - cur.target_speed_mps) >= 1.45
+        )
+        same_walking_prompt_tier = (
+            cur is not None
+            and cur.regime == "walking"
+            and regime == "walking"
+            and (("forward" in cur.prompt and "forward" in prompt)
+                 or ("backward" in cur.prompt and "backward" in prompt)
+                 or ("right" in cur.prompt and "right" in prompt)
+                 or ("left" in cur.prompt and "left" in prompt))
         )
         active_mismatch = (
             cur is not None
@@ -895,6 +902,7 @@ class ArdyMotionBridge:
                     and not (cur.is_braking and regime == "idle")
                     and not (cur.is_rising and regime == "idle")
                     and not (cur.is_living_idle and regime == "idle")
+                    and not same_walking_prompt_tier
                     and cur.prompt != prompt
                 )
                 or speed_diverged
@@ -915,7 +923,7 @@ class ArdyMotionBridge:
                     )
                 )
             )
-            and (regime != "walking" or abs(live_speed - nxt.target_speed_mps) < 0.70)
+            and (regime != "walking" or abs(live_speed - nxt.target_speed_mps) < 1.10)
         )
         regime_changed = bool(active_mismatch and not nxt_already_matches)
 

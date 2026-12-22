@@ -562,6 +562,8 @@ class BackendService:
         self._turn_prewarm: tuple[float, float] | None = None
         self._nav_turn_rate_rps: float = 0.0
         self._nav_turn_last_mono: float = 0.0
+        self._nav_curve_yaw_rps: float = 0.0
+        self._nav_curve_last_mono: float = 0.0
         self._locomotion_stop_gen: int = 0
         self._locomotion_stop_event = threading.Event()
         self._idle_source: CompositeIdleSource | None = None
@@ -4029,6 +4031,11 @@ class BackendService:
             wake_ardy_turn = (now_t - prev_at) > 0.25 or (prev_rate * new_rate) <= 0.0
             self._nav_turn_rate_rps = new_rate
             self._nav_turn_last_mono = now_t
+        elif ardy_active and has_move and abs(float(delta_deg)) >= 1.0:
+            # 行进中弯道转向：向 ARDY 喂轻柔弯道角速度，避免 HMD 侧拐而双腿死走直线导致步态扭曲。
+            inst_dps = abs(float(delta_deg)) * 10.0
+            self._nav_curve_yaw_rps = math.copysign(min(0.85, math.radians(inst_dps)), float(delta_deg))
+            self._nav_curve_last_mono = time.monotonic()
         result = scheduler.submit("turn", turn_payload)
         accepted = bool(result.get("accepted"))
         if accepted and wake_ardy_turn and ardy is not None:
@@ -4749,6 +4756,8 @@ class BackendService:
         self._turn_prewarm = None
         self._nav_turn_rate_rps = 0.0
         self._nav_turn_last_mono = 0.0
+        self._nav_curve_yaw_rps = 0.0
+        self._nav_curve_last_mono = 0.0
         self._locomotion_stop_event.set()
         direct_reason: str | None = None
         if self.config.input.primary == "anyadance" and self.scheduler is not None:
@@ -4870,6 +4879,8 @@ class BackendService:
         self._turn_prewarm = None
         self._nav_turn_rate_rps = 0.0
         self._nav_turn_last_mono = 0.0
+        self._nav_curve_yaw_rps = 0.0
+        self._nav_curve_last_mono = 0.0
         self._locomotion_stop_event.set()
         direct_reason: str | None = None
         if self.scheduler is not None:
@@ -5199,6 +5210,13 @@ class BackendService:
         ):
             yaw_rate = float(self._nav_turn_rate_rps)
             nav_turn_active = True
+        elif (
+            has_cmd_move
+            and abs(yaw_rate) < 0.05
+            and (now_mono - float(getattr(self, "_nav_curve_last_mono", 0.0) or 0.0)) <= 0.22
+            and abs(float(getattr(self, "_nav_curve_yaw_rps", 0.0) or 0.0)) >= 0.12
+        ):
+            yaw_rate = float(self._nav_curve_yaw_rps)
 
         scheduler = self.scheduler
         if scheduler is not None:

@@ -517,6 +517,41 @@ class ExecutiveTests(unittest.TestCase):
         finally:
             ex.stop()
 
+    def test_finish_facing_blank_wall_auto_turns_to_open_space(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeNavService()
+        svc.last_step = {"state": "stopped", "reason": "local_obstacle", "clearance_m": [0.12, 0.10, 2.40]}
+        turn_calls: list[tuple[float, int, str]] = []
+        svc.set_turn = lambda h, d, source="": (turn_calls.append((float(h), int(d), str(source))) or (True, None))  # type: ignore[method-assign]
+        captured_prompts: list[str] = []
+        done = threading.Event()
+
+        def _llm(messages, *args):
+            content = messages[-1]["content"]
+            captured_prompts.append(content if isinstance(content, str) else content[0]["text"])
+            done.set()
+            return json.dumps({
+                "action": "finish",
+                "params": {"summary_zh": "停下观察", "speak": False},
+                "brief_zh": "停下观察",
+            }), {}
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=False),
+            llm_caller=_llm,
+        )
+        try:
+            ex.submit_goal("自主散步", source="idle_patrol", max_steps=2)
+            self.assertTrue(done.wait(timeout=3.0))
+            time.sleep(0.25)
+            self.assertIn("WARNING_FACING_WALL", captured_prompts[0])
+            # 右侧更开阔（2.40 m vs 0.10 m）-> finish 兜底必须向右转面向开阔房间，绝不面壁发呆！
+            self.assertTrue(any(src == "executive:face_open_space" and h > 0 for h, _d, src in turn_calls), f"turns={turn_calls}")
+        finally:
+            ex.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

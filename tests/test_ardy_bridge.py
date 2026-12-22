@@ -1600,4 +1600,29 @@ def test_navigator_turn_syncs_ardy_turning_and_vel_drive_fallback_is_gentle(tmp_
     assert len(osc.axes_calls) == 1
     assert osc.axes_calls[-1][0]["move_vertical"] <= 0.35
 
+    # 3) 行走中避障减速（1.25 <-> 2.15 m/s 同向波动）绝不中途切段导致瘸腿；反向或停步才立刻切段
+    now_b = [200.0]
+    ctx_b = [MotionContext(v_fwd_mps=2.0, nav_mode="walking")]
+    cli_b = _FakeArdyClient()
+    br = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, prefetch_lead_s=0.6),
+        BodyProfile(),
+        SafetyConfig(),
+        context_provider=lambda: ctx_b[0],
+        client=cli_b,
+        clock=lambda: now_b[0],
+    )
+    assert br.step_once_for_test() is True
+    assert br.latest_frame() is not None
+    # 同向减速至 1.25 m/s -> 不触发 mid-stride 急切（step_once_for_test 返回 False）
+    now_b[0] += 0.3
+    ctx_b[0] = MotionContext(v_fwd_mps=1.25, nav_mode="walking")
+    assert br.step_once_for_test() is False
+    assert len(cli_b.calls) == 1
+    # 反向行走 -> 立即触发切段
+    ctx_b[0] = MotionContext(v_fwd_mps=-1.2, nav_mode="walking")
+    assert br.step_once_for_test() is True
+    assert len(cli_b.calls) == 2
+
+
 
