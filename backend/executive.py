@@ -46,23 +46,24 @@ EXECUTIVE_SYSTEM_PROMPT = (
     "   - 值得我走近并停下来欣赏的：开阔明亮的大厅/广场全景、发光水池或喷泉、圣诞树/串灯、落地镜、传送门环、舞台、舒适的沙发休息区、精致的主体景观、以及其他玩家。\n"
     "   - 绝不能停下来盯着看的：空白墙面、贴脸海报墙、柱子、墙角、盆栽背面、大石块/雪堆贴脸（<1.8m）、门框死角或任何单调无意义的杂物。\n"
     "   - 只要眼前画面（IMAGE 1）大部分是墙、柱子、石块、墙角或贴脸单调物体，或者出现 WARNING_FACING_WALL / front<1.6m，绝对不要调用 finish——先用 turn_and_look 转到开阔好看的一侧，或走去宽敞处再停。\n"
-    "2. 平滑自然地走路（避免走走停停和折返）：\n"
-    "   - 想在没逛过的空间里自由散步或穿过走廊去发现新房间时，优先用 explore(duration_s=12..20) 让底层 10Hz 导航一口气平滑走过去。\n"
-    "   - 想去找地图里还没标出的某个特定目标（且语义搜索可用）时，用 find_and_goto(query, timeout_s=24)。\n"
-    "   - 已有明确目标地标/区域/开阔前沿时，用 goto_landmark、goto_zone 或 goto_frontier（只选宽敞 clear>=0.50m、距离 2.5m-9.0m、且没带 [NARROW]/[VISITED]/[BLOCKED]/[NEAR_CURRENT_GOAL] 标签的候选）。\n"
-    "   - 绝不走 <2.0m 的小碎步，不在两个角落来回折返；goto_world(x, y) 只能填 LOCAL_MAP / FRONTIERS / EPISODIC_MEMORY / RECOVERY_OPTIONS 里明确出现的坐标，绝不凭照片瞎编坐标。\n"
+    "2. 看着俯视地图自己画路线、平滑走路（避免扫地机式盲走和走走停停）：\n"
+    "   - 当附带俯视 NavMesh 地图（IMAGE 2）时，我可以看清整个房间的白色可走走廊、黑色障碍、青色走过轨迹、红色自身位置箭头与 2 米世界坐标格。\n"
+    "   - **强烈推荐 `walk_route`**：自己从 IMAGE 2 的**白色可走区域**挑 2~5 个途经点画出一条优美、自然绕开柱子/水池的游览路线，并填好终点观赏点 `look_at_xy`（到达后自动面向那里的风景，绝不面壁）和可选 `express_prompt`！底层会自动做 A* 走廊吸附与安全胶合，10Hz 一口气平滑走完、零中途急刹。\n"
+    "   - 如果大片区域还是深灰未建图（unknown），可以先用 `explore(duration_s=12..20)` 探索开图，或直接朝宽敞前沿 `goto_frontier` / `goto_zone` / `goto_landmark` 移动。\n"
+    "   - 绝不走 <2.0m 的小碎步，不在两个角落来回折返；单点 `goto_world` 与 `walk_route` 的坐标必须来自俯视地图坐标格、LOCAL_MAP、FRONTIERS、EPISODIC_MEMORY 或 RECOVERY_OPTIONS，绝不凭第一人称照片盲编坐标。\n"
     "   - 在 CONTINUOUS_WALK_LOOKAHEAD 边走边算时，优先顺着当前前进方向（bearing 在 +-75° 内）流畅衔接，不要半路 180° 急刹掉头。\n"
-    "   - 看到画面里有个吸引我但地图还没标的景物，用 goto_relative_anchored(bearing_deg, dist_m)（bearing_deg>0 往左，<0 往右，dist_m 取 2.0-4.0）自然走过去。\n"
+    "   - 看到第一人称画面里有个吸引我但地图还没标的景物，可用 `goto_relative_anchored(bearing_deg, dist_m)`（bearing_deg>0 往左，<0 往右，dist_m 取 2.0-4.0）。\n"
     "3. 尊重我此刻的内驱与节奏（INTRINSIC_DRIVE）：\n"
     "   - 当我精力偏低或心情为 relaxed（energy<0.40）时，不必为了走路而乱逛——面向开阔舒服的风景优雅停下 finish(speak=false) 歇一会儿就行。\n"
     "   - 收到 FINAL_STEP_VIEWPOINT_CHECK（本轮最后一步）时，严禁再发起 explore/长距离移动导致中途截断停在墙边！最后一步只做视野收尾：面壁/对杂物就 turn_and_look 转向开阔处，视野好看就直接 finish。\n"
     "4. 主动视觉回忆与情景连续性（EPISODIC_MEMORY & recall_view）：\n"
     "   - 想去之前到过的地方、某个地标或不确定前沿那边长什么样时，可以先调用 recall_view(query/entity_id/frontier_id/zone_id/x/y/kf_id) 回忆 1-3 张旧画面再决定。\n"
-    "   - 当附带多张图时，IMAGE 1 是我此刻亲眼看到的实时画面，IMAGE 2..N 是我回忆起的旧画面。\n"
+    "   - 当附带多张图时，IMAGE 1 是我此刻亲眼看到的实时画面，若有俯视地图则 IMAGE 2 是俯视 NavMesh 坐标图，后续图片是我回忆起的旧画面。\n"
     "   - 结合 EPISODIC_MEMORY 记住自己刚看过什么、遇到过谁；普通散步保持安静（speak_zh=\"\"），只有真正新鲜有趣的发现、明确到达用户要求的地方、或卡住求助时才简短开口。\n"
     "5. 驻足自然肢体语言（express_prompt）：\n"
     "   - 在好风景、地标、玩家前或歇息调用 finish 时，顺手在 params 里附带一句 10-18 词的纯身体英文 express_prompt（如 'A person puts hands lightly behind their back and looks around at the open hall.' / 'A person stretches both arms gently upward and relaxes.' / 'A person waves their right hand warmly.'），绝不写纯面部词（不要 smile/blink/grin）。\n\n"
     "可用动作与参数（动作名与键名保持英文原样）：\n"
+    "- walk_route: {waypoints: [[x1,y1], [x2,y2], ... (2-5 safe white-area coords from top-down map)], look_at_xy: [tx,ty] (optional point to face on arrival), look_at_yaw_deg: optional, express_prompt: optional 10-18 word pure-body pose}\n"
     "- explore: {duration_s: 12-24}\n"
     "- find_and_goto: {query, timeout_s: 15-35}\n"
     "- recall_view: {query, entity_id, frontier_id, zone_id, x, y, kf_id, include_history, limit}\n"
@@ -185,6 +186,14 @@ def normalize_executive_action(action: str, params: Mapping[str, Any]) -> tuple[
     """将模型常见同义动作名（``goto`` / ``explore`` / ``move`` / ``turn`` / ``done``）无损归一化为标准原语。"""
     act = str(action or "wait").strip().lower()
     p = dict(params) if isinstance(params, Mapping) else {}
+    if act in ("walk_route", "follow_route", "route", "draw_route", "draw_path", "plan_route", "waypoints", "path"):
+        if "waypoints" not in p:
+            p["waypoints"] = p.get("path") or p.get("points") or p.get("route") or []
+        if "look_at_xy" not in p and p.get("face_xy") is not None:
+            p["look_at_xy"] = p.get("face_xy")
+        if "look_at_yaw_deg" not in p and p.get("face_yaw_deg") is not None:
+            p["look_at_yaw_deg"] = p.get("face_yaw_deg")
+        return "walk_route", p
     if act in ("explore", "wander", "roam", "patrol"):
         return "explore", p
     if act in ("find", "search", "find_and_goto", "find_landmark"):
@@ -413,6 +422,8 @@ class ExecutiveSettings:
     vision_enabled: bool = True
     frame_max_width: int = 512
     jpeg_quality: int = 65
+    map_image_enabled: bool = True
+    map_image_max_width: int = 576
     auto_recall_enabled: bool = True
     recall_max_images: int = 2
     recall_max_width: int = 384
@@ -579,6 +590,8 @@ class EmbodiedExecutive:
                 self.settings.lookahead_enabled = bool(data["lookahead_enabled"])
             if "vision_enabled" in data:
                 self.settings.vision_enabled = bool(data["vision_enabled"])
+            if "map_image_enabled" in data:
+                self.settings.map_image_enabled = bool(data["map_image_enabled"])
             if "auto_recall_enabled" in data:
                 self.settings.auto_recall_enabled = bool(data["auto_recall_enabled"])
             if "speech_cooldown_s" in data:
@@ -750,6 +763,7 @@ class EmbodiedExecutive:
                 "idle_patrol_interval_s": self.settings.idle_patrol_interval_s,
                 "lookahead_enabled": self.settings.lookahead_enabled,
                 "lookahead_progress": self.settings.lookahead_progress,
+                "map_image_enabled": self.settings.map_image_enabled,
                 "auto_recall_enabled": self.settings.auto_recall_enabled,
                 "max_steps_per_goal": self.settings.max_steps_per_goal,
                 "model": self._model,
@@ -1541,7 +1555,11 @@ class EmbodiedExecutive:
                         cur_xy,
                         target_xy,
                         start_event_seq=nav_ev_before,
-                        allow_lookahead=(step < (goal.max_steps + recall_bonus_used)),
+                        allow_lookahead=(
+                            (not bool(exec_res.get("route_has_look_at")))
+                            and step < (goal.max_steps + recall_bonus_used)
+                        ),
+                        timeout_s=exec_res.get("route_timeout_s"),
                     )
                     end_xy = seg_outcome.get("end_xy")
                     if end_xy is not None:
@@ -1549,6 +1567,18 @@ class EmbodiedExecutive:
                     moved_m = self._xy_dist(cur_xy, end_xy)
                     seg_reason = str(seg_outcome.get("reason") or "")
                     last_outcome_was_lookahead = seg_reason == "lookahead"
+                    route_express = str(exec_res.get("route_express_prompt") or "").strip()
+                    if (
+                        route_express
+                        and seg_reason in ("arrived", "route_arrived", "idle")
+                        and self._is_epoch_current(goal.epoch)
+                    ):
+                        self._wait_braking_settled(goal.epoch, max_wait_s=0.95)
+                        if self._is_epoch_current(goal.epoch):
+                            try:
+                                self.service.ardy_set_prompt(route_express, duration_s=4.5, immediate=True)
+                            except Exception:  # noqa: BLE001
+                                pass
                 was_blocked = seg_reason in ("blocked", "failed", "stuck", "goal_too_narrow")
                 self.drives.on_move_completed(
                     moved_m,
@@ -1841,6 +1871,7 @@ class EmbodiedExecutive:
                 zones = []
 
         frame_b64 = ""
+        map_b64 = ""
         if self.settings.vision_enabled:
             try:
                 vf = self.service.vision_frame(max_age_ms=2500, overlay=False) or {}
@@ -1853,6 +1884,15 @@ class EmbodiedExecutive:
                     )
             except Exception:  # noqa: BLE001
                 frame_b64 = ""
+            if self.settings.map_image_enabled and nav_st.get("running"):
+                ov_fn = getattr(self.service, "navmesh_overview_image", None)
+                if callable(ov_fn):
+                    try:
+                        ov = ov_fn(max_width=self.settings.map_image_max_width) or {}
+                        if ov.get("ok") and ov.get("jpeg_base64"):
+                            map_b64 = str(ov["jpeg_base64"]).strip()
+                    except Exception:  # noqa: BLE001
+                        map_b64 = ""
 
         now = frame_ts
         with self._lock:
@@ -1947,6 +1987,7 @@ class EmbodiedExecutive:
             "recent_blocked": recent_blocked,
             "step_history": list(step_history[-15:]),
             "frame_b64": frame_b64,
+            "map_b64": map_b64,
             "drive_state": drive_state,
             "drive_text": self.drives.format_for_executive(),
             "episodic_text": episodic_text,
@@ -2105,10 +2146,23 @@ class EmbodiedExecutive:
         if escalate_note:
             lines.append("ALERT: Previous move steps had very low displacement (likely stuck/blocked). Plan an alternative detour coordinate or ask_help.")
 
+        map_b64 = str(packet.get("map_b64") or "")
         recalled_views = [it for it in (packet.get("recalled_views") or []) if isinstance(it, Mapping)]
         recalled_imgs = [it for it in recalled_views if it.get("b64")]
+        next_img_idx = 1
+        if packet["frame_b64"]:
+            next_img_idx += 1
+        map_img_idx: int | None = None
+        if map_b64:
+            map_img_idx = next_img_idx
+            next_img_idx += 1
+            lines.append(
+                f"TOP_DOWN_MAP_IMAGE: IMAGE {map_img_idx} is the live top-down NavMesh map "
+                "(2m world x,y grid; White=safe walkable center, Black=obstacle, Red dot+Yellow arrow=ME, "
+                "Cyan=walked trail, F1..Fk=frontiers, ORG/Z1..Zk=zones). You may pick 2-5 safe WHITE points for walk_route!"
+            )
         if recalled_views:
-            img_idx = 2 if packet["frame_b64"] else 1
+            img_idx = next_img_idx
             rv_lines: list[str] = []
             for it in recalled_views:
                 cap = str(it.get("caption") or "memory_view")
@@ -2121,16 +2175,28 @@ class EmbodiedExecutive:
 
         user_text = "\n".join(lines)
         user_content: Any
-        if packet["frame_b64"] or recalled_imgs:
+        has_multi = bool(map_b64 or recalled_imgs)
+        if packet["frame_b64"] or map_b64 or recalled_imgs:
             parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+            img_num = 1
             if packet["frame_b64"]:
-                if recalled_imgs:
-                    parts.append({"type": "text", "text": "IMAGE 1 = LIVE FIRST-PERSON CAMERA (right now):"})
+                if has_multi:
+                    parts.append({"type": "text", "text": f"IMAGE {img_num} = LIVE FIRST-PERSON CAMERA (right now):"})
                 parts.append({
                     "type": "image_url",
                     "image_url": {"url": f"data:image/jpeg;base64,{packet['frame_b64']}"},
                 })
-            img_num = 2 if packet["frame_b64"] else 1
+                img_num += 1
+            if map_b64:
+                parts.append({
+                    "type": "text",
+                    "text": f"IMAGE {img_num} = TOP-DOWN NAVMESH MAP (world x,y grid in meters; pick WHITE corridor points for walk_route):",
+                })
+                parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{map_b64}"},
+                })
+                img_num += 1
             for it in recalled_imgs[:3]:
                 parts.append({
                     "type": "text",
@@ -2244,6 +2310,32 @@ class EmbodiedExecutive:
                 "is_move": False,
                 "recalled_items": items,
                 "raw": rec,
+            }
+
+        if action == "walk_route":
+            raw_wps = params.get("waypoints") or params.get("path") or params.get("points") or []
+            if not isinstance(raw_wps, (list, tuple)) or not raw_wps:
+                return {"ok": False, "reason": "waypoints_required", "target_xy": None, "is_move": True}
+            look_xy = params.get("look_at_xy") or params.get("face_xy")
+            look_yaw = params.get("look_at_yaw_deg") if params.get("look_at_yaw_deg") is not None else params.get("face_yaw_deg")
+            route_fn = getattr(self.service, "navmesh_route", None)
+            if callable(route_fn):
+                res = route_fn(raw_wps, look_at_xy=look_xy, look_at_yaw_deg=look_yaw, clamp=True)
+            else:
+                last_pt = raw_wps[-1]
+                res = self.service.navmesh_goto(last_pt[0], last_pt[1], clamp=True) if isinstance(last_pt, (list, tuple)) and len(last_pt) >= 2 else {"ok": False, "reason": "invalid_waypoints"}
+            route_len = float(res.get("route_length_m") or 0.0) if isinstance(res, Mapping) else 0.0
+            route_timeout = max(float(self.settings.segment_wait_timeout_s), min(48.0, route_len / 0.75 + 10.0))
+            return {
+                "ok": bool(res.get("ok")),
+                "reason": str(res.get("reason") or f"route:{len(res.get('waypoints_xy_m') or raw_wps)}pts"),
+                "target_xy": res.get("goal_xy_m"),
+                "is_move": True,
+                "is_route": True,
+                "route_timeout_s": route_timeout,
+                "route_has_look_at": bool(look_xy is not None or look_yaw is not None or params.get("express_prompt")),
+                "route_express_prompt": str(params.get("express_prompt") or params.get("motion_prompt") or "").strip(),
+                "raw": res,
             }
 
         if action == "explore":
@@ -2465,6 +2557,7 @@ class EmbodiedExecutive:
         *,
         start_event_seq: int = -1,
         allow_lookahead: bool = True,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """以 5 Hz 跟踪航段进度；按实测 LLM 延迟自适应提前量触发边走边算，避免走到终点后干站数秒。
 
@@ -2479,7 +2572,8 @@ class EmbodiedExecutive:
                 tgt = None
         total_dist = self._xy_dist(start_xy, tgt) if (start_xy and tgt) else 0.0
         started = time.monotonic()
-        deadline = started + float(self.settings.segment_wait_timeout_s)
+        wait_limit = float(timeout_s) if (timeout_s is not None and float(timeout_s) > 0.0) else float(self.settings.segment_wait_timeout_s)
+        deadline = started + wait_limit
         latest_xy = start_xy
         saw_active_motion = False
         # 根据实测云端延迟动态拉大提前量（例如平均 4.5s 响应 × ~1.2m/s ≈ 4.5m，避免到点急停干等）
@@ -2518,13 +2612,13 @@ class EmbodiedExecutive:
             ):
                 return {"reason": "tracking_lost", "end_xy": latest_xy}
             elapsed = time.monotonic() - started
-            if mode != "idle" or step_state in ("following", "moving", "turn", "rotate", "align_landmark", "follow"):
+            if mode != "idle" or step_state in ("following", "moving", "turn", "rotate", "align_landmark", "align_route", "follow"):
                 saw_active_motion = True
 
             cur_ev_seq = self._read_nav_event_seq()
             new_nav_event = start_event_seq >= 0 and cur_ev_seq > start_event_seq
 
-            if mode == "idle" and (saw_active_motion or new_nav_event or elapsed >= 0.6):
+            if mode == "idle" and step_state != "align_route" and (saw_active_motion or new_nav_event or elapsed >= 0.6):
                 return {"reason": step_reason if step_state == "blocked" else (step_state or "idle"), "end_xy": latest_xy}
             if (
                 step_state in ("arrived", "arrived_view", "failed", "blocked", "cancelled", "stuck")

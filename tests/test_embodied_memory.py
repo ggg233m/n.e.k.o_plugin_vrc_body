@@ -506,6 +506,126 @@ class SpatialMemoryAndDriveTests(unittest.TestCase):
         finally:
             ex.stop()
 
+    def test_stitched_multi_waypoint_route_avoids_obstacle_and_skips_unreachable_mid(self) -> None:
+        import numpy as np
+        from neko_anyadance_body.backend.nav_grid import FREE, OCC, GridMeta, NavGrid
+        from neko_anyadance_body.backend.nav_mapping import NavSession
+
+        # 构造 10m x 10m 房间（0.2 m/格），中央 [4..6, 4..6] 放一根柱子障碍
+        g = np.full((50, 50), FREE, dtype=np.uint8)
+        g[0, :] = OCC
+        g[-1, :] = OCC
+        g[:, 0] = OCC
+        g[:, -1] = OCC
+        g[20:30, 20:30] = OCC  # 世界坐标约 x in [4,6], y in [4,6]
+        ng = NavGrid(g, GridMeta(origin_xy_m=(0.0, 0.0), resolution_m=0.2, world_scale=1.0))
+        ng.build(radius_m=0.3)
+
+        # 模型画一条 L 形绕柱路线：(1.5,1.5) -> (8.0,1.8) -> (8.0,8.0)
+        contract = NavSession._plan_stitched_route(
+            ng,
+            (1.5, 1.5),
+            [(8.0, 1.8), (8.0, 8.0)],
+        )
+        self.assertTrue(contract.accepted, f"route failed: {contract}")
+        self.assertEqual(contract.reason, "route_ok")
+        self.assertGreater(contract.length_m, 11.0)
+        # 路径必经右下方拐点（x > 6.5, y < 3.5）且最终到达右上角（x > 7.2, y > 7.2）
+        self.assertTrue(any(p[0] > 6.5 and p[1] < 3.5 for p in contract.waypoints_xy_m))
+        self.assertGreater(contract.waypoints_xy_m[-1][0], 7.2)
+        self.assertGreater(contract.waypoints_xy_m[-1][1], 7.2)
+
+        # 中间点画在柱子内部（5.0, 5.0）时自动吸附到柱子旁安全走廊中心，不炸整条路线！
+        c_snap = NavSession._plan_stitched_route(ng, (1.5, 1.5), [(5.0, 5.0), (8.0, 8.0)])
+        self.assertTrue(c_snap.accepted)
+
+    def test_executive_attaches_top_down_map_and_executes_walk_route_preserving_kv_prefix(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeRecallService()
+        route_calls: list[dict] = []
+        express_calls: list[str] = []
+
+        svc.navmesh_overview_image = lambda *, max_width=576: {  # type: ignore[attr-defined]
+            "ok": True,
+            "jpeg_base64": _TINY_JPEG_B64,
+            "image_size": [320, 240],
+        }
+        svc.navmesh_route = lambda wps, *, look_at_xy=None, look_at_yaw_deg=None, clamp=True: (  # type: ignore[attr-defined]
+            route_calls.append({"waypoints": list(wps), "look_at_xy": look_at_xy, "look_at_yaw_deg": look_at_yaw_deg})
+            or {
+                "ok": True,
+                "mode": "goto",
+                "route": True,
+                "waypoints_xy_m": list(wps),
+                "goal_xy_m": list(wps[-1]),
+                "route_length_m": 8.5,
+            }
+        )
+        svc.ardy_set_prompt = lambda prompt, **kw: (express_calls.append(str(prompt)) or {"ok": True})  # type: ignore[method-assign]
+
+        seen_msgs: list[list[dict]] = []
+        turn = [0]
+        done = threading.Event()
+
+        def _llm(messages, *args):
+            seen_msgs.append(messages)
+            turn[0] += 1
+            if turn[0] == 1:
+                return json.dumps({
+                    "thought": "看着俯视地图里的白色走廊，画一条绕过中央柱子走到水池边的曲线并面向水池",
+                    "action": "walk_route",
+                    "params": {
+                        "waypoints": [[2.0, 1.0], [4.5, 2.5], [3.5, 5.0]],
+                        "look_at_xy": [1.0, 5.5],
+                        "express_prompt": "A person puts hands lightly behind their back and admires the glowing pool.",
+                    },
+                    "brief_zh": "沿白色走廊画弧线绕到水池边",
+                    "speak_zh": "",
+                }), {}
+            done.set()
+            return json.dumps({
+                "thought": "已经按路线走到水池边且面向风景，收尾",
+                "action": "finish",
+                "params": {"summary_zh": "绕到水池边停下欣赏", "speak": False},
+                "brief_zh": "到达水池边",
+                "speak_zh": "",
+            }), {}
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=False, auto_recall_enabled=False, map_image_enabled=True),
+            llm_caller=_llm,
+        )
+        try:
+            self.assertEqual(
+                normalize_executive_action("draw_route", {"path": [[1, 2], [3, 4]], "face_xy": [5, 6]}),
+                ("walk_route", {"path": [[1, 2], [3, 4]], "face_xy": [5, 6], "waypoints": [[1, 2], [3, 4]], "look_at_xy": [5, 6]}),
+            )
+            ex.submit_goal("自己挑条好看的路线逛去水池边", source="neko", max_steps=2)
+            self.assertTrue(done.wait(timeout=5.0))
+            time.sleep(0.20)
+
+            # 第 1 拍应附带 2 张图：IMAGE 1 = 实时第一人称相机 + IMAGE 2 = 俯视 NavMesh 地图
+            step1_content = seen_msgs[0][-1]["content"]
+            self.assertIsInstance(step1_content, list)
+            step1_imgs = [p for p in step1_content if isinstance(p, dict) and p.get("type") == "image_url"]
+            self.assertEqual(len(step1_imgs), 2)
+            self.assertIn("TOP_DOWN_MAP_IMAGE", step1_content[0]["text"])
+
+            # 历史前缀纯文本零 base64（100% 保留 KV Prefix Cache）
+            self.assertIsInstance(seen_msgs[1][1]["content"], str)
+            self.assertNotIn("data:image/", seen_msgs[1][1]["content"])
+
+            # walk_route 正确下发多航点 + look_at_xy，并在到达后触发 express_prompt！
+            self.assertEqual(len(route_calls), 1)
+            self.assertEqual(len(route_calls[0]["waypoints"]), 3)
+            self.assertEqual(route_calls[0]["look_at_xy"], [1.0, 5.5])
+            self.assertEqual(len(express_calls), 1)
+            self.assertIn("admires the glowing pool", express_calls[0])
+        finally:
+            ex.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

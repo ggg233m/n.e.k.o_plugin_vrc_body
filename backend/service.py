@@ -1759,6 +1759,65 @@ class BackendService:
             return {"ok": False, "reason": "x_y_must_be_numbers"}
         return self.navmesh.goto(fx, fy, clamp=bool(clamp))
 
+    def navmesh_route(
+        self,
+        waypoints: Any,
+        *,
+        look_at_xy: Any = None,
+        look_at_yaw_deg: Any = None,
+        clamp: bool = True,
+    ) -> dict[str, Any]:
+        if not isinstance(waypoints, (list, tuple)) or not waypoints:
+            return {"ok": False, "reason": "waypoints_required"}
+        return self.navmesh.follow_route(
+            waypoints,
+            look_at_xy=look_at_xy,
+            look_at_yaw_deg=look_at_yaw_deg,
+            clamp=bool(clamp),
+        )
+
+    def navmesh_overview_image(self, *, max_width: int = 576, quality: int = 72) -> dict[str, Any]:
+        """渲染带 2 m 坐标网格、可走走廊、F1/Z1 标号与当前朝向箭头的紧凑俯视 NavMesh 地图 JPEG。"""
+        if not getattr(self.navmesh, "running", False):
+            return {"ok": False, "reason": "navmesh_not_running"}
+        try:
+            view = self.navmesh.grid_view(layer="tristate", annotate=True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "reason": f"grid_view_error:{type(exc).__name__}"}
+        if not isinstance(view, Mapping) or not view.get("png_base64"):
+            return {"ok": False, "reason": "no_grid_yet"}
+        try:
+            import base64 as _b64
+            import cv2 as _cv2
+            import numpy as _np
+
+            raw_png = _b64.b64decode(str(view["png_base64"]))
+            arr = _np.frombuffer(raw_png, dtype=_np.uint8)
+            img = _cv2.imdecode(arr, _cv2.IMREAD_COLOR)
+            if img is None:
+                return {"ok": False, "reason": "decode_failed"}
+            h, w = img.shape[:2]
+            mw = max(256, min(1024, int(max_width)))
+            if w > mw:
+                nh = max(1, int(round(h * (mw / float(w)))))
+                img = _cv2.resize(img, (mw, nh), interpolation=_cv2.INTER_AREA)
+            ok_enc, buf = _cv2.imencode(
+                ".jpg",
+                img,
+                [int(_cv2.IMWRITE_JPEG_QUALITY), max(45, min(90, int(quality)))],
+            )
+            if not ok_enc:
+                return {"ok": False, "reason": "encode_failed"}
+            return {
+                "ok": True,
+                "jpeg_base64": _b64.b64encode(buf.tobytes()).decode("ascii"),
+                "image_size": [int(img.shape[1]), int(img.shape[0])],
+                "frontiers": view.get("frontiers") or [],
+                "zones": view.get("zones") or [],
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "reason": f"compress_error:{type(exc).__name__}"}
+
     def navmesh_explore(self) -> dict[str, Any]:
         return self.navmesh.explore()
 

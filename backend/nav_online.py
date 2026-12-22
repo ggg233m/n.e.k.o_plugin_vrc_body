@@ -3170,6 +3170,7 @@ class OnlineNavigator:
             self._mirror_planes_snap = ()
         self._semantic_dark_skipped = 0
         self._active_landmark = None
+        self._route_look_at: dict[str, Any] | None = None
         self._semantic_loop_at = -math.inf
         self._semantic_carve_seq = 0
         self._semantic_pose_dirty = False
@@ -3431,6 +3432,7 @@ class OnlineNavigator:
             self.session.hazard_stamper = None
             with self._nav_lock:
                 self._active_landmark = None
+                self._route_look_at = None
 
     def _schedule_semantic_pose_update(self, moved_world_m: float = 0.0) -> None:
         """回环累计发生明显位移（>=0.12 m）时在后台线程合并异步重投影语义地图，不阻塞建图/A* 线程。"""
@@ -5082,6 +5084,7 @@ class OnlineNavigator:
             hz_cnt = len(self.session._fall_hazards)
             self.session.cancel()
             self._active_landmark = None
+            self._route_look_at = None
             self._landmark_fallback_tried = False
             self._avoid_reset_gen += 1
             with self._state_lock:
@@ -6420,6 +6423,57 @@ class OnlineNavigator:
                                     "reason": str(block),
                                     "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
                                 })
+            if act_snap is None and self._route_look_at is not None:
+                with self._nav_lock:
+                    rl = self._route_look_at
+                    if self.session.mode not in ("idle", "done") or rl is None:
+                        return
+                    rl_last_st = str((self._last_step or {}).get("state") or "")
+                    if rl_last_st not in ("arrived", "align_route"):
+                        self._route_look_at = None
+                    else:
+                        block = self._drive_block_reason()
+                        est = self._est()
+                        self._drive_block = block
+                        if block is None and est.get("state") == "localized" and est.get("xy") is not None:
+                            px, py = float(est["xy"][0]), float(est["xy"][1])
+                            if rl.get("xy_world") is not None:
+                                lx, ly = float(rl["xy_world"][0]), float(rl["xy_world"][1])
+                                tgt_yaw = (
+                                    math.atan2(ly - py, lx - px)
+                                    if math.hypot(lx - px, ly - py) > 0.20
+                                    else float(est["theta"])
+                                )
+                            elif rl.get("yaw_deg") is not None:
+                                tgt_yaw = math.radians(float(rl["yaw_deg"]))
+                            else:
+                                tgt_yaw = float(est["theta"])
+                            err_deg = math.degrees(_wrap(tgt_yaw - float(est["theta"])))
+                            if abs(err_deg) <= 12.0:
+                                self._route_look_at = None
+                                self._last_step = {
+                                    "state": "arrived",
+                                    "reason": "route_arrived",
+                                    "forward": 0.0,
+                                    "turn_rate": 0.0,
+                                }
+                                self._emit_nav_event("arrived", {
+                                    "reason": "route_arrived",
+                                    "xy_m": [round(px, 2), round(py, 2)],
+                                })
+                            else:
+                                step_deg = max(-55.0 / c.control_hz, min(55.0 / c.control_hz, err_deg))
+                                self._moving = True
+                                self._send_turn(step_deg)
+                                self._last_step = {
+                                    "state": "align_route",
+                                    "reason": "route_look_at",
+                                    "forward": 0.0,
+                                    "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
+                                }
+                                return
+                        else:
+                            self._route_look_at = None
             if mode == "done":
                 with self._nav_lock:
                     cur_sgen = int(getattr(self.session, "_gen", 0))
@@ -6944,6 +6998,133 @@ class OnlineNavigator:
             self._last_sent_forward = True
             self._send_move(min(1.0, forward), c.move_hold_ms)
 
+    def follow_route(
+        self,
+        waypoints: Sequence[Sequence[float]],
+        *,
+        look_at_xy: Sequence[float] | None = None,
+        look_at_yaw_deg: float | None = None,
+        clamp: bool = True,
+    ) -> dict[str, Any]:
+        """沿模型自绘的 2..8 个途经锚点（nav_map_xy_world_m）做 A* 安全胶合并 10 Hz 连续跟踪，终点可选自动朝向 look_at_xy。"""
+        if not self.running:
+            return {"ok": False, "reason": "navmesh_not_running"}
+        raw_pts: list[tuple[float, float]] = []
+        for item in waypoints or ():
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                try:
+                    fx, fy = float(item[0]), float(item[1])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fx) and math.isfinite(fy):
+                    if not raw_pts or math.hypot(fx - raw_pts[-1][0], fy - raw_pts[-1][1]) >= 0.35:
+                        raw_pts.append((fx, fy))
+                    if len(raw_pts) >= 8:
+                        break
+        if not raw_pts:
+            return {"ok": False, "reason": "waypoints_required"}
+
+        look_xy_clean: list[float] | None = None
+        if isinstance(look_at_xy, (list, tuple)) and len(look_at_xy) >= 2:
+            try:
+                lx, ly = float(look_at_xy[0]), float(look_at_xy[1])
+                if math.isfinite(lx) and math.isfinite(ly):
+                    look_xy_clean = [round(lx, 3), round(ly, 3)]
+            except (TypeError, ValueError):
+                look_xy_clean = None
+        look_yaw_clean: float | None = None
+        if look_at_yaw_deg is not None:
+            try:
+                lyaw = float(look_at_yaw_deg)
+                if math.isfinite(lyaw):
+                    look_yaw_clean = round(lyaw, 1)
+            except (TypeError, ValueError):
+                look_yaw_clean = None
+
+        with self._nav_lock:
+            ng = self.session.ng
+        est = self._est()
+        here_xy: tuple[float, float] | None = (
+            (float(est["xy"][0]), float(est["xy"][1]))
+            if est.get("state") == "localized" and est.get("xy") is not None
+            else None
+        )
+        safe_pts: list[tuple[float, float]] = []
+        clamped_any = False
+        if clamp and ng is not None and here_xy is not None:
+            prev_pt = here_xy
+            for pt in raw_pts:
+                if ng.classify(pt) == "free_center":
+                    safe_pt = pt
+                else:
+                    sn = ng.snap_to_center(pt, 1.4)
+                    if sn is not None:
+                        safe_pt = ng.to_world(sn[0])
+                        clamped_any = True
+                    else:
+                        hit = clamp_ray_to_center(ng, prev_pt, pt, stop_on_gap=False)
+                        if hit is not None:
+                            safe_pt = hit[0]
+                            clamped_any = True
+                        else:
+                            continue
+                if not safe_pts or math.hypot(safe_pt[0] - safe_pts[-1][0], safe_pt[1] - safe_pts[-1][1]) >= 0.35:
+                    safe_pts.append((round(float(safe_pt[0]), 3), round(float(safe_pt[1]), 3)))
+                    prev_pt = safe_pts[-1]
+            if not safe_pts:
+                return {
+                    "ok": False,
+                    "reason": "no_reachable_waypoints",
+                    "requested_waypoints": [[round(p[0], 2), round(p[1], 2)] for p in raw_pts],
+                }
+        else:
+            safe_pts = [(round(p[0], 3), round(p[1], 3)) for p in raw_pts]
+
+        with self._nav_lock:
+            if self._respawn_reloc_pending:
+                return {"ok": False, "reason": "respawn_relocalizing"}
+            if self._respawn_reloc_failed:
+                return {"ok": False, "reason": "respawn_reloc_failed"}
+            if not len(self.mapper):
+                return {"ok": False, "reason": "no_keyframes_yet"}
+            self._active_landmark = None
+            self._find_goal = None
+            self._follow_goal = None
+            self._landmark_fallback_tried = False
+            self._blind_exit_used = False
+            self._obs_esc_used = False
+            self._avoid_reset_gen += 1
+            if look_xy_clean is not None or look_yaw_clean is not None:
+                self._route_look_at = {
+                    "xy_world": look_xy_clean,
+                    "yaw_deg": look_yaw_clean,
+                    "state": "approaching",
+                }
+            else:
+                self._route_look_at = None
+            self.session.goto_route(safe_pts)
+        self._request_map_update()
+
+        total_m = 0.0
+        cur_p = here_xy or safe_pts[0]
+        for p in safe_pts:
+            total_m += math.hypot(p[0] - cur_p[0], p[1] - cur_p[1])
+            cur_p = p
+        eta = self._estimate_goal_eta(safe_pts[-1][0], safe_pts[-1][1])
+        return {
+            "ok": True,
+            "mode": "goto",
+            "route": True,
+            "waypoints_xy_m": [[p[0], p[1]] for p in safe_pts],
+            "goal_xy_m": [safe_pts[-1][0], safe_pts[-1][1]],
+            "look_at_xy": look_xy_clean,
+            "look_at_yaw_deg": look_yaw_clean,
+            "clamped": clamped_any,
+            "route_length_m": round(total_m, 2),
+            "eta_s": round(max(float(eta.get("eta_s") or 0.0), total_m / 1.15), 1),
+            "event_seq": self.event_seq(),
+        }
+
     # ---- 对外 API（导航系世界米）----
     def goto(self, x: float, y: float, *, clamp: bool = False) -> dict[str, Any]:
         if not (math.isfinite(x) and math.isfinite(y)):
@@ -6984,6 +7165,7 @@ class OnlineNavigator:
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
             self._active_landmark = None
+            self._route_look_at = None
             self._find_goal = None
             self._follow_goal = None
             self._landmark_fallback_tried = False
@@ -7109,6 +7291,7 @@ class OnlineNavigator:
             if self._respawn_reloc_failed:
                 return {"ok": False, "reason": "respawn_reloc_failed"}
             self._active_landmark = None
+            self._route_look_at = None
             self._find_goal = None
             self._follow_goal = None
             self._landmark_fallback_tried = False
@@ -7122,6 +7305,7 @@ class OnlineNavigator:
     def cancel(self, *, soft: bool = False) -> dict[str, Any]:
         with self._nav_lock:
             self._active_landmark = None
+            self._route_look_at = None
             if self._find_goal is not None and self._find_goal.get("state") in ("searching", "found_approaching"):
                 self._find_goal["state"] = "cancelled"
             self._find_goal = None
@@ -7635,6 +7819,7 @@ class OnlineNavigator:
             if self._respawn_reloc_failed:
                 return {"ok": False, "reason": "respawn_reloc_failed"}
             self._active_landmark = None
+            self._route_look_at = None
             self._find_goal = None
             self._landmark_fallback_tried = False
             self._blind_exit_used = False

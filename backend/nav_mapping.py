@@ -33,12 +33,12 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import cv2
 import numpy as np
 
-from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, build_grid_csr_topology
+from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, PathContract, build_grid_csr_topology
 
 
 @dataclass
@@ -2439,6 +2439,8 @@ class NavSession:
         self.mode = "idle"          # idle / goto / explore / done
         self._anchor: tuple[int, tuple[float, float]] | None = None
         self._goal_req: tuple[float, float] | None = None   # goto 的原始目标，建图线程下次更新时挂锚
+        self._route_anchors: list[Any] = []                 # 多航点路线的有序锚点链（含终点）
+        self._route_req: list[tuple[float, float]] | None = None
         self._gen = 0               # 意图（goto/explore/cancel/到达）每变一次 +1；过期的规划结果丢弃
         self._awaiting = False      # 已请求异步重规划、结果还没回来
         self.follower: Any = None
@@ -2488,6 +2490,8 @@ class NavSession:
 
     def _intent(self, mode: str, anchor: Any = None, goal_req: tuple[float, float] | None = None) -> None:
         self.mode, self._anchor, self._goal_req, self.follower = mode, anchor, goal_req, None
+        self._route_anchors = []
+        self._route_req = None
         self._gen += 1
         self._awaiting = mode in ("goto", "explore")
         self._reset_stall(reset_budget=True)
@@ -2507,6 +2511,29 @@ class NavSession:
     def goto(self, xy_world: tuple[float, float]) -> None:
         self._reset_explore_sat()
         self._intent("goto", goal_req=(float(xy_world[0]), float(xy_world[1])))
+
+    def goto_route(self, waypoints_world: Sequence[Sequence[float]]) -> None:
+        """多航点自主轨迹：按序经由 2..8 个途经锚点，由底层 A* 胶合为单条连续平滑路径。"""
+        pts: list[tuple[float, float]] = []
+        for raw in waypoints_world:
+            if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+                continue
+            x, y = float(raw[0]), float(raw[1])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            if pts and math.hypot(x - pts[-1][0], y - pts[-1][1]) < 0.35:
+                continue
+            pts.append((x, y))
+            if len(pts) >= 8:
+                break
+        if not pts:
+            raise ValueError("waypoints_empty")
+        if len(pts) == 1:
+            self.goto(pts[0])
+            return
+        self._reset_explore_sat()
+        self._intent("goto", goal_req=pts[-1])
+        self._route_req = pts
 
     def explore(self) -> None:
         if self.mode == "done":
@@ -2721,6 +2748,97 @@ class NavSession:
                     painted += 1
         return active, painted
 
+    @staticmethod
+    def _plan_stitched_route(
+        ng: NavGrid,
+        here: tuple[float, float],
+        route_pts: Sequence[tuple[float, float]],
+    ) -> PathContract:
+        """将模型给出的 2..8 个高阶途经锚点逐段用 A* 安全胶合为一条零急刹、零撞墙的连续路径。"""
+        pts = list(route_pts)
+        if len(pts) <= 1:
+            return ng.plan(here, pts[0]) if pts else PathContract(False, "empty_route")
+
+        # 重规划时自动跳过已经走过或贴身（<= 1.2 m）的中间途经点，绝不回头折返。
+        pruned: list[tuple[float, float]] = []
+        hx, hy = float(here[0]), float(here[1])
+        for idx, wp in enumerate(pts):
+            is_last = (idx == len(pts) - 1)
+            if is_last:
+                pruned.append(wp)
+                continue
+            d_here = math.hypot(wp[0] - hx, wp[1] - hy)
+            if d_here <= 1.20:
+                continue
+            nxt = pts[idx + 1]
+            # 若人已经在 wp -> nxt 的下游方向且离 nxt 比 wp 离 nxt 更近，也跳过旧途经点。
+            v_seg_x, v_seg_y = nxt[0] - wp[0], nxt[1] - wp[1]
+            seg_len2 = v_seg_x * v_seg_x + v_seg_y * v_seg_y
+            if seg_len2 > 0.25:
+                proj = ((hx - wp[0]) * v_seg_x + (hy - wp[1]) * v_seg_y) / seg_len2
+                if proj > 0.25 and math.hypot(nxt[0] - hx, nxt[1] - hy) < math.hypot(nxt[0] - wp[0], nxt[1] - wp[1]):
+                    continue
+            pruned.append(wp)
+
+        if len(pruned) <= 1:
+            return ng.plan(here, pruned[-1], start_snap_m=0.6, goal_snap_m=1.0)
+
+        stitched: list[list[float]] = []
+        total_len = 0.0
+        min_corridor = float("inf")
+        start_snapped = 0.0
+        seg_start = (hx, hy)
+
+        for idx, wp in enumerate(pruned):
+            is_last = (idx == len(pruned) - 1)
+            target = wp
+            kind = ng.classify(target)
+            if kind != "free_center":
+                sn = ng.snap_to_center(target, 1.4 if not is_last else 1.0)
+                if sn is not None:
+                    target = ng.to_world(sn[0])
+            c_seg = ng.plan(seg_start, target, start_snap_m=0.6, goal_snap_m=1.0)
+            if not c_seg.accepted or not c_seg.waypoints_xy_m:
+                if not is_last:
+                    # 单个中间途经点落在不可达家具上时优雅跳过，继续直连下一途经点，不炸掉整条游览路线。
+                    continue
+                if stitched:
+                    # 前半段已经接通，尽量走到最靠近终点的可达途经点或回落直达终点。
+                    c_direct = ng.plan(here, target, start_snap_m=0.6, goal_snap_m=1.0)
+                    if c_direct.accepted:
+                        return c_direct
+                    return PathContract(
+                        True,
+                        "route_partial",
+                        waypoints_xy_m=stitched,
+                        length_m=total_len,
+                        corridor_half_width_m=(0.0 if not math.isfinite(min_corridor) else min_corridor),
+                        start_snapped_m=start_snapped,
+                    )
+                return c_seg
+            if not stitched:
+                start_snapped = float(c_seg.start_snapped_m)
+                stitched.extend(c_seg.waypoints_xy_m)
+            else:
+                for p in c_seg.waypoints_xy_m:
+                    if math.hypot(float(p[0]) - float(stitched[-1][0]), float(p[1]) - float(stitched[-1][1])) >= 0.15:
+                        stitched.append(p)
+            total_len += float(c_seg.length_m)
+            if float(c_seg.corridor_half_width_m) > 0.0:
+                min_corridor = min(min_corridor, float(c_seg.corridor_half_width_m))
+            seg_start = (float(stitched[-1][0]), float(stitched[-1][1]))
+
+        if len(stitched) < 2:
+            return ng.plan(here, pruned[-1], start_snap_m=0.6, goal_snap_m=1.0)
+        return PathContract(
+            True,
+            "route_ok",
+            waypoints_xy_m=stitched,
+            length_m=total_len,
+            corridor_half_width_m=(0.0 if not math.isfinite(min_corridor) else min_corridor),
+            start_snapped_m=start_snapped,
+        )
+
     def snapshot(self) -> dict[str, Any]:
         """``compute`` 需要的会话意图。调用方在锁里取，``compute`` 在锁外跑。"""
         self._sync_block_ids()
@@ -2730,6 +2848,8 @@ class NavSession:
             "mode": self.mode,
             "anchor": self._anchor,
             "goal_req": self._goal_req,
+            "route_anchors": list(self._route_anchors),
+            "route_req": list(self._route_req) if self._route_req else None,
             "blocks": [b for _, b in self._block_meta],
             "block_ids": [bid for bid, _ in self._block_meta],
             "fall_hazards": list(self._fall_hazards),
@@ -2829,6 +2949,12 @@ class NavSession:
             return res
         if mode == "goto" and anchor is None and snap["goal_req"] is not None:
             anchor = res["anchor"] = self._anchor_of(snap["goal_req"])
+        route_anchors = list(snap.get("route_anchors") or ())
+        if mode == "goto" and not route_anchors and snap.get("route_req"):
+            route_anchors = [self._anchor_of(pt) for pt in snap["route_req"]]
+            route_anchors = [a for a in route_anchors if a is not None]
+        if route_anchors:
+            res["route_anchors"] = route_anchors
         def _retract_blocks() -> None:
             nonlocal saved, stats
             for rr, cc, old_v in saved:
@@ -3052,8 +3178,14 @@ class NavSession:
             res["mode"] = "idle"
             info["reason"] = "goal_anchor_lost"
             return res
+        route_pts: list[tuple[float, float]] = []
+        if mode == "goto" and route_anchors:
+            for ra in route_anchors:
+                rp = self._resolve(ra)
+                if rp is not None:
+                    route_pts.append(rp)
         _t0 = time.perf_counter()
-        c = ng.plan(here, goal)
+        c = self._plan_stitched_route(ng, here, route_pts) if len(route_pts) >= 2 else ng.plan(here, goal)
         _t("plan", _t0)
         # 临时障碍把起点/终点/通道切断（含 too_narrow 膨胀圈覆盖）⇒ 撤销它重试一次。
         if (not c.accepted) and saved and c.reason in (
@@ -3065,7 +3197,7 @@ class NavSession:
             _retract_blocks()
             _t("build", _t0)
             _t0 = time.perf_counter()
-            c = ng.plan(here, goal)
+            c = self._plan_stitched_route(ng, here, route_pts) if len(route_pts) >= 2 else ng.plan(here, goal)
             _t("plan", _t0)
         res["contract"] = c
         info.update(c.to_dict())
@@ -3131,6 +3263,12 @@ class NavSession:
             self._exp_sat_s = 0.0
         if res["anchor"] is not None:
             self._goal_req = None
+        if res.get("route_anchors"):
+            self._route_anchors = list(res["route_anchors"])
+            self._route_req = None
+        elif res["mode"] != "goto":
+            self._route_anchors = []
+            self._route_req = None
         if res["contract"] is not None:
             self.contract = res["contract"]
         self.last = info

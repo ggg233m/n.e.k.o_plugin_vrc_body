@@ -777,6 +777,13 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.service.navmesh_goto(
                     value.get("x"), value.get("y"), clamp=value.get("clamp") is True,
                 )
+            elif self.path == "/worldmodel/navmesh/route":
+                result = self.server.service.navmesh_route(
+                    value.get("waypoints") or value.get("path") or value.get("points"),
+                    look_at_xy=value.get("look_at_xy") or value.get("face_xy"),
+                    look_at_yaw_deg=value.get("look_at_yaw_deg") or value.get("face_yaw_deg"),
+                    clamp=value.get("clamp", True) is not False,
+                )
             elif self.path == "/worldmodel/navmesh/goto_relative":
                 result = self.server.service.navmesh_goto_relative(
                     direction=value.get("direction") or value.get("dir"),
