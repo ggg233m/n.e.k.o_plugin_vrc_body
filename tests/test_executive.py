@@ -15,6 +15,7 @@ from neko_anyadance_body.backend.executive import (
     ExecutiveSettings,
     anchor_relative_to_world,
     parse_executive_decision,
+    rank_frontiers,
     resolve_executive_config,
 )
 
@@ -301,6 +302,30 @@ class ExecutiveTests(unittest.TestCase):
         threading.Thread(target=_walk, daemon=True).start()
         outcome = ex._wait_segment_with_lookahead(epoch, (0.0, 0.0), [5.0, 0.0], start_event_seq=10)
         self.assertEqual(outcome["reason"], "lookahead")
+
+    def test_rank_frontiers_avoids_narrow_visited_blocked_and_micro_hops(self) -> None:
+        now = 1000.0
+        raw = [
+            {"id": "F1", "goal_xy_m": [0.5, 0.5], "dist_m": 1.2, "dir": "front", "bearing_deg": 10, "clearance_m": 0.65},
+            {"id": "F2", "goal_xy_m": [4.0, 0.0], "dist_m": 4.0, "dir": "front", "bearing_deg": 5, "clearance_m": 0.35},
+            {"id": "F3", "goal_xy_m": [3.5, -1.5], "dist_m": 4.2, "dir": "right", "bearing_deg": -35, "clearance_m": 0.68},
+            {"id": "F4", "goal_xy_m": [-4.5, 2.0], "dist_m": 5.0, "dir": "front-left", "bearing_deg": 40, "clearance_m": 0.72},
+            {"id": "F5", "goal_xy_m": [1.0, 5.0], "dist_m": 5.1, "dir": "left", "bearing_deg": 75, "clearance_m": 0.66},
+        ]
+        ranked = rank_frontiers(
+            raw,
+            visited_spots=[(3.6, -1.4, now - 20.0)],
+            blocked_spots=[(1.1, 4.9, now - 10.0)],
+            now_mono=now,
+        )
+        # Best must be F4: unvisited, unblocked, wide clearance (0.72m), comfortable stride (5.0m), forward (+40deg)
+        self.assertEqual(ranked[0]["id"], "F4")
+        self.assertEqual(ranked[0]["tags"], [])
+        by_id = {item["id"]: item for item in ranked}
+        self.assertIn("TOO_CLOSE", by_id["F1"]["tags"])
+        self.assertIn("NARROW", by_id["F2"]["tags"])
+        self.assertIn("VISITED", by_id["F3"]["tags"])
+        self.assertIn("BLOCKED", by_id["F5"]["tags"])
 
     def test_idle_patrol_requires_navmesh_running_and_ray_clamp_fallback(self) -> None:
         bb = BodyBlackboard()

@@ -40,14 +40,17 @@ _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 EXECUTIVE_SYSTEM_PROMPT = (
     "You are the embodied spatial executive planner for a VRChat avatar named Ranran.\n"
     "You control locomotion and spatial exploration in the nav_map_xy_world_m 2D plane (x, y).\n"
-    "Action selection priority:\n"
+    "Smooth human-like movement rules (CRITICAL):\n"
     "1. Prefer goto_landmark (listed entity_id/query), goto_frontier (listed frontier_id), or goto_zone (listed zone_id) "
-    "whenever a listed map target fits the goal.\n"
-    "2. Only use goto_world(x, y) with coordinates explicitly listed in LOCAL_MAP / FRONTIERS / RECOVERY_OPTIONS — "
+    "with WIDE clearance (>=0.50m) and comfortable stride distance (2.5m-9.0m).\n"
+    "2. Avoid micro-hops (<2.0m), narrow wall crevices ([NARROW], clearance<0.48m), recently visited spots ([VISITED] / RECENTLY_VISITED_XY), "
+    "and recently blocked spots ([BLOCKED] / BLOCKED_XY) — NEVER ping-pong back and forth between two corners!\n"
+    "3. Only use goto_world(x, y) with coordinates explicitly listed in LOCAL_MAP / FRONTIERS / RECOVERY_OPTIONS — "
     "NEVER invent arbitrary unmapped (x, y) coordinates from the camera photo.\n"
-    "3. To walk toward something visible in the camera with no listed landmark/frontier yet, use "
-    "goto_relative_anchored(bearing_deg, dist_m) (bearing_deg > 0 is LEFT, < 0 is RIGHT, dist_m 1.5-3.5).\n"
-    "4. If blocked in one direction, pick another listed frontier or turn_and_look toward an open area.\n\n"
+    "4. During CONTINUOUS_WALK_LOOKAHEAD, prefer a smooth forward continuation (bearing within +-75 deg) instead of reversing 180 deg.\n"
+    "5. To walk toward something visible in the camera with no listed landmark/frontier yet, use "
+    "goto_relative_anchored(bearing_deg, dist_m) (bearing_deg > 0 is LEFT, < 0 is RIGHT, dist_m 2.0-4.0).\n"
+    "6. For idle_patrol, one or two smooth walks to an open unvisited area is enough — then finish(speak=false) so you can linger naturally.\n\n"
     "Allowed action names and params:\n"
     "- goto_world: {x, y, label}\n"
     "- goto_landmark: {entity_id, query}\n"
@@ -253,18 +256,115 @@ def _downscale_jpeg_b64(b64_data: str, *, max_width: int = 512, quality: int = 6
     return b64_data
 
 
+def rank_frontiers(
+    frontiers: list[Mapping[str, Any]],
+    *,
+    visited_spots: list[tuple[float, float, float]] = (),
+    blocked_spots: list[tuple[float, float, float]] = (),
+    now_mono: float | None = None,
+    visited_ttl_s: float = 150.0,
+    visited_radius_m: float = 2.4,
+    blocked_ttl_s: float = 100.0,
+    blocked_radius_m: float = 1.8,
+    min_clearance_m: float = 0.48,
+    min_stride_m: float = 2.1,
+    prefer_forward: bool = True,
+) -> list[dict[str, Any]]:
+    """对 NavMesh 候选边界做安全与防折返排序（避开贴墙窄缝、短距急刹与刚去过的死角）。"""
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    active_visited = [(x, y) for (x, y, ts) in visited_spots if (now - ts) <= visited_ttl_s]
+    active_blocked = [(x, y) for (x, y, ts) in blocked_spots if (now - ts) <= blocked_ttl_s]
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for raw in frontiers:
+        if not isinstance(raw, Mapping):
+            continue
+        fid = str(raw.get("id") or raw.get("frontier_id") or "").strip()
+        xy_raw = raw.get("goal_xy_m") or raw.get("xy_m") or raw.get("xy") or raw.get("center_xy")
+        xy: list[float] | None = None
+        if isinstance(xy_raw, (list, tuple)) and len(xy_raw) >= 2:
+            try:
+                xy = [round(float(xy_raw[0]), 2), round(float(xy_raw[1]), 2)]
+            except (TypeError, ValueError):
+                xy = None
+        try:
+            dist_m = float(raw.get("dist_m")) if raw.get("dist_m") is not None else 0.0
+        except (TypeError, ValueError):
+            dist_m = 0.0
+        try:
+            clear_m = float(raw.get("clearance_m")) if raw.get("clearance_m") is not None else 0.6
+        except (TypeError, ValueError):
+            clear_m = 0.6
+        try:
+            bearing = float(raw.get("bearing_deg")) if raw.get("bearing_deg") is not None else 0.0
+        except (TypeError, ValueError):
+            bearing = 0.0
+        direction = str(raw.get("dir") or "").strip()
+
+        tags: list[str] = []
+        score = 0.0
+        is_blocked = bool(xy and any(math.hypot(xy[0] - bx, xy[1] - by) <= blocked_radius_m for bx, by in active_blocked))
+        is_visited = bool(xy and any(math.hypot(xy[0] - vx, xy[1] - vy) <= visited_radius_m for vx, vy in active_visited))
+        is_narrow = clear_m < min_clearance_m
+        is_too_close = dist_m > 0.0 and dist_m < min_stride_m
+
+        if is_blocked:
+            tags.append("BLOCKED")
+            score -= 100.0
+        if is_visited:
+            tags.append("VISITED")
+            score -= 45.0
+        if is_narrow:
+            tags.append("NARROW")
+            score -= 30.0
+        else:
+            score += min(18.0, (clear_m - min_clearance_m) * 40.0 + 10.0)
+        if is_too_close:
+            tags.append("TOO_CLOSE")
+            score -= 22.0
+        elif 2.5 <= dist_m <= 9.0:
+            score += 18.0
+        elif dist_m > 9.0:
+            score += 8.0
+        if prefer_forward:
+            abs_b = abs(bearing)
+            if abs_b <= 65.0:
+                score += 14.0
+            elif abs_b <= 110.0:
+                score += 4.0
+            else:
+                score -= 10.0
+
+        scored.append((
+            score,
+            {
+                "id": fid or "?",
+                "goal_xy_m": xy,
+                "dist_m": round(dist_m, 2),
+                "dir": direction,
+                "bearing_deg": round(bearing, 1),
+                "clearance_m": round(clear_m, 2),
+                "tags": tags,
+                "score": round(score, 1),
+            },
+        ))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in scored]
+
+
 @dataclass
 class ExecutiveSettings:
     enabled: bool = True
     idle_patrol_enabled: bool = True
-    idle_patrol_interval_s: float = 18.0
+    idle_patrol_interval_s: float = 28.0
     lookahead_enabled: bool = True
-    lookahead_progress: float = 0.70
-    lookahead_remaining_m: float = 1.2
+    lookahead_progress: float = 0.55
+    lookahead_remaining_m: float = 1.8
     max_steps_per_goal: int = 15
     step_timeout_s: float = 30.0
     think_timeout_s: float = 45.0
-    segment_wait_timeout_s: float = 14.0
+    segment_wait_timeout_s: float = 18.0
     stuck_steps_threshold: int = 2
     stuck_min_displacement_m: float = 0.35
     vision_enabled: bool = True
@@ -322,6 +422,10 @@ class EmbodiedExecutive:
         self._total_stale_drops: int = 0
         self._consecutive_llm_errors: int = 0
         self._llm_backoff_until: float = 0.0
+        # 跨 epoch 空间短期记忆：防两点来回折返与重复撞窄墙；按实测 LLM 延迟自适应 Lookahead 提前量。
+        self._visited_spots: deque[tuple[float, float, float]] = deque(maxlen=24)
+        self._blocked_spots: deque[tuple[float, float, float]] = deque(maxlen=16)
+        self._llm_latency_ema_s: float = 3.5
         self._next_idle_mono: float = time.monotonic() + self.settings.idle_patrol_interval_s
 
         cfg = resolve_executive_config(dotenv_path)
@@ -560,13 +664,13 @@ class EmbodiedExecutive:
                         self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
                 continue
 
-            # 空闲期检查：是否触发默认开启的自主闲逛巡游
+            # 空闲期检查：每次温和走 1~2 段宽敞未访问区域后停下自然驻足，避免短距来回折腾。
             if self._should_start_idle_patrol():
                 self.submit_goal(
-                    "自主闲逛观察：看看附近有没有值得凑近看的新地标、未探索区域或靠近的玩家；逛一小段即可，普通移动静默，发现特别有趣的事再简短说一句。",
+                    "自主散步观察：挑一处宽敞（clearance>=0.5m）、距离适中（2.5~8m）且最近没去过的未探索区域平滑走过去看看，走一两段即可 finish(speak=false) 原地自然驻足；只有发现非常新鲜的事才简短说一句。",
                     priority="low",
                     source="idle_patrol",
-                    max_steps=4,
+                    max_steps=2,
                 )
                 continue
 
@@ -599,18 +703,26 @@ class EmbodiedExecutive:
         consecutive_stuck = 0
         escalated_this_streak = False
         prev_xy: tuple[float, float] | None = None
+        last_outcome_was_lookahead = False
 
         for step in range(1, goal.max_steps + 1):
             if not self._is_epoch_current(goal.epoch):
                 return
 
-            packet = self._capture_fuser_packet(goal, step, step_history)
+            packet = self._capture_fuser_packet(
+                goal,
+                step,
+                step_history,
+                is_lookahead=last_outcome_was_lookahead,
+            )
             pose_capture = packet["pose_at_capture"]
             cur_xy = (
                 (float(pose_capture["x"]), float(pose_capture["y"]))
                 if pose_capture is not None
                 else None
             )
+            if cur_xy is not None:
+                self._record_visited_spot(cur_xy[0], cur_xy[1])
 
             use_think = (
                 consecutive_stuck >= self.settings.stuck_steps_threshold
@@ -647,7 +759,10 @@ class EmbodiedExecutive:
             with self._lock:
                 self._consecutive_llm_errors = 0
                 self._llm_backoff_until = 0.0
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            elapsed_s = max(0.2, time.perf_counter() - t0)
+            latency_ms = round(elapsed_s * 1000.0, 1)
+            with self._lock:
+                self._llm_latency_ema_s = max(1.0, min(8.0, 0.7 * self._llm_latency_ema_s + 0.3 * elapsed_s))
 
             # 关键抢占屏障：云端思考期间若 goal_epoch 已变化，立刻丢弃过时决策。
             if not self._is_epoch_current(goal.epoch):
@@ -682,8 +797,20 @@ class EmbodiedExecutive:
                     "step": step,
                 })
 
+            # 若正在边走边算续接且新目标会让角色在走廊中段 180° 急刹掉头，先等当前段接近终点再切换。
+            if last_outcome_was_lookahead and action in (
+                "goto_world", "goto_landmark", "goto_frontier", "goto_zone", "goto_relative_anchored"
+            ):
+                self._wait_before_sharp_reversal(goal.epoch, packet.get("nav_goal_xy"), params, packet.get("frontiers") or [])
+
             nav_ev_before = self._read_nav_event_seq()
-            exec_res = self._dispatch_action(action, params, pose_capture)
+            exec_res = self._dispatch_action(
+                action,
+                params,
+                pose_capture,
+                ranked_frontiers=packet.get("frontiers") or [],
+                is_idle_patrol=(goal.source == "idle_patrol"),
+            )
             target_xy = exec_res.get("target_xy")
             ok = bool(exec_res.get("ok"))
             reason = str(exec_res.get("reason") or "")
@@ -737,19 +864,32 @@ class EmbodiedExecutive:
 
             if exec_res.get("is_move") and ok:
                 seg_outcome = self._wait_segment_with_lookahead(
-                    goal.epoch, cur_xy, target_xy, start_event_seq=nav_ev_before
+                    goal.epoch,
+                    cur_xy,
+                    target_xy,
+                    start_event_seq=nav_ev_before,
+                    allow_lookahead=(step < goal.max_steps),
                 )
                 end_xy = seg_outcome.get("end_xy")
+                if end_xy is not None:
+                    self._record_visited_spot(end_xy[0], end_xy[1])
                 moved_m = self._xy_dist(cur_xy, end_xy)
+                seg_reason = str(seg_outcome.get("reason") or "")
+                last_outcome_was_lookahead = seg_reason == "lookahead"
+                if seg_reason in ("blocked", "failed", "stuck", "goal_too_narrow"):
+                    if isinstance(target_xy, (list, tuple)) and len(target_xy) >= 2:
+                        self._record_blocked_spot(float(target_xy[0]), float(target_xy[1]))
+                    elif end_xy is not None:
+                        self._record_blocked_spot(end_xy[0], end_xy[1])
                 step_history.append(
-                    f"step{step}: {action}({target_xy or params}) -> {seg_outcome['reason']} moved={moved_m:.2f}m"
+                    f"step{step}: {action}({target_xy or params}) -> {seg_reason} moved={moved_m:.2f}m"
                 )
-                if seg_outcome["reason"] == "superseded":
+                if seg_reason == "superseded":
                     return
-                if seg_outcome["reason"] == "lookahead":
+                if last_outcome_was_lookahead:
                     with self._lock:
                         self._total_lookaheads += 1
-                if moved_m < self.settings.stuck_min_displacement_m and seg_outcome["reason"] != "lookahead":
+                if moved_m < self.settings.stuck_min_displacement_m and not last_outcome_was_lookahead:
                     consecutive_stuck += 1
                 else:
                     consecutive_stuck = 0
@@ -768,9 +908,12 @@ class EmbodiedExecutive:
                         )
                     return
             else:
+                last_outcome_was_lookahead = False
                 step_history.append(f"step{step}: {action} -> ok={ok} {reason[:60]}")
                 if exec_res.get("is_move") and not ok:
                     consecutive_stuck += 1
+                    if isinstance(target_xy, (list, tuple)) and len(target_xy) >= 2:
+                        self._record_blocked_spot(float(target_xy[0]), float(target_xy[1]))
                 self._sleep_abortable(0.35, goal.epoch)
 
         # 达到步数上限后平稳收尾
@@ -785,13 +928,29 @@ class EmbodiedExecutive:
                     epoch=goal.epoch,
                 )
 
+    def _record_visited_spot(self, x: float, y: float) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if self._visited_spots:
+                lx, ly, lts = self._visited_spots[-1]
+                if math.hypot(x - lx, y - ly) < 1.0 and (now - lts) < 15.0:
+                    return
+            self._visited_spots.append((round(float(x), 2), round(float(y), 2), now))
+
+    def _record_blocked_spot(self, x: float, y: float) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._blocked_spots.append((round(float(x), 2), round(float(y), 2), now))
+
     def _capture_fuser_packet(
         self,
         goal: _GoalRequest,
         step: int,
         step_history: list[str],
+        *,
+        is_lookahead: bool = False,
     ) -> dict[str, Any]:
-        """OM1 风格 Fuser：原子采样当前位姿、紧凑地标/边界摘要与单张低清当前帧。"""
+        """OM1 风格 Fuser：原子采样当前位姿、安全排序后的边界/地标摘要与单张低清当前帧。"""
         frame_ts = time.monotonic()
         nav_st: dict[str, Any] = {}
         try:
@@ -811,10 +970,19 @@ class EmbodiedExecutive:
         frontiers: list[dict[str, Any]] = []
         if nav_st.get("running"):
             try:
-                fr = self.service.navmesh_frontiers(limit=5) or {}
+                fr = self.service.navmesh_frontiers(limit=10) or {}
                 raw_fr = fr.get("frontiers") if isinstance(fr, Mapping) else None
                 if isinstance(raw_fr, list):
-                    frontiers = [item for item in raw_fr[:5] if isinstance(item, Mapping)]
+                    with self._lock:
+                        visited_copy = list(self._visited_spots)
+                        blocked_copy = list(self._blocked_spots)
+                    frontiers = rank_frontiers(
+                        raw_fr,
+                        visited_spots=visited_copy,
+                        blocked_spots=blocked_copy,
+                        now_mono=frame_ts,
+                        prefer_forward=True,
+                    )
             except Exception:  # noqa: BLE001
                 frontiers = []
 
@@ -832,10 +1000,16 @@ class EmbodiedExecutive:
             except Exception:  # noqa: BLE001
                 frame_b64 = ""
 
+        now = frame_ts
+        with self._lock:
+            recent_visited = [[x, y] for (x, y, ts) in self._visited_spots if (now - ts) <= 150.0][-6:]
+            recent_blocked = [[x, y] for (x, y, ts) in self._blocked_spots if (now - ts) <= 100.0][-4:]
+
         return {
             "goal": goal,
             "step": step,
             "frame_ts": frame_ts,
+            "is_lookahead": bool(is_lookahead),
             "pose_at_capture": pose_at_capture,
             "nav_running": bool(nav_st.get("running")),
             "nav_mode": str(nav_st.get("mode") or "idle"),
@@ -843,6 +1017,8 @@ class EmbodiedExecutive:
             "dynamic_text": str(nav_brief.get("dynamic_text") or "").strip()[:1200],
             "recovery_options": nav_brief.get("recovery_options") or [],
             "frontiers": frontiers,
+            "recent_visited": recent_visited,
+            "recent_blocked": recent_blocked,
             "step_history": list(step_history[-10:]),
             "frame_b64": frame_b64,
         }
@@ -862,16 +1038,31 @@ class EmbodiedExecutive:
             )
         else:
             lines.append(f"POSE_AT_CAPTURE: unavailable (nav_running={packet['nav_running']})")
+        if packet.get("is_lookahead"):
+            lines.append(
+                f"CONTINUOUS_WALK_LOOKAHEAD: currently walking toward {packet['nav_goal_xy']}; "
+                "pick the next smooth forward destination so movement stays fluid without abrupt braking."
+            )
         if packet["dynamic_text"]:
             lines.append("LOCAL_MAP:\n" + packet["dynamic_text"])
         if packet["frontiers"]:
             fr_parts = []
-            for item in packet["frontiers"][:5]:
-                fid = item.get("id") or item.get("frontier_id") or "?"
-                xy = item.get("xy_m") or item.get("xy") or item.get("center_xy")
+            for item in packet["frontiers"][:6]:
+                fid = item.get("id") or "?"
+                xy = item.get("goal_xy_m")
                 dist = item.get("dist_m")
-                fr_parts.append(f"{fid}(xy={xy}, dist={dist}m)")
-            lines.append("FRONTIERS: " + ", ".join(fr_parts))
+                clear_m = item.get("clearance_m")
+                bearing = item.get("bearing_deg")
+                direction = item.get("dir") or ""
+                tags = "".join(f"[{t}]" for t in (item.get("tags") or []))
+                fr_parts.append(
+                    f"{fid}(xy={xy}, dist={dist}m, dir={direction} {bearing:+.0f}deg, clear={clear_m}m){tags}"
+                )
+            lines.append("FRONTIERS (best first):\n" + "\n".join(fr_parts))
+        if packet.get("recent_visited"):
+            lines.append("RECENTLY_VISITED_XY (do NOT revisit): " + json.dumps(packet["recent_visited"]))
+        if packet.get("recent_blocked"):
+            lines.append("BLOCKED_XY (avoid): " + json.dumps(packet["recent_blocked"]))
         if packet["recovery_options"]:
             lines.append("RECOVERY_OPTIONS: " + json.dumps(packet["recovery_options"][:4], ensure_ascii=False))
         if packet["step_history"]:
@@ -896,11 +1087,72 @@ class EmbodiedExecutive:
             {"role": "user", "content": user_content},
         ]
 
+    def _wait_before_sharp_reversal(
+        self,
+        epoch: int,
+        current_goal_xy: Any,
+        params: Mapping[str, Any],
+        ranked_frontiers: list[dict[str, Any]],
+    ) -> None:
+        """边走边算提前规划时，若新目标相对当前行进方向急转 >85°，先让角色走到接近当前终点再切换，避免半路急刹甩头。"""
+        if not (isinstance(current_goal_xy, (list, tuple)) and len(current_goal_xy) >= 2):
+            return
+        next_xy: tuple[float, float] | None = None
+        if params.get("x") is not None and params.get("y") is not None:
+            try:
+                next_xy = (float(params["x"]), float(params["y"]))
+            except (TypeError, ValueError):
+                next_xy = None
+        elif params.get("frontier_id") or params.get("id"):
+            fid = str(params.get("frontier_id") or params.get("id"))
+            for item in ranked_frontiers:
+                if item.get("id") == fid and isinstance(item.get("goal_xy_m"), list) and len(item["goal_xy_m"]) >= 2:
+                    next_xy = (float(item["goal_xy_m"][0]), float(item["goal_xy_m"][1]))
+                    break
+        if next_xy is None:
+            return
+        try:
+            st = self.service.navmesh_status(include_grid=False) or {}
+            pose = normalize_pose_snapshot(st.get("pose"))
+        except Exception:  # noqa: BLE001
+            return
+        if pose is None or str(st.get("mode") or "idle") == "idle":
+            return
+        px, py = float(pose["x"]), float(pose["y"])
+        gx, gy = float(current_goal_xy[0]), float(current_goal_xy[1])
+        rem = math.hypot(gx - px, gy - py)
+        if rem <= 1.3:
+            return
+        v1x, v1y = gx - px, gy - py
+        v2x, v2y = next_xy[0] - px, next_xy[1] - py
+        n1, n2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if n1 < 0.2 or n2 < 0.2:
+            return
+        cos_ang = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (n1 * n2)))
+        if cos_ang >= 0.08:
+            # 顺向切换（<85°），直接无缝衔接！
+            return
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and self._is_epoch_current(epoch):
+            try:
+                st2 = self.service.navmesh_status(include_grid=False) or {}
+                if str(st2.get("mode") or "idle") == "idle":
+                    return
+                p2 = normalize_pose_snapshot(st2.get("pose"))
+                if p2 is not None and math.hypot(gx - float(p2["x"]), gy - float(p2["y"])) <= 1.3:
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            self._sleep_abortable(0.15, epoch)
+
     def _dispatch_action(
         self,
         action: str,
         params: dict[str, Any],
         pose_at_capture: dict[str, Any] | None,
+        *,
+        ranked_frontiers: list[dict[str, Any]] = (),
+        is_idle_patrol: bool = False,
     ) -> dict[str, Any]:
         if action == "goto_world":
             res = self.service.navmesh_goto(params.get("x"), params.get("y"), clamp=True)
@@ -944,7 +1196,15 @@ class EmbodiedExecutive:
             }
 
         if action == "goto_frontier":
-            fid = params.get("frontier_id") or params.get("id")
+            fid = str(params.get("frontier_id") or params.get("id") or "").strip()
+            # 闲时巡游若选中了窄缝/刚去过/短距点，而列表里有更宽敞未访问的目标，自动换到最优候选防折返撞墙。
+            if ranked_frontiers:
+                chosen = next((item for item in ranked_frontiers if item.get("id") == fid), None) if fid else None
+                best = ranked_frontiers[0]
+                if not fid:
+                    fid = str(best.get("id") or "")
+                elif is_idle_patrol and chosen is not None and chosen.get("tags") and not best.get("tags"):
+                    fid = str(best.get("id") or fid)
             res = self.service.navmesh_goto_frontier(fid) if fid else self.service.navmesh_explore()
             return {
                 "ok": bool(res.get("ok")),
@@ -968,7 +1228,8 @@ class EmbodiedExecutive:
         if action == "goto_relative_anchored":
             try:
                 bearing_deg = float(params.get("bearing_deg", 0.0))
-                dist_m = float(params.get("dist_m", 2.5))
+                # 防止 0.5~1.2m 极短碎步导致一起步就急刹
+                dist_m = max(1.8, min(5.0, float(params.get("dist_m", 2.8))))
             except (TypeError, ValueError):
                 return {"ok": False, "reason": "invalid_relative_params", "is_move": True}
             anchored = anchor_relative_to_world(pose_at_capture, bearing_deg, dist_m)
@@ -1054,12 +1315,12 @@ class EmbodiedExecutive:
         target_xy: Any,
         *,
         start_event_seq: int = -1,
+        allow_lookahead: bool = True,
     ) -> dict[str, Any]:
-        """以 5 Hz 跟踪航段进度；在 70% 进度或距目标 <= 1.2 m 时提前返回触发边走边算。
+        """以 5 Hz 跟踪航段进度；按实测 LLM 延迟自适应提前量触发边走边算，避免走到终点后干站数秒。
 
         关键防误判：新下发 ``goto_*`` 后的前 0.6 s 内，10 Hz 控制环可能还没来得及刷新上一航段遗留的
-        ``last_step.state == "arrived"``；必须等控制环进入新航段（或 ``event_seq`` 递增）再判终态，
-        避免 0.2 s 内误判已到达导致连发 API 且 Lookahead 永不触发。
+        ``last_step.state == "arrived"``；必须等控制环进入新航段（或 ``event_seq`` 递增）再判终态。
         """
         tgt: tuple[float, float] | None = None
         if isinstance(target_xy, (list, tuple)) and len(target_xy) >= 2:
@@ -1072,6 +1333,10 @@ class EmbodiedExecutive:
         deadline = started + float(self.settings.segment_wait_timeout_s)
         latest_xy = start_xy
         saw_active_motion = False
+        # 根据实测云端延迟动态拉大提前量（例如平均 4.5s 响应 × ~1.2m/s ≈ 4.5m，避免到点急停干等）
+        with self._lock:
+            ema_s = float(self._llm_latency_ema_s)
+        dynamic_rem_m = max(float(self.settings.lookahead_remaining_m), min(5.2, ema_s * 1.05))
 
         while time.monotonic() < deadline:
             if not self._is_epoch_current(epoch):
@@ -1094,20 +1359,21 @@ class EmbodiedExecutive:
             mode = str(st.get("mode") or "idle").strip().lower()
             last_step = st.get("last_step") if isinstance(st.get("last_step"), Mapping) else {}
             step_state = str(last_step.get("state") or "").strip().lower()
+            step_reason = str(last_step.get("reason") or "").strip().lower()
             elapsed = time.monotonic() - started
-            if mode != "idle" or step_state in ("moving", "turn", "rotate", "align_landmark", "follow"):
+            if mode != "idle" or step_state in ("following", "moving", "turn", "rotate", "align_landmark", "follow"):
                 saw_active_motion = True
 
             cur_ev_seq = self._read_nav_event_seq()
             new_nav_event = start_event_seq >= 0 and cur_ev_seq > start_event_seq
 
             if mode == "idle" and (saw_active_motion or new_nav_event or elapsed >= 0.6):
-                return {"reason": step_state or "idle", "end_xy": latest_xy}
+                return {"reason": step_reason if step_state == "blocked" else (step_state or "idle"), "end_xy": latest_xy}
             if (
                 step_state in ("arrived", "arrived_view", "failed", "blocked", "cancelled", "stuck")
                 and (new_nav_event or (elapsed >= 0.6 and (mode == "idle" or step_state != "arrived")))
             ):
-                return {"reason": step_state, "end_xy": latest_xy}
+                return {"reason": step_reason if step_state == "blocked" else step_state, "end_xy": latest_xy}
 
             if latest_xy is not None and tgt is not None:
                 rem = self._xy_dist(latest_xy, tgt)
@@ -1120,10 +1386,11 @@ class EmbodiedExecutive:
                     emit_mirror=False,
                 )
                 if (
-                    self.settings.lookahead_enabled
-                    and total_dist >= 2.0
-                    and elapsed >= 0.8
-                    and (progress >= self.settings.lookahead_progress or rem <= self.settings.lookahead_remaining_m)
+                    allow_lookahead
+                    and self.settings.lookahead_enabled
+                    and total_dist >= 2.6
+                    and elapsed >= 0.9
+                    and (progress >= self.settings.lookahead_progress or rem <= dynamic_rem_m)
                 ):
                     return {"reason": "lookahead", "end_xy": latest_xy, "remaining_m": round(rem, 2)}
 
