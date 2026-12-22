@@ -142,7 +142,7 @@ def resolve_executive_config(dotenv_path: str | Path | None = None) -> dict[str,
     think_effort = _pick("VRC_EXEC_THINK_EFFORT", default="medium")
     vision_raw = _pick("VRC_EXEC_VISION", default="1").lower()
     vision_enabled = vision_raw not in ("0", "false", "no", "off")
-    raw_turns = _pick("VRC_EXEC_HISTORY_TURNS", default="48")
+    raw_turns = _pick("VRC_EXEC_HISTORY_TURNS", default="100")
     try:
         history_turns = max(8, min(200, int(raw_turns)))
     except ValueError:
@@ -421,8 +421,8 @@ class ExecutiveSettings:
     speech_min_novelty: float = 0.48
     # 适配 1M 长上下文模型的持久化追加会话窗口：历史仅保留纯文字以吃满云端 KV Prefix Cache，
     # 满窗时按 compaction_batch_turns 批量滚动压缩，避免每轮改写前缀失效缓存。
-    max_history_turns: int = 48
-    compaction_batch_turns: int = 16
+    max_history_turns: int = 100
+    compaction_batch_turns: int = 24
 
 
 @dataclass
@@ -520,7 +520,7 @@ class EmbodiedExecutive:
             if cfg.get("vision_enabled") == "0":
                 self.settings.vision_enabled = False
             try:
-                self.settings.max_history_turns = max(8, min(200, int(cfg.get("max_history_turns") or 48)))
+                self.settings.max_history_turns = max(8, min(200, int(cfg.get("max_history_turns") or 100)))
             except ValueError:
                 pass
         self._sync_memory_to_blackboard()

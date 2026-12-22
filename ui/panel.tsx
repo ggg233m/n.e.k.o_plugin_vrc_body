@@ -789,7 +789,7 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
                 {
                   key: "execStats",
                   label: "执行统计",
-                  value: `${execStats.total_steps ?? 0} 步 · 回忆 ${execStats.total_recalls ?? 0} · Lookahead ${execStats.total_lookaheads ?? 0} · 升级 ${execStats.total_escalations ?? 0} · 丢旧 ${execStats.total_stale_drops ?? 0} · 上下文 ${execStats.history_turns ?? 0}/${execStats.max_history_turns ?? 48} 轮`,
+                  value: `${execStats.total_steps ?? 0} 步 · 回忆 ${execStats.total_recalls ?? 0} · Lookahead ${execStats.total_lookaheads ?? 0} · 升级 ${execStats.total_escalations ?? 0} · 丢旧 ${execStats.total_stale_drops ?? 0} · 上下文 ${execStats.history_turns ?? 0}/${execStats.max_history_turns ?? 100} 轮`,
                 },
               ]}
             />
