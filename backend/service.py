@@ -5704,6 +5704,8 @@ class BackendService:
         source: Any = "neko",
         context_hint: Any = "",
         max_steps: Any = None,
+        recall_query: Any = "",
+        recall_target: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         parsed_steps: int | None = None
         if max_steps is not None and str(max_steps).strip() != "":
@@ -5717,7 +5719,75 @@ class BackendService:
             source=str(source or "neko"),
             context_hint=str(context_hint or ""),
             max_steps=parsed_steps,
+            recall_query=str(recall_query or ""),
+            recall_target=recall_target if isinstance(recall_target, Mapping) else None,
         )
+
+    def executive_episodes(
+        self,
+        *,
+        world_id: Any = None,
+        query: Any = "",
+        limit: Any = 20,
+    ) -> dict[str, Any]:
+        try:
+            lim = max(1, min(64, int(limit)))
+        except (TypeError, ValueError):
+            lim = 20
+        wid = None if world_id is None or not str(world_id).strip() else str(world_id).strip()
+        return self.executive.episodes_snapshot(world_id=wid, query=str(query or ""), limit=lim)
+
+    def executive_record_episode(
+        self,
+        summary_zh: Any,
+        *,
+        kind: Any = "user_note",
+        place_label: Any = "",
+        actors: Any = (),
+        salience: Any = 0.72,
+    ) -> dict[str, Any]:
+        actor_list = [str(a) for a in actors] if isinstance(actors, (list, tuple)) else []
+        try:
+            sal = float(salience)
+        except (TypeError, ValueError):
+            sal = 0.72
+        return self.executive.record_external_episode(
+            str(summary_zh or ""),
+            kind=str(kind or "user_note"),
+            place_label=str(place_label or ""),
+            actors=actor_list,
+            salience=sal,
+        )
+
+    def executive_recall(
+        self,
+        *,
+        query: Any = None,
+        entity_id: Any = None,
+        frontier_id: Any = None,
+        zone_id: Any = None,
+        x: Any = None,
+        y: Any = None,
+        kf_id: Any = None,
+        radius_m: Any = 8.0,
+        limit: Any = 2,
+        include_history: bool = True,
+    ) -> dict[str, Any]:
+        res = self.executive.recall_views(
+            query=query,
+            entity_id=entity_id,
+            frontier_id=frontier_id,
+            zone_id=zone_id,
+            x=x,
+            y=y,
+            kf_id=kf_id,
+            radius_m=radius_m,
+            limit=limit,
+            include_history=include_history,
+        )
+        # HTTP 返回剥离大段 base64，只保留缩略图 URL 与元数据。
+        clean_items = [{k: v for k, v in it.items() if k != "b64"} for it in (res.get("items") or [])]
+        return {**res, "items": clean_items}
 
     def executive_stop(self, reason: Any = "user_stop") -> dict[str, Any]:
         return self.executive.stop_goal(str(reason or "user_stop"))

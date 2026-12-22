@@ -1300,6 +1300,8 @@ class RemoteExecutive:
         source: str = "neko",
         context_hint: str = "",
         max_steps: int | None = None,
+        recall_query: str = "",
+        recall_target: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "intent": str(intent or ""),
@@ -1309,10 +1311,45 @@ class RemoteExecutive:
         }
         if max_steps is not None:
             body["max_steps"] = int(max_steps)
+        if str(recall_query or "").strip():
+            body["recall_query"] = str(recall_query).strip()[:96]
+        if isinstance(recall_target, Mapping) and recall_target:
+            body["recall_target"] = dict(recall_target)
         try:
             return self.client.request("POST", "/executive/goal", body, timeout_s=2.5, concurrent=True)
         except BackendUnavailable as exc:
             return {"ok": False, "accepted": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def episodes(self, *, query: str = "", limit: int = 12) -> dict[str, Any]:
+        params = f"?limit={max(1, min(64, int(limit)))}"
+        if str(query or "").strip():
+            from urllib.parse import quote
+            params += f"&q={quote(str(query).strip()[:96])}"
+        try:
+            return self.client.request("GET", f"/executive/episodes{params}", timeout_s=2.5, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "episodes": [], "reason": "backend_unavailable", "error": str(exc)}
+
+    def record_episode(
+        self,
+        summary_zh: str,
+        *,
+        kind: str = "user_note",
+        place_label: str = "",
+        actors: tuple[str, ...] | list[str] = (),
+        salience: float = 0.72,
+    ) -> dict[str, Any]:
+        body = {
+            "summary_zh": str(summary_zh or "")[:140],
+            "kind": str(kind or "user_note"),
+            "place_label": str(place_label or "")[:48],
+            "actors": [str(a)[:48] for a in actors[:6]],
+            "salience": float(salience),
+        }
+        try:
+            return self.client.request("POST", "/executive/episodes", body, timeout_s=2.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
 
     def stop(self, reason: str = "user_stop") -> dict[str, Any]:
         try:

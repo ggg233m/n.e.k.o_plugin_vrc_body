@@ -23,12 +23,13 @@ import random
 import re
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 from urllib.parse import urlsplit
 import urllib.request
 
 from .blackboard import BodyBlackboard, normalize_pose_snapshot
+from .embodied_memory import IntrinsicDriveEngine, ProactiveSpeechGate, SpatialEpisodeStore
 from .nav_semantic_vlm import load_dotenv_file
 
 
@@ -55,10 +56,13 @@ EXECUTIVE_SYSTEM_PROMPT = (
     "goto_relative_anchored(bearing_deg, dist_m) (bearing_deg > 0 is LEFT, < 0 is RIGHT, dist_m 2.0-4.0).\n"
     "8. HUMAN VIEWPOINT RULE (CRITICAL): NEVER call finish while staring at a blank wall, dark surface, or tight corner "
     "(if WARNING_FACING_WALL is shown or front_clearance < 1.3m or the camera shows mostly a blank wall, first turn_and_look toward open space or walk to an open scenic area!).\n"
-    "9. For idle_patrol, genuinely look at the camera photo: walk to an interesting open spot/landmark or explore(duration_s=12..18) if unmapped, then turn to face the open room/scenery before calling finish(speak=false).\n\n"
+    "9. For idle_patrol, genuinely look at the camera photo and respect INTRINSIC_DRIVE (when mood=relaxed / energy<0.40, linger calmly at an open view and finish(speak=false) instead of frantically pacing).\n"
+    "10. VISUAL MEMORY RECALL: When you want to check what a landmark, frontier, zone, or past EPISODIC_MEMORY spot looks like BEFORE walking there (or when unsure which frontier/place the user means), call recall_view(query/entity_id/frontier_id/zone_id/x/y/kf_id) to inspect 1-3 past photos on the next turn. When RECALLED_MEMORY_VIEWS images are attached, IMAGE 1 is the LIVE camera right now, and IMAGE 2..N are recalled past photos of that place.\n"
+    "11. EPISODIC CONTINUITY: Use EPISODIC_MEMORY to remember places you already saw, discoveries, and players you met; avoid claiming a place is brand-new if it is already in EPISODIC_MEMORY, and keep routine movement silent (speak_zh=\"\").\n\n"
     "Allowed action names and params:\n"
     "- explore: {duration_s: 12-28} (continuous smooth 10 Hz autonomous exploration — BEST for strolling/wandering)\n"
     "- find_and_goto: {query, timeout_s: 15-35} (continuously explore until landmark found and walk to it)\n"
+    "- recall_view: {query, entity_id, frontier_id, zone_id, x, y, kf_id, include_history, limit} (inspect 1-3 recalled past camera photos of a place)\n"
     "- goto_world: {x, y, label}\n"
     "- goto_landmark: {entity_id, query}\n"
     "- goto_frontier: {frontier_id}\n"
@@ -182,6 +186,16 @@ def normalize_executive_action(action: str, params: Mapping[str, Any]) -> tuple[
         return "explore", p
     if act in ("find", "search", "find_and_goto", "find_landmark"):
         return "find_and_goto", p
+    if act in ("recall", "recall_view", "recall_keyframes", "recall_photo", "remember_view", "peek_memory", "check_memory"):
+        if "query" not in p and p.get("landmark"):
+            p["query"] = p.get("landmark")
+        if "frontier_id" not in p and p.get("frontier"):
+            p["frontier_id"] = p.get("frontier")
+        if "zone_id" not in p and p.get("zone"):
+            p["zone_id"] = p.get("zone")
+        if "kf_id" not in p and p.get("kf") is not None:
+            p["kf_id"] = p.get("kf")
+        return "recall_view", p
     if act in ("goto", "move", "walk", "navigate", "go", "approach"):
         if p.get("frontier_id") or p.get("frontier"):
             if "frontier_id" not in p:
@@ -396,6 +410,12 @@ class ExecutiveSettings:
     vision_enabled: bool = True
     frame_max_width: int = 512
     jpeg_quality: int = 65
+    auto_recall_enabled: bool = True
+    recall_max_images: int = 2
+    recall_max_width: int = 384
+    recall_jpeg_quality: int = 60
+    speech_cooldown_s: float = 55.0
+    speech_min_novelty: float = 0.48
     # 适配 1M 长上下文模型的持久化追加会话窗口：历史仅保留纯文字以吃满云端 KV Prefix Cache，
     # 满窗时按 compaction_batch_turns 批量滚动压缩，避免每轮改写前缀失效缓存。
     max_history_turns: int = 48
@@ -411,6 +431,8 @@ class _GoalRequest:
     context_hint: str
     max_steps: int
     submitted_mono: float
+    recall_target: dict[str, Any] | None = None
+    drive_mode: str = ""
 
 
 LlmCaller = Callable[[list[dict[str, Any]], str, str, float], tuple[str, dict[str, Any]]]
@@ -426,6 +448,7 @@ class EmbodiedExecutive:
         *,
         settings: ExecutiveSettings | None = None,
         dotenv_path: str | Path | None = None,
+        episodes_path: str | Path | None = None,
         llm_caller: LlmCaller | None = None,
         logger: Any = None,
     ) -> None:
@@ -435,6 +458,20 @@ class EmbodiedExecutive:
         self._dotenv_path = dotenv_path
         self._llm_caller = llm_caller
         self.logger = logger
+
+        resolved_ep_path: Path | None = None
+        if episodes_path is not None:
+            resolved_ep_path = Path(episodes_path)
+        else:
+            state_dir = getattr(service, "state_dir", None)
+            if isinstance(state_dir, (str, Path)) and str(state_dir).strip():
+                resolved_ep_path = Path(state_dir) / "spatial_episodes.json"
+        self.episodes = SpatialEpisodeStore(persist_path=resolved_ep_path)
+        self.drives = IntrinsicDriveEngine()
+        self.speech_gate = ProactiveSpeechGate(
+            cooldown_s=self.settings.speech_cooldown_s,
+            min_novelty=self.settings.speech_min_novelty,
+        )
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -450,11 +487,14 @@ class EmbodiedExecutive:
         self._total_lookaheads: int = 0
         self._total_escalations: int = 0
         self._total_stale_drops: int = 0
+        self._total_recalls: int = 0
         self._consecutive_llm_errors: int = 0
         self._llm_backoff_until: float = 0.0
         # 跨 epoch 空间短期记忆：防两点来回折返与重复撞窄墙；按实测 LLM 延迟自适应 Lookahead 提前量。
         self._visited_spots: deque[tuple[float, float, float]] = deque(maxlen=48)
         self._blocked_spots: deque[tuple[float, float, float]] = deque(maxlen=24)
+        self._pending_recalled_views: list[dict[str, Any]] = []
+        self._last_recalled_meta: list[dict[str, Any]] = []
         self._llm_latency_ema_s: float = 3.5
         # 持久化多轮会话历史（严格 system -> user -> assistant 交替，仅追加不改写旧前缀以吃满 Prefix Cache）。
         self._history_messages: list[dict[str, str]] = []
@@ -480,6 +520,7 @@ class EmbodiedExecutive:
                 self.settings.max_history_turns = max(8, min(200, int(cfg.get("max_history_turns") or 48)))
             except ValueError:
                 pass
+        self._sync_memory_to_blackboard()
 
     @property
     def configured(self) -> bool:
@@ -510,8 +551,7 @@ class EmbodiedExecutive:
         self._thread = None
 
     def _jittered_idle_interval(self) -> float:
-        base = max(6.0, float(self.settings.idle_patrol_interval_s))
-        return base * random.uniform(0.85, 1.35)
+        return self.drives.recommended_idle_interval_s(self.settings.idle_patrol_interval_s)
 
     def update_config(self, updates: Mapping[str, Any] | None) -> dict[str, Any]:
         """运行时更新中层开关与参数（绝不回显或写入密钥）。"""
@@ -536,6 +576,20 @@ class EmbodiedExecutive:
                 self.settings.lookahead_enabled = bool(data["lookahead_enabled"])
             if "vision_enabled" in data:
                 self.settings.vision_enabled = bool(data["vision_enabled"])
+            if "auto_recall_enabled" in data:
+                self.settings.auto_recall_enabled = bool(data["auto_recall_enabled"])
+            if "speech_cooldown_s" in data:
+                try:
+                    self.settings.speech_cooldown_s = max(5.0, min(600.0, float(data["speech_cooldown_s"])))
+                    self.speech_gate.cooldown_s = self.settings.speech_cooldown_s
+                except (TypeError, ValueError):
+                    pass
+            if "speech_min_novelty" in data:
+                try:
+                    self.settings.speech_min_novelty = max(0.0, min(1.0, float(data["speech_min_novelty"])))
+                    self.speech_gate.min_novelty = self.settings.speech_min_novelty
+                except (TypeError, ValueError):
+                    pass
             if "max_history_turns" in data:
                 try:
                     self.settings.max_history_turns = max(8, min(200, int(data["max_history_turns"])))
@@ -572,11 +626,19 @@ class EmbodiedExecutive:
         source: str = "neko",
         context_hint: str = "",
         max_steps: int | None = None,
+        recall_query: str = "",
+        recall_target: Mapping[str, Any] | None = None,
+        drive_mode: str = "",
     ) -> dict[str, Any]:
         """20 ms 异步 Fire-and-Ack 接收高层意图，递增 ``goal_epoch`` 并立即唤醒后台循环。"""
         clean_intent = " ".join(str(intent or "").split()).strip()[:240]
         if not clean_intent:
             return {"ok": False, "accepted": False, "reason": "intent_required"}
+        parsed_recall: dict[str, Any] | None = None
+        if isinstance(recall_target, Mapping) and recall_target:
+            parsed_recall = dict(recall_target)
+        elif str(recall_query or "").strip():
+            parsed_recall = {"query": str(recall_query).strip()[:96]}
         with self._lock:
             if not self.settings.enabled:
                 return {"ok": False, "accepted": False, "reason": "executive_disabled"}
@@ -596,14 +658,19 @@ class EmbodiedExecutive:
                 context_hint=" ".join(str(context_hint or "").split()).strip()[:220],
                 max_steps=steps_cap,
                 submitted_mono=time.monotonic(),
+                recall_target=parsed_recall,
+                drive_mode=str(drive_mode or "").strip()[:32],
             )
             self._pending_goal = req
+            self._pending_recalled_views = []
             self._total_goals += 1
             self._last_error = None
             if req.source != "idle_patrol":
-                # 用户显式新目标立即解除空闲熔断退避。
+                # 用户显式新目标立即解除空闲熔断退避并拉升专注度。
                 self._consecutive_llm_errors = 0
                 self._llm_backoff_until = 0.0
+                self.drives.on_user_goal()
+                self._sync_memory_to_blackboard()
             self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
             self.blackboard.set_active_goal({
                 "epoch": epoch,
@@ -633,6 +700,7 @@ class EmbodiedExecutive:
             epoch = self.blackboard.bump_epoch(f"stop:{reason}")
             self._pending_goal = None
             self._active_goal = None
+            self._pending_recalled_views = []
             self._pending_outcome_note = f"PREVIOUS_GOAL_STOPPED: reason={reason}"
             self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
             self.blackboard.set_active_goal(None)
@@ -654,16 +722,23 @@ class EmbodiedExecutive:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            world_key = self._history_world_key
             active = (
                 {
                     "epoch": self._active_goal.epoch,
                     "intent": self._active_goal.intent,
                     "source": self._active_goal.source,
                     "priority": self._active_goal.priority,
+                    "drive_mode": self._active_goal.drive_mode,
                 }
                 if self._active_goal is not None
                 else None
             )
+            drive_snap = self.drives.snapshot()
+            gate_snap = self.speech_gate.stats()
+            ep_summary = self.episodes.summary(world_id=world_key)
+            ep_recent = self.episodes.recent(world_id=world_key, limit=8)
+            ep_digest = self.episodes.format_for_host_digest(world_key, limit=3)
             return {
                 "enabled": self.settings.enabled,
                 "configured": self.configured,
@@ -672,6 +747,7 @@ class EmbodiedExecutive:
                 "idle_patrol_interval_s": self.settings.idle_patrol_interval_s,
                 "lookahead_enabled": self.settings.lookahead_enabled,
                 "lookahead_progress": self.settings.lookahead_progress,
+                "auto_recall_enabled": self.settings.auto_recall_enabled,
                 "max_steps_per_goal": self.settings.max_steps_per_goal,
                 "model": self._model,
                 "reasoning_effort": self._reasoning_effort,
@@ -680,21 +756,319 @@ class EmbodiedExecutive:
                 "base_url_host": _safe_url_host(self._base_url),
                 "active_goal": active,
                 "last_error": self._last_error,
+                "drive": drive_snap,
+                "speech_gate": gate_snap,
+                "memory": {
+                    **ep_summary,
+                    "digest_zh": ep_digest,
+                    "recent_episodes": ep_recent,
+                    "last_recalled": list(self._last_recalled_meta),
+                },
                 "stats": {
                     "total_goals": self._total_goals,
                     "total_steps": self._total_steps,
                     "total_lookaheads": self._total_lookaheads,
                     "total_escalations": self._total_escalations,
                     "total_stale_drops": self._total_stale_drops,
+                    "total_recalls": self._total_recalls,
+                    "speech_emitted": gate_snap["emitted"],
+                    "speech_suppressed": gate_snap["suppressed"],
+                    "episodes_count": ep_summary["world_episodes"],
                     "history_turns": len(self._history_messages) // 2,
                     "max_history_turns": self.settings.max_history_turns,
                     "history_chars": sum(len(m.get("content") or "") for m in self._history_messages),
                     "history_compactions": self._history_compactions,
-                    "world_key": self._history_world_key,
+                    "world_key": world_key,
                 },
                 "blackboard": self.blackboard.snapshot(),
                 "recent_trace": list(self._trace),
             }
+
+    def episodes_snapshot(
+        self,
+        *,
+        world_id: str | None = None,
+        query: str = "",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        with self._lock:
+            wid = world_id if world_id is not None else self._history_world_key
+        items = (
+            self.episodes.query(world_id=wid, query=query, limit=limit)
+            if str(query or "").strip()
+            else self.episodes.recent(world_id=wid, limit=limit)
+        )
+        return {
+            "ok": True,
+            "world_id": wid,
+            "summary": self.episodes.summary(world_id=wid),
+            "digest_zh": self.episodes.format_for_host_digest(wid, limit=3),
+            "episodes": items,
+        }
+
+    def record_external_episode(
+        self,
+        summary_zh: str,
+        *,
+        kind: str = "user_note",
+        place_label: str = "",
+        actors: list[str] | tuple[str, ...] = (),
+        salience: float = 0.72,
+    ) -> dict[str, Any]:
+        """允许主脑或外部事件向空间情景记忆库写入当前位置绑定事件。"""
+        pose = None
+        try:
+            nav_st = self.service.navmesh_status(include_grid=False) or {}
+            pose = normalize_pose_snapshot(nav_st.get("pose"))
+        except Exception:  # noqa: BLE001
+            pose = None
+        ep = self._record_episode(
+            kind=kind,
+            summary_zh=summary_zh,
+            pose=pose,
+            place_label=place_label,
+            actors=actors,
+            salience=salience,
+        )
+        return {"ok": ep is not None, "episode": ep}
+
+    def recall_views(
+        self,
+        *,
+        query: Any = None,
+        entity_id: Any = None,
+        frontier_id: Any = None,
+        zone_id: Any = None,
+        x: Any = None,
+        y: Any = None,
+        kf_id: Any = None,
+        radius_m: Any = 8.0,
+        limit: Any = 2,
+        include_history: bool = True,
+    ) -> dict[str, Any]:
+        """调用底层 ``navmesh_recall_keyframes`` 并读取紧凑 JPEG 缩略图，供中层决策单拍挂图（不进历史前缀）。"""
+        recall_fn = getattr(self.service, "navmesh_recall_keyframes", None)
+        if not callable(recall_fn):
+            return {"ok": False, "reason": "recall_unavailable", "items": [], "image_count": 0}
+        try:
+            lim = max(1, min(3, int(limit)))
+        except (TypeError, ValueError):
+            lim = 2
+        try:
+            res = recall_fn(
+                entity_id=entity_id,
+                query=query,
+                frontier_id=frontier_id,
+                zone_id=zone_id,
+                x=x,
+                y=y,
+                kf_id=kf_id,
+                radius_m=radius_m,
+                limit=lim,
+                include_history=bool(include_history),
+            ) or {}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "reason": f"recall_error:{type(exc).__name__}", "items": [], "image_count": 0}
+
+        raw_kfs = res.get("keyframes") if isinstance(res, Mapping) else None
+        if not isinstance(raw_kfs, list) or not raw_kfs:
+            return {
+                "ok": False,
+                "mode": res.get("mode") if isinstance(res, Mapping) else "",
+                "reason": str((res.get("reason") if isinstance(res, Mapping) else "") or "no_keyframes_found"),
+                "items": [],
+                "image_count": 0,
+            }
+
+        thumb_fn = getattr(self.service, "navmesh_memory_thumbnail", None)
+        mem_obj = getattr(self.service, "navmesh_memory", None)
+        items: list[dict[str, Any]] = []
+        image_count = 0
+        for kf in raw_kfs[:lim]:
+            if not isinstance(kf, Mapping):
+                continue
+            k_val = kf.get("k")
+            wid = kf.get("world_id") or res.get("world_id")
+            sid = kf.get("session_id") or res.get("session_id")
+            b64_img = ""
+            if k_val is not None and wid and sid:
+                raw_bytes: bytes | None = None
+                try:
+                    if callable(thumb_fn):
+                        raw_bytes = thumb_fn(wid, sid, int(k_val))
+                    elif mem_obj is not None and callable(getattr(mem_obj, "thumbnail", None)):
+                        raw_bytes = mem_obj.thumbnail(wid, sid, int(k_val))
+                except Exception:  # noqa: BLE001
+                    raw_bytes = None
+                if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                    raw_b64 = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+                    b64_img = _downscale_jpeg_b64(
+                        raw_b64,
+                        max_width=self.settings.recall_max_width,
+                        quality=self.settings.recall_jpeg_quality,
+                    )
+                    if b64_img:
+                        image_count += 1
+            xy_m = kf.get("xy_m")
+            yaw_deg: float | None = None
+            if kf.get("yaw_deg") is not None:
+                try:
+                    yaw_deg = round(float(kf["yaw_deg"]), 1)
+                except (TypeError, ValueError):
+                    yaw_deg = None
+            elif kf.get("yaw_rad") is not None:
+                try:
+                    yaw_deg = round(math.degrees(float(kf["yaw_rad"])), 1)
+                except (TypeError, ValueError):
+                    yaw_deg = None
+            cap_parts = []
+            if kf.get("label"):
+                cap_parts.append(str(kf["label"]))
+            if k_val is not None:
+                cap_parts.append(f"kf={k_val}")
+            if xy_m:
+                cap_parts.append(f"xy={xy_m}")
+            if yaw_deg is not None:
+                cap_parts.append(f"yaw={yaw_deg}deg")
+            if kf.get("dist_to_target_m") is not None:
+                cap_parts.append(f"dist={kf['dist_to_target_m']}m")
+            if kf.get("source") and kf.get("source") != "current":
+                cap_parts.append(f"src={kf['source']}")
+            items.append({
+                "k": k_val,
+                "world_id": wid,
+                "session_id": sid,
+                "source": str(kf.get("source") or "current"),
+                "xy_m": xy_m,
+                "yaw_deg": yaw_deg,
+                "label": str(kf.get("label") or ""),
+                "entity_id": kf.get("entity_id"),
+                "dist_to_target_m": kf.get("dist_to_target_m"),
+                "thumb_url": kf.get("thumb_url"),
+                "caption": ", ".join(cap_parts) or "recalled_view",
+                "has_image": bool(b64_img),
+                "b64": b64_img,
+            })
+
+        meta_only = [{k: v for k, v in it.items() if k != "b64"} for it in items]
+        with self._lock:
+            self._last_recalled_meta = meta_only
+            if items:
+                self._total_recalls += 1
+        return {
+            "ok": bool(items),
+            "mode": str(res.get("mode") or ""),
+            "reason": "" if items else str(res.get("reason") or "no_keyframes_found"),
+            "items": items,
+            "image_count": image_count,
+        }
+
+    def _sync_memory_to_blackboard(self) -> None:
+        with self._lock:
+            wid = self._history_world_key
+        drive_snap = self.drives.snapshot()
+        digest = self.episodes.format_for_host_digest(wid, limit=3)
+        recent_eps = self.episodes.recent(world_id=wid, limit=6)
+        self.blackboard.update_memory_context(
+            drive_state=drive_snap,
+            memory_digest=digest,
+            recent_episodes=recent_eps,
+        )
+
+    def _record_episode(
+        self,
+        *,
+        kind: str,
+        summary_zh: str,
+        pose: Mapping[str, Any] | None = None,
+        place_label: str = "",
+        entity_ids: Sequence[str] = (),
+        actors: Sequence[str] = (),
+        salience: float = 0.55,
+        epoch: int | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            wid = self._history_world_key or "default"
+        xy_m = [pose["x"], pose["y"]] if isinstance(pose, Mapping) and pose.get("x") is not None and pose.get("y") is not None else None
+        yaw_deg = pose.get("yaw_deg") if isinstance(pose, Mapping) else None
+        kf_id: int | None = None
+        session_id: str | None = None
+        if xy_m is not None:
+            recall_fn = getattr(self.service, "navmesh_recall_keyframes", None)
+            if callable(recall_fn):
+                try:
+                    near_kf = recall_fn(x=xy_m[0], y=xy_m[1], radius_m=3.5, limit=1, include_history=False) or {}
+                    kfs = near_kf.get("keyframes") if isinstance(near_kf, Mapping) else None
+                    if isinstance(kfs, list) and kfs and isinstance(kfs[0], Mapping):
+                        if kfs[0].get("k") is not None:
+                            kf_id = int(kfs[0]["k"])
+                        if kfs[0].get("session_id"):
+                            session_id = str(kfs[0]["session_id"])
+                except Exception:  # noqa: BLE001
+                    pass
+        mood = str(self.drives.snapshot().get("mood") or "")
+        ep = self.episodes.record(
+            world_id=wid,
+            kind=kind,
+            summary_zh=summary_zh,
+            xy_m=xy_m,
+            yaw_deg=yaw_deg,
+            place_label=place_label,
+            kf_id=kf_id,
+            session_id=session_id,
+            entity_ids=entity_ids,
+            actors=actors,
+            mood=mood,
+            salience=salience,
+        )
+        if ep is not None:
+            self._sync_memory_to_blackboard()
+            try:
+                self.blackboard.publish_event(
+                    "mirror_only",
+                    "executive_episode",
+                    {
+                        "episode": ep,
+                        "memory_digest": self.episodes.format_for_host_digest(wid, limit=3),
+                        "drive": self.drives.snapshot(),
+                    },
+                    epoch=epoch,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return ep
+
+    def _emit_gated_speech(
+        self,
+        *,
+        kind: str,
+        text: str,
+        goal: _GoalRequest,
+        salience: float = 0.55,
+    ) -> tuple[bool, str]:
+        drive_snap = self.drives.snapshot()
+        allowed, reason = self.speech_gate.evaluate(
+            text,
+            kind=kind,
+            goal_source=goal.source,
+            novelty=float(drive_snap.get("novelty") or 0.5),
+            salience=salience,
+            is_conversation_busy=self.blackboard.is_conversation_busy(),
+        )
+        if allowed and self._is_epoch_current(goal.epoch):
+            self.blackboard.publish_event(
+                "speak_worthy",
+                kind,
+                {
+                    "text": text,
+                    "intent": goal.intent,
+                    "source": goal.source,
+                    "mood": drive_snap.get("mood"),
+                    "gate_reason": reason,
+                },
+                epoch=goal.epoch,
+            )
+        return allowed, reason
 
     # ── 后台决策循环 ──────────────────────────────────────────────────────
 
@@ -720,13 +1094,17 @@ class EmbodiedExecutive:
                         self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
                 continue
 
-            # 空闲期检查：看画面找开阔有趣的地方散步（或未建图时连续探索），驻足前确保面向开阔空间而非白墙。
+            # 空闲期检查：由持续内驱力状态机动态选择人类节律意图（探索/重访风景/看地标/社交互动/开阔处静默小憩）。
             if self._should_start_idle_patrol():
+                plan = self._choose_drive_idle_goal()
                 self.submit_goal(
-                    "自主散步观察：认真看当前画面，挑有趣或开阔的区域逛过去（未建图时可用 explore(duration_s=14) 平滑逛一段）；停下前如果正对着墙面或死角，先转身面向开阔房间再 finish(speak=false) 自然驻足，发现特别有趣的景物再简短说一句。",
+                    plan["intent"],
                     priority="low",
                     source="idle_patrol",
-                    max_steps=3,
+                    context_hint=plan.get("context_hint", ""),
+                    max_steps=int(plan.get("max_steps") or 3),
+                    recall_target=plan.get("recall_target"),
+                    drive_mode=str(plan.get("mode") or ""),
                 )
                 continue
 
@@ -751,6 +1129,83 @@ class EmbodiedExecutive:
         except Exception:  # noqa: BLE001
             return False
 
+    def _choose_drive_idle_goal(self) -> dict[str, Any]:
+        """采样当前位姿、前沿、地标、玩家与历史风景记忆，交由 ``IntrinsicDriveEngine`` 选出最自然的自主行为。"""
+        now = time.monotonic()
+        nav_st: dict[str, Any] = {}
+        try:
+            nav_st = self.service.navmesh_status(include_grid=False) or {}
+        except Exception:  # noqa: BLE001
+            nav_st = {}
+        pose = normalize_pose_snapshot(nav_st.get("pose"))
+        cur_xy = (float(pose["x"]), float(pose["y"])) if pose is not None else None
+        last_step_st = nav_st.get("last_step") if isinstance(nav_st.get("last_step"), Mapping) else {}
+        clr = last_step_st.get("clearance_m")
+        facing_wall = bool(isinstance(clr, (list, tuple)) and len(clr) >= 1 and float(clr[0]) < 1.25)
+
+        frontiers: list[dict[str, Any]] = []
+        zones: list[dict[str, Any]] = []
+        players: Any = None
+        landmarks: list[dict[str, Any]] = []
+        world_key: str | None = None
+        try:
+            fr = self.service.navmesh_frontiers(limit=8) or {}
+            raw_fr = fr.get("frontiers") if isinstance(fr, Mapping) else None
+            if isinstance(raw_fr, list):
+                with self._lock:
+                    visited_copy = list(self._visited_spots)
+                    blocked_copy = list(self._blocked_spots)
+                frontiers = rank_frontiers(
+                    raw_fr,
+                    visited_spots=visited_copy,
+                    blocked_spots=blocked_copy,
+                    now_mono=now,
+                    prefer_forward=True,
+                )
+        except Exception:  # noqa: BLE001
+            frontiers = []
+        try:
+            zn_fn = getattr(self.service, "navmesh_zones", None)
+            if callable(zn_fn):
+                zn = zn_fn(limit=6) or {}
+                raw_zn = zn.get("zones") if isinstance(zn, Mapping) else None
+                if isinstance(raw_zn, list):
+                    zones = [dict(z) for z in raw_zn[:6] if isinstance(z, Mapping)]
+        except Exception:  # noqa: BLE001
+            zones = []
+        try:
+            nb = self.service.navmesh_brief(with_image="none", include_history=False) or {}
+            world_key = str(nb.get("world") or "").strip() or None
+            players = nb.get("players")
+            raw_lms = nb.get("interactive_landmarks")
+            if isinstance(raw_lms, list):
+                landmarks = [dict(x) for x in raw_lms[:6] if isinstance(x, Mapping)]
+        except Exception:  # noqa: BLE001
+            pass
+
+        with self._lock:
+            wid = world_key or self._history_world_key
+        unvisited_count = sum(1 for f in frontiers if "VISITED" not in (f.get("tags") or []) and "NARROW" not in (f.get("tags") or []))
+        has_players = bool(isinstance(players, (list, tuple)) and len(players) > 0)
+        self.drives.tick(
+            now,
+            moving=False,
+            has_players=has_players,
+            unvisited_frontiers=unvisited_count,
+            facing_wall=facing_wall,
+        )
+        self._sync_memory_to_blackboard()
+        scenic_ep = self.episodes.best_scenic_episode(wid, exclude_near_xy=cur_xy, min_dist_m=2.0)
+        return self.drives.choose_idle_intent(
+            players=players,
+            frontiers=frontiers,
+            zones=zones,
+            landmarks=landmarks,
+            scenic_episode=scenic_ep,
+            facing_wall=facing_wall,
+            now_mono=now,
+        )
+
     def _is_epoch_current(self, epoch: int) -> bool:
         return (not self._stop_event.is_set()) and self.blackboard.current_epoch() == epoch
 
@@ -760,8 +1215,11 @@ class EmbodiedExecutive:
         escalated_this_streak = False
         prev_xy: tuple[float, float] | None = None
         last_outcome_was_lookahead = False
+        recall_bonus_used = 0
+        step = 0
 
-        for step in range(1, goal.max_steps + 1):
+        while step < (goal.max_steps + recall_bonus_used):
+            step += 1
             if not self._is_epoch_current(goal.epoch):
                 return
 
@@ -779,6 +1237,10 @@ class EmbodiedExecutive:
             )
             if cur_xy is not None:
                 self._record_visited_spot(cur_xy[0], cur_xy[1])
+
+            recalled_views = packet.get("recalled_views") or []
+            recalled_labels = [str(it.get("caption") or "")[:48] for it in recalled_views[:3]]
+            mood_tag = str((packet.get("drive_state") or {}).get("mood") or "")
 
             use_think = (
                 consecutive_stuck >= self.settings.stuck_steps_threshold
@@ -800,7 +1262,7 @@ class EmbodiedExecutive:
                 err_msg = f"llm_failed:{type(exc).__name__}"
                 self._record_error(f"{err_msg}: {exc}")
                 self._append_trace(goal.epoch, step, model, effort, (time.perf_counter() - t0) * 1000.0,
-                                   "error", None, False, err_msg, "")
+                                   "error", None, False, err_msg, "", mood=mood_tag)
                 with self._lock:
                     self._consecutive_llm_errors += 1
                     backoff_s = min(180.0, 20.0 * (2 ** (self._consecutive_llm_errors - 1)))
@@ -826,7 +1288,7 @@ class EmbodiedExecutive:
                 with self._lock:
                     self._total_stale_drops += 1
                 self._append_trace(goal.epoch, step, model, effort, latency_ms,
-                                   "stale_drop", None, False, "epoch_superseded", "")
+                                   "stale_drop", None, False, "epoch_superseded", "", mood=mood_tag)
                 return
 
             try:
@@ -835,12 +1297,13 @@ class EmbodiedExecutive:
                 preview = " ".join(str(raw_text or "").split())[:60]
                 step_history.append(f"step{step}: parse_error({type(exc).__name__})")
                 self._append_trace(goal.epoch, step, model, effort, latency_ms,
-                                   "parse_error", None, False, f"{str(exc)[:48]} | raw={preview}", "")
+                                   "parse_error", None, False, f"{str(exc)[:48]} | raw={preview}", "", mood=mood_tag)
                 continue
 
             # 解析成功后将本拍纯文字 user + assistant 决策追加到长上下文前缀，并推进增量游标。
             self._commit_history_turn(user_text_only, raw_text, packet)
 
+            thought = decision["thought"]
             action = decision["action"]
             params = decision["params"]
             brief_zh = decision["brief_zh"]
@@ -853,6 +1316,7 @@ class EmbodiedExecutive:
                     "intent": goal.intent,
                     "priority": goal.priority,
                     "source": goal.source,
+                    "drive_mode": str(getattr(goal, "drive_mode", "") or ""),
                     "phase": action,
                     "step": step,
                 })
@@ -874,12 +1338,34 @@ class EmbodiedExecutive:
             target_xy = exec_res.get("target_xy")
             ok = bool(exec_res.get("ok"))
             reason = str(exec_res.get("reason") or "")
-            self._append_trace(goal.epoch, step, model, effort, latency_ms,
-                               action, target_xy, ok, reason, brief_zh)
+            gate_tag = ""
 
             if brief_zh and self._is_epoch_current(goal.epoch):
-                loco_state = "walking" if exec_res.get("is_move") and ok else ("idle" if action in ("finish", "ask_help", "wait") else "turning")
+                loco_state = "walking" if exec_res.get("is_move") and ok else ("idle" if action in ("finish", "ask_help", "wait", "recall_view") else "turning")
                 self.blackboard.update_brief(brief_zh, locomotion_state=loco_state, pose=pose_capture)
+
+            if action == "recall_view":
+                recalled_items = exec_res.get("recalled_items") or []
+                with self._lock:
+                    self._pending_recalled_views = list(recalled_items)
+                    if recalled_items:
+                        caps = "; ".join(it.get("caption") or "view" for it in recalled_items[:3])
+                        self._pending_outcome_note = f"RECALLED_VIEWS ({len(recalled_items)} past photos attached next turn): {caps}"
+                    else:
+                        self._pending_outcome_note = f"RECALLED_VIEWS: none found ({reason or 'no_keyframes'})"
+                if ok and recall_bonus_used < 2:
+                    recall_bonus_used += 1
+                last_outcome_was_lookahead = False
+                self._append_trace(
+                    goal.epoch, step, model, effort, latency_ms,
+                    action, target_xy, ok, reason, brief_zh,
+                    thought=thought,
+                    recalled_count=len(recalled_items),
+                    recalled_labels=[str(it.get("caption") or "")[:48] for it in recalled_items[:3]],
+                    mood=mood_tag,
+                )
+                step_history.append(f"step{step}: recall_view -> ok={ok} n={len(recalled_items)}")
+                continue
 
             if action == "finish":
                 # 终态必须立刻取消底层仍在跑的 goto/escape，并在正对近墙时自动转向开阔处，绝不面壁发呆。
@@ -898,47 +1384,114 @@ class EmbodiedExecutive:
                     )
                 summary = str(params.get("summary_zh") or speak_zh or brief_zh or f"完成了：{goal.intent}").strip()
                 should_speak = bool(params.get("speak", goal.source != "idle_patrol"))
+                if should_speak and summary:
+                    allowed, gate_reason = self._emit_gated_speech(
+                        kind="executive_finished",
+                        text=summary,
+                        goal=goal,
+                        salience=0.72 if goal.source != "idle_patrol" else 0.58,
+                    )
+                    gate_tag = f"{'emit' if allowed else 'mute'}:{gate_reason}"
+                drive_mode = str(getattr(goal, "drive_mode", "") or "")
+                if drive_mode == "scenic_pause":
+                    self.drives.on_rest_pause(14.0)
+                elif drive_mode == "social_greet":
+                    self.drives.on_player_interaction(greeted=True)
+                elif speak_zh:
+                    self.drives.on_discovery(salience=0.72)
+                ep_kind = "social" if drive_mode == "social_greet" else ("discovery" if speak_zh else "goal_done")
+                ep_place = str(params.get("place_label") or params.get("label") or "").strip()
+                self._record_episode(
+                    kind=ep_kind,
+                    summary_zh=summary,
+                    pose=pose_capture,
+                    place_label=ep_place,
+                    salience=0.78 if (speak_zh or goal.source != "idle_patrol") else 0.56,
+                    epoch=goal.epoch,
+                )
                 with self._lock:
+                    self._pending_recalled_views = []
                     self._pending_outcome_note = f"PREV_STEP_RESULT: finished({summary[:80]})"
+                self._append_trace(
+                    goal.epoch, step, model, effort, latency_ms,
+                    action, target_xy, ok, reason, brief_zh,
+                    thought=thought,
+                    recalled_count=len(recalled_views),
+                    recalled_labels=recalled_labels,
+                    mood=mood_tag,
+                    speech_gate=gate_tag,
+                )
                 if self._is_epoch_current(goal.epoch):
                     self.blackboard.update_brief(summary, locomotion_state="idle", segment_progress=1.0, pose=pose_capture)
-                    if should_speak and summary:
-                        self.blackboard.publish_event(
-                            "speak_worthy",
-                            "executive_finished",
-                            {"text": summary, "intent": goal.intent, "source": goal.source},
-                            epoch=goal.epoch,
-                        )
                 return
 
             if action == "ask_help":
                 self._abort_nav_safely()
                 help_text = str(params.get("reason_zh") or speak_zh or brief_zh or "前面过不去，需要你帮我看看路线。").strip()
-                with self._lock:
-                    self._pending_outcome_note = f"PREV_STEP_RESULT: asked_help({help_text[:80]})"
-                if self._is_epoch_current(goal.epoch):
-                    self.blackboard.update_brief(help_text, locomotion_state="stuck", pose=pose_capture)
-                    self.blackboard.publish_event(
-                        "speak_worthy",
-                        "executive_help",
-                        {"text": help_text, "intent": goal.intent, "source": goal.source},
-                        epoch=goal.epoch,
-                    )
-                return
-
-            # 偶发里程碑新鲜事播报（非终态）
-            if speak_zh and self._is_epoch_current(goal.epoch):
-                self.blackboard.publish_event(
-                    "speak_worthy",
-                    "executive_note",
-                    {"text": speak_zh, "intent": goal.intent, "source": goal.source},
+                allowed, gate_reason = self._emit_gated_speech(
+                    kind="executive_help",
+                    text=help_text,
+                    goal=goal,
+                    salience=0.90,
+                )
+                gate_tag = f"{'emit' if allowed else 'mute'}:{gate_reason}"
+                self._record_episode(
+                    kind="stuck",
+                    summary_zh=help_text,
+                    pose=pose_capture,
+                    salience=0.72,
                     epoch=goal.epoch,
                 )
+                with self._lock:
+                    self._pending_recalled_views = []
+                    self._pending_outcome_note = f"PREV_STEP_RESULT: asked_help({help_text[:80]})"
+                self._append_trace(
+                    goal.epoch, step, model, effort, latency_ms,
+                    action, target_xy, ok, reason, brief_zh,
+                    thought=thought,
+                    recalled_count=len(recalled_views),
+                    recalled_labels=recalled_labels,
+                    mood=mood_tag,
+                    speech_gate=gate_tag,
+                )
+                if self._is_epoch_current(goal.epoch):
+                    self.blackboard.update_brief(help_text, locomotion_state="stuck", pose=pose_capture)
+                return
+
+            # 偶发里程碑新鲜事播报（非终态）：统一过主动发言门控，同时写入空间情景记忆。
+            if speak_zh and self._is_epoch_current(goal.epoch):
+                self.drives.on_discovery(salience=0.72)
+                allowed, gate_reason = self._emit_gated_speech(
+                    kind="executive_note",
+                    text=speak_zh,
+                    goal=goal,
+                    salience=0.68,
+                )
+                gate_tag = f"{'emit' if allowed else 'mute'}:{gate_reason}"
+                self._record_episode(
+                    kind="discovery",
+                    summary_zh=speak_zh,
+                    pose=pose_capture,
+                    salience=0.74,
+                    epoch=goal.epoch,
+                )
+
+            self._append_trace(
+                goal.epoch, step, model, effort, latency_ms,
+                action, target_xy, ok, reason, brief_zh,
+                thought=thought,
+                recalled_count=len(recalled_views),
+                recalled_labels=recalled_labels,
+                mood=mood_tag,
+                speech_gate=gate_tag,
+            )
 
             if action == "wait":
                 self._abort_nav_safely()
                 wait_s = max(0.2, min(5.0, float(params.get("seconds") or 1.0)))
                 self._sleep_abortable(wait_s, goal.epoch)
+                self.drives.on_rest_pause(wait_s)
+                self._sync_memory_to_blackboard()
                 step_history.append(f"step{step}: wait({wait_s:.1f}s)")
                 continue
 
@@ -956,14 +1509,14 @@ class EmbodiedExecutive:
                         self._record_visited_spot(end_xy[0], end_xy[1])
                     moved_m = float(seg_outcome.get("moved_m") or self._xy_dist(cur_xy, end_xy))
                     seg_reason = str(seg_outcome.get("reason") or "explore_window_done")
-                    last_outcome_was_lookahead = (seg_reason == "explore_window_done" and step < goal.max_steps)
+                    last_outcome_was_lookahead = (seg_reason == "explore_window_done" and step < (goal.max_steps + recall_bonus_used))
                 else:
                     seg_outcome = self._wait_segment_with_lookahead(
                         goal.epoch,
                         cur_xy,
                         target_xy,
                         start_event_seq=nav_ev_before,
-                        allow_lookahead=(step < goal.max_steps),
+                        allow_lookahead=(step < (goal.max_steps + recall_bonus_used)),
                     )
                     end_xy = seg_outcome.get("end_xy")
                     if end_xy is not None:
@@ -971,7 +1524,36 @@ class EmbodiedExecutive:
                     moved_m = self._xy_dist(cur_xy, end_xy)
                     seg_reason = str(seg_outcome.get("reason") or "")
                     last_outcome_was_lookahead = seg_reason == "lookahead"
-                if seg_reason in ("blocked", "failed", "stuck", "goal_too_narrow"):
+                was_blocked = seg_reason in ("blocked", "failed", "stuck", "goal_too_narrow")
+                self.drives.on_move_completed(
+                    moved_m,
+                    blocked=was_blocked,
+                    is_explore=bool(exec_res.get("is_explore")),
+                    new_area=(moved_m >= 3.5 and not was_blocked),
+                )
+                if action == "follow_player":
+                    self.drives.on_player_interaction(greeted=True)
+                    if brief_zh:
+                        self._record_episode(
+                            kind="social",
+                            summary_zh=brief_zh,
+                            pose={"x": end_xy[0], "y": end_xy[1]} if end_xy else pose_capture,
+                            actors=[str(params.get("target") or "player")],
+                            salience=0.72,
+                            epoch=goal.epoch,
+                        )
+                elif moved_m >= 3.5 and not was_blocked and brief_zh:
+                    self._record_episode(
+                        kind="visit",
+                        summary_zh=brief_zh,
+                        pose={"x": end_xy[0], "y": end_xy[1]} if end_xy else pose_capture,
+                        place_label=str(params.get("label") or params.get("query") or ""),
+                        salience=0.52,
+                        epoch=goal.epoch,
+                    )
+                else:
+                    self._sync_memory_to_blackboard()
+                if was_blocked:
                     if isinstance(target_xy, (list, tuple)) and len(target_xy) >= 2:
                         self._record_blocked_spot(float(target_xy[0]), float(target_xy[1]))
                     elif end_xy is not None:
@@ -1003,13 +1585,20 @@ class EmbodiedExecutive:
                 if consecutive_stuck >= self.settings.stuck_steps_threshold + 1:
                     self._abort_nav_safely()
                     msg = "前面连续几步都没挪动，好像卡住或贴墙了，要我换条路还是原地停下？"
+                    self._record_episode(
+                        kind="stuck",
+                        summary_zh=msg,
+                        pose={"x": prev_xy[0], "y": prev_xy[1]} if prev_xy else pose_capture,
+                        salience=0.70,
+                        epoch=goal.epoch,
+                    )
                     if self._is_epoch_current(goal.epoch):
                         self.blackboard.update_brief(msg, locomotion_state="stuck")
-                        self.blackboard.publish_event(
-                            "speak_worthy",
-                            "executive_stuck",
-                            {"text": msg, "intent": goal.intent, "source": goal.source},
-                            epoch=goal.epoch,
+                        self._emit_gated_speech(
+                            kind="executive_stuck",
+                            text=msg,
+                            goal=goal,
+                            salience=0.90,
                         )
                     return
             else:
@@ -1020,6 +1609,8 @@ class EmbodiedExecutive:
                     self._pending_outcome_note = f"PREV_STEP_RESULT: {step_note}"
                 if exec_res.get("is_move") and not ok:
                     consecutive_stuck += 1
+                    self.drives.on_move_completed(0.0, blocked=True)
+                    self._sync_memory_to_blackboard()
                     if isinstance(target_xy, (list, tuple)) and len(target_xy) >= 2:
                         self._record_blocked_spot(float(target_xy[0]), float(target_xy[1]))
                 self._sleep_abortable(0.35, goal.epoch)
@@ -1034,13 +1625,21 @@ class EmbodiedExecutive:
             self._abort_nav_safely()
             self._face_open_space_if_wall(goal.epoch, pre_status=pre_st)
             done_msg = f"先走到这附近啦（{goal.intent[:24]}）。"
+            end_pose = normalize_pose_snapshot(pre_st.get("pose"))
+            self._record_episode(
+                kind="goal_done",
+                summary_zh=done_msg,
+                pose=end_pose,
+                salience=0.55 if goal.source != "idle_patrol" else 0.42,
+                epoch=goal.epoch,
+            )
             self.blackboard.update_brief(done_msg, locomotion_state="idle")
             if goal.source != "idle_patrol":
-                self.blackboard.publish_event(
-                    "speak_worthy",
-                    "executive_step_cap",
-                    {"text": done_msg, "intent": goal.intent, "source": goal.source},
-                    epoch=goal.epoch,
+                self._emit_gated_speech(
+                    kind="executive_step_cap",
+                    text=done_msg,
+                    goal=goal,
+                    salience=0.65,
                 )
 
     def _record_visited_spot(self, x: float, y: float) -> None:
@@ -1065,8 +1664,11 @@ class EmbodiedExecutive:
             self._last_entity_seq = 0
             self._last_event_seq = 0
             self._pending_outcome_note = f"SESSION_RESET: {reason}"
+            self._pending_recalled_views = []
             self._visited_spots.clear()
             self._blocked_spots.clear()
+        self.drives.on_world_changed(world_key)
+        self._sync_memory_to_blackboard()
 
     def _commit_history_turn(self, user_text: str, assistant_raw: str, packet: Mapping[str, Any]) -> None:
         """将当前轮（纯文字 user + 原始 JSON assistant）追加至持久化多轮前缀，满窗时批量滚动压缩以保护 KV Prefix Cache。"""
@@ -1241,6 +1843,45 @@ class EmbodiedExecutive:
             near_obs_st.get("stop")
             or (clearance_m is not None and clearance_m[0] < 1.25)
         )
+        players_raw = nav_brief.get("players")
+        has_players = bool(isinstance(players_raw, (list, tuple)) and len(players_raw) > 0)
+        unvisited_frontiers = sum(
+            1 for f in frontiers
+            if "VISITED" not in (f.get("tags") or []) and "NARROW" not in (f.get("tags") or [])
+        )
+        dist_from_recent: float | None = None
+        if pose_at_capture is not None and recent_visited:
+            px, py = float(pose_at_capture["x"]), float(pose_at_capture["y"])
+            dist_from_recent = min(math.hypot(px - vx, py - vy) for vx, vy in recent_visited)
+        drive_state = self.drives.tick(
+            frame_ts,
+            moving=bool(str(nav_st.get("mode") or "idle") not in ("idle", "")),
+            has_players=has_players,
+            unvisited_frontiers=unvisited_frontiers,
+            new_landmarks_count=len(list(delta.get("new_landmarks") or [])),
+            dist_from_recent_m=dist_from_recent,
+            facing_wall=facing_wall,
+        )
+        self._sync_memory_to_blackboard()
+
+        episodic_text = self.episodes.format_for_executive(
+            world_key or "default",
+            cur_xy=pose_at_capture,
+            query=goal.intent if goal.source != "idle_patrol" else "",
+            limit=6,
+        )
+
+        # 单拍视觉记忆挂图：优先消费上一步 recall_view 的结果；若为新目标首拍且开启自动预召回，则 0 额外轮次预召回 1~2 张缩略图。
+        with self._lock:
+            recalled_views = list(self._pending_recalled_views)
+            self._pending_recalled_views = []
+        if not recalled_views and step == 1 and self.settings.vision_enabled and self.settings.auto_recall_enabled:
+            recalled_views = self._auto_prerecall_for_goal(
+                goal,
+                world_key=world_key or "default",
+                frontiers=frontiers,
+                pose_at_capture=pose_at_capture,
+            )
 
         return {
             "goal": goal,
@@ -1259,7 +1900,7 @@ class EmbodiedExecutive:
             "dynamic_text": str(nav_brief.get("dynamic_text") or "").strip()[:4000],
             "delta_new_landmarks": list(delta.get("new_landmarks") or [])[:12],
             "delta_events": list(delta.get("events") or [])[-8:],
-            "players": nav_brief.get("players"),
+            "players": players_raw,
             "interactive_landmarks": nav_brief.get("interactive_landmarks"),
             "recovery_options": nav_brief.get("recovery_options") or [],
             "brief_cursors": dict(cursors),
@@ -1269,7 +1910,67 @@ class EmbodiedExecutive:
             "recent_blocked": recent_blocked,
             "step_history": list(step_history[-15:]),
             "frame_b64": frame_b64,
+            "drive_state": drive_state,
+            "drive_text": self.drives.format_for_executive(),
+            "episodic_text": episodic_text,
+            "recalled_views": recalled_views,
         }
+
+    def _auto_prerecall_for_goal(
+        self,
+        goal: _GoalRequest,
+        *,
+        world_key: str,
+        frontiers: Sequence[Mapping[str, Any]],
+        pose_at_capture: Mapping[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """新目标首拍自动预召回 1~2 张历史关键帧缩略图，零额外云端往返即可看清目标长相。"""
+        lim = max(1, min(3, int(self.settings.recall_max_images)))
+        recall_target = getattr(goal, "recall_target", None)
+        if isinstance(recall_target, Mapping) and recall_target:
+            res = self.recall_views(
+                query=recall_target.get("query"),
+                entity_id=recall_target.get("entity_id"),
+                frontier_id=recall_target.get("frontier_id"),
+                zone_id=recall_target.get("zone_id"),
+                x=recall_target.get("x"),
+                y=recall_target.get("y"),
+                kf_id=recall_target.get("kf_id"),
+                limit=lim,
+                include_history=True,
+            )
+            return [it for it in (res.get("items") or []) if it.get("b64")]
+
+        if goal.source != "idle_patrol":
+            # 先匹配情景记忆里的历史坐标/关键帧，再按关键词检索语义地标关键帧。
+            matched_eps = self.episodes.query(
+                world_id=world_key,
+                query=goal.intent,
+                near_xy=pose_at_capture,
+                limit=2,
+            )
+            for ep in matched_eps:
+                if float(ep.get("match_score") or 0.0) < 1.1:
+                    continue
+                if ep.get("kf_id") is not None:
+                    res = self.recall_views(kf_id=ep["kf_id"], limit=1, include_history=True)
+                    imgs = [it for it in (res.get("items") or []) if it.get("b64")]
+                    if imgs:
+                        return imgs
+                elif isinstance(ep.get("xy_m"), list) and len(ep["xy_m"]) >= 2:
+                    res = self.recall_views(x=ep["xy_m"][0], y=ep["xy_m"][1], radius_m=6.0, limit=lim, include_history=False)
+                    imgs = [it for it in (res.get("items") or []) if it.get("b64")]
+                    if imgs:
+                        return imgs
+            res = self.recall_views(query=goal.intent[:64], limit=lim, include_history=True)
+            return [it for it in (res.get("items") or []) if it.get("b64")]
+
+        if frontiers:
+            fid = str(frontiers[0].get("id") or "").strip()
+            if fid:
+                res = self.recall_views(frontier_id=fid, limit=1, include_history=False)
+                return [it for it in (res.get("items") or []) if it.get("b64")]
+        return []
 
     def _build_messages(
         self,
@@ -1308,6 +2009,10 @@ class EmbodiedExecutive:
                 f"CONTINUOUS_WALK_LOOKAHEAD: currently walking toward {packet['nav_goal_xy']}; "
                 "pick the next smooth forward destination so movement stays fluid without abrupt braking."
             )
+        if packet.get("drive_text"):
+            lines.append(str(packet["drive_text"]))
+        if packet.get("episodic_text"):
+            lines.append("EPISODIC_MEMORY (what happened where in this world):\n" + str(packet["episodic_text"]))
         if packet.get("static_text"):
             lines.append("WORLD_STATIC_MAP (cached in session prefix):\n" + packet["static_text"])
         if packet["dynamic_text"]:
@@ -1357,16 +2062,43 @@ class EmbodiedExecutive:
         if escalate_note:
             lines.append("ALERT: Previous move steps had very low displacement (likely stuck/blocked). Plan an alternative detour coordinate or ask_help.")
 
+        recalled_views = [it for it in (packet.get("recalled_views") or []) if isinstance(it, Mapping)]
+        recalled_imgs = [it for it in recalled_views if it.get("b64")]
+        if recalled_views:
+            img_idx = 2 if packet["frame_b64"] else 1
+            rv_lines: list[str] = []
+            for it in recalled_views:
+                cap = str(it.get("caption") or "memory_view")
+                if it.get("b64"):
+                    rv_lines.append(f"- IMAGE {img_idx} (recalled photo): {cap}")
+                    img_idx += 1
+                else:
+                    rv_lines.append(f"- (metadata only, no thumbnail): {cap}")
+            lines.append("RECALLED_MEMORY_VIEWS (past photos of destination/place; IMAGE 1 is live camera):\n" + "\n".join(rv_lines))
+
         user_text = "\n".join(lines)
         user_content: Any
-        if packet["frame_b64"]:
-            user_content = [
-                {"type": "text", "text": user_text},
-                {
+        if packet["frame_b64"] or recalled_imgs:
+            parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+            if packet["frame_b64"]:
+                if recalled_imgs:
+                    parts.append({"type": "text", "text": "IMAGE 1 = LIVE FIRST-PERSON CAMERA (right now):"})
+                parts.append({
                     "type": "image_url",
                     "image_url": {"url": f"data:image/jpeg;base64,{packet['frame_b64']}"},
-                },
-            ]
+                })
+            img_num = 2 if packet["frame_b64"] else 1
+            for it in recalled_imgs[:3]:
+                parts.append({
+                    "type": "text",
+                    "text": f"IMAGE {img_num} = RECALLED MEMORY PHOTO ({it.get('caption') or 'past_view'}):",
+                })
+                parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{it['b64']}"},
+                })
+                img_num += 1
+            user_content = parts
         else:
             user_content = user_text
 
@@ -1447,6 +2179,30 @@ class EmbodiedExecutive:
         ranked_frontiers: list[dict[str, Any]] = (),
         is_idle_patrol: bool = False,
     ) -> dict[str, Any]:
+        if action == "recall_view":
+            rec = self.recall_views(
+                query=params.get("query") or params.get("label"),
+                entity_id=params.get("entity_id"),
+                frontier_id=params.get("frontier_id"),
+                zone_id=params.get("zone_id"),
+                x=params.get("x"),
+                y=params.get("y"),
+                kf_id=params.get("kf_id"),
+                radius_m=params.get("radius_m", 8.0),
+                limit=params.get("limit", self.settings.recall_max_images),
+                include_history=bool(params.get("include_history", True)),
+            )
+            items = rec.get("items") or []
+            first_xy = next((it.get("xy_m") for it in items if it.get("xy_m")), None)
+            return {
+                "ok": bool(rec.get("ok")),
+                "reason": str(rec.get("reason") or f"recalled:{len(items)}img={rec.get('image_count', 0)}"),
+                "target_xy": first_xy,
+                "is_move": False,
+                "recalled_items": items,
+                "raw": rec,
+            }
+
         if action == "explore":
             try:
                 duration_s = max(8.0, min(35.0, float(params.get("duration_s", 18.0))))
@@ -1988,6 +2744,12 @@ class EmbodiedExecutive:
         ok: bool,
         reason: str,
         brief_zh: str,
+        *,
+        thought: str = "",
+        recalled_count: int = 0,
+        recalled_labels: Sequence[str] = (),
+        mood: str = "",
+        speech_gate: str = "",
     ) -> None:
         with self._lock:
             self._trace.append({
@@ -2001,7 +2763,12 @@ class EmbodiedExecutive:
                 "target_xy": target_xy,
                 "ok": bool(ok),
                 "reason": str(reason or "")[:80],
+                "thought": str(thought or "")[:180],
                 "brief_zh": str(brief_zh or "")[:96],
+                "recalled_count": int(recalled_count),
+                "recalled_labels": [str(x)[:48] for x in recalled_labels[:3]],
+                "mood": str(mood or "")[:24],
+                "speech_gate": str(speech_gate or "")[:40],
             })
 
     def _record_error(self, message: str) -> None:

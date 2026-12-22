@@ -244,10 +244,25 @@ function renderExecutive(exec) {
       : `空闲 · epoch ${bb.goal_epoch ?? 0}`,
   );
   text("execBriefFact", bb.body_brief || "—");
+  const drive = info.drive || bb.drive || null;
+  const gate = info.speech_gate || {};
+  text(
+    "execDriveFact",
+    drive
+      ? `${drive.mood || "—"}（${drive.mood_zh || ""}） · 好奇 ${Number(drive.curiosity ?? 0).toFixed(2)} · 精力 ${Number(drive.energy ?? 0).toFixed(2)} · 社交 ${Number(drive.social_drive ?? 0).toFixed(2)} · 新奇 ${Number(drive.novelty ?? 0).toFixed(2)} · 发言 ${gate.emitted ?? 0}/${(gate.emitted ?? 0) + (gate.suppressed ?? 0)} (${gate.last_decision || "init"})`
+      : "—",
+  );
+  const mem = info.memory || {};
+  text(
+    "execMemoryFact",
+    mem.digest_zh
+      ? `[${mem.world_episodes ?? 0} 条] ${mem.digest_zh}`
+      : (bb.memory_digest || `暂无空间情景记忆（${mem.world_episodes ?? 0} 条）`),
+  );
   const histK = Number(stats.history_chars || 0) / 1000;
   text(
     "execStatsFact",
-    `${stats.total_steps ?? 0} 步 · Lookahead ${stats.total_lookaheads ?? 0} · 思考升级 ${stats.total_escalations ?? 0} · 抢占丢旧 ${stats.total_stale_drops ?? 0} · 上下文 ${stats.history_turns ?? 0}/${stats.max_history_turns ?? 48} 轮 (${histK.toFixed(1)}k 字)`,
+    `${stats.total_steps ?? 0} 步 · 回忆 ${stats.total_recalls ?? 0} · Lookahead ${stats.total_lookaheads ?? 0} · 思考升级 ${stats.total_escalations ?? 0} · 抢占丢旧 ${stats.total_stale_drops ?? 0} · 上下文 ${stats.history_turns ?? 0}/${stats.max_history_turns ?? 48} 轮 (${histK.toFixed(1)}k 字)`,
   );
   text("execErrorFact", info.last_error || "无");
 
@@ -266,7 +281,11 @@ function renderExecutive(exec) {
             : "—";
           const xy = Array.isArray(item.target_xy) ? ` (${item.target_xy.join(",")})` : "";
           const okTag = item.ok ? "OK" : `ERR(${item.reason || "fail"})`;
-          return `${ts}  E${item.epoch}#${item.step}  ${okTag}  ${item.action}${xy}  ${item.latency_ms ?? "?"}ms  ${item.brief_zh || ""}`;
+          const recTag = Number(item.recalled_count || 0) > 0 ? ` [回忆${item.recalled_count}图]` : "";
+          const moodTag = item.mood ? ` [${item.mood}]` : "";
+          const gateTag = item.speech_gate ? ` [嘴:${item.speech_gate}]` : "";
+          const head = `${ts}  E${item.epoch}#${item.step}  ${okTag}  ${item.action}${xy}${recTag}${moodTag}${gateTag}  ${item.latency_ms ?? "?"}ms  ${item.brief_zh || ""}`;
+          return item.thought ? `${head}\n    思考: ${item.thought}` : head;
         })
         .join("\n");
     }

@@ -83,6 +83,9 @@ class BodyBlackboard:
         self._user_speaking: bool = False
         self._avatar_speaking: bool = False
         self._last_pose: dict[str, Any] | None = None
+        self._drive_state: dict[str, Any] = {}
+        self._memory_digest: str = ""
+        self._recent_episodes: list[dict[str, Any]] = []
         self._last_epoch_reason: str = ""
         self._updated_mono: float = time.monotonic()
 
@@ -127,6 +130,26 @@ class BodyBlackboard:
                 "user_speaking": self._user_speaking,
                 "avatar_speaking": self._avatar_speaking,
             }
+
+    def update_memory_context(
+        self,
+        *,
+        drive_state: Mapping[str, Any] | None = None,
+        memory_digest: str | None = None,
+        recent_episodes: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """同步中层内驱力与空间情景记忆摘要至共享黑板，供主脑与 UI 实时读取。"""
+        with self._cond:
+            if isinstance(drive_state, Mapping):
+                self._drive_state = dict(drive_state)
+            if memory_digest is not None:
+                self._memory_digest = " ".join(str(memory_digest).split()).strip()[:260]
+            if recent_episodes is not None:
+                self._recent_episodes = [
+                    dict(item) for item in recent_episodes[:8] if isinstance(item, Mapping)
+                ]
+            self._updated_mono = time.monotonic()
+            self._cond.notify_all()
 
     def is_conversation_busy(self) -> bool:
         with self._lock:
@@ -174,6 +197,8 @@ class BodyBlackboard:
                     "segment_progress": round(self._segment_progress, 3),
                     "active_goal": dict(self._active_goal) if self._active_goal else None,
                     "pose": dict(self._last_pose) if self._last_pose else None,
+                    "drive": dict(self._drive_state) if self._drive_state else None,
+                    "memory_digest": self._memory_digest,
                 },
                 epoch=self._goal_epoch,
             )
@@ -264,6 +289,9 @@ class BodyBlackboard:
                 "avatar_speaking": self._avatar_speaking,
                 "active_goal": dict(self._active_goal) if self._active_goal else None,
                 "pose": dict(self._last_pose) if self._last_pose else None,
+                "drive": dict(self._drive_state) if self._drive_state else None,
+                "memory_digest": self._memory_digest,
+                "recent_episodes": [dict(item) for item in self._recent_episodes],
                 "closed": self._closed,
             }
 

@@ -630,6 +630,11 @@ BODY_GOAL = {
                 "maxLength": 200,
                 "description": "可选：补充一两句与该目标相关的刚聊到的线索（如刚才提到的地标或方向）。",
             },
+            "recall_query": {
+                "type": "string",
+                "maxLength": 96,
+                "description": "可选：要预先召回历史画面的地标或地点关键词（如「蓝色传送门」「圣诞树」「刚才的沙发」），让行动大脑首拍直接看到记忆照片。",
+            },
         },
         "required": ["intent"],
     },

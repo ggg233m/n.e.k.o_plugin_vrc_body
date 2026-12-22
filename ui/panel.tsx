@@ -173,13 +173,19 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
   const executive = state.executive || {}
   const execBlackboard = executive.blackboard || {}
   const execStats = executive.stats || {}
+  const execDrive = executive.drive || execBlackboard.drive || null
+  const execMemory = executive.memory || {}
+  const execSpeechGate = executive.speech_gate || {}
   const sseStream = state.sse_stream || {}
   const execTraceLines = (Array.isArray(executive.recent_trace) ? executive.recent_trace : [])
-    .slice(-6)
+    .slice(-8)
     .reverse()
     .map((item) => {
       const xy = Array.isArray(item.target_xy) ? ` (${item.target_xy.join(",")})` : ""
-      return `${timestamp(item.ts)}  E${item.epoch}#${item.step}  ${item.ok ? "OK" : "ERR"}  ${item.action}${xy}  ${item.latency_ms ?? "?"}ms`
+      const recTag = Number(item.recalled_count || 0) > 0 ? ` [回忆${item.recalled_count}图]` : ""
+      const moodTag = item.mood ? ` [${item.mood}]` : ""
+      const head = `${timestamp(item.ts)}  E${item.epoch}#${item.step}  ${item.ok ? "OK" : "ERR"}  ${item.action}${xy}${recTag}${moodTag}  ${item.latency_ms ?? "?"}ms${item.brief_zh ? `  ${item.brief_zh}` : ""}`
+      return item.thought ? `${head}\n  思考: ${item.thought}` : head
     })
   const execTraceText = execTraceLines.join("\n") || "暂无中层决策轨迹。"
   // 手腕朝向和手指弯曲的零点。锁错之后每一帧都带着同样的偏移，而中转一个错误
@@ -762,6 +768,20 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
                   value: execBlackboard.body_brief || "—",
                 },
                 {
+                  key: "execDrive",
+                  label: "内驱状态",
+                  value: execDrive
+                    ? `${execDrive.mood || "—"}（${execDrive.mood_zh || ""}） · 好奇 ${Number(execDrive.curiosity ?? 0).toFixed(2)} · 精力 ${Number(execDrive.energy ?? 0).toFixed(2)} · 社交 ${Number(execDrive.social_drive ?? 0).toFixed(2)} · 发言 ${execSpeechGate.emitted ?? 0}/${(execSpeechGate.emitted ?? 0) + (execSpeechGate.suppressed ?? 0)}`
+                    : "—",
+                },
+                {
+                  key: "execMemory",
+                  label: "空间情景记忆",
+                  value: execMemory.digest_zh
+                    ? `[${execMemory.world_episodes ?? 0} 条] ${execMemory.digest_zh}`
+                    : (execBlackboard.memory_digest || "暂无空间情景记忆"),
+                },
+                {
                   key: "execSse",
                   label: "SSE 事件流",
                   value: `${sseStream.connected ? "已连通" : "未连"} · cursor ${sseStream.cursor ?? 0} · 收包 ${sseStream.received_count ?? 0}`,
@@ -769,7 +789,7 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
                 {
                   key: "execStats",
                   label: "执行统计",
-                  value: `${execStats.total_steps ?? 0} 步 · Lookahead ${execStats.total_lookaheads ?? 0} · 升级 ${execStats.total_escalations ?? 0} · 丢旧 ${execStats.total_stale_drops ?? 0} · 上下文 ${execStats.history_turns ?? 0}/${execStats.max_history_turns ?? 48} 轮`,
+                  value: `${execStats.total_steps ?? 0} 步 · 回忆 ${execStats.total_recalls ?? 0} · Lookahead ${execStats.total_lookaheads ?? 0} · 升级 ${execStats.total_escalations ?? 0} · 丢旧 ${execStats.total_stale_drops ?? 0} · 上下文 ${execStats.history_turns ?? 0}/${execStats.max_history_turns ?? 48} 轮`,
                 },
               ]}
             />

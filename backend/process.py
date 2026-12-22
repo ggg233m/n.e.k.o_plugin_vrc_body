@@ -443,6 +443,14 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         if path == "/executive/status":
             self._json(200, self.server.service.executive_status())
             return
+        if path == "/executive/episodes":
+            q = parse_qs(urlsplit(self.path).query)
+            self._json(200, self.server.service.executive_episodes(
+                world_id=(q.get("world") or [None])[0],
+                query=(q.get("q") or q.get("query") or [""])[0],
+                limit=(q.get("limit") or ["20"])[0],
+            ))
+            return
         if path == "/health":
             # stopping 让探测方（插件侧 BackendClient、测试、运维）能分清
             # 「还没起来」和「正在关闭」——这两者的重试策略正好相反。
@@ -870,6 +878,29 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                     source=value.get("source", "neko"),
                     context_hint=value.get("context_hint", ""),
                     max_steps=value.get("max_steps"),
+                    recall_query=value.get("recall_query", ""),
+                    recall_target=value.get("recall_target"),
+                )
+            elif self.path == "/executive/episodes":
+                result = self.server.service.executive_record_episode(
+                    value.get("summary_zh") or value.get("summary") or value.get("text"),
+                    kind=value.get("kind", "user_note"),
+                    place_label=value.get("place_label", ""),
+                    actors=value.get("actors") or (),
+                    salience=value.get("salience", 0.72),
+                )
+            elif self.path == "/executive/recall":
+                result = self.server.service.executive_recall(
+                    query=value.get("query"),
+                    entity_id=value.get("entity_id"),
+                    frontier_id=value.get("frontier_id"),
+                    zone_id=value.get("zone_id"),
+                    x=value.get("x"),
+                    y=value.get("y"),
+                    kf_id=value.get("kf_id"),
+                    radius_m=value.get("radius_m", 8.0),
+                    limit=value.get("limit", 2),
+                    include_history=value.get("include_history", True) is not False,
                 )
             elif self.path == "/executive/stop":
                 result = self.server.service.executive_stop(value.get("reason", "user_stop"))

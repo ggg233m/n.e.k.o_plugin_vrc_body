@@ -285,6 +285,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 纯 stdlib SSE 事件订阅器 + 0 ms 内存状态镜像（自动喂给 N.E.K.O. live_state）。
         self._sse_stream: BackendEventStream | None = None
         self._live_body_brief: str = ""
+        self._live_memory_digest: str = ""
+        self._live_drive_mood: str = ""
         self._live_body_epoch: int = 0
 
     def _start_chatbox_relay(self) -> None:
@@ -355,17 +357,42 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         if stream is not None:
             stream.stop()
 
-    def _push_live_state_brief(self, brief: str, *, ttl_s: float = 90.0) -> None:
-        clean = " ".join(str(brief or "").split()).strip()[:240]
-        if not clean:
+    def _push_live_state_brief(
+        self,
+        brief: str,
+        *,
+        drive: Mapping[str, Any] | None = None,
+        memory_digest: str | None = None,
+        ttl_s: float = 90.0,
+    ) -> None:
+        clean = " ".join(str(brief or "").split()).strip()[:200]
+        if clean:
+            self._live_body_brief = clean
+        if isinstance(drive, Mapping):
+            mood_zh = str(drive.get("mood_zh") or drive.get("mood") or "").strip()[:60]
+            if mood_zh:
+                self._live_drive_mood = mood_zh
+        if memory_digest is not None:
+            dig = " ".join(str(memory_digest or "").split()).strip()[:200]
+            if dig:
+                self._live_memory_digest = dig
+
+        parts_txt: list[str] = []
+        if self._live_body_brief:
+            parts_txt.append(f"身体状态：{self._live_body_brief}")
+        if self._live_drive_mood:
+            parts_txt.append(f"内在状态：{self._live_drive_mood}")
+        if self._live_memory_digest:
+            parts_txt.append(f"近期空间经历：{self._live_memory_digest}")
+        combined = " | ".join(parts_txt)[:420]
+        if not combined:
             return
-        self._live_body_brief = clean
         try:
             self.push_message(
                 source="neko_anyadance_body.live_state",
                 ai_behavior="read",
                 visibility=[],
-                parts=[{"type": "text", "text": clean}],
+                parts=[{"type": "text", "text": combined}],
                 metadata={
                     "live_state_key": "neko_anyadance_body.brief",
                     "ttl_s": float(ttl_s),
@@ -384,11 +411,18 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             except (TypeError, ValueError):
                 pass
             brief = str(data.get("body_brief") or "").strip()
-            if brief:
-                self._push_live_state_brief(brief)
+            drive = data.get("drive") if isinstance(data.get("drive"), Mapping) else None
+            mem_digest = data.get("memory_digest")
+            if brief or drive or mem_digest:
+                self._push_live_state_brief(
+                    brief,
+                    drive=drive,
+                    memory_digest=str(mem_digest) if mem_digest is not None else None,
+                )
             return
 
         tier = str(data.get("tier") or "").strip().lower()
+        kind = str(data.get("kind") or "").strip().lower()
         try:
             ev_epoch = int(data.get("epoch") or 0)
         except (TypeError, ValueError):
@@ -400,8 +434,14 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
 
         if tier == "mirror_only":
             brief = str(payload.get("brief") or "").strip()
-            if brief:
-                self._push_live_state_brief(brief)
+            drive = payload.get("drive") if isinstance(payload.get("drive"), Mapping) else None
+            mem_digest = payload.get("memory_digest")
+            if brief or drive or mem_digest or kind == "executive_episode":
+                self._push_live_state_brief(
+                    brief,
+                    drive=drive,
+                    memory_digest=str(mem_digest) if mem_digest is not None else None,
+                )
             return
 
         if tier == "speak_worthy":
@@ -3175,6 +3215,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         intent: Any = "",
         priority: Any = "normal",
         context_hint: Any = "",
+        recall_query: Any = "",
         **_: Any,
     ):
         """20 ms 异步 Fire-and-Ack 把空间目标委派给后台独立中层行动大脑。"""
@@ -3190,6 +3231,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             priority=str(priority or "normal"),
             source="neko",
             context_hint=str(context_hint or ""),
+            recall_query=str(recall_query or ""),
         )
         if result.get("accepted"):
             try:
@@ -3211,11 +3253,15 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         max_age_ms: Any = 3000,
         **_: Any,
     ):
-        """立刻抓拍第一人称画面注入当前回合，并附带 0 ms 本地缓存的最新身体简报。"""
+        """立刻抓拍第一人称画面注入当前回合，并附带 0 ms 本地缓存的最新身体简报与空间经历摘要。"""
         res = await self.vrc_vision_frame(max_age_ms=max_age_ms, overlay=overlay)
         payload = getattr(res, "data", None)
         if isinstance(payload, dict):
             payload["body_brief"] = self._live_body_brief or "暂无实时状态简报。"
+            if self._live_drive_mood:
+                payload["drive_mood"] = self._live_drive_mood
+            if self._live_memory_digest:
+                payload["memory_digest"] = self._live_memory_digest
         return res
 
     # 底层拉图入口保留给 debug_command 与 body_look 复用；主模型统一调 body_look。

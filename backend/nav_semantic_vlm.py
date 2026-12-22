@@ -168,9 +168,9 @@ def resolve_vlm_config(dotenv_path: str | Path | None = None) -> tuple[str, str,
                 return v.strip()
         return default
 
-    base_url = _pick("VRC_SEMANTIC_VLM_BASE_URL", "G6_VLM_BASE_URL", "OPENAI_BASE_URL")
-    api_key = _pick("VRC_SEMANTIC_VLM_API_KEY", "G6_VLM_API_KEY", "OPENAI_API_KEY")
-    model = _pick("VRC_SEMANTIC_VLM_MODEL", "G6_VLM_MODEL", default="gpt-6.1-sol")
+    base_url = _pick("VRC_SEMANTIC_VLM_BASE_URL", "G6_VLM_BASE_URL", "VRC_EXEC_BASE_URL", "OPENAI_BASE_URL")
+    api_key = _pick("VRC_SEMANTIC_VLM_API_KEY", "G6_VLM_API_KEY", "VRC_EXEC_API_KEY", "OPENAI_API_KEY")
+    model = _pick("VRC_SEMANTIC_VLM_MODEL", "G6_VLM_MODEL", "VRC_EXEC_MODEL", default="gpt-6.1-sol")
     effort = _pick("VRC_SEMANTIC_VLM_REASONING_EFFORT", default="low")
     return base_url, api_key, model, effort
 
