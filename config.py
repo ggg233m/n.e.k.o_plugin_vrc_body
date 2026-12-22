@@ -134,7 +134,7 @@ class ArdyMotionConfig:
     stale_after_s: float = 1.50
     default_prompt: str = "A person stands calmly with relaxed arms."
     living_idle: bool = True
-    living_idle_interval_s: float = 10.0
+    living_idle_interval_s: float = 5.5
 
 
 @dataclass(frozen=True)
@@ -1199,8 +1199,8 @@ class PluginConfig:
             living_idle=_boolean(ardy.get("living_idle"), True, name="ardy.living_idle"),
             living_idle_interval_s=_finite_float(
                 ardy.get("living_idle_interval_s"),
-                10.0,
-                minimum=4.0,
+                5.5,
+                minimum=3.0,
                 maximum=120.0,
                 name="ardy.living_idle_interval_s",
             ),

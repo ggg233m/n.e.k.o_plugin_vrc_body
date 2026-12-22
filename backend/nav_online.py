@@ -2003,6 +2003,7 @@ class OnlineNavigator:
     def __init__(self, *, motion_history: Callable[[], Sequence[dict[str, Any]]],
                  send_move: Callable[[float, int], Any], send_turn: Callable[[float], Any],
                  stop_motion: Callable[[], Any], drive_block_reason: Callable[[], str | None],
+                 soft_stop_motion: Callable[[], Any] | None = None,
                  sensors_factory: Callable[[], Any] | None = None,
                  cfg: OnlineNavConfig | None = None, clock: Callable[[], float] = time.perf_counter,
                  record_root: Path | None = None, memory: NavMemoryStore | None = None,
@@ -2056,6 +2057,7 @@ class OnlineNavigator:
         self._send_move = send_move
         self._send_turn = send_turn
         self._stop_motion = stop_motion
+        self._soft_stop_motion = soft_stop_motion or stop_motion
         self._drive_block_reason = drive_block_reason
         # 默认工厂吃 ``cfg.capture_width``（默认 1080；实际分辨率看镜像纹理，见 OnlineNavConfig）。
         # 测试注入的假传感器不受影响。
@@ -4183,11 +4185,14 @@ class OnlineNavigator:
             stop_ev.set()
             map_ev.set()
 
-    def _halt(self) -> None:
+    def _halt(self, *, soft: bool = False) -> None:
         if self._moving:
             self._moving = False
             try:
-                self._stop_motion()
+                if soft:
+                    self._soft_stop_motion()
+                else:
+                    self._stop_motion()
             except Exception as exc:  # noqa: BLE001 - 停车失败要留痕，但不能让线程死掉
                 self._fail("stop_motion", exc)
 
@@ -6430,7 +6435,9 @@ class OnlineNavigator:
                         self._emit_nav_event("explore_done", {"reason": done_why})
             self._drive_block = None
             self._reset_avoid()
-            self._halt()
+            with self._nav_lock:
+                _idle_last_st = str((self._last_step or {}).get("state") or "")
+            self._halt(soft=bool(mode == "done" or _idle_last_st in ("arrived", "arrived_view", "explore_done")))
             return
         block = self._drive_block_reason()
         est = self._est()
@@ -6914,7 +6921,7 @@ class OnlineNavigator:
             self._push_stall_s = 0.0
             self._push_stall_prev_t = -math.inf
         if forward <= 0.0 and turn_rate == 0.0:
-            self._halt()
+            self._halt(soft=bool(st_out == "arrived" and not near_eff and not steep_drop))
             return
         self._moving = True
         if turn_rate != 0.0:
@@ -7098,7 +7105,7 @@ class OnlineNavigator:
         self._request_map_update()
         return {"ok": True, "mode": "explore", "event_seq": self.event_seq()}
 
-    def cancel(self) -> dict[str, Any]:
+    def cancel(self, *, soft: bool = False) -> dict[str, Any]:
         with self._nav_lock:
             self._active_landmark = None
             if self._find_goal is not None and self._find_goal.get("state") in ("searching", "found_approaching"):
@@ -7112,7 +7119,7 @@ class OnlineNavigator:
             self._obs_esc_used = False
             self._avoid_reset_gen += 1
             self.session.cancel()
-        self._halt()
+        self._halt(soft=bool(soft))
         self._emit_nav_event("cancelled")
         return {"ok": True, "mode": "idle", "event_seq": self.event_seq()}
 
@@ -7786,7 +7793,7 @@ class OnlineNavigator:
                             "dist_m": fg["last_dist_m"],
                         }
                     return True
-                self._halt()
+                self._halt(soft=True)
                 if once:
                     fg["state"] = "arrived"
                     with self._nav_lock:

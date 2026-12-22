@@ -401,6 +401,54 @@ class SpatialMemoryAndDriveTests(unittest.TestCase):
                 self.assertEqual(key, "sk-test-only")
                 self.assertEqual(model, "deepseek-vision-test")
 
+    def test_executive_finish_uses_soft_stop_and_triggers_express_prompt(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeRecallService()
+        svc.mode = "explore"
+        cancel_soft_flags: list[bool] = []
+        soft_stops = [0]
+        hard_stops = [0]
+        express_prompts: list[str] = []
+
+        svc.navmesh_cancel = lambda *, soft=False: (cancel_soft_flags.append(bool(soft)) or {"ok": True})  # type: ignore[method-assign]
+        svc.soft_stop_locomotion = lambda: (soft_stops.__setitem__(0, soft_stops[0] + 1) or (True, None))  # type: ignore[attr-defined]
+        svc.stop_movement = lambda: (hard_stops.__setitem__(0, hard_stops[0] + 1) or (True, None))  # type: ignore[method-assign]
+        svc.ardy_set_prompt = lambda prompt, **kw: (express_prompts.append(str(prompt)) or {"ok": True})  # type: ignore[method-assign]
+
+        done = threading.Event()
+
+        def _llm(*args):
+            done.set()
+            return json.dumps({
+                "thought": "正对开阔发光水池，停下来伸个懒腰欣赏一下",
+                "action": "finish",
+                "params": {
+                    "summary_zh": "走到发光水池前停下歇息",
+                    "speak": False,
+                    "express_prompt": "A person stretches both arms gently upward and looks around at the scenery.",
+                },
+                "brief_zh": "水池前驻足伸懒腰",
+                "speak_zh": "",
+            }), {}
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=False, auto_recall_enabled=False),
+            llm_caller=_llm,
+        )
+        try:
+            ex.submit_goal("去水池边看看", source="idle_patrol", max_steps=1)
+            self.assertTrue(done.wait(timeout=3.0))
+            time.sleep(0.70)
+            self.assertEqual(cancel_soft_flags, [True], "开阔处正常 finish 必须走软停防脚滑")
+            self.assertEqual(soft_stops[0], 1)
+            self.assertEqual(hard_stops[0], 0)
+            self.assertEqual(len(express_prompts), 1)
+            self.assertIn("stretches both arms", express_prompts[0])
+        finally:
+            ex.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

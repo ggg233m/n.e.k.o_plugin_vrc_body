@@ -15,6 +15,7 @@ tmp/
 .venv_xpu/
 .trae/
 world_memory.json
+spatial_episodes.json
 backend.settings.json
 memory/
 vendor/

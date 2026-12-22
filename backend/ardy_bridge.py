@@ -40,17 +40,68 @@ from .ardy_retarget import (
 
 
 DEFAULT_ARDY_PROMPT = "A person stands calmly with relaxed arms."
-# 活人待机微动作池（Living Idle）：静止站立满一定间隔后自然穿插 1 段（2 s），
+# 活人待机微动作池（Living Idle）：静止站立后按情绪自然穿插 1 段（2 s），
 # 全为 ARDY Core40 表现自然柔和、不跑位不深蹲的站立律动，播完无缝接回平静待机。
-LIVING_IDLE_PROMPTS: tuple[str, ...] = (
-    "A person shifts their weight gently from one foot to the other while standing relaxed.",
-    "A person looks around the room curiously with relaxed posture.",
-    "A person stretches both arms gently and relaxes back into a comfortable stance.",
-    "A person puts hands lightly behind their back and sways gently in place.",
-    "A person rests hands loosely on their hips and looks forward comfortably.",
-    "A person gently tilts their head and adjusts their posture calmly.",
-    "A person rolls their shoulders softly and lets their arms relax at their sides.",
+MOOD_LIVING_IDLE_PROMPTS: dict[str, tuple[str, ...]] = {
+    "curious": (
+        "A person looks around the room curiously with relaxed posture.",
+        "A person gently tilts their head from side to side while inspecting the view ahead.",
+        "A person leans slightly forward with hands loosely clasped behind their back, looking curiously ahead.",
+        "A person shifts weight onto one foot and turns their head smoothly to glance left and right.",
+        "A person lifts one hand thoughtfully toward their chin, then relaxes their arm calmly.",
+        "A person raises one arm gently to point ahead toward something interesting, then lowers it relaxed.",
+    ),
+    "excited": (
+        "A person sways playfully from side to side with upbeat relaxed posture.",
+        "A person claps their hands lightly twice in front of their chest and relaxes happily.",
+        "A person lifts both hands cheerfully near shoulder height and bounces softly in place.",
+        "A person shifts their weight lightly between feet while gesturing expressively with one hand.",
+        "A person looks around the room curiously with lively relaxed posture.",
+    ),
+    "relaxed": (
+        "A person stretches both arms gently upward and relaxes back into a comfortable stance.",
+        "A person puts hands lightly behind their back and sways gently in place.",
+        "A person rests hands loosely on their hips and looks forward comfortably.",
+        "A person rolls their shoulders softly and lets their arms relax at their sides.",
+        "A person shifts their weight gently from one foot to the other while standing relaxed.",
+        "A person takes a slow relaxed breath, lifts their chest slightly, and drops their shoulders calmly.",
+        "A person gently tilts their head and adjusts their posture calmly.",
+    ),
+    "sociable": (
+        "A person raises their right hand in a warm gentle wave and lowers it smoothly.",
+        "A person nods warmly twice with hands loosely folded in front of their waist.",
+        "A person gestures gently with an open hand while leaning slightly forward attentively.",
+        "A person shifts weight warmly to one side and tilts their head attentively.",
+    ),
+    "cautious": (
+        "A person glances carefully left and right while keeping arms balanced at their sides.",
+        "A person folds their arms lightly across their waist, looks ahead thoughtfully, and relaxes.",
+        "A person shifts their footing slightly in place and looks around cautiously.",
+    ),
+}
+LIVING_IDLE_PROMPTS: tuple[str, ...] = tuple(
+    dict.fromkeys(p for group in MOOD_LIVING_IDLE_PROMPTS.values() for p in group)
 )
+WALK_STYLE_PROMPTS: dict[str, tuple[str, ...]] = {
+    "curious": (
+        "A person walks forward naturally with relaxed swinging arms, glancing gently around.",
+        "A person walks forward steadily and curiously with lively relaxed swinging arms.",
+    ),
+    "excited": (
+        "A person walks forward briskly with upbeat swinging arms and lively posture.",
+        "A person walks forward eagerly with light springy steps and natural arm swing.",
+    ),
+    "relaxed": (
+        "A person strolls forward leisurely with calm, relaxed swinging arms.",
+        "A person walks forward at an easy relaxed pace with gentle arm swing.",
+    ),
+    "sociable": (
+        "A person walks forward warmly and naturally with relaxed open posture.",
+    ),
+    "cautious": (
+        "A person walks forward carefully at a steady balanced pace.",
+    ),
+}
 _CANONICAL_HIP_Y = float(neutral_frame().devices["hip"].position[1])
 _LOW_HIP_RISE_MAX_CHAIN = 2
 _OPEN_HAND_KEYWORDS = ("wave", "waving", "clap", "clapping", "high five", "high-five", "salute", "open hand", "palm", "jumping jack")
@@ -214,7 +265,7 @@ class ArdyRuntimeSettings:
     stale_after_s: float = 1.50
     default_prompt: str = DEFAULT_ARDY_PROMPT
     living_idle: bool = True
-    living_idle_interval_s: float = 10.0
+    living_idle_interval_s: float = 5.5
 
 
 @dataclass(frozen=True)
@@ -225,6 +276,7 @@ class MotionContext:
     v_right_mps: float = 0.0
     yaw_rate_rps: float = 0.0
     nav_mode: str = "idle"  # walking | turning | following | holding | idle
+    mood: str = ""  # curious | excited | relaxed | sociable | cautious | content | ""
 
 
 @dataclass
@@ -416,25 +468,72 @@ class ArdyMotionBridge:
         self._living_idle_enabled: bool = bool(settings.living_idle)
         self._living_idle_rng = random.Random()
         self._living_idle_bag: list[str] = []
+        self._living_idle_bag_mood: str = ""
         self._living_idle_last_prompt: str | None = None
         self._living_idle_count: int = 0
         self._calm_idle_since: float | None = None
         self._next_living_idle_wait_s: float = self._pick_living_idle_wait_s()
+        self._active_walk_style_prompt: str | None = None
+        self._hard_stop_until: float = 0.0
 
-    def _pick_living_idle_wait_s(self) -> float:
-        base = max(4.0, float(self.settings.living_idle_interval_s))
-        return base * self._living_idle_rng.uniform(0.85, 1.35)
+    def _pick_living_idle_wait_s(self, *, post_walk: bool = False) -> float:
+        base = max(3.0, float(self.settings.living_idle_interval_s))
+        if post_walk:
+            # 刚停稳后较快（~1.8–2.8 s）自然衔接一个驻足微动作，告别停下后 10 秒雕像感。
+            return min(base, max(1.6, base * 0.42)) * self._living_idle_rng.uniform(0.85, 1.20)
+        return base * self._living_idle_rng.uniform(0.75, 1.25)
 
-    def _next_living_idle_prompt_locked(self) -> str:
-        if not self._living_idle_bag:
-            bag = list(LIVING_IDLE_PROMPTS)
+    def _next_living_idle_prompt_locked(self, mood: str = "") -> str:
+        mood_key = str(mood or "").strip().lower()
+        pool = MOOD_LIVING_IDLE_PROMPTS.get(mood_key)
+        if not pool:
+            pool = LIVING_IDLE_PROMPTS
+            mood_key = ""
+        if not self._living_idle_bag or self._living_idle_bag_mood != mood_key:
+            # 按当前情绪为主池，并混入 2 条 relaxed/通用动作保持自然变化不单调。
+            bag = list(pool)
+            if mood_key and mood_key != "relaxed":
+                extras = list(MOOD_LIVING_IDLE_PROMPTS.get("relaxed", ()))
+                self._living_idle_rng.shuffle(extras)
+                for ex in extras[:2]:
+                    if ex not in bag:
+                        bag.append(ex)
             self._living_idle_rng.shuffle(bag)
             if len(bag) > 1 and bag[-1] == self._living_idle_last_prompt:
                 bag[0], bag[-1] = bag[-1], bag[0]
             self._living_idle_bag = bag
+            self._living_idle_bag_mood = mood_key
         chosen = self._living_idle_bag.pop()
         self._living_idle_last_prompt = chosen
         return chosen
+
+    def _pick_walk_style_prompt_locked(self, mood: str, default_walk_prompt: str) -> str:
+        mood_key = str(mood or "").strip().lower()
+        variants = WALK_STYLE_PROMPTS.get(mood_key)
+        if not variants:
+            return default_walk_prompt
+        return self._living_idle_rng.choice(variants)
+
+    def notify_hard_stop(self) -> None:
+        """硬急停（撞墙/用户停步）：短窗内跳过 2 步前冲刹车段，改为原位即停防墙前原地滑脚。"""
+        with self._lock:
+            self._hard_stop_until = self._clock() + 0.55
+            self._active_walk_style_prompt = None
+            self._urgent_cutover = True
+        self._wakeup.set()
+
+    def is_braking_or_walking(self) -> bool:
+        """返回 ARDY 当前或即将接管的段是否仍在行走或刹车收脚中，供软停减速尾迹精准判定停稳时机。"""
+        with self._lock:
+            if not self._enabled or self._state != "active":
+                return False
+            cur = self._current_chunk
+            nxt = self._next_chunk
+            if cur is not None and (cur.regime == "walking" or cur.is_braking):
+                return True
+            if nxt is not None and (nxt.regime == "walking" or nxt.is_braking):
+                return True
+            return False
 
     def set_living_idle(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
@@ -1035,21 +1134,45 @@ class ArdyMotionBridge:
                     branch_frame = min(max_frames, max(min_bf, raw_bf))
                     branch_seq = cur.seq
 
-        # 行走/慢跑切回静止时注入自然刹车提示词（搭配 pcvr.py 真实减速度斜坡），
-        # 让 ARDY 生成带轻微前倾卸力与 1-2 步刹停的真实停步动作，而不是僵直倒拉。
-        braking_from_walk = bool(
-            not do_reset
+        # 行走风格多样性：每次新起步进入前向慢走/正常走时，按当前 mood 锁选 1 条自然步态风格
+        # 并在整段连续行走期间保持一致（绝不中途频繁切词造成瘸腿）。
+        with self._lock:
+            hard_stop_active = now <= self._hard_stop_until
+            if regime == "walking" and explicit is None and "forward" in prompt and live_speed < 2.35:
+                if cur is None or cur.regime != "walking" or not self._active_walk_style_prompt:
+                    self._active_walk_style_prompt = self._pick_walk_style_prompt_locked(ctx.mood, prompt)
+                prompt = self._active_walk_style_prompt
+            elif regime != "walking":
+                self._active_walk_style_prompt = None
+
+        # 行走/慢跑切回静止时：
+        # - 软停/正常到达（非硬急停）：注入自然刹车提示词（搭配 vel_drive 减速尾迹 1:1 跟随根速度落地），
+        #   阈值放宽至 >= 0.35 m/s 覆盖全部漫步与正常走；
+        # - 硬急停（撞墙/近障/用户停步）：跳过前冲刹车步，改为原位干脆站定（free 模式），消灭墙前滑步。
+        prompt_hard_stop = bool(
+            hard_stop_active
+            and not do_reset
             and explicit is None
             and cur is not None
             and cur.regime == "walking"
             and regime == "idle"
-            and cur.target_speed_mps >= 0.70
         )
-        if braking_from_walk:
+        braking_from_walk = bool(
+            not prompt_hard_stop
+            and not do_reset
+            and explicit is None
+            and cur is not None
+            and cur.regime == "walking"
+            and regime == "idle"
+            and cur.target_speed_mps >= 0.35
+        )
+        if prompt_hard_stop:
+            prompt = "A person stops promptly in place and stands upright with relaxed arms."
+        elif braking_from_walk:
             if cur is not None and cur.target_speed_mps >= 2.0:
                 prompt = "A person slows down from jogging with a brief natural forward lean and two braking steps, then stands calmly upright."
             else:
-                prompt = "A person slows down from walking with a natural stopping step and stands calmly upright."
+                prompt = "A person slows down smoothly from walking with one natural stopping step and stands calmly upright."
 
         # 低胯/躺卧/弯腰自然起身过渡：退出平躺/坐地/深蹲/深鞠躬回到 idle 时，不能直接切平静待机：
         # - 骨盆低（hip_ratio < 0.82）会被 idle_crouch_drift(0.80) 看门狗误拦硬重置；
@@ -1104,8 +1227,11 @@ class ArdyMotionBridge:
         calm_idle_free = bool(regime == "idle" and explicit is None and not braking_from_walk and not rising_to_stand)
         living_idle_chunk = False
         with self._lock:
-            if not calm_idle_free or do_reset:
+            if not calm_idle_free or do_reset or prompt_hard_stop:
                 self._calm_idle_since = None
+                if braking_from_walk:
+                    # 刚刹停落地后缩短首次活人微动作等待，停稳 ~2 s 后自然衔接情绪微动作。
+                    self._next_living_idle_wait_s = self._pick_living_idle_wait_s(post_walk=True)
             elif cur is not None:
                 if cur.is_living_idle or (nxt is not None and nxt.is_living_idle):
                     # 活人微动作只穿插 1 段（2 s），紧接着无缝回平静站立并重新计时。
@@ -1118,12 +1244,14 @@ class ArdyMotionBridge:
                         self._living_idle_enabled
                         and (now - self._calm_idle_since) >= self._next_living_idle_wait_s
                     ):
-                        prompt = self._next_living_idle_prompt_locked()
+                        prompt = self._next_living_idle_prompt_locked(ctx.mood)
                         living_idle_chunk = True
                         self._calm_idle_since = now
                         self._next_living_idle_wait_s = self._pick_living_idle_wait_s()
                 else:
                     self._calm_idle_since = None
+                    if cur.is_braking:
+                        self._next_living_idle_wait_s = self._pick_living_idle_wait_s(post_walk=True)
         cfg_text_override: float | None = None
         if expressive_stationary or rising_to_stand:
             constraint_mode = "free"

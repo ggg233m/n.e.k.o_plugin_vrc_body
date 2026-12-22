@@ -58,7 +58,8 @@ EXECUTIVE_SYSTEM_PROMPT = (
     "(if WARNING_FACING_WALL is shown or front_clearance < 1.3m or the camera shows mostly a blank wall, first turn_and_look toward open space or walk to an open scenic area!).\n"
     "9. For idle_patrol, genuinely look at the camera photo and respect INTRINSIC_DRIVE (when mood=relaxed / energy<0.40, linger calmly at an open view and finish(speak=false) instead of frantically pacing).\n"
     "10. VISUAL MEMORY RECALL: When you want to check what a landmark, frontier, zone, or past EPISODIC_MEMORY spot looks like BEFORE walking there (or when unsure which frontier/place the user means), call recall_view(query/entity_id/frontier_id/zone_id/x/y/kf_id) to inspect 1-3 past photos on the next turn. When RECALLED_MEMORY_VIEWS images are attached, IMAGE 1 is the LIVE camera right now, and IMAGE 2..N are recalled past photos of that place.\n"
-    "11. EPISODIC CONTINUITY: Use EPISODIC_MEMORY to remember places you already saw, discoveries, and players you met; avoid claiming a place is brand-new if it is already in EPISODIC_MEMORY, and keep routine movement silent (speak_zh=\"\").\n\n"
+    "11. EPISODIC CONTINUITY: Use EPISODIC_MEMORY to remember places you already saw, discoveries, and players you met; avoid claiming a place is brand-new if it is already in EPISODIC_MEMORY, and keep routine movement silent (speak_zh=\"\").\n"
+    "12. EXPRESSIVE BODY LANGUAGE: Whenever calling finish at a scenic view, landmark, player, or resting pause, include a natural 10-18 word pure-body English express_prompt in finish params matching the scene and mood (e.g. looking around curiously, hands behind back swaying gently, stretching arms upward, nodding warmly, or waving — NEVER facial-only words like smile/blink).\n\n"
     "Allowed action names and params:\n"
     "- explore: {duration_s: 12-28} (continuous smooth 10 Hz autonomous exploration — BEST for strolling/wandering)\n"
     "- find_and_goto: {query, timeout_s: 15-35} (continuously explore until landmark found and walk to it)\n"
@@ -71,7 +72,7 @@ EXECUTIVE_SYSTEM_PROMPT = (
     "- follow_player: {target, approach_once}\n"
     "- turn_and_look: {direction: left|right|around, deg}\n"
     "- express: {motion_prompt: 10-18 word English 'A person ...' full-body motion}\n"
-    "- finish: {summary_zh, speak}\n"
+    "- finish: {summary_zh, speak, express_prompt: optional 10-18 word 'A person ...' full-body pose upon stopping}\n"
     "- ask_help: {reason_zh}\n"
     "- wait: {seconds}\n\n"
     "Output ONLY one valid JSON object with keys: thought, action, params, brief_zh (<=45 Chinese chars), speak_zh (empty string unless arriving/stuck/notable discovery)."
@@ -1368,13 +1369,23 @@ class EmbodiedExecutive:
                 continue
 
             if action == "finish":
-                # 终态必须立刻取消底层仍在跑的 goto/escape，并在正对近墙时自动转向开阔处，绝不面壁发呆。
+                # 终态必须立刻收掉底层仍在跑的 goto/explore：开阔处采用防脚滑软停（让 ARDY 1:1 走完收脚步），
+                # 贴墙/受阻时保持 0 ms 硬急停，并在正对近墙时自动转向开阔处，绝不面壁发呆。
                 pre_st = {}
                 try:
                     pre_st = self.service.navmesh_status(include_grid=False) or {}
                 except Exception:  # noqa: BLE001
                     pre_st = {}
-                self._abort_nav_safely()
+                pre_last = pre_st.get("last_step") if isinstance(pre_st.get("last_step"), Mapping) else {}
+                pre_near = pre_st.get("near_obstacle") if isinstance(pre_st.get("near_obstacle"), Mapping) else {}
+                pre_state = str(pre_last.get("state") or "")
+                can_soft_stop = (
+                    not bool(packet.get("facing_wall"))
+                    and not bool(pre_near.get("stop"))
+                    and pre_state not in ("blocked", "stuck", "stopped")
+                )
+                was_moving = str(pre_st.get("mode") or "idle") not in ("idle", "")
+                self._abort_nav_safely(soft=can_soft_stop)
                 if self._is_epoch_current(goal.epoch):
                     self._face_open_space_if_wall(
                         goal.epoch,
@@ -1382,6 +1393,18 @@ class EmbodiedExecutive:
                         fallback_clearance=packet.get("clearance_m"),
                         fallback_facing_wall=bool(packet.get("facing_wall")),
                     )
+                express_prompt = str(
+                    params.get("express_prompt") or params.get("motion_prompt") or ""
+                ).strip()
+                if express_prompt and self._is_epoch_current(goal.epoch):
+                    if was_moving and can_soft_stop:
+                        # 给 ARDY 收脚步留 0.45 s 落地后再自然衔接驻足全身动作，绝不半步打断滑脚。
+                        self._sleep_abortable(0.45, goal.epoch)
+                    if self._is_epoch_current(goal.epoch):
+                        try:
+                            self.service.ardy_set_prompt(express_prompt, duration_s=4.5, immediate=True)
+                        except Exception:  # noqa: BLE001
+                            pass
                 summary = str(params.get("summary_zh") or speak_zh or brief_zh or f"完成了：{goal.intent}").strip()
                 should_speak = bool(params.get("speak", goal.source != "idle_patrol"))
                 if should_speak and summary:
@@ -1622,7 +1645,13 @@ class EmbodiedExecutive:
                 pre_st = self.service.navmesh_status(include_grid=False) or {}
             except Exception:  # noqa: BLE001
                 pre_st = {}
-            self._abort_nav_safely()
+            pre_last = pre_st.get("last_step") if isinstance(pre_st.get("last_step"), Mapping) else {}
+            pre_near = pre_st.get("near_obstacle") if isinstance(pre_st.get("near_obstacle"), Mapping) else {}
+            cap_soft = (
+                not bool(pre_near.get("stop"))
+                and str(pre_last.get("state") or "") not in ("blocked", "stuck", "stopped")
+            )
+            self._abort_nav_safely(soft=cap_soft)
             self._face_open_space_if_wall(goal.epoch, pre_status=pre_st)
             done_msg = f"先走到这附近啦（{goal.intent[:24]}）。"
             end_pose = normalize_pose_snapshot(pre_st.get("pose"))
@@ -2648,13 +2677,23 @@ class EmbodiedExecutive:
             self._wakeup.wait(timeout=min(0.1, max(0.0, end - time.monotonic())))
             self._wakeup.clear()
 
-    def _abort_nav_safely(self) -> None:
+    def _abort_nav_safely(self, *, soft: bool = False) -> None:
         try:
-            self.service.navmesh_cancel()
+            if soft:
+                try:
+                    self.service.navmesh_cancel(soft=True)
+                except TypeError:
+                    self.service.navmesh_cancel()
+            else:
+                self.service.navmesh_cancel()
         except Exception:  # noqa: BLE001
             pass
         try:
-            self.service.stop_movement()
+            soft_fn = getattr(self.service, "soft_stop_locomotion", None) if soft else None
+            if callable(soft_fn):
+                soft_fn()
+            else:
+                self.service.stop_movement()
         except Exception:  # noqa: BLE001
             pass
 

@@ -1625,4 +1625,168 @@ def test_navigator_turn_syncs_ardy_turning_and_vel_drive_fallback_is_gentle(tmp_
     assert len(cli_b.calls) == 2
 
 
+def test_soft_stop_decel_tail_prevents_walk_to_stop_foot_slide_and_hard_stop_guard(tmp_path):
+    """回归：正常到达软停（soft_stop_locomotion）必须启动减速尾迹 1:1 跟随 ARDY 收脚步落地，
+    不因行走态单步波谷永久锁低上限、不产生 OSC 速度回声死循环，且近障或硬急停立即 0 ms 清零。"""
+    import time
+    from neko_anyadance_body.backend.service import BackendService
+
+    svc = BackendService({}, config_dir=tmp_path, state_dir=tmp_path)
+
+    class _OscStub:
+        def __init__(self):
+            self.axes_calls = []
+            self.stop_calls = 0
+            self.fb = {"available": True, "velocity_z": 1.4, "velocity_x": 0.0}
+
+        def snapshot(self, include_parameters=False):
+            return {"active_axes": {}}
+
+        def motion_feedback(self, max_age_ms=350):
+            return dict(self.fb)
+
+        def set_axes(self, axes, duration_s):
+            self.axes_calls.append((dict(axes), float(duration_s)))
+            return True, None
+
+        def stop_axes(self, names):
+            self.stop_calls += 1
+            return True, None
+
+        def stop_all_axes(self):
+            self.stop_calls += 1
+            return True, None
+
+    class _ArdyStub:
+        def __init__(self):
+            self.vf = 1.4
+            self.regime = "walking"
+            self.braking = True
+            self.hard_stops = 0
+            self.wakes = 0
+
+        def is_active(self):
+            return True
+
+        def is_standing_idle(self):
+            return False
+
+        def is_braking_or_walking(self):
+            return self.braking
+
+        def snapshot(self):
+            return {"stabilize_mode": self.regime}
+
+        def notify_context_changed(self):
+            self.wakes += 1
+
+        def notify_hard_stop(self):
+            self.hard_stops += 1
+
+        def sample_root_velocity(self, *, lead_s=0.06):
+            return (self.vf, 0.0, self.regime, True)
+
+    osc = _OscStub()
+    ardy = _ArdyStub()
+    svc.osc = osc
+    svc.ardy = ardy
+    svc._navmesh_near_obstacle_stop = lambda: False  # type: ignore[method-assign]
+
+    # 1) 正常巡航行走建立 _locomotion_intent 并进入 walking
+    ok, _ = svc.set_locomotion(0.58, 0.0, 400)
+    assert ok is True
+    t0 = time.monotonic()
+    assert svc._step_ardy_vel_drive(t0 + 0.02) is True
+    assert svc._vel_drive_last_ardy_vel[0] > 1.2
+
+    # 2) NavMesh 正常到达触发软停 -> 立即启动减速尾迹，幂等重复调用绝不误清！
+    ok_soft, _ = svc.soft_stop_locomotion()
+    assert ok_soft is True
+    assert svc._locomotion_intent is None
+    assert svc._locomotion_decel_tail is not None
+    ok_soft2, _ = svc.soft_stop_locomotion()
+    assert ok_soft2 is True
+    assert svc._locomotion_decel_tail is not None
+
+    # 3) 软停期间即便 OSC 回传 1.4 m/s 残速，_ardy_motion_context 必须汇报 idle（零自激循环！）
+    ctx_decel = svc._ardy_motion_context()
+    assert ctx_decel.nav_mode == "idle"
+
+    # 4) GPU 生成刹车段前（仍处 regime="walking"）单步波谷 0.55 m/s 不能把上限锁死，随后蹬地 1.15 m/s 正常跟出！
+    ardy.vf = 0.55
+    ardy.regime = "walking"
+    assert svc._step_ardy_vel_drive(t0 + 0.10) is True
+    ardy.vf = 1.15
+    assert svc._step_ardy_vel_drive(t0 + 0.16) is True
+    assert svc._vel_drive_last_ardy_vel[0] >= 1.10
+
+    # 5) 切入 braking idle 后平稳减速并在停稳时退出归零
+    ardy.regime = "idle"
+    ardy.vf = 0.65
+    assert svc._step_ardy_vel_drive(t0 + 0.35) is True
+    assert abs(svc._vel_drive_last_ardy_vel[0] - 0.65) < 1e-3
+    ardy.vf = 0.04
+    ardy.braking = False
+    assert svc._step_ardy_vel_drive(t0 + 0.55) is False
+    assert svc._locomotion_decel_tail is None
+
+    # 6) 近障守卫立即硬切归零，硬急停 stop_movement() 通知 ARDY notify_hard_stop()
+    ardy.regime = "walking"
+    ardy.vf = 1.3
+    ardy.braking = True
+    svc.set_locomotion(0.58, 0.0, 400)
+    t1 = time.monotonic()
+    assert svc._step_ardy_vel_drive(t1 + 0.02) is True
+    svc.soft_stop_locomotion()
+    assert svc._locomotion_decel_tail is not None
+    svc._navmesh_near_obstacle_stop = lambda: True  # type: ignore[method-assign]
+    assert svc._step_ardy_vel_drive(t1 + 0.08) is False
+    assert svc._locomotion_decel_tail is None
+
+    svc.stop_movement()
+    assert ardy.hard_stops >= 1
+
+
+def test_mood_aware_living_idle_walk_style_and_hard_stop_prompt():
+    from neko_anyadance_body.backend.ardy_bridge import (
+        LIVING_IDLE_PROMPTS,
+        MOOD_LIVING_IDLE_PROMPTS,
+        WALK_STYLE_PROMPTS,
+    )
+
+    now = [300.0]
+    ctx = [MotionContext(v_fwd_mps=1.4, nav_mode="walking", mood="curious")]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=True, living_idle_interval_s=5.0, prefetch_lead_s=0.9),
+        BodyProfile(),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    bridge._living_idle_rng.seed(3)
+
+    # 1) 好奇心情起步 -> 选中 curious 步态风格，且连续走路期间不中途切段
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1]["prompt"] in WALK_STYLE_PROMPTS["curious"]
+    assert bridge.latest_frame() is not None
+
+    # 2) 硬急停（撞墙/急停）-> 跳过 2 步前冲刹车段，走原位即停 free 模式！
+    bridge.notify_hard_stop()
+    now[0] += 0.25
+    ctx[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", mood="curious")
+    assert bridge.step_once_for_test() is True
+    assert "stops promptly in place" in client.calls[-1]["prompt"]
+    assert client.calls[-1]["constraint_mode"] == "free"
+    active_stop = bridge._next_chunk or bridge._current_chunk
+    assert active_stop is not None and active_stop.is_braking is False
+
+    # 3) 情绪化活人待机微动作命中 curious/relaxed 池并全部属于 LIVING_IDLE_PROMPTS
+    chosen = bridge._next_living_idle_prompt_locked("curious")
+    assert chosen in LIVING_IDLE_PROMPTS
+    assert chosen in MOOD_LIVING_IDLE_PROMPTS["curious"] or chosen in MOOD_LIVING_IDLE_PROMPTS["relaxed"]
+
+
+
 
