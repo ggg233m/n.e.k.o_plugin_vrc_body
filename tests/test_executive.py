@@ -266,10 +266,41 @@ class ExecutiveTests(unittest.TestCase):
             ex.stop()
 
     def test_parse_fenced_json_decision(self) -> None:
-        raw = '```json\n{"thought":"ok","action":"goto_world","params":{"x":1.5,"y":-2},"brief_zh":"前进中"}\n```'
+        raw = '```json\n{"thought":"ok","action":"goto_world","params":{"x":1.5,"y":-2,},"brief_zh":"前进中"}\n```'
         parsed = parse_executive_decision(raw)
         self.assertEqual(parsed["action"], "goto_world")
         self.assertEqual(parsed["params"]["x"], 1.5)
+
+        # Action aliases: explore -> goto_frontier, goto(x,y) -> goto_world, move(bearing) -> goto_relative_anchored
+        self.assertEqual(parse_executive_decision('{"action":"explore","params":{}}')["action"], "goto_frontier")
+        self.assertEqual(parse_executive_decision('{"action":"goto","params":{"x":1,"y":2}}')["action"], "goto_world")
+        self.assertEqual(parse_executive_decision('{"action":"move","params":{"bearing_deg":30,"dist_m":2}}')["action"], "goto_relative_anchored")
+        self.assertEqual(parse_executive_decision('{"action":"turn","params":{"direction":"left"}}')["action"], "turn_and_look")
+
+    def test_wait_segment_ignores_stale_previous_arrived_state_and_fires_lookahead(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeNavService()
+        # Simulate stale last_step="arrived" left over from previous segment while mode="goto"
+        svc.mode = "goto"
+        svc.last_step = {"state": "arrived"}
+        svc.pose = {"xy_m": [0.0, 0.0], "theta_rad": 0.0}
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=False, lookahead_enabled=True, lookahead_progress=0.70),
+            llm_caller=lambda *a: ('{"action":"wait","params":{}}', {}),
+        )
+        epoch = bb.bump_epoch("test")
+
+        def _walk() -> None:
+            time.sleep(0.85)
+            with svc.lock:
+                svc.pose = {"xy_m": [3.7, 0.0], "theta_rad": 0.0}
+
+        threading.Thread(target=_walk, daemon=True).start()
+        outcome = ex._wait_segment_with_lookahead(epoch, (0.0, 0.0), [5.0, 0.0], start_event_seq=10)
+        self.assertEqual(outcome["reason"], "lookahead")
 
     def test_idle_patrol_requires_navmesh_running_and_ray_clamp_fallback(self) -> None:
         bb = BodyBlackboard()

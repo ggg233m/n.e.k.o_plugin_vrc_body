@@ -33,39 +33,34 @@ from .nav_semantic_vlm import load_dotenv_file
 
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_LINE_COMMENT_RE = re.compile(r"(?m)(?<!:)//[^\n]*$")
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
-# 字节恒定系统提示词：最大化云端 KV Prefix Cache 命中率。
+# 字节恒定系统提示词：最大化云端 KV Prefix Cache 命中率；绝不包含 // 注释避免模型模仿导致 JSON 解析失败。
 EXECUTIVE_SYSTEM_PROMPT = (
     "You are the embodied spatial executive planner for a VRChat avatar named Ranran.\n"
     "You control locomotion and spatial exploration in the nav_map_xy_world_m 2D plane (x, y).\n"
-    "Action selection priority (CRITICAL):\n"
+    "Action selection priority:\n"
     "1. Prefer goto_landmark (listed entity_id/query), goto_frontier (listed frontier_id), or goto_zone (listed zone_id) "
     "whenever a listed map target fits the goal.\n"
-    "2. Only use goto_world(x, y) with coordinates explicitly given in LOCAL_MAP / FRONTIERS / RECOVERY_OPTIONS — "
-    "NEVER invent arbitrary unmapped (x, y) coordinates by guessing from the camera photo.\n"
-    "3. To walk toward something visible in the camera that has no listed landmark/frontier yet, use "
+    "2. Only use goto_world(x, y) with coordinates explicitly listed in LOCAL_MAP / FRONTIERS / RECOVERY_OPTIONS — "
+    "NEVER invent arbitrary unmapped (x, y) coordinates from the camera photo.\n"
+    "3. To walk toward something visible in the camera with no listed landmark/frontier yet, use "
     "goto_relative_anchored(bearing_deg, dist_m) (bearing_deg > 0 is LEFT, < 0 is RIGHT, dist_m 1.5-3.5).\n"
-    "4. If blocked in one direction, try a listed frontier or turn_and_look toward an open area; avoid repeating the same blocked move.\n\n"
-    "Respond with ONE strict JSON object (no extra commentary):\n"
-    "{\n"
-    '  "thought": "brief spatial reasoning <= 120 chars",\n'
-    '  "action": "goto_world | goto_landmark | goto_frontier | goto_zone | goto_relative_anchored | follow_player | turn_and_look | express | finish | ask_help | wait",\n'
-    '  "params": {\n'
-    '    // goto_world: {"x": float, "y": float, "label": str}\n'
-    '    // goto_landmark: {"entity_id": str, "query": str}\n'
-    '    // goto_frontier: {"frontier_id": str}\n'
-    '    // goto_zone: {"zone_id": str}\n'
-    '    // goto_relative_anchored: {"bearing_deg": float, "dist_m": float}\n'
-    '    // follow_player: {"target": str, "approach_once": bool}\n'
-    '    // turn_and_look: {"direction": "left"|"right"|"around", "deg": float}\n'
-    '    // express: {"motion_prompt": "A person ... (10-18 English words)"}\n'
-    '    // finish: {"summary_zh": "简短中文结果", "speak": true|false}\n'
-    '    // ask_help: {"reason_zh": "简短中文求助原因"}\n'
-    '    // wait: {"seconds": float}\n'
-    "  },\n"
-    '  "brief_zh": "给上层聊天大脑看的极短中文现状(<=45字，例如：正绕过圣诞树去灯笼出发点，还差约4米)",\n'
-    '  "speak_zh": "可选：仅在到达/卡死/发现非常新鲜的事时写一句自然短述，普通行进留空字符串"\n'
-    "}"
+    "4. If blocked in one direction, pick another listed frontier or turn_and_look toward an open area.\n\n"
+    "Allowed action names and params:\n"
+    "- goto_world: {x, y, label}\n"
+    "- goto_landmark: {entity_id, query}\n"
+    "- goto_frontier: {frontier_id}\n"
+    "- goto_zone: {zone_id}\n"
+    "- goto_relative_anchored: {bearing_deg, dist_m}\n"
+    "- follow_player: {target, approach_once}\n"
+    "- turn_and_look: {direction: left|right|around, deg}\n"
+    "- express: {motion_prompt: 10-18 word English 'A person ...' full-body motion}\n"
+    "- finish: {summary_zh, speak}\n"
+    "- ask_help: {reason_zh}\n"
+    "- wait: {seconds}\n\n"
+    "Output ONLY one valid JSON object with keys: thought, action, params, brief_zh (<=45 Chinese chars), speak_zh (empty string unless arriving/stuck/notable discovery)."
 )
 
 
@@ -163,8 +158,41 @@ def anchor_relative_to_world(
     return (round(tx, 3), round(ty, 3))
 
 
+def normalize_executive_action(action: str, params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """将模型常见同义动作名（``goto`` / ``explore`` / ``move`` / ``turn`` / ``done``）无损归一化为标准原语。"""
+    act = str(action or "wait").strip().lower()
+    p = dict(params) if isinstance(params, Mapping) else {}
+    if act in ("explore", "wander", "roam", "patrol"):
+        return "goto_frontier", p
+    if act in ("goto", "move", "walk", "navigate", "go", "approach"):
+        if p.get("frontier_id") or p.get("frontier"):
+            if "frontier_id" not in p:
+                p["frontier_id"] = p.get("frontier")
+            return "goto_frontier", p
+        if p.get("zone_id") or p.get("zone"):
+            if "zone_id" not in p:
+                p["zone_id"] = p.get("zone")
+            return "goto_zone", p
+        if p.get("x") is not None and p.get("y") is not None:
+            return "goto_world", p
+        if p.get("entity_id") or p.get("query") or p.get("landmark"):
+            if "query" not in p and p.get("landmark"):
+                p["query"] = p.get("landmark")
+            return "goto_landmark", p
+        if p.get("bearing_deg") is not None or p.get("direction") is not None or p.get("dist_m") is not None:
+            return "goto_relative_anchored", p
+        if p.get("player") or p.get("target"):
+            return "follow_player", p
+        return "goto_frontier", p
+    if act in ("turn", "look", "look_around", "rotate", "scan"):
+        return "turn_and_look", p
+    if act in ("stop", "done", "complete", "arrived"):
+        return "finish", p
+    return act, p
+
+
 def parse_executive_decision(raw_text: str) -> dict[str, Any]:
-    """从模型文本回复中提取结构化 JSON 决策（容错 Markdown 代码围栏）。"""
+    """从模型文本回复中提取结构化 JSON 决策（容错代码围栏、行注释、尾逗号与同义动作名）。"""
     text = str(raw_text or "").strip()
     if not text:
         raise ValueError("empty_executive_response")
@@ -175,13 +203,20 @@ def parse_executive_decision(raw_text: str) -> dict[str, Any]:
         end = candidate.rfind("}")
         if start >= 0 and end > start:
             candidate = candidate[start : end + 1]
-    parsed = json.loads(candidate)
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        cleaned = _TRAILING_COMMA_RE.sub(r"\1", _LINE_COMMENT_RE.sub("", candidate))
+        parsed = json.loads(cleaned)
     if not isinstance(parsed, dict):
         raise ValueError("executive_response_not_object")
-    action = str(parsed.get("action") or "wait").strip().lower()
-    params = parsed.get("params")
-    if not isinstance(params, dict):
-        params = {}
+    raw_params = parsed.get("params")
+    if not isinstance(raw_params, dict):
+        raw_params = {
+            k: v for k, v in parsed.items()
+            if k not in ("thought", "action", "params", "brief_zh", "speak_zh")
+        }
+    action, params = normalize_executive_action(str(parsed.get("action") or "wait"), raw_params)
     return {
         "thought": str(parsed.get("thought") or "").strip()[:180],
         "action": action,
@@ -625,9 +660,10 @@ class EmbodiedExecutive:
             try:
                 decision = parse_executive_decision(raw_text)
             except Exception as exc:  # noqa: BLE001
+                preview = " ".join(str(raw_text or "").split())[:60]
                 step_history.append(f"step{step}: parse_error({type(exc).__name__})")
                 self._append_trace(goal.epoch, step, model, effort, latency_ms,
-                                   "parse_error", None, False, str(exc)[:80], "")
+                                   "parse_error", None, False, f"{str(exc)[:48]} | raw={preview}", "")
                 continue
 
             action = decision["action"]
@@ -646,6 +682,7 @@ class EmbodiedExecutive:
                     "step": step,
                 })
 
+            nav_ev_before = self._read_nav_event_seq()
             exec_res = self._dispatch_action(action, params, pose_capture)
             target_xy = exec_res.get("target_xy")
             ok = bool(exec_res.get("ok"))
@@ -699,7 +736,9 @@ class EmbodiedExecutive:
                 continue
 
             if exec_res.get("is_move") and ok:
-                seg_outcome = self._wait_segment_with_lookahead(goal.epoch, cur_xy, target_xy)
+                seg_outcome = self._wait_segment_with_lookahead(
+                    goal.epoch, cur_xy, target_xy, start_event_seq=nav_ev_before
+                )
                 end_xy = seg_outcome.get("end_xy")
                 moved_m = self._xy_dist(cur_xy, end_xy)
                 step_history.append(
@@ -999,13 +1038,29 @@ class EmbodiedExecutive:
 
         return {"ok": False, "reason": f"unknown_action:{action}", "target_xy": None, "is_move": False}
 
+    def _read_nav_event_seq(self) -> int:
+        try:
+            nav = getattr(self.service, "navmesh", None)
+            if nav is not None and callable(getattr(nav, "event_seq", None)):
+                return int(nav.event_seq())
+        except Exception:  # noqa: BLE001
+            pass
+        return -1
+
     def _wait_segment_with_lookahead(
         self,
         epoch: int,
         start_xy: tuple[float, float] | None,
         target_xy: Any,
+        *,
+        start_event_seq: int = -1,
     ) -> dict[str, Any]:
-        """以 5 Hz 跟踪航段进度；在 70% 进度或距目标 <= 1.2 m 时提前返回触发边走边算。"""
+        """以 5 Hz 跟踪航段进度；在 70% 进度或距目标 <= 1.2 m 时提前返回触发边走边算。
+
+        关键防误判：新下发 ``goto_*`` 后的前 0.6 s 内，10 Hz 控制环可能还没来得及刷新上一航段遗留的
+        ``last_step.state == "arrived"``；必须等控制环进入新航段（或 ``event_seq`` 递增）再判终态，
+        避免 0.2 s 内误判已到达导致连发 API 且 Lookahead 永不触发。
+        """
         tgt: tuple[float, float] | None = None
         if isinstance(target_xy, (list, tuple)) and len(target_xy) >= 2:
             try:
@@ -1016,6 +1071,7 @@ class EmbodiedExecutive:
         started = time.monotonic()
         deadline = started + float(self.settings.segment_wait_timeout_s)
         latest_xy = start_xy
+        saw_active_motion = False
 
         while time.monotonic() < deadline:
             if not self._is_epoch_current(epoch):
@@ -1039,10 +1095,18 @@ class EmbodiedExecutive:
             last_step = st.get("last_step") if isinstance(st.get("last_step"), Mapping) else {}
             step_state = str(last_step.get("state") or "").strip().lower()
             elapsed = time.monotonic() - started
+            if mode != "idle" or step_state in ("moving", "turn", "rotate", "align_landmark", "follow"):
+                saw_active_motion = True
 
-            if mode == "idle" and elapsed >= 0.4:
+            cur_ev_seq = self._read_nav_event_seq()
+            new_nav_event = start_event_seq >= 0 and cur_ev_seq > start_event_seq
+
+            if mode == "idle" and (saw_active_motion or new_nav_event or elapsed >= 0.6):
                 return {"reason": step_state or "idle", "end_xy": latest_xy}
-            if step_state in ("arrived", "arrived_view", "failed", "blocked", "cancelled", "stuck"):
+            if (
+                step_state in ("arrived", "arrived_view", "failed", "blocked", "cancelled", "stuck")
+                and (new_nav_event or (elapsed >= 0.6 and (mode == "idle" or step_state != "arrived")))
+            ):
                 return {"reason": step_state, "end_xy": latest_xy}
 
             if latest_xy is not None and tgt is not None:
@@ -1057,7 +1121,7 @@ class EmbodiedExecutive:
                 )
                 if (
                     self.settings.lookahead_enabled
-                    and total_dist >= 2.2
+                    and total_dist >= 2.0
                     and elapsed >= 0.8
                     and (progress >= self.settings.lookahead_progress or rem <= self.settings.lookahead_remaining_m)
                 ):
@@ -1104,7 +1168,7 @@ class EmbodiedExecutive:
         if not endpoint:
             raise RuntimeError("executive_base_url_missing")
 
-        def _post(include_effort: bool) -> tuple[str, dict[str, Any]]:
+        def _post(*, include_effort: bool, include_json_mode: bool) -> tuple[str, dict[str, Any]]:
             eff = str(reasoning_effort or "").strip().lower()
             has_thinking = include_effort and bool(eff) and eff not in ("none", "off", "disabled")
             # 思考模式下很多兼容端点把 reasoning_content 计入 max_tokens：360 会把正文截成空串。
@@ -1115,6 +1179,8 @@ class EmbodiedExecutive:
                 "temperature": 0.2,
                 "max_tokens": token_budget,
             }
+            if include_json_mode:
+                body["response_format"] = {"type": "json_object"}
             if has_thinking:
                 body["reasoning_effort"] = eff
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -1145,11 +1211,16 @@ class EmbodiedExecutive:
             return text, dict(payload.get("usage") or {})
 
         try:
-            return _post(include_effort=True)
+            return _post(include_effort=True, include_json_mode=True)
         except urllib.error.HTTPError as exc:
-            # 部分 OpenAI 兼容端点不支持 reasoning_effort 字段（返回 400），自动去字段重试一次。
-            if exc.code == 400 and reasoning_effort:
-                return _post(include_effort=False)
+            # 部分 OpenAI 兼容端点不支持 response_format 或 reasoning_effort（返回 400），逐级降级重试。
+            if exc.code == 400:
+                try:
+                    return _post(include_effort=False, include_json_mode=True)
+                except urllib.error.HTTPError as exc2:
+                    if exc2.code == 400:
+                        return _post(include_effort=False, include_json_mode=False)
+                    raise RuntimeError(f"http_{exc2.code}") from None
             raise RuntimeError(f"http_{exc.code}") from None
 
     def _append_trace(
