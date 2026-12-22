@@ -780,6 +780,12 @@ class BackendService:
                     "stereo_backend": self.navmesh.stereo_backend_status()}
         return self.navmesh.build_las2_aoti(force=bool(force))
 
+    def navmesh_recover_tracking(self, mode: str = "auto", reason: str = "manual") -> dict[str, Any]:
+        """从丢追/重定位失败状态恢复追踪（支持重新扫视重定位或原地归档重开定位段）。"""
+        if not self._started:
+            return {"ok": False, "reason": "backend_not_started"}
+        return self.navmesh.recover_tracking(mode=str(mode or "auto"), reason=str(reason or "manual"))
+
     def navmesh_semantic_landmarks(self, query: str | None = None, category: str | None = None,
                                    navigable_only: bool = False, include_overhead: bool = False,
                                    include_props: bool = True, affordance: str | None = None) -> dict[str, Any]:

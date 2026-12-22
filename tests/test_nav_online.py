@@ -5758,8 +5758,14 @@ class ExtremeHmdPoseGuardTest(unittest.TestCase):
         sens.last_hmd_position = np.array([0.55, 1.48, 0.0])
         self.assertEqual(nav._is_extreme_hmd_pose(r_stand, sens, 6.0), (True, "roomscale_offset"))
 
+        # 6b) 若在新 playspace 位置保持站直落地稳定 >= 3.0 s（如手动 Space Drag 拖出或 ARDY 重心迁移），自动重锚恢复建图
+        self.assertEqual(nav._is_extreme_hmd_pose(r_stand, sens, 7.5), (True, "roomscale_offset"))
+        self.assertEqual(nav._is_extreme_hmd_pose(r_stand, sens, 9.2), (False, None))
+        assert nav._hmd_standing_ref is not None
+        np.testing.assert_allclose(nav._hmd_standing_ref, [0.55, 1.48, 0.0])
+
         # 7) 缺失 last_hmd_position 的旧测试桩站立帧保持兼容放行
-        self.assertEqual(nav._is_extreme_hmd_pose(r_stand, SimpleNamespace(), 7.0), (False, None))
+        self.assertEqual(nav._is_extreme_hmd_pose(r_stand, SimpleNamespace(), 10.0), (False, None))
 
         # 8) status() 外显诊断计数与当前原因
         st = nav.status()

@@ -809,6 +809,11 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.service.navmesh_act(value)
             elif self.path == "/worldmodel/navmesh/cancel":
                 result = self.server.service.navmesh_cancel()
+            elif self.path == "/worldmodel/navmesh/recover":
+                result = self.server.service.navmesh_recover_tracking(
+                    mode=str(value.get("mode") or "auto"),
+                    reason=str(value.get("reason") or "http_manual"),
+                )
             elif self.path == "/worldmodel/navmesh/memory/update":
                 result = self.server.service.navmesh_memory_update(
                     value.get("world"), value.get("session"), value.get("label"), value.get("pinned"))

@@ -307,6 +307,11 @@ def rotation_angle_deg(R: np.ndarray) -> float:
     return math.degrees(math.acos(float(np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0))))
 
 
+def _rot_z_3x3(rad: float) -> np.ndarray:
+    c, s = math.cos(float(rad)), math.sin(float(rad))
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+
+
 @dataclass
 class _Node:
     R: np.ndarray            # 3×3 地图系朝向（来自 HMD，视为真值）
@@ -366,6 +371,7 @@ class LoopCloser:
         # PnP 过了、再比 HMD 朝向的每个候选：(b, a, 带符号 yaw 差°, 是否接受)。VRChat 自己转/传送了人
         # （重生点、传送门）而 HMD 不知道时，这里会出现一串同号的大偏差。
         self.yaw_checks: deque[tuple[int, int, float, bool]] = deque(maxlen=64)
+        self.last_reloc_reason: str | None = None
         self.orb = cv2.ORB_create(nfeatures=self.cfg.orb_features)
         # 外观候选（词袋）。默认关；开了但词汇树不存在也只是没有外观候选，回环照常跑。
         self._bow: Any = None
@@ -481,14 +487,18 @@ class LoopCloser:
         *,
         max_view_deg: float | None = None,
         min_inliers: int | None = None,
+        allow_yaw_offset: bool = True,
     ) -> dict[str, Any] | None:
         """只读全局重定位（用于跌出地图重生/传送后跨段找回已知坐标，不修改位姿图或 BoW）。
 
         忽略 ``min_path_m`` 与 ``outside_drift_radius``（重生后 DR 位移已失真），但完整保留
-        ``relative_pose``（内点数/覆盖率/重投影误差）、HMD 朝向门（``yaw_tol_deg``）与 ``max_offset_m``。
-        优先搜索 BoW 候选与早期出生点段关键帧。
+        ``relative_pose``（内点数/覆盖率/重投影误差）与 ``max_offset_m``。
+        先做严格 HMD 朝向门匹配（``yaw_err <= yaw_tol_deg``）；若失败且 ``allow_yaw_offset=True``，
+        再做纯视觉 BoW 兜底以兼容 VRChat 重生/键盘转向导致的 HMD 相对世界偏航跳变（严格要求
+        重力轴倾角误差与全 3D 旋转残差均 ``<= yaw_tol_deg`` 并提高内点/覆盖率门槛）。
         """
         if feat is None or not len(feat.des) or not self._order:
+            self.last_reloc_reason = "empty_features_or_map"
             return None
         c, s = self.cfg, self.cfg.world_scale
         min_inl = max(int(c.min_inliers), int(min_inliers) if min_inliers is not None else int(c.min_inliers))
@@ -497,6 +507,7 @@ class LoopCloser:
         fb_raw = R_b[:2, 0]
         fn = float(np.hypot(*fb_raw))
         if not math.isfinite(fn) or fn <= 1e-9:
+            self.last_reloc_reason = "invalid_hmd_heading"
             return None
         fb = fb_raw / fn
 
@@ -509,70 +520,136 @@ class LoopCloser:
             fa = na.R[:2, 0] / max(1e-9, float(np.hypot(*na.R[:2, 0])))
             return math.degrees(math.acos(float(np.clip(fa @ fb, -1.0, 1.0)))) <= mv_deg
 
-        cands: list[int] = []
-        seen: set[int] = set()
-        if self._bow_ready:
-            try:
-                ranked = self._bow.query(feat.des, top_n=max(32, int(c.bow_shortlist)))
-                for a, _score in ranked:
-                    ia = int(a)
-                    if ia not in seen and _eligible(ia) and _yaw_ok(ia):
-                        seen.add(ia)
-                        cands.append(ia)
-                        if len(cands) >= 16:
-                            break
-            except Exception:  # noqa: BLE001
-                self._bow_ready = False
-                self._bow_reason = "query_error"
+        def _collect_cands(*, filter_yaw: bool) -> list[int]:
+            out: list[int] = []
+            seen: set[int] = set()
+            if self._bow_ready:
+                try:
+                    ranked = self._bow.query(feat.des, top_n=max(32, int(c.bow_shortlist)))
+                    for a, _score in ranked:
+                        ia = int(a)
+                        if ia not in seen and _eligible(ia) and (not filter_yaw or _yaw_ok(ia)):
+                            seen.add(ia)
+                            out.append(ia)
+                            if len(out) >= 16:
+                                break
+                except Exception:  # noqa: BLE001
+                    self._bow_ready = False
+                    self._bow_reason = "query_error"
 
-        # 优先加入出生点附近早期关键帧（重生最常回到开局出生点）
-        for a in self._order[:64]:
-            if a not in seen and _eligible(a) and _yaw_ok(a):
-                seen.add(a)
-                cands.append(a)
-                if len(cands) >= 24:
-                    break
+            # 优先加入出生点附近早期关键帧（重生最常回到开局出生点）
+            for a in self._order[:64]:
+                if a not in seen and _eligible(a) and (not filter_yaw or _yaw_ok(a)):
+                    seen.add(a)
+                    out.append(a)
+                    if len(out) >= 24:
+                        break
 
-        if len(cands) < 32 and len(self._order) > 64:
-            rest = [a for a in self._order[64:] if a not in seen and _eligible(a) and _yaw_ok(a)]
-            need = 32 - len(cands)
-            if len(rest) > need:
-                step = len(rest) / float(need)
-                rest = [rest[int(i * step)] for i in range(need)]
-            cands.extend(rest)
+            if len(out) < 32 and len(self._order) > 64:
+                rest = [a for a in self._order[64:] if a not in seen and _eligible(a) and (not filter_yaw or _yaw_ok(a))]
+                need = 32 - len(out)
+                if len(rest) > need:
+                    step = len(rest) / float(need)
+                    rest = [rest[int(i * step)] for i in range(need)]
+                out.extend(rest)
+            return out
 
-        best: tuple[tuple[int, float], dict[str, Any]] | None = None
-        for a in cands:
+        def _build_match(a: int, rel: dict[str, Any], rot_err_deg: float, yaw_offset_rad: float) -> dict[str, Any] | None:
             na = self._nodes[a]
-            rel, _why = relative_pose(na.feat, feat, c)
-            if rel is None or int(rel.get("inliers", 0)) < min_inl:
-                continue
-            R_err = (na.R @ rel["R_ab"]).T @ R_b
-            yaw_err = rotation_angle_deg(R_err)
-            if not (np.isfinite(R_err).all() and math.isfinite(yaw_err) and yaw_err <= c.yaw_tol_deg):
-                continue
             t_ab = rel["t_ab"]
             off = float(np.hypot(*t_ab[:2]))
             if not (np.isfinite(t_ab).all() and math.isfinite(off) and off <= c.max_offset_m):
-                continue
+                return None
             z3 = na.R @ t_ab
             z = z3 if c.enable_z else z3[:2]
             sigma = (c.loop_sigma_m + c.loop_sigma_frac * float(np.linalg.norm(t_ab)) * s) / s
             if not (np.isfinite(z).all() and math.isfinite(sigma) and sigma > 0.0):
+                return None
+            return {
+                "a": int(a),
+                "z": np.asarray(z, float).copy(),
+                "sigma": float(sigma),
+                "inliers": int(rel["inliers"]),
+                "coverage": float(rel["coverage"]),
+                "reproj_px": float(rel["reproj_px"]),
+                "rot_err_deg": round(float(rot_err_deg), 2),
+                "offset_m": round(float(off * s), 3),
+                "yaw_offset_rad": float(yaw_offset_rad),
+                "yaw_offset_deg": round(math.degrees(float(yaw_offset_rad)), 2),
+            }
+
+        cands = _collect_cands(filter_yaw=True)
+        best: tuple[tuple[int, float], dict[str, Any]] | None = None
+        last_why = "no_yaw_candidates" if not cands else "no_pnp_match"
+        for a in cands:
+            na = self._nodes[a]
+            rel, why = relative_pose(na.feat, feat, c)
+            if rel is None or int(rel.get("inliers", 0)) < min_inl:
+                last_why = why if rel is None else "few_inliers"
+                continue
+            R_err = (na.R @ rel["R_ab"]).T @ R_b
+            yaw_err = rotation_angle_deg(R_err)
+            if not (np.isfinite(R_err).all() and math.isfinite(yaw_err) and yaw_err <= c.yaw_tol_deg):
+                last_why = "yaw_mismatch"
+                continue
+            cand_m = _build_match(a, rel, yaw_err, 0.0)
+            if cand_m is None:
+                last_why = "too_far"
                 continue
             key = (int(rel["inliers"]), -float(rel["reproj_px"]))
             if best is None or key > best[0]:
-                best = (key, {
-                    "a": int(a),
-                    "z": np.asarray(z, float).copy(),
-                    "sigma": float(sigma),
-                    "inliers": int(rel["inliers"]),
-                    "coverage": float(rel["coverage"]),
-                    "reproj_px": float(rel["reproj_px"]),
-                    "rot_err_deg": round(float(yaw_err), 2),
-                    "offset_m": round(float(off * s), 3),
-                })
-        return None if best is None else best[1]
+                best = (key, cand_m)
+        if best is not None:
+            self.last_reloc_reason = "ok"
+            return best[1]
+
+        if not allow_yaw_offset:
+            self.last_reloc_reason = last_why
+            return None
+
+        # Pass 2：容忍 VRChat 重生/键盘转向导致的纯竖轴偏航偏移（更严格 PnP 内点、重投影与重力轴倾角校验）
+        yaw_cands = _collect_cands(filter_yaw=False)
+        if not yaw_cands:
+            self.last_reloc_reason = "no_candidates"
+            return None
+        strict_inl = max(min_inl, 55 if min_inliers is None else min_inl)
+        strict_reproj = min(float(c.reproj_px), 2.4)
+        strict_cov = max(float(c.min_coverage), 0.15)
+        for a in yaw_cands:
+            na = self._nodes[a]
+            rel, why = relative_pose(na.feat, feat, c)
+            if rel is None:
+                last_why = why
+                continue
+            if (int(rel.get("inliers", 0)) < strict_inl
+                    or float(rel.get("reproj_px", 99.0)) > strict_reproj
+                    or float(rel.get("coverage", 0.0)) < strict_cov):
+                last_why = "weak_yaw_free_match"
+                continue
+            R_map_b = na.R @ rel["R_ab"]
+            R_delta = R_map_b @ R_b.T
+            if not np.all(np.isfinite(R_delta)):
+                continue
+            tilt_err = math.degrees(math.acos(float(np.clip(R_delta[2, 2], -1.0, 1.0))))
+            delta_yaw = math.atan2(float(R_delta[1, 0]), float(R_delta[0, 0]))
+            R_aligned = _rot_z_3x3(delta_yaw) @ R_b
+            full_err = rotation_angle_deg(R_aligned.T @ R_map_b)
+            if not (math.isfinite(tilt_err) and math.isfinite(full_err)
+                    and tilt_err <= c.yaw_tol_deg and full_err <= c.yaw_tol_deg):
+                last_why = "tilt_mismatch"
+                continue
+            cand_m = _build_match(a, rel, full_err, delta_yaw)
+            if cand_m is None:
+                last_why = "too_far"
+                continue
+            key = (int(rel["inliers"]), -float(rel["reproj_px"]))
+            if best is None or key > best[0]:
+                best = (key, cand_m)
+        if best is not None:
+            self.last_reloc_reason = "ok_yaw_aligned"
+            return best[1]
+        self.last_reloc_reason = last_why
+        return None
 
     def attach_relocalized(
         self,

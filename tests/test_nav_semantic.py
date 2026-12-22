@@ -4245,6 +4245,100 @@ def test_fall_detection_respawn_relocalize_and_hazard_stamp(monkeypatch: pytest.
     assert nav._fall_active is False and nav._respawn_count == 2
 
 
+def test_yaw_offset_relocalize_recover_tracking_and_close_wall_bump(monkeypatch: pytest.MonkeyPatch) -> None:
+    """回归：VRChat 重生/键盘转向引入偏航偏移时 relocalize Pass 2 仍可对齐找回；recover_tracking 可解开失败锁；0.7~1.2 m 慢速贴墙也能触发碰壁停车。"""
+    import math
+    from unittest import mock
+    import backend.nav_loop as nl
+    from backend.nav_grid import FREE, GridMeta, NavGrid
+    from backend.nav_loop import KeyframeFeatures, LoopCloser, LoopConfig, _rot_z_3x3
+    from backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    def _feat() -> KeyframeFeatures:
+        des = np.ones((70, 32), dtype=np.uint8)
+        uv = np.zeros((70, 2), dtype=np.float32)
+        xyz = np.ones((70, 3), dtype=np.float32)
+        return KeyframeFeatures(uv=uv, des=des, xyz=xyz, des3d=des.copy(),
+                                K=np.eye(3, dtype=np.float32), size=(160, 90), eye_y=0.0)
+
+    # 1) VRChat 重生/手动键盘转向导致 HMD 相对地图偏航旋转 120°：Pass 1 拒掉后 Pass 2 纯竖轴偏航对齐成功
+    lc = LoopCloser(LoopConfig(world_scale=1.0, bow_vocab="", bow_candidates=0, min_inliers=20))
+    T0 = np.eye(4)
+    f0 = _feat()
+    lc.add_keyframe(0, T0, 0.0, f0)
+    yaw_shift = math.radians(120.0)
+    T_rotated = np.eye(4)
+    T_rotated[:3, :3] = _rot_z_3x3(-yaw_shift)  # HMD 指向 -120°，视觉实际正对地图 0°（需 +120° 对齐）
+    T_rotated[0, 3] = 15.0
+    monkeypatch.setattr(
+        nl, "relative_pose",
+        lambda fa, fb, cfg: (
+            {"R_ab": np.eye(3), "t_ab": np.array([0.2, 0.1, 0.0]), "inliers": 72, "coverage": 0.35, "reproj_px": 1.1},
+            "ok",
+        ) if fa is f0 else (None, "few_matches"),
+    )
+    match = lc.relocalize(T_rotated, _feat())
+    assert match is not None and match["a"] == 0
+    assert lc.last_reloc_reason == "ok_yaw_aligned"
+    assert abs(float(match["yaw_offset_deg"]) - 120.0) < 0.5
+
+    # 非纯偏航（绕 X 轴歪 25°）必须被 Pass 2 拒绝
+    a_tilt = math.radians(25.0)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(a_tilt), -math.sin(a_tilt)], [0.0, math.sin(a_tilt), math.cos(a_tilt)]])
+    T_tilted = T_rotated.copy()
+    T_tilted[:3, :3] = rx @ T_rotated[:3, :3]
+    assert lc.relocalize(T_tilted, _feat()) is None
+    assert lc.last_reloc_reason == "tilt_mismatch"
+
+    # 2) recover_tracking(mode="relocalize") 解锁 respawn_reloc_failed 并清 HMD 参考
+    now_t = [100.0]
+    moves: list[tuple[float, int]] = []
+    nav = OnlineNavigator(
+        motion_history=lambda: [], send_move=lambda f, ms: moves.append((f, ms)),
+        send_turn=lambda _r: None, stop_motion=lambda: None, drive_block_reason=lambda: None,
+        cfg=OnlineNavConfig(stereo_prewarm=False, loop_closure=False, world_scale=1.0, bump_barrier_detect=True),
+        clock=lambda: now_t[0],
+    )
+    nav.loops = lc
+    nav.mapper.add_keyframe(0, np.zeros((1, 3), np.float32), np.eye(4))
+    nav._respawn_reloc_failed = True
+    nav._hmd_standing_ref = np.array([0.0, 1.5, 0.0])
+    with mock.patch.object(OnlineNavigator, "running", new_callable=mock.PropertyMock, return_value=True):
+        res_reloc = nav.recover_tracking(mode="relocalize", reason="test_ui")
+    assert res_reloc["ok"] is True and res_reloc["mode"] == "relocalize"
+    assert nav._respawn_reloc_failed is False and nav._respawn_reloc_pending is True
+    assert nav._hmd_standing_ref is None
+
+    # 3) 0.7~1.2 m 近墙慢速推墙（avoid_slow 压低 forward 至 0.18、碰撞体微滑 v_cur=0.14）同样触发 bump_barrier 并立即归零 forward
+    nav._respawn_reloc_pending = False
+    nav._respawn_reloc_failed = False
+    g = np.full((60, 60), FREE, dtype=np.uint8)
+    nav.session.ng = NavGrid(g, GridMeta(resolution_m=0.1, origin_xy_m=(0.0, 0.0), world_scale=1.0))
+    nav.session.mode = "goto"
+    nav._near = False
+    nav._clearance = (0.95, 2.0, 2.0)  # 旧版要求 dc >= 1.2，这里故意落在 0.95 m 盲区
+    nav._floor_safe = (True, 180, 0, False)
+    nav.dr._v = np.array([0.14, 0.0], dtype=float)  # 旧版要求 v_cur < 0.08，这里故意模拟贴墙微滑
+    nav._est = lambda offset=None: {"state": "localized", "xy": (3.0, 3.0), "theta": 0.0, "sigma_m": 0.1}  # type: ignore[method-assign]
+    monkeypatch.setattr(nav.session, "step", lambda _est, local_stop=False: {"state": "following", "forward": 0.45, "turn_rate": 0.0})
+    monkeypatch.setattr(nav, "_request_map_update", lambda: None)
+
+    moves.clear()
+    seen_added: list[object] = []
+    trigger_moves_delta: int | None = None
+    for i in range(12):
+        now_t[0] = 200.0 + i * 0.2
+        nav._stereo_at = now_t[0]
+        before_m = len(moves)
+        nav._control_tick(now_t[0])
+        if nav._last_step.get("bump_barrier_added") is not None:
+            seen_added.append(nav._last_step["bump_barrier_added"])
+            trigger_moves_delta = len(moves) - before_m
+    assert len(nav.session._bump_barriers) == 1
+    assert len(seen_added) == 1
+    assert trigger_moves_delta == 0  # 触发碰壁那一拍必须立刻归零前推，不再继续顶墙
+
+
 def test_explore_reports_start_unknown_on_isolated_walked_unk_island() -> None:
     """复现 s4：冷启动重复 (0, 0) walked 点在 UNK 盲区造出 1 格 center 孤岛时仍报 start_unknown 并记录 frontiers 耗时。"""
     from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid

@@ -7,7 +7,7 @@ const headers = token ? {"X-Neko-Backend-Token": token} : {};
 const $ = (id) => document.getElementById(id);
 const num = (v, d = 2) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : "—";
 
-let meta = null, view = null, pending = null, lastPng = null, pollBusy = false, las2RestartBusy = false, las2AotiBuildBusy = false, ardyToggleBusy = false;
+let meta = null, view = null, pending = null, lastPng = null, pollBusy = false, las2RestartBusy = false, las2AotiBuildBusy = false, ardyToggleBusy = false, recoverBusy = false;
 let lastStereoBackend = null, lastArdyStatus = null;
 let semData = {entities: [], frontiers: [], active_landmark: null}, semRev = -1, semInitChecked = false, navRunning = false;
 const SEM_COLORS = {hazard_zone: "#f54137", soft_ground: "#6baf73", mirror: "#28dcf5",
@@ -213,6 +213,38 @@ $("record").onchange = () => { $("recordImages").disabled = !$("record").checked
 $("stop").onclick = () => act("停止", "/worldmodel/navmesh/stop");
 $("explore").onclick = () => act("探索", "/worldmodel/navmesh/explore");
 $("cancel").onclick = () => act("取消目标", "/worldmodel/navmesh/cancel");
+if ($("relocTracking")) {
+  $("relocTracking").onclick = async () => {
+    if (recoverBusy) return;
+    recoverBusy = true;
+    $("relocTracking").disabled = true;
+    try {
+      const res = await act("重新重定位", "/worldmodel/navmesh/recover", {mode: "relocalize", reason: "navmesh_ui_reloc"});
+      if (res && res.ok !== false) {
+        $("msg").textContent = "已重新开始 14 秒原地扫视视觉重定位（若已在未建图区域，请点「恢复追踪（重开段）」）。";
+      }
+    } finally {
+      recoverBusy = false;
+      poll();
+    }
+  };
+}
+if ($("recoverTracking")) {
+  $("recoverTracking").onclick = async () => {
+    if (recoverBusy) return;
+    recoverBusy = true;
+    $("recoverTracking").disabled = true;
+    try {
+      const res = await act("恢复追踪（重开段）", "/worldmodel/navmesh/recover", {mode: "restart_session", reason: "navmesh_ui_restart"});
+      if (res && res.ok !== false) {
+        $("msg").textContent = "正在归档旧会话并在当前安全位置重建定位段，请稍候 1~2 秒恢复追踪。";
+      }
+    } finally {
+      recoverBusy = false;
+      poll();
+    }
+  };
+}
 if ($("relaunchLas2")) {
   $("relaunchLas2").onclick = async () => {
     if (las2RestartBusy) return;
@@ -369,7 +401,37 @@ function render(s, auto, ardy) {
   $("mode").textContent = s.mode || "—";
   const p = s.pose;
   $("pose").textContent = p ? `x ${num(p.xy_m[0])}  y ${num(p.xy_m[1])}  θ ${num(p.theta_rad * 180 / Math.PI, 0)}°  σ ${num(p.sigma_m)}` : "—";
-  $("poseState").textContent = s.pose_state || "—";
+  const resp = s.respawn || null;
+  const poseReason = s.pose_reason || (resp && resp.state === "failed" ? "respawn_reloc_failed" : (resp && resp.state === "relocalizing" ? "respawn_relocalizing" : null));
+  const trackingLost = Boolean(running && (s.pose_state !== "localized" || poseReason === "respawn_reloc_failed" || poseReason === "respawn_relocalizing"));
+  if (s.recovering) {
+    flag($("poseState"), "正在恢复追踪（重开定位段）…", "warn");
+  } else if (poseReason === "respawn_reloc_failed") {
+    const probes = resp && resp.probes != null ? ` · 已试 ${resp.probes} 次` : "";
+    const why = resp && resp.last_reason ? `（${resp.last_reason}）` : "";
+    flag($("poseState"), `丢追（重定位失败${probes}${why}）`, "bad");
+  } else if (poseReason === "respawn_relocalizing") {
+    const probes = resp && resp.probes != null ? ` · 已试 ${resp.probes} 次` : "";
+    flag($("poseState"), `重定位中（原地扫视${probes}）`, "warn");
+  } else if (s.pose_state === "localized") {
+    const yawOff = Number(s.map_yaw_offset_deg || 0);
+    const offNote = Math.abs(yawOff) >= 0.5 ? ` · 偏航对齐 ${yawOff > 0 ? "+" : ""}${num(yawOff, 1)}°` : "";
+    flag($("poseState"), `localized${offNote}`, "ok");
+  } else {
+    flag($("poseState"), poseReason ? `${s.pose_state || "unknown"}（${poseReason}）` : (s.pose_state || "—"), running ? "warn" : "ok");
+  }
+  const relocBtn = $("relocTracking");
+  if (relocBtn) {
+    const showReloc = Boolean(running && (poseReason === "respawn_reloc_failed" || poseReason === "respawn_relocalizing"));
+    relocBtn.style.display = showReloc ? "" : "none";
+    relocBtn.disabled = Boolean(recoverBusy || s.recovering || poseReason === "respawn_relocalizing");
+  }
+  const recBtn = $("recoverTracking");
+  if (recBtn) {
+    recBtn.style.display = (trackingLost || s.recovering) ? "" : "none";
+    recBtn.disabled = Boolean(recoverBusy || s.recovering);
+    recBtn.classList.toggle("primary", Boolean(trackingLost && !s.recovering));
+  }
   $("goal").textContent = s.goal_xy_m ? `${num(s.goal_xy_m[0])}, ${num(s.goal_xy_m[1])}` : "—";
   $("odo").textContent = `${num(s.odometry_distance_m, 1)} m / ${s.osc_samples ?? 0}`;
   // 静默封顶：VelocityX/Z 无心跳，丢包丢掉"停下"那个 0 包时，最后一个速度不能被永远积分。

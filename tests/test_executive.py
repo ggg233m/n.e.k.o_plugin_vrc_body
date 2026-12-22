@@ -463,6 +463,55 @@ class ExecutiveTests(unittest.TestCase):
         finally:
             ex.stop()
 
+    def test_finish_and_blocked_immediately_cancel_active_navmesh_goto(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeNavService()
+        svc.mode = "goto"
+        svc.last_step = {"state": "blocked", "reason": "goal_too_narrow"}
+        done = threading.Event()
+        turn_i = [0]
+
+        def _llm(*args):
+            turn_i[0] += 1
+            if turn_i[0] == 1:
+                return json.dumps({
+                    "action": "goto_world",
+                    "params": {"x": 5.8, "y": -2.0},
+                    "brief_zh": "靠近木墙",
+                }), {}
+            done.set()
+            return json.dumps({
+                "action": "finish",
+                "params": {"summary_zh": "已到木墙边停下", "speak": False},
+                "brief_zh": "停下观察",
+            }), {}
+
+        # 模拟 navmesh_goto 后仍停留在 mode=goto + blocked（底层正试图绕障/挤墙）
+        def _goto_sticks(x, y, clamp=False):
+            with svc.lock:
+                svc.mode = "goto"
+                svc.goal_xy = [float(x), float(y)]
+                svc.last_step = {"state": "blocked", "reason": "goal_too_narrow"}
+            return {"ok": True, "mode": "goto", "goal_xy_m": [float(x), float(y)]}
+
+        svc.navmesh_goto = _goto_sticks  # type: ignore[method-assign]
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=False, lookahead_enabled=False),
+            llm_caller=_llm,
+        )
+        try:
+            ex.submit_goal("去木墙边看看", source="idle_patrol", max_steps=3)
+            self.assertTrue(done.wait(timeout=4.0))
+            time.sleep(0.15)
+            # blocked 退出等待 + finish 终态均已调用 navmesh_cancel 停掉底层 goto
+            self.assertGreaterEqual(svc.cancel_count, 2)
+            self.assertGreaterEqual(svc.stop_count, 2)
+            self.assertEqual(svc.mode, "idle")
+        finally:
+            ex.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

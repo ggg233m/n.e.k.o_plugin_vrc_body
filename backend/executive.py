@@ -786,6 +786,7 @@ class EmbodiedExecutive:
                     backoff_s = min(180.0, 20.0 * (2 ** (self._consecutive_llm_errors - 1)))
                     self._llm_backoff_until = time.monotonic() + backoff_s
                 if self._is_epoch_current(goal.epoch):
+                    self._abort_nav_safely()
                     if goal.source == "idle_patrol":
                         # 闲时巡游超时静默退避，不要把“连不上云端”写进聊天简报污染正常陪聊。
                         self.blackboard.update_brief("当前在 VRChat 中待机。", locomotion_state="idle")
@@ -861,6 +862,8 @@ class EmbodiedExecutive:
                 self.blackboard.update_brief(brief_zh, locomotion_state=loco_state, pose=pose_capture)
 
             if action == "finish":
+                # 终态必须立刻取消底层仍在跑的 goto/escape，防止大脑已宣布“原地驻足”而底层仍持续挤墙。
+                self._abort_nav_safely()
                 summary = str(params.get("summary_zh") or speak_zh or brief_zh or f"完成了：{goal.intent}").strip()
                 should_speak = bool(params.get("speak", goal.source != "idle_patrol"))
                 with self._lock:
@@ -877,6 +880,7 @@ class EmbodiedExecutive:
                 return
 
             if action == "ask_help":
+                self._abort_nav_safely()
                 help_text = str(params.get("reason_zh") or speak_zh or brief_zh or "前面过不去，需要你帮我看看路线。").strip()
                 with self._lock:
                     self._pending_outcome_note = f"PREV_STEP_RESULT: asked_help({help_text[:80]})"
@@ -900,6 +904,7 @@ class EmbodiedExecutive:
                 )
 
             if action == "wait":
+                self._abort_nav_safely()
                 wait_s = max(0.2, min(5.0, float(params.get("seconds") or 1.0)))
                 self._sleep_abortable(wait_s, goal.epoch)
                 step_history.append(f"step{step}: wait({wait_s:.1f}s)")
@@ -932,6 +937,12 @@ class EmbodiedExecutive:
                 with self._lock:
                     self._pending_outcome_note = f"PREV_STEP_RESULT: {step_note}"
                 if seg_reason == "superseded":
+                    return
+                if seg_reason == "tracking_lost":
+                    self._abort_nav_safely()
+                    msg = "定位暂时丢失，正在等待重新定位。"
+                    if self._is_epoch_current(goal.epoch):
+                        self.blackboard.update_brief(msg, locomotion_state="idle")
                     return
                 if last_outcome_was_lookahead:
                     with self._lock:
@@ -966,8 +977,9 @@ class EmbodiedExecutive:
                         self._record_blocked_spot(float(target_xy[0]), float(target_xy[1]))
                 self._sleep_abortable(0.35, goal.epoch)
 
-        # 达到步数上限后平稳收尾
+        # 达到步数上限后平稳收尾，确保不再残留未完成的 navmesh goto 继续挤墙。
         if self._is_epoch_current(goal.epoch):
+            self._abort_nav_safely()
             done_msg = f"先走到这附近啦（{goal.intent[:24]}）。"
             self.blackboard.update_brief(done_msg, locomotion_state="idle")
             if goal.source != "idle_patrol":
@@ -1479,6 +1491,7 @@ class EmbodiedExecutive:
             return {"ok": bool(res.get("ok")), "reason": res.get("reason", ""), "target_xy": None, "is_move": True, "raw": res}
 
         if action == "turn_and_look":
+            self._abort_nav_safely()
             direction = str(params.get("direction") or "left").strip().lower()
             try:
                 deg = abs(float(params.get("deg", 180.0 if direction == "around" else 60.0)))
@@ -1559,9 +1572,17 @@ class EmbodiedExecutive:
                     pass
 
             mode = str(st.get("mode") or "idle").strip().lower()
+            pose_state = str(st.get("pose_state") or "").strip().lower()
+            drive_block = str(st.get("drive_block") or "").strip().lower()
             last_step = st.get("last_step") if isinstance(st.get("last_step"), Mapping) else {}
             step_state = str(last_step.get("state") or "").strip().lower()
             step_reason = str(last_step.get("reason") or "").strip().lower()
+            if (
+                (pose is None and pose_state == "unknown")
+                or step_state == "relocalizing"
+                or drive_block in ("falling", "respawn_reloc_failed", "respawn_relocalizing")
+            ):
+                return {"reason": "tracking_lost", "end_xy": latest_xy}
             elapsed = time.monotonic() - started
             if mode != "idle" or step_state in ("following", "moving", "turn", "rotate", "align_landmark", "follow"):
                 saw_active_motion = True
@@ -1575,6 +1596,9 @@ class EmbodiedExecutive:
                 step_state in ("arrived", "arrived_view", "failed", "blocked", "cancelled", "stuck")
                 and (new_nav_event or (elapsed >= 0.6 and (mode == "idle" or step_state != "arrived")))
             ):
+                # 受阻/失败时立刻停掉底层 goto，避免云端 LLM 思考下步的 5~10 秒内底层继续死顶墙体。
+                if mode != "idle" and step_state in ("failed", "blocked", "stuck"):
+                    self._abort_nav_safely()
                 return {"reason": step_reason if step_state == "blocked" else step_state, "end_xy": latest_xy}
 
             if latest_xy is not None and tgt is not None:
@@ -1598,6 +1622,7 @@ class EmbodiedExecutive:
 
             self._sleep_abortable(0.2, epoch)
 
+        self._abort_nav_safely()
         return {"reason": "segment_timeout", "end_xy": latest_xy}
 
     def _sleep_abortable(self, duration_s: float, epoch: int) -> None:
