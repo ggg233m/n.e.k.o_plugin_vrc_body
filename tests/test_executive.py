@@ -271,6 +271,55 @@ class ExecutiveTests(unittest.TestCase):
         self.assertEqual(parsed["action"], "goto_world")
         self.assertEqual(parsed["params"]["x"], 1.5)
 
+    def test_idle_patrol_requires_navmesh_running_and_ray_clamp_fallback(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeNavService()
+        svc.nav_running = False
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=True, idle_patrol_interval_s=0.1),
+            llm_caller=lambda *a: ('{"action":"wait","params":{"seconds":0.2},"brief_zh":"等"}', {}),
+        )
+        ex._next_idle_mono = 0.0
+        # NavMesh not running -> idle patrol MUST NOT trigger even when autonomy is armed
+        self.assertFalse(ex._should_start_idle_patrol())
+
+        # When navmesh_goto fails with no_reachable_point_toward_goal, goto_world & goto_relative_anchored fall back to ray clamp
+        svc.nav_running = True
+        svc.navmesh_goto = lambda x, y, clamp=False: {"ok": False, "reason": "no_reachable_point_toward_goal"}  # type: ignore[method-assign]
+        res_world = ex._dispatch_action("goto_world", {"x": 3.0, "y": 0.0}, {"x": 0.0, "y": 0.0, "yaw_deg": 0.0})
+        self.assertTrue(res_world["ok"])
+        self.assertEqual(res_world["reason"], "world_ray_clamp_fallback")
+
+        res_rel = ex._dispatch_action("goto_relative_anchored", {"bearing_deg": 15.0, "dist_m": 2.5}, {"x": 0.0, "y": 0.0, "yaw_deg": 0.0})
+        self.assertTrue(res_rel["ok"])
+        self.assertEqual(res_rel["reason"], "anchored_ray_clamp_fallback")
+
+    def test_idle_patrol_timeout_triggers_backoff_without_polluting_brief(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeNavService()
+        failed_once = threading.Event()
+
+        def _timeout_llm(*args):
+            failed_once.set()
+            raise TimeoutError("The read operation timed out")
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=False),
+            llm_caller=_timeout_llm,
+        )
+        try:
+            ex.submit_goal("自主闲逛", source="idle_patrol", max_steps=1)
+            self.assertTrue(failed_once.wait(timeout=2.0))
+            time.sleep(0.15)
+            self.assertGreater(ex._llm_backoff_until, time.monotonic())
+            self.assertNotIn("连不上云端", bb.snapshot()["body_brief"])
+        finally:
+            ex.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

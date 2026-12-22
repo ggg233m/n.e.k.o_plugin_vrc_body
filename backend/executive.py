@@ -37,11 +37,15 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 # 字节恒定系统提示词：最大化云端 KV Prefix Cache 命中率。
 EXECUTIVE_SYSTEM_PROMPT = (
     "You are the embodied spatial executive planner for a VRChat avatar named Ranran.\n"
-    "You control locomotion and spatial exploration via 3D world coordinates (x, y) in the nav_map_xy_world_m frame.\n"
-    "Always prefer explicit world coordinates (x, y), landmark entity_id/query, or frontier_id from the map summary "
-    "so 1-2s planning latency never causes heading drift.\n"
-    "Only use goto_relative_anchored when no landmark/frontier coordinate applies; bearing_deg > 0 means LEFT, < 0 means RIGHT.\n"
-    "Keep each step decisive and smooth. Avoid repeating a blocked direction twice.\n\n"
+    "You control locomotion and spatial exploration in the nav_map_xy_world_m 2D plane (x, y).\n"
+    "Action selection priority (CRITICAL):\n"
+    "1. Prefer goto_landmark (listed entity_id/query), goto_frontier (listed frontier_id), or goto_zone (listed zone_id) "
+    "whenever a listed map target fits the goal.\n"
+    "2. Only use goto_world(x, y) with coordinates explicitly given in LOCAL_MAP / FRONTIERS / RECOVERY_OPTIONS — "
+    "NEVER invent arbitrary unmapped (x, y) coordinates by guessing from the camera photo.\n"
+    "3. To walk toward something visible in the camera that has no listed landmark/frontier yet, use "
+    "goto_relative_anchored(bearing_deg, dist_m) (bearing_deg > 0 is LEFT, < 0 is RIGHT, dist_m 1.5-3.5).\n"
+    "4. If blocked in one direction, try a listed frontier or turn_and_look toward an open area; avoid repeating the same blocked move.\n\n"
     "Respond with ONE strict JSON object (no extra commentary):\n"
     "{\n"
     '  "thought": "brief spatial reasoning <= 120 chars",\n'
@@ -124,6 +128,8 @@ def resolve_executive_config(dotenv_path: str | Path | None = None) -> dict[str,
     effort = _pick("VRC_EXEC_REASONING_EFFORT", default="low")
     think_model = _pick("VRC_EXEC_THINK_MODEL", default=model)
     think_effort = _pick("VRC_EXEC_THINK_EFFORT", default="medium")
+    vision_raw = _pick("VRC_EXEC_VISION", default="1").lower()
+    vision_enabled = vision_raw not in ("0", "false", "no", "off")
     return {
         "base_url": base_url,
         "api_key": api_key,
@@ -131,6 +137,7 @@ def resolve_executive_config(dotenv_path: str | Path | None = None) -> dict[str,
         "reasoning_effort": effort,
         "think_model": think_model or model,
         "think_effort": think_effort,
+        "vision_enabled": "1" if vision_enabled else "0",
     }
 
 
@@ -184,13 +191,13 @@ def parse_executive_decision(raw_text: str) -> dict[str, Any]:
     }
 
 
-def _downscale_jpeg_b64(b64_data: str, *, max_width: int = 640, quality: int = 72) -> str:
-    """将截帧压缩到紧凑尺寸（~25–40 KB），降低云端上传与视觉编码延迟。"""
+def _downscale_jpeg_b64(b64_data: str, *, max_width: int = 512, quality: int = 65) -> str:
+    """将截帧压缩到紧凑尺寸（~15–30 KB），降低云端上传与视觉编码延迟。"""
     if not b64_data:
         return ""
     try:
         raw = base64.b64decode(b64_data)
-        if len(raw) <= 45_000:
+        if len(raw) <= 20_000:
             return b64_data
         import cv2  # noqa: PLC0415
         import numpy as np  # noqa: PLC0415
@@ -220,12 +227,14 @@ class ExecutiveSettings:
     lookahead_progress: float = 0.70
     lookahead_remaining_m: float = 1.2
     max_steps_per_goal: int = 15
-    step_timeout_s: float = 20.0
+    step_timeout_s: float = 30.0
+    think_timeout_s: float = 45.0
     segment_wait_timeout_s: float = 14.0
     stuck_steps_threshold: int = 2
     stuck_min_displacement_m: float = 0.35
-    frame_max_width: int = 640
-    jpeg_quality: int = 72
+    vision_enabled: bool = True
+    frame_max_width: int = 512
+    jpeg_quality: int = 65
 
 
 @dataclass
@@ -276,6 +285,8 @@ class EmbodiedExecutive:
         self._total_lookaheads: int = 0
         self._total_escalations: int = 0
         self._total_stale_drops: int = 0
+        self._consecutive_llm_errors: int = 0
+        self._llm_backoff_until: float = 0.0
         self._next_idle_mono: float = time.monotonic() + self.settings.idle_patrol_interval_s
 
         cfg = resolve_executive_config(dotenv_path)
@@ -285,6 +296,8 @@ class EmbodiedExecutive:
         self._reasoning_effort: str = cfg["reasoning_effort"]
         self._think_model: str = cfg["think_model"]
         self._think_effort: str = cfg["think_effort"]
+        if settings is None and cfg.get("vision_enabled") == "0":
+            self.settings.vision_enabled = False
 
     @property
     def configured(self) -> bool:
@@ -339,6 +352,8 @@ class EmbodiedExecutive:
                     pass
             if "lookahead_enabled" in data:
                 self.settings.lookahead_enabled = bool(data["lookahead_enabled"])
+            if "vision_enabled" in data:
+                self.settings.vision_enabled = bool(data["vision_enabled"])
             if "lookahead_progress" in data:
                 try:
                     self.settings.lookahead_progress = max(0.4, min(0.95, float(data["lookahead_progress"])))
@@ -396,6 +411,10 @@ class EmbodiedExecutive:
             self._pending_goal = req
             self._total_goals += 1
             self._last_error = None
+            if req.source != "idle_patrol":
+                # 用户显式新目标立即解除空闲熔断退避。
+                self._consecutive_llm_errors = 0
+                self._llm_backoff_until = 0.0
             self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
             self.blackboard.set_active_goal({
                 "epoch": epoch,
@@ -520,26 +539,20 @@ class EmbodiedExecutive:
             self._wakeup.clear()
 
     def _should_start_idle_patrol(self) -> bool:
+        now = time.monotonic()
         with self._lock:
             if not (self.settings.enabled and self.settings.idle_patrol_enabled and self.configured):
                 return False
             if self._pending_goal is not None or self._active_goal is not None:
                 return False
-            if time.monotonic() < self._next_idle_mono:
+            if now < self._next_idle_mono or now < self._llm_backoff_until:
                 return False
         if self.blackboard.is_conversation_busy():
             return False
-        # 只有在 NavMesh 已运行定位或自主模式已开启时才自动闲逛，避免未启动建图时意外乱动。
+        # 必须 NavMesh 实际在运行且已定位才启动闲时自主巡游，避免未开建图时反复空跑报 navmesh_not_running。
         try:
             nav_st = self.service.navmesh_status(include_grid=False)
-            nav_ready = bool(nav_st.get("running") and nav_st.get("pose"))
-        except Exception:  # noqa: BLE001
-            nav_ready = False
-        if nav_ready:
-            return True
-        try:
-            auto = self.service.autonomy_snapshot()
-            return bool(auto.get("armed"))
+            return bool(nav_st.get("running") and nav_st.get("pose"))
         except Exception:  # noqa: BLE001
             return False
 
@@ -577,16 +590,28 @@ class EmbodiedExecutive:
 
             messages = self._build_messages(packet, escalate_note=use_think)
             t0 = time.perf_counter()
+            req_timeout = self.settings.think_timeout_s if use_think else self.settings.step_timeout_s
             try:
-                raw_text, _usage = self._invoke_llm(messages, model, effort, self.settings.step_timeout_s)
+                raw_text, _usage = self._invoke_llm(messages, model, effort, req_timeout)
             except Exception as exc:  # noqa: BLE001
                 err_msg = f"llm_failed:{type(exc).__name__}"
                 self._record_error(f"{err_msg}: {exc}")
                 self._append_trace(goal.epoch, step, model, effort, (time.perf_counter() - t0) * 1000.0,
                                    "error", None, False, err_msg, "")
+                with self._lock:
+                    self._consecutive_llm_errors += 1
+                    backoff_s = min(180.0, 20.0 * (2 ** (self._consecutive_llm_errors - 1)))
+                    self._llm_backoff_until = time.monotonic() + backoff_s
                 if self._is_epoch_current(goal.epoch):
-                    self.blackboard.update_brief("行动大脑暂时连不上云端，先原地待机。", locomotion_state="idle")
+                    if goal.source == "idle_patrol":
+                        # 闲时巡游超时静默退避，不要把“连不上云端”写进聊天简报污染正常陪聊。
+                        self.blackboard.update_brief("当前在 VRChat 中待机。", locomotion_state="idle")
+                    else:
+                        self.blackboard.update_brief("行动大脑刚刚请求超时，先原地待机。", locomotion_state="idle")
                 return
+            with self._lock:
+                self._consecutive_llm_errors = 0
+                self._llm_backoff_until = 0.0
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
             # 关键抢占屏障：云端思考期间若 goal_epoch 已变化，立刻丢弃过时决策。
@@ -755,17 +780,18 @@ class EmbodiedExecutive:
                 frontiers = []
 
         frame_b64 = ""
-        try:
-            vf = self.service.vision_frame(max_age_ms=2500, overlay=False) or {}
-            raw_b64 = str(vf.get("image_base64") or vf.get("jpeg_base64") or vf.get("data_base64") or "").strip()
-            if raw_b64:
-                frame_b64 = _downscale_jpeg_b64(
-                    raw_b64,
-                    max_width=self.settings.frame_max_width,
-                    quality=self.settings.jpeg_quality,
-                )
-        except Exception:  # noqa: BLE001
-            frame_b64 = ""
+        if self.settings.vision_enabled:
+            try:
+                vf = self.service.vision_frame(max_age_ms=2500, overlay=False) or {}
+                raw_b64 = str(vf.get("image_base64") or vf.get("jpeg_base64") or vf.get("data_base64") or "").strip()
+                if raw_b64:
+                    frame_b64 = _downscale_jpeg_b64(
+                        raw_b64,
+                        max_width=self.settings.frame_max_width,
+                        quality=self.settings.jpeg_quality,
+                    )
+            except Exception:  # noqa: BLE001
+                frame_b64 = ""
 
         return {
             "goal": goal,
@@ -844,6 +870,25 @@ class EmbodiedExecutive:
                 if params.get("x") is not None and params.get("y") is not None
                 else None
             )
+            if not res.get("ok") and pose_at_capture is not None and tx is not None:
+                reason_s = str(res.get("reason") or "")
+                if "no_reachable" in reason_s or "blocked" in reason_s or "outside" in reason_s:
+                    # 猜测坐标落在未建图或障碍后时，按 pose_at_capture 朝向做安全射线截断兜底。
+                    dx = float(tx[0]) - float(pose_at_capture["x"])
+                    dy = float(tx[1]) - float(pose_at_capture["y"])
+                    dist = math.hypot(dx, dy)
+                    yaw = pose_at_capture.get("yaw_deg")
+                    if dist >= 0.4 and yaw is not None:
+                        rel_deg = (math.degrees(math.atan2(dy, dx)) - float(yaw) + 180.0) % 360.0 - 180.0
+                        fb = self.service.navmesh_goto_relative(bearing_deg=rel_deg, dist_m=min(dist, 4.0))
+                        if fb.get("ok"):
+                            return {
+                                "ok": True,
+                                "reason": "world_ray_clamp_fallback",
+                                "target_xy": fb.get("goal_xy_m") or tx,
+                                "is_move": True,
+                                "raw": fb,
+                            }
             return {"ok": bool(res.get("ok")), "reason": res.get("reason", ""), "target_xy": tx, "is_move": True, "raw": res}
 
         if action == "goto_landmark":
@@ -890,9 +935,27 @@ class EmbodiedExecutive:
             anchored = anchor_relative_to_world(pose_at_capture, bearing_deg, dist_m)
             if anchored is not None:
                 res = self.service.navmesh_goto(anchored[0], anchored[1], clamp=True)
+                if res.get("ok"):
+                    return {
+                        "ok": True,
+                        "reason": res.get("reason", "anchored_world_goto"),
+                        "target_xy": res.get("goal_xy_m") or [anchored[0], anchored[1]],
+                        "is_move": True,
+                        "raw": res,
+                    }
+                # 折算点落在未建图/障碍处时，自动回落到 navmesh_goto_relative 沿安全通道射线截断。
+                fb = self.service.navmesh_goto_relative(bearing_deg=bearing_deg, dist_m=dist_m)
+                if fb.get("ok"):
+                    return {
+                        "ok": True,
+                        "reason": "anchored_ray_clamp_fallback",
+                        "target_xy": fb.get("goal_xy_m") or [anchored[0], anchored[1]],
+                        "is_move": True,
+                        "raw": fb,
+                    }
                 return {
-                    "ok": bool(res.get("ok")),
-                    "reason": res.get("reason", "anchored_world_goto"),
+                    "ok": False,
+                    "reason": str(fb.get("reason") or res.get("reason") or "anchored_blocked"),
                     "target_xy": [anchored[0], anchored[1]],
                     "is_move": True,
                     "raw": res,
@@ -1042,14 +1105,17 @@ class EmbodiedExecutive:
             raise RuntimeError("executive_base_url_missing")
 
         def _post(include_effort: bool) -> tuple[str, dict[str, Any]]:
+            eff = str(reasoning_effort or "").strip().lower()
+            has_thinking = include_effort and bool(eff) and eff not in ("none", "off", "disabled")
+            # 思考模式下很多兼容端点把 reasoning_content 计入 max_tokens：360 会把正文截成空串。
+            token_budget = 2048 if has_thinking else 1024
             body: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
                 "temperature": 0.2,
-                "max_tokens": 360,
+                "max_tokens": token_budget,
             }
-            eff = str(reasoning_effort or "").strip().lower()
-            if include_effort and eff and eff not in ("none", "off", "disabled"):
+            if has_thinking:
                 body["reasoning_effort"] = eff
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers = {
@@ -1074,6 +1140,8 @@ class EmbodiedExecutive:
                 )
             else:
                 text = str(content or "")
+            if not text.strip() and msg.get("reasoning_content"):
+                raise RuntimeError("empty_content_reasoning_exhausted")
             return text, dict(payload.get("usage") or {})
 
         try:
