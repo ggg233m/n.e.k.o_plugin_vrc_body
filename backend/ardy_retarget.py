@@ -898,6 +898,29 @@ class ArdyRetargeter:
                 return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
                 origin_glide_return = entry_origin_offset * return_frac
 
+        # 刹停段混合锚点（消除停稳后骨盆微晃倒拖支撑脚）：
+        # - 收脚步减速阶段（水平骨盆速度 > 0.22 m/s）：保持 Root-Lock，把全部刹停位移送进 vel_drive；
+        # - 一旦连续 2 帧速度落到 <= 0.22 m/s（双脚已踩实地面），立刻把地板锚点冻结在落脚点，
+        #   让后半段 1.5 s 内的骨盆回正/微晃全部发生在踩实的双脚之上，彻底消灭收脚后倒拖滑步。
+        brake_plant_idx: int | None = None
+        if is_braking and (not allow_roomscale_xz) and t_len >= 6:
+            low_streak = 0
+            # ARDY 固定 20 Hz（dt = 0.05 s），0.22 m/s 等价于 0.011 m/帧（按身高缩放前）
+            plant_step_m = 0.22 * 0.05 / max(0.5, self._scale)
+            for ti in range(4, t_len):
+                step_d = math.hypot(
+                    float(root_positions[ti, 0] - root_positions[ti - 1, 0]),
+                    float(root_positions[ti, 2] - root_positions[ti - 1, 2]),
+                )
+                if step_d <= plant_step_m:
+                    low_streak += 1
+                    if low_streak >= 2:
+                        brake_plant_idx = ti - 1
+                        break
+                else:
+                    low_streak = 0
+        brake_plant_origin: np.ndarray | None = None
+
         if out_anchors is not None:
             out_anchors.clear()
 
@@ -940,7 +963,7 @@ class ArdyRetargeter:
                     root_xz_origin = base_origin_t
             else:
                 rem_off_t = entry_origin_offset - origin_glide_return * u
-                root_xz_origin = np.asarray(
+                raw_locked_origin = np.asarray(
                     (
                         float(root_positions[t, 0]) - float(rem_off_t[0]),
                         0.0,
@@ -948,6 +971,26 @@ class ArdyRetargeter:
                     ),
                     dtype=np.float64,
                 )
+                if brake_plant_idx is not None and t >= brake_plant_idx:
+                    if brake_plant_origin is None:
+                        brake_plant_origin = raw_locked_origin.copy()
+                    dx_p = float(root_positions[t, 0] - brake_plant_origin[0])
+                    dz_p = float(root_positions[t, 2] - brake_plant_origin[2])
+                    dist_p = math.hypot(dx_p, dz_p)
+                    if dist_p > _IDLE_ROOMSCALE_RADIUS_M and dist_p > 1e-9:
+                        excess_p = (dist_p - _IDLE_ROOMSCALE_RADIUS_M) / dist_p
+                        root_xz_origin = np.asarray(
+                            (
+                                float(brake_plant_origin[0]) + dx_p * excess_p,
+                                0.0,
+                                float(brake_plant_origin[2]) + dz_p * excess_p,
+                            ),
+                            dtype=np.float64,
+                        )
+                    else:
+                        root_xz_origin = brake_plant_origin
+                else:
+                    root_xz_origin = raw_locked_origin
 
             if out_anchors is not None:
                 out_anchors.append((align_theta, (float(root_xz_origin[0]), float(root_xz_origin[2]))))

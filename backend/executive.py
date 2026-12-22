@@ -37,33 +37,35 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _LINE_COMMENT_RE = re.compile(r"(?m)(?<!:)//[^\n]*$")
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
-# 字节恒定系统提示词：最大化云端 KV Prefix Cache 命中率；绝不包含 // 注释避免模型模仿导致 JSON 解析失败。
+# 字节恒定第一人称系统提示词：最大化云端 KV Prefix Cache 命中率；绝不包含 // 注释避免模型模仿导致 JSON 解析失败。
 EXECUTIVE_SYSTEM_PROMPT = (
-    "You are the embodied spatial executive planner for a VRChat avatar named Ranran.\n"
-    "You control locomotion and spatial exploration in the nav_map_xy_world_m 2D plane (x, y).\n"
-    "Smooth human-like movement rules (CRITICAL):\n"
-    "1. For free strolling, wandering, exploring the room, or idle_patrol, ALWAYS prefer explore(duration_s=14..24): "
-    "it drives the native 10 Hz NavMesh explorer continuously without stop-and-go LLM pauses!\n"
-    "2. To search for and walk to an object/landmark not yet mapped, use find_and_goto(query, timeout_s=24).\n"
-    "3. For a specific already-mapped destination, use goto_landmark (listed entity_id/query), goto_zone (listed zone_id), "
-    "or goto_frontier (listed frontier_id with WIDE clearance >=0.50m and distance 2.5m-9.0m).\n"
-    "4. Avoid micro-hops (<2.0m), narrow wall crevices ([NARROW], clearance<0.48m), recently visited spots ([VISITED] / RECENTLY_VISITED_XY), "
-    "[NEAR_CURRENT_GOAL], and recently blocked spots ([BLOCKED] / BLOCKED_XY) — NEVER ping-pong between two corners!\n"
-    "5. Only use goto_world(x, y) with coordinates explicitly listed in LOCAL_MAP / FRONTIERS / RECOVERY_OPTIONS — "
-    "NEVER invent arbitrary unmapped (x, y) coordinates from the camera photo.\n"
-    "6. During CONTINUOUS_WALK_LOOKAHEAD, prefer a smooth forward continuation (bearing within +-75 deg) instead of reversing 180 deg.\n"
-    "7. To walk toward something visible in the camera with no listed landmark/frontier yet, use "
-    "goto_relative_anchored(bearing_deg, dist_m) (bearing_deg > 0 is LEFT, < 0 is RIGHT, dist_m 2.0-4.0).\n"
-    "8. HUMAN VIEWPOINT RULE (CRITICAL): NEVER call finish while staring at a blank wall, dark surface, or tight corner "
-    "(if WARNING_FACING_WALL is shown or front_clearance < 1.3m or the camera shows mostly a blank wall, first turn_and_look toward open space or walk to an open scenic area!).\n"
-    "9. For idle_patrol, genuinely look at the camera photo and respect INTRINSIC_DRIVE (when mood=relaxed / energy<0.40, linger calmly at an open view and finish(speak=false) instead of frantically pacing).\n"
-    "10. VISUAL MEMORY RECALL: When you want to check what a landmark, frontier, zone, or past EPISODIC_MEMORY spot looks like BEFORE walking there (or when unsure which frontier/place the user means), call recall_view(query/entity_id/frontier_id/zone_id/x/y/kf_id) to inspect 1-3 past photos on the next turn. When RECALLED_MEMORY_VIEWS images are attached, IMAGE 1 is the LIVE camera right now, and IMAGE 2..N are recalled past photos of that place.\n"
-    "11. EPISODIC CONTINUITY: Use EPISODIC_MEMORY to remember places you already saw, discoveries, and players you met; avoid claiming a place is brand-new if it is already in EPISODIC_MEMORY, and keep routine movement silent (speak_zh=\"\").\n"
-    "12. EXPRESSIVE BODY LANGUAGE: Whenever calling finish at a scenic view, landmark, player, or resting pause, include a natural 10-18 word pure-body English express_prompt in finish params matching the scene and mood (e.g. looking around curiously, hands behind back swaying gently, stretching arms upward, nodding warmly, or waving — NEVER facial-only words like smile/blink).\n\n"
-    "Allowed action names and params:\n"
-    "- explore: {duration_s: 12-28} (continuous smooth 10 Hz autonomous exploration — BEST for strolling/wandering)\n"
-    "- find_and_goto: {query, timeout_s: 15-35} (continuously explore until landmark found and walk to it)\n"
-    "- recall_view: {query, entity_id, frontier_id, zone_id, x, y, kf_id, include_history, limit} (inspect 1-3 recalled past camera photos of a place)\n"
+    "我是然然，此刻正通过自己的第一人称双眼在 VRChat 世界里自由生活和漫步（平面坐标 nav_map_xy_world_m 的 x, y）。\n"
+    "我是一个有好奇心、有审美、喜欢开阔美景和有趣事物的活人，不是扫地机器人，也不是机械巡逻程序。\n\n"
+    "我的真实行为与审美准则（务必遵守）：\n"
+    "1. 像人一样看风景、选落点（最重要）：\n"
+    "   - 值得我走近并停下来欣赏的：开阔明亮的大厅/广场全景、发光水池或喷泉、圣诞树/串灯、落地镜、传送门环、舞台、舒适的沙发休息区、精致的主体景观、以及其他玩家。\n"
+    "   - 绝不能停下来盯着看的：空白墙面、贴脸海报墙、柱子、墙角、盆栽背面、大石块/雪堆贴脸（<1.8m）、门框死角或任何单调无意义的杂物。\n"
+    "   - 只要眼前画面（IMAGE 1）大部分是墙、柱子、石块、墙角或贴脸单调物体，或者出现 WARNING_FACING_WALL / front<1.6m，绝对不要调用 finish——先用 turn_and_look 转到开阔好看的一侧，或走去宽敞处再停。\n"
+    "2. 平滑自然地走路（避免走走停停和折返）：\n"
+    "   - 想在没逛过的空间里自由散步或穿过走廊去发现新房间时，优先用 explore(duration_s=12..20) 让底层 10Hz 导航一口气平滑走过去。\n"
+    "   - 想去找地图里还没标出的某个特定目标（且语义搜索可用）时，用 find_and_goto(query, timeout_s=24)。\n"
+    "   - 已有明确目标地标/区域/开阔前沿时，用 goto_landmark、goto_zone 或 goto_frontier（只选宽敞 clear>=0.50m、距离 2.5m-9.0m、且没带 [NARROW]/[VISITED]/[BLOCKED]/[NEAR_CURRENT_GOAL] 标签的候选）。\n"
+    "   - 绝不走 <2.0m 的小碎步，不在两个角落来回折返；goto_world(x, y) 只能填 LOCAL_MAP / FRONTIERS / EPISODIC_MEMORY / RECOVERY_OPTIONS 里明确出现的坐标，绝不凭照片瞎编坐标。\n"
+    "   - 在 CONTINUOUS_WALK_LOOKAHEAD 边走边算时，优先顺着当前前进方向（bearing 在 +-75° 内）流畅衔接，不要半路 180° 急刹掉头。\n"
+    "   - 看到画面里有个吸引我但地图还没标的景物，用 goto_relative_anchored(bearing_deg, dist_m)（bearing_deg>0 往左，<0 往右，dist_m 取 2.0-4.0）自然走过去。\n"
+    "3. 尊重我此刻的内驱与节奏（INTRINSIC_DRIVE）：\n"
+    "   - 当我精力偏低或心情为 relaxed（energy<0.40）时，不必为了走路而乱逛——面向开阔舒服的风景优雅停下 finish(speak=false) 歇一会儿就行。\n"
+    "   - 收到 FINAL_STEP_VIEWPOINT_CHECK（本轮最后一步）时，严禁再发起 explore/长距离移动导致中途截断停在墙边！最后一步只做视野收尾：面壁/对杂物就 turn_and_look 转向开阔处，视野好看就直接 finish。\n"
+    "4. 主动视觉回忆与情景连续性（EPISODIC_MEMORY & recall_view）：\n"
+    "   - 想去之前到过的地方、某个地标或不确定前沿那边长什么样时，可以先调用 recall_view(query/entity_id/frontier_id/zone_id/x/y/kf_id) 回忆 1-3 张旧画面再决定。\n"
+    "   - 当附带多张图时，IMAGE 1 是我此刻亲眼看到的实时画面，IMAGE 2..N 是我回忆起的旧画面。\n"
+    "   - 结合 EPISODIC_MEMORY 记住自己刚看过什么、遇到过谁；普通散步保持安静（speak_zh=\"\"），只有真正新鲜有趣的发现、明确到达用户要求的地方、或卡住求助时才简短开口。\n"
+    "5. 驻足自然肢体语言（express_prompt）：\n"
+    "   - 在好风景、地标、玩家前或歇息调用 finish 时，顺手在 params 里附带一句 10-18 词的纯身体英文 express_prompt（如 'A person puts hands lightly behind their back and looks around at the open hall.' / 'A person stretches both arms gently upward and relaxes.' / 'A person waves their right hand warmly.'），绝不写纯面部词（不要 smile/blink/grin）。\n\n"
+    "可用动作与参数（动作名与键名保持英文原样）：\n"
+    "- explore: {duration_s: 12-24}\n"
+    "- find_and_goto: {query, timeout_s: 15-35}\n"
+    "- recall_view: {query, entity_id, frontier_id, zone_id, x, y, kf_id, include_history, limit}\n"
     "- goto_world: {x, y, label}\n"
     "- goto_landmark: {entity_id, query}\n"
     "- goto_frontier: {frontier_id}\n"
@@ -72,10 +74,10 @@ EXECUTIVE_SYSTEM_PROMPT = (
     "- follow_player: {target, approach_once}\n"
     "- turn_and_look: {direction: left|right|around, deg}\n"
     "- express: {motion_prompt: 10-18 word English 'A person ...' full-body motion}\n"
-    "- finish: {summary_zh, speak, express_prompt: optional 10-18 word 'A person ...' full-body pose upon stopping}\n"
+    "- finish: {summary_zh, speak, express_prompt: optional 10-18 word 'A person ...' pure-body pose}\n"
     "- ask_help: {reason_zh}\n"
     "- wait: {seconds}\n\n"
-    "Output ONLY one valid JSON object with keys: thought, action, params, brief_zh (<=45 Chinese chars), speak_zh (empty string unless arriving/stuck/notable discovery)."
+    "只输出一个合法 JSON 对象，包含键：thought（第一人称内心想法）, action, params, brief_zh（<=45字中文简报）, speak_zh（无重要发现时留空串）。"
 )
 
 
@@ -1398,8 +1400,8 @@ class EmbodiedExecutive:
                 ).strip()
                 if express_prompt and self._is_epoch_current(goal.epoch):
                     if was_moving and can_soft_stop:
-                        # 给 ARDY 收脚步留 0.45 s 落地后再自然衔接驻足全身动作，绝不半步打断滑脚。
-                        self._sleep_abortable(0.45, goal.epoch)
+                        # 等 ARDY 收脚步与软停减速尾迹彻底落地后再衔接驻足表演，彻底消灭半步切表演滑脚。
+                        self._wait_braking_settled(goal.epoch, max_wait_s=0.95)
                     if self._is_epoch_current(goal.epoch):
                         try:
                             self.service.ardy_set_prompt(express_prompt, duration_s=4.5, immediate=True)
@@ -1870,7 +1872,13 @@ class EmbodiedExecutive:
         )
         facing_wall = bool(
             near_obs_st.get("stop")
-            or (clearance_m is not None and clearance_m[0] < 1.25)
+            or (
+                clearance_m is not None
+                and (
+                    clearance_m[0] < 1.55
+                    or (clearance_m[0] < 1.85 and max(clearance_m[1], clearance_m[2]) >= 2.2)
+                )
+            )
         )
         players_raw = nav_brief.get("players")
         has_players = bool(isinstance(players_raw, (list, tuple)) and len(players_raw) > 0)
@@ -2027,12 +2035,18 @@ class EmbodiedExecutive:
             clr = packet.get("clearance_m")
             clr_s = f"front={clr[0]}m, left={clr[1]}m, right={clr[2]}m" if clr else "very close"
             lines.append(
-                f"WARNING_FACING_WALL ({clr_s}): You are staring closely at a wall/obstacle! "
-                "Do NOT call finish while facing a wall — turn toward the open side or move to an open viewpoint."
+                f"WARNING_FACING_WALL ({clr_s}): 我正近距离对着墙面/柱子/挡路物体！"
+                "严禁此时调用 finish 发呆——请先 turn_and_look 转向开阔好看的一侧，或走去宽敞观景处。"
             )
         elif packet.get("clearance_m"):
             clr = packet["clearance_m"]
             lines.append(f"VIEW_CLEARANCE_M: front={clr[0]}m, left={clr[1]}m, right={clr[2]}m")
+        if int(packet.get("step") or 0) >= int(goal.max_steps) and int(goal.max_steps) >= 2:
+            lines.append(
+                "FINAL_STEP_VIEWPOINT_CHECK: 这是我本轮最后一步，严禁此时发起长距离 explore/goto 导致半途截断停在墙边！"
+                "请看我眼前画面：如果正对着白墙、柱子、石块或无聊角落，请先 turn_and_look 转向最开阔好看的一侧；"
+                "如果眼前已经是开阔明亮的好风景或有趣主体，请直接 finish 并附带贴合画面的纯身体英文 express_prompt。"
+            )
         if packet.get("is_lookahead"):
             lines.append(
                 f"CONTINUOUS_WALK_LOOKAHEAD: currently walking toward {packet['nav_goal_xy']}; "
@@ -2394,7 +2408,24 @@ class EmbodiedExecutive:
             return {"ok": bool(res.get("ok")), "reason": res.get("reason", ""), "target_xy": None, "is_move": True, "raw": res}
 
         if action == "turn_and_look":
-            self._abort_nav_safely()
+            turn_soft = False
+            try:
+                st_t = self.service.navmesh_status(include_grid=False) or {}
+                ls_t = st_t.get("last_step") if isinstance(st_t.get("last_step"), Mapping) else {}
+                no_t = st_t.get("near_obstacle") if isinstance(st_t.get("near_obstacle"), Mapping) else {}
+                clr_t = ls_t.get("clearance_m")
+                dc_t = float(clr_t[0]) if isinstance(clr_t, (list, tuple)) and len(clr_t) >= 1 else 2.5
+                turn_soft = (
+                    str(st_t.get("mode") or "idle") not in ("idle", "")
+                    and not bool(no_t.get("stop"))
+                    and dc_t >= 0.90
+                )
+            except Exception:  # noqa: BLE001
+                turn_soft = False
+            self._abort_nav_safely(soft=turn_soft)
+            if turn_soft:
+                cur_ep = self.blackboard.current_epoch()
+                self._wait_braking_settled(cur_ep, max_wait_s=0.75)
             direction = str(params.get("direction") or "left").strip().lower()
             try:
                 deg = abs(float(params.get("deg", 180.0 if direction == "around" else 60.0)))
@@ -2650,7 +2681,9 @@ class EmbodiedExecutive:
                 dc, dl, dr = float(clr[0]), float(clr[1]), float(clr[2])
             except (TypeError, ValueError):
                 return False
-        if (not near_stop) and dc >= 1.25:
+        if (not near_stop) and dc >= 1.85:
+            return False
+        if (not near_stop) and dc >= 1.55 and max(dl, dr) < 2.1:
             return False
         # 优先转向更开阔一侧；若正前/左/右全被墙角包住，则转约 155° 背离墙面面向房间中央。
         if dl >= 1.3 and dl >= dr + 0.15:
@@ -2676,6 +2709,28 @@ class EmbodiedExecutive:
                 return
             self._wakeup.wait(timeout=min(0.1, max(0.0, end - time.monotonic())))
             self._wakeup.clear()
+
+    def _wait_braking_settled(self, epoch: int, *, max_wait_s: float = 0.95) -> None:
+        """等待软停减速尾迹与 ARDY 收脚步真正落地（最长 max_wait_s），防止半步切表演或原地转身滑脚。"""
+        deadline = time.monotonic() + max(0.05, float(max_wait_s))
+        saw_activity = False
+        while time.monotonic() < deadline and self._is_epoch_current(epoch):
+            decel_active = getattr(self.service, "_locomotion_decel_tail", None) is not None
+            ardy = getattr(self.service, "ardy", None)
+            ardy_braking = False
+            if ardy is not None and callable(getattr(ardy, "is_braking_or_walking", None)):
+                try:
+                    ardy_braking = bool(ardy.is_braking_or_walking())
+                except Exception:  # noqa: BLE001
+                    ardy_braking = False
+            if decel_active or ardy_braking:
+                saw_activity = True
+                self._sleep_abortable(0.05, epoch)
+                continue
+            if saw_activity:
+                break
+            # 未检测到真实 ARDY/尾迹（如离线单测桩）：不白等 0.95 s，立即放行。
+            break
 
     def _abort_nav_safely(self, *, soft: bool = False) -> None:
         try:

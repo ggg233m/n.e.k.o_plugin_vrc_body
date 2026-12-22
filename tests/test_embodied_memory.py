@@ -449,6 +449,63 @@ class SpatialMemoryAndDriveTests(unittest.TestCase):
         finally:
             ex.stop()
 
+    def test_first_person_prompt_final_step_check_and_medium_wall_turn(self) -> None:
+        from neko_anyadance_body.backend.executive import EXECUTIVE_SYSTEM_PROMPT
+
+        self.assertIn("我是然然", EXECUTIVE_SYSTEM_PROMPT)
+        bb = BodyBlackboard()
+        svc = _FakeRecallService()
+        # 前方 1.45 m 贴海报墙，右侧 2.6 m 开阔大厅 -> 新阈值下必须触发 WARNING_FACING_WALL 并在 finish 时右转！
+        svc.navmesh_status = lambda *, include_grid=False: {  # type: ignore[method-assign]
+            "running": True,
+            "mode": "idle",
+            "pose": {"xy_m": [0.0, 0.0], "theta_rad": 0.0},
+            "goal_xy_m": None,
+            "last_step": {"state": "idle", "clearance_m": [1.45, 0.80, 2.60]},
+        }
+        turns: list[float] = []
+        svc.set_turn = lambda h, d, source="": (turns.append(float(h)) or (True, None))  # type: ignore[method-assign]
+        prompts_seen: list[str] = []
+        turn_n = [0]
+        done = threading.Event()
+
+        def _llm(messages, *args):
+            c = messages[-1]["content"]
+            prompts_seen.append(c if isinstance(c, str) else c[0]["text"])
+            turn_n[0] += 1
+            if turn_n[0] == 1:
+                return json.dumps({
+                    "thought": "先原地等一下",
+                    "action": "wait",
+                    "params": {"seconds": 0.2},
+                    "brief_zh": "观察视野",
+                    "speak_zh": "",
+                }), {}
+            done.set()
+            return json.dumps({
+                "thought": "准备结束",
+                "action": "finish",
+                "params": {"summary_zh": "先停在这", "speak": False},
+                "brief_zh": "停下",
+                "speak_zh": "",
+            }), {}
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=False, auto_recall_enabled=False),
+            llm_caller=_llm,
+        )
+        try:
+            ex.submit_goal("逛逛看看风景", source="idle_patrol", max_steps=2)
+            self.assertTrue(done.wait(timeout=4.0))
+            time.sleep(0.20)
+            self.assertIn("WARNING_FACING_WALL", prompts_seen[0])
+            self.assertIn("FINAL_STEP_VIEWPOINT_CHECK", prompts_seen[1])
+            self.assertTrue(any(h > 0 for h in turns), f"1.45m 贴墙且右侧开阔应自动右转，turns={turns}")
+        finally:
+            ex.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

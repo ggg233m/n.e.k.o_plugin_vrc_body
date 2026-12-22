@@ -1684,6 +1684,7 @@ def test_soft_stop_decel_tail_prevents_walk_to_stop_foot_slide_and_hard_stop_gua
             self.hard_stops += 1
 
         def sample_root_velocity(self, *, lead_s=0.06):
+            self.last_lead_s = float(lead_s)
             return (self.vf, 0.0, self.regime, True)
 
     osc = _OscStub()
@@ -1720,14 +1721,15 @@ def test_soft_stop_decel_tail_prevents_walk_to_stop_foot_slide_and_hard_stop_gua
     assert svc._step_ardy_vel_drive(t0 + 0.16) is True
     assert svc._vel_drive_last_ardy_vel[0] >= 1.10
 
-    # 5) 切入 braking idle 后平稳减速并在停稳时退出归零
+    # 5) 切入 braking idle 后使用 140 ms 制动前馈平稳减速，并在落脚阈值（< 0.20 m/s）干脆松杆归零！
     ardy.regime = "idle"
     ardy.vf = 0.65
     assert svc._step_ardy_vel_drive(t0 + 0.35) is True
+    assert ardy.last_lead_s >= 0.13
     assert abs(svc._vel_drive_last_ardy_vel[0] - 0.65) < 1e-3
-    ardy.vf = 0.04
-    ardy.braking = False
-    assert svc._step_ardy_vel_drive(t0 + 0.55) is False
+    ardy.vf = 0.16
+    ardy.braking = True
+    assert svc._step_ardy_vel_drive(t0 + 0.45) is False
     assert svc._locomotion_decel_tail is None
 
     # 6) 近障守卫立即硬切归零，硬急停 stop_movement() 通知 ARDY notify_hard_stop()

@@ -658,10 +658,10 @@ class IntrinsicDriveEngine:
                 return {
                     "mode": "social_greet",
                     "intent": (
-                        f"自主社交靠近：附近有玩家（{pname}），先平稳走到舒适社交距离（约 1.5~2.2 米，不要贴脸），"
-                        "面向对方自然打量或简短打个招呼后 finish。"
+                        f"我看到附近有玩家（{pname}），想平稳走到舒适的聊天距离（约 1.6~2.2 米，不要贴脸），"
+                        "面向对方友好打个招呼或挥挥手，然后自然停下。"
                     ),
-                    "max_steps": 3,
+                    "max_steps": 4,
                     "context_hint": f"drive={snap['mood']} social={snap['social_drive']} target_player={pname}",
                     "recall_target": None,
                     "target_label": pname,
@@ -673,8 +673,8 @@ class IntrinsicDriveEngine:
                 return {
                     "mode": "scenic_pause",
                     "intent": (
-                        "自主驻足歇息：刚逛了一会儿想安静休息一下，如果当前视野开阔就直接微微转向最舒服的风景方向，"
-                        "可做一个放松的小动作或直接 finish(speak=false) 静静欣赏一会儿，不要为了走而乱跑。"
+                        "我刚逛了一会儿有点想歇歇，看看我眼前是不是开阔舒服的风景：如果视野好看就直接带个放松的小动作"
+                        "（比如伸懒腰或背手轻晃）安静 finish(speak=false) 欣赏一会儿；如果眼前是墙或杂物，就先转到开阔好看的方向再歇。"
                     ),
                     "max_steps": 2,
                     "context_hint": f"drive=relaxed energy={snap['energy']} pause_and_admire",
@@ -698,10 +698,10 @@ class IntrinsicDriveEngine:
                 return {
                     "mode": "revisit_favorite_view",
                     "intent": (
-                        f"自主重访风景：有点想回「{place}」（{f'xy={xy}' if xy else '已召回记忆画面'}）再看看并稍微歇会儿；"
-                        "走到视野开阔的位置停下欣赏，普通移动静默 finish(speak=false)。"
+                        f"我有点想回之前觉得好看的地方「{place}」（{f'xy={xy}' if xy else '我刚回忆起那边的画面'}）再看看并歇会儿；"
+                        "找个视野开阔、不贴墙不盯杂物的角度停下来，带个自然放松的全身动作安静欣赏。"
                     ),
-                    "max_steps": 3,
+                    "max_steps": 4,
                     "context_hint": f"drive={snap['mood']} revisit_episode={scenic_episode.get('ep_id', '')}",
                     "recall_target": recall_target or None,
                     "target_label": place,
@@ -715,10 +715,10 @@ class IntrinsicDriveEngine:
                 return {
                     "mode": "inspect_landmark",
                     "intent": (
-                        f"自主查看地标：对「{lm_label}」挺好奇的，结合回忆画面走过去近距离看看（不要贴墙），"
-                        "停下前确保面向开阔或正对景物，特别有趣再简短说一句。"
+                        f"我对「{lm_label}」挺好奇的，结合我回忆里的画面走过去站在视野舒服的位置好好看看（保持 2 米左右开阔视角，不要贴墙），"
+                        "带个好奇观察的小动作停下欣赏。"
                     ),
-                    "max_steps": 3,
+                    "max_steps": 4,
                     "context_hint": f"drive={snap['mood']} inspect_landmark={lm_label}",
                     "recall_target": {"entity_id": lm_id, "query": lm_label} if lm_id else {"query": lm_label},
                     "target_label": lm_label,
@@ -727,15 +727,15 @@ class IntrinsicDriveEngine:
             if wide_frontiers:
                 top_f = wide_frontiers[0]
                 fid = str(top_f.get("id") or "F1")
-                dur = 18 if self._energy >= 0.60 else 13
+                dur = 16 if self._energy >= 0.60 else 12
                 self._last_idle_mode = "explore_unmapped"
                 return {
                     "mode": "explore_unmapped",
                     "intent": (
-                        f"自主探索新区域：好奇心高，优先用 explore(duration_s={dur}) 平滑连续探索未知空间，"
-                        f"或参考已召回画面的开阔前沿 {fid} 走过去看看；停下前绝不面壁，面向开阔房间再 finish(speak=false)。"
+                        f"我好奇心上来了，想去没逛过的那边看看（可以先用 explore(duration_s={dur}) 平滑走去新区域，或去开阔前沿 {fid}），"
+                        "走完后亲眼挑一个开阔好看的风景角度面向房间停下来，绝不对着白墙、柱子或贴脸杂物发呆。"
                     ),
-                    "max_steps": 3,
+                    "max_steps": 4,
                     "context_hint": f"drive={snap['mood']} curiosity={snap['curiosity']} frontier={fid}",
                     "recall_target": {"frontier_id": fid},
                     "target_label": fid,
@@ -748,15 +748,15 @@ class IntrinsicDriveEngine:
                 z0 = zones[0]
                 zid = z0.get("id") or z0.get("zone_id")
                 if zid:
-                    zone_hint = f"（可参考开阔区 {zid}）"
+                    zone_hint = f"（比如去开阔区 {zid} 那边）"
                     recall_z = {"zone_id": str(zid)}
             return {
                 "mode": "gentle_stroll",
                 "intent": (
-                    f"自主散步观察{zone_hint}：认真看当前画面，挑开阔有趣的方向慢慢走一段（未探明时可用 explore(duration_s=14)）；"
-                    "驻足前先面向开阔视野再 finish(speak=false)，只有发现特别有趣的景物才简短说一句。"
+                    f"我想顺着眼前的风景随便逛逛{zone_hint}，找一处明亮开阔、有意思的角落停下来欣赏一会儿；"
+                    "停下前确认眼前不是墙面、柱子或单调杂物，面向好风景优雅驻足。"
                 ),
-                "max_steps": 3,
+                "max_steps": 4,
                 "context_hint": f"drive={snap['mood']} energy={snap['energy']}",
                 "recall_target": recall_z,
                 "target_label": "open_room",

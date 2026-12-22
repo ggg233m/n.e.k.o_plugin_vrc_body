@@ -2279,6 +2279,7 @@ class OnlineNavigator:
         self._yaw_jump_seq = 0
         self._last_applied_jump_seq = 0
         self._moving = False
+        self._last_sent_forward = False
         self._drive_block: str | None = "not_started"
         self._last_step: dict[str, Any] = {}
         self._started_at: float | None = None
@@ -4186,6 +4187,7 @@ class OnlineNavigator:
             map_ev.set()
 
     def _halt(self, *, soft: bool = False) -> None:
+        self._last_sent_forward = False
         if self._moving:
             self._moving = False
             try:
@@ -6924,10 +6926,22 @@ class OnlineNavigator:
             self._halt(soft=bool(st_out == "arrived" and not near_eff and not steep_drop))
             return
         self._moving = True
+        if forward <= 0.0 and self._last_sent_forward:
+            # 行走切入原地转向（forward 归零但 turn_rate 非零）：立刻停止前向移动，
+            # 防止旧的 400 ms move_hold_ms 继续向前推杆导致边原地转边滑步。
+            self._last_sent_forward = False
+            try:
+                if near_eff or steep_drop:
+                    self._stop_motion()
+                else:
+                    self._soft_stop_motion()
+            except Exception as exc:  # noqa: BLE001
+                self._fail("stop_motion", exc)
         if turn_rate != 0.0:
             # correction_deg 相对**当前实际** yaw 算目标，每拍重发不会累加超调。
             self._send_turn(math.degrees(turn_rate) / c.control_hz)
         if forward > 0.0:
+            self._last_sent_forward = True
             self._send_move(min(1.0, forward), c.move_hold_ms)
 
     # ---- 对外 API（导航系世界米）----

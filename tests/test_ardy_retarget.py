@@ -681,3 +681,36 @@ def test_lying_flat_zero_turntable_spin_and_atomic_yaw_handoff_invariance():
         if next_mode == "idle":
             world_end = rotate_frame_yaw(fn[-1], ho_n[0])
             assert _quat_angle_deg(world_after.devices["hip"].rotation, world_end.devices["hip"].rotation) < 1e-3
+
+
+def test_braking_hybrid_anchor_freezes_floor_once_feet_plant():
+    """刹停段前半程（高速收脚）Root-Lock 把速度送给 vel_drive；一旦双脚踩实（<=0.22 m/s），
+    锚点立刻冻结在落脚点，后半程骨盆微晃只动骨盆、不再倒拖支撑脚且 root_vels 归零。"""
+    from neko_anyadance_body.backend.ardy_retarget import compute_local_root_velocities
+
+    retargeter = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=20)
+    # 帧 0..7：减速收脚（0.08 m/帧 ≈ 1.6 m/s -> 渐停）；帧 8..19：双脚踩实后骨盆小幅微晃 +0.06 m（0.005 m/帧 ≈ 0.1 m/s）
+    z = 0.0
+    for t in range(20):
+        if t == 0:
+            z = 0.0
+        elif t <= 7:
+            z += 0.08 * (1.0 - (t - 1) / 8.0)
+        else:
+            z += 0.005
+        roots[t, 2] = z
+
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    frames = retargeter.retarget_arrays(
+        rots, roots, hdgs, stabilize_mode="idle", is_braking=True, out_anchors=anchors
+    )
+    vels = compute_local_root_velocities(anchors, fps=20.0, scale=retargeter._scale)
+    # 前半段收脚期间，速度完整进入 vel_drive
+    assert vels[2][0] > 0.8
+    # 双脚踩实后（帧 12..19），锚点冻结在落脚点 -> root_vels 严格为 0.0，不驱动 VRChat 继续滑行！
+    assert max(abs(v[0]) + abs(v[1]) for v in vels[12:]) < 1e-4
+    # 同时后半段骨盆的自然微晃在 playspace 中得以保留（不再倒拖支撑脚）
+    hip_settle = abs(frames[-1].devices["hip"].position[2] - frames[11].devices["hip"].position[2])
+    assert hip_settle > 0.02
+

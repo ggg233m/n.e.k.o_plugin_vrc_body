@@ -268,6 +268,10 @@ _VRC_DEFAULT_RIGHT_MAX_MPS = 3.00
 # - 前馈 60 ms 精确抵消实测 VRChat 50 Hz 连续摇杆约 60 ms（3 帧）相位滞后；
 # - 每次发送携带 120 ms 死人保护 TTL，即便跟随线程异常阻塞 VRChat 也会在 120 ms 内自动归零。
 _ARDY_VEL_DRIVE_LEAD_S = 0.06
+# 停步减速阶段 VRChat 胶囊体自身存在 ~120-150 ms 惯性滑行滞后：前馈拉长至 140 ms 并在 <= 0.20 m/s 干脆松杆，
+# 让 VRChat 自身惯性刚好吸收最后几厘米并在 ARDY 落脚瞬间精准归零，彻底消灭停下后的冰面滑行。
+_ARDY_VEL_DRIVE_BRAKE_LEAD_S = 0.14
+_ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS = 0.20
 _ARDY_VEL_DRIVE_PERIOD_S = 0.02
 _ARDY_VEL_DRIVE_AXIS_TTL_S = 0.12
 _ARDY_VEL_DRIVE_START_GRACE_S = 1.10
@@ -4361,7 +4365,8 @@ class BackendService:
                         osc.stop_all_axes()
                 return False
 
-            v_fwd, v_right, regime, ardy_ok = bridge.sample_root_velocity(lead_s=_ARDY_VEL_DRIVE_LEAD_S)
+            sample_lead_s = _ARDY_VEL_DRIVE_BRAKE_LEAD_S if (intent is None and decel is not None) else _ARDY_VEL_DRIVE_LEAD_S
+            v_fwd, v_right, regime, ardy_ok = bridge.sample_root_velocity(lead_s=sample_lead_s)
             if not ardy_ok:
                 self._locomotion_intent = None
                 self._locomotion_decel_tail = None
@@ -4463,14 +4468,12 @@ class BackendService:
                             still_braking = bool(braking_check())
                         except Exception:
                             still_braking = True
-                    if (in_braking_idle and not still_braking and spd < 0.12) or (spd < 0.08 and dt_decel >= 0.10):
-                        if decel.low_vel_since <= 0.0:
-                            decel.low_vel_since = t
-                        if (not still_braking) or (t - decel.low_vel_since) >= 0.06:
-                            out_v_fwd = 0.0
-                            out_v_right = 0.0
-                            self._locomotion_decel_tail = None
-                            decel = None
+                    # 达到落脚阈值（< 0.20 m/s）或 ARDY 已切回平静站立时立刻松杆归零（不再多等 60 ms 发 0.12 非零杆推滑行）。
+                    if (in_braking_idle and not still_braking and spd < 0.22) or spd < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
+                        out_v_fwd = 0.0
+                        out_v_right = 0.0
+                        self._locomotion_decel_tail = None
+                        decel = None
                     else:
                         decel.low_vel_since = 0.0
 
