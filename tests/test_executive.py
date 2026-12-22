@@ -272,8 +272,10 @@ class ExecutiveTests(unittest.TestCase):
         self.assertEqual(parsed["action"], "goto_world")
         self.assertEqual(parsed["params"]["x"], 1.5)
 
-        # Action aliases: explore -> goto_frontier, goto(x,y) -> goto_world, move(bearing) -> goto_relative_anchored
-        self.assertEqual(parse_executive_decision('{"action":"explore","params":{}}')["action"], "goto_frontier")
+        # Action aliases: explore -> explore (continuous 10 Hz), find -> find_and_goto, goto(x,y) -> goto_world
+        self.assertEqual(parse_executive_decision('{"action":"explore","params":{"duration_s":16}}')["action"], "explore")
+        self.assertEqual(parse_executive_decision('{"action":"wander","params":{}}')["action"], "explore")
+        self.assertEqual(parse_executive_decision('{"action":"find","params":{"query":"tree"}}')["action"], "find_and_goto")
         self.assertEqual(parse_executive_decision('{"action":"goto","params":{"x":1,"y":2}}')["action"], "goto_world")
         self.assertEqual(parse_executive_decision('{"action":"move","params":{"bearing_deg":30,"dist_m":2}}')["action"], "goto_relative_anchored")
         self.assertEqual(parse_executive_decision('{"action":"turn","params":{"direction":"left"}}')["action"], "turn_and_look")
@@ -311,11 +313,13 @@ class ExecutiveTests(unittest.TestCase):
             {"id": "F3", "goal_xy_m": [3.5, -1.5], "dist_m": 4.2, "dir": "right", "bearing_deg": -35, "clearance_m": 0.68},
             {"id": "F4", "goal_xy_m": [-4.5, 2.0], "dist_m": 5.0, "dir": "front-left", "bearing_deg": 40, "clearance_m": 0.72},
             {"id": "F5", "goal_xy_m": [1.0, 5.0], "dist_m": 5.1, "dir": "left", "bearing_deg": 75, "clearance_m": 0.66},
+            {"id": "F6", "goal_xy_m": [-4.1, -0.9], "dist_m": 4.2, "dir": "front", "bearing_deg": 10, "clearance_m": 0.72},
         ]
         ranked = rank_frontiers(
             raw,
             visited_spots=[(3.6, -1.4, now - 20.0)],
             blocked_spots=[(1.1, 4.9, now - 10.0)],
+            current_goal_xy=[-3.9, -0.6],
             now_mono=now,
         )
         # Best must be F4: unvisited, unblocked, wide clearance (0.72m), comfortable stride (5.0m), forward (+40deg)
@@ -326,6 +330,7 @@ class ExecutiveTests(unittest.TestCase):
         self.assertIn("NARROW", by_id["F2"]["tags"])
         self.assertIn("VISITED", by_id["F3"]["tags"])
         self.assertIn("BLOCKED", by_id["F5"]["tags"])
+        self.assertIn("NEAR_CURRENT_GOAL", by_id["F6"]["tags"])
 
     def test_long_context_append_only_prefix_cache_compaction_and_world_reset(self) -> None:
         bb = BodyBlackboard()

@@ -41,17 +41,22 @@ EXECUTIVE_SYSTEM_PROMPT = (
     "You are the embodied spatial executive planner for a VRChat avatar named Ranran.\n"
     "You control locomotion and spatial exploration in the nav_map_xy_world_m 2D plane (x, y).\n"
     "Smooth human-like movement rules (CRITICAL):\n"
-    "1. Prefer goto_landmark (listed entity_id/query), goto_frontier (listed frontier_id), or goto_zone (listed zone_id) "
-    "with WIDE clearance (>=0.50m) and comfortable stride distance (2.5m-9.0m).\n"
-    "2. Avoid micro-hops (<2.0m), narrow wall crevices ([NARROW], clearance<0.48m), recently visited spots ([VISITED] / RECENTLY_VISITED_XY), "
-    "and recently blocked spots ([BLOCKED] / BLOCKED_XY) — NEVER ping-pong back and forth between two corners!\n"
-    "3. Only use goto_world(x, y) with coordinates explicitly listed in LOCAL_MAP / FRONTIERS / RECOVERY_OPTIONS — "
+    "1. For free strolling, wandering, exploring the room, or idle_patrol, ALWAYS prefer explore(duration_s=14..24): "
+    "it drives the native 10 Hz NavMesh explorer continuously without stop-and-go LLM pauses!\n"
+    "2. To search for and walk to an object/landmark not yet mapped, use find_and_goto(query, timeout_s=24).\n"
+    "3. For a specific already-mapped destination, use goto_landmark (listed entity_id/query), goto_zone (listed zone_id), "
+    "or goto_frontier (listed frontier_id with WIDE clearance >=0.50m and distance 2.5m-9.0m).\n"
+    "4. Avoid micro-hops (<2.0m), narrow wall crevices ([NARROW], clearance<0.48m), recently visited spots ([VISITED] / RECENTLY_VISITED_XY), "
+    "[NEAR_CURRENT_GOAL], and recently blocked spots ([BLOCKED] / BLOCKED_XY) — NEVER ping-pong between two corners!\n"
+    "5. Only use goto_world(x, y) with coordinates explicitly listed in LOCAL_MAP / FRONTIERS / RECOVERY_OPTIONS — "
     "NEVER invent arbitrary unmapped (x, y) coordinates from the camera photo.\n"
-    "4. During CONTINUOUS_WALK_LOOKAHEAD, prefer a smooth forward continuation (bearing within +-75 deg) instead of reversing 180 deg.\n"
-    "5. To walk toward something visible in the camera with no listed landmark/frontier yet, use "
+    "6. During CONTINUOUS_WALK_LOOKAHEAD, prefer a smooth forward continuation (bearing within +-75 deg) instead of reversing 180 deg.\n"
+    "7. To walk toward something visible in the camera with no listed landmark/frontier yet, use "
     "goto_relative_anchored(bearing_deg, dist_m) (bearing_deg > 0 is LEFT, < 0 is RIGHT, dist_m 2.0-4.0).\n"
-    "6. For idle_patrol, one or two smooth walks to an open unvisited area is enough — then finish(speak=false) so you can linger naturally.\n\n"
+    "8. For idle_patrol, one continuous explore(duration_s=16..22) stroll is enough — then finish(speak=false) so you can linger naturally.\n\n"
     "Allowed action names and params:\n"
+    "- explore: {duration_s: 12-28} (continuous smooth 10 Hz autonomous exploration — BEST for strolling/wandering)\n"
+    "- find_and_goto: {query, timeout_s: 15-35} (continuously explore until landmark found and walk to it)\n"
     "- goto_world: {x, y, label}\n"
     "- goto_landmark: {entity_id, query}\n"
     "- goto_frontier: {frontier_id}\n"
@@ -172,7 +177,9 @@ def normalize_executive_action(action: str, params: Mapping[str, Any]) -> tuple[
     act = str(action or "wait").strip().lower()
     p = dict(params) if isinstance(params, Mapping) else {}
     if act in ("explore", "wander", "roam", "patrol"):
-        return "goto_frontier", p
+        return "explore", p
+    if act in ("find", "search", "find_and_goto", "find_landmark"):
+        return "find_and_goto", p
     if act in ("goto", "move", "walk", "navigate", "go", "approach"):
         if p.get("frontier_id") or p.get("frontier"):
             if "frontier_id" not in p:
@@ -267,6 +274,7 @@ def rank_frontiers(
     *,
     visited_spots: list[tuple[float, float, float]] = (),
     blocked_spots: list[tuple[float, float, float]] = (),
+    current_goal_xy: Any = None,
     now_mono: float | None = None,
     visited_ttl_s: float = 150.0,
     visited_radius_m: float = 2.4,
@@ -276,10 +284,16 @@ def rank_frontiers(
     min_stride_m: float = 2.1,
     prefer_forward: bool = True,
 ) -> list[dict[str, Any]]:
-    """对 NavMesh 候选边界做安全与防折返排序（避开贴墙窄缝、短距急刹与刚去过的死角）。"""
+    """对 NavMesh 候选边界做安全与防折返排序（避开贴墙窄缝、短距急刹、当前终点旁微步与刚去过的死角）。"""
     now = time.monotonic() if now_mono is None else float(now_mono)
     active_visited = [(x, y) for (x, y, ts) in visited_spots if (now - ts) <= visited_ttl_s]
     active_blocked = [(x, y) for (x, y, ts) in blocked_spots if (now - ts) <= blocked_ttl_s]
+    cur_goal: tuple[float, float] | None = None
+    if isinstance(current_goal_xy, (list, tuple)) and len(current_goal_xy) >= 2:
+        try:
+            cur_goal = (float(current_goal_xy[0]), float(current_goal_xy[1]))
+        except (TypeError, ValueError):
+            cur_goal = None
 
     scored: list[tuple[float, dict[str, Any]]] = []
     for raw in frontiers:
@@ -311,12 +325,16 @@ def rank_frontiers(
         score = 0.0
         is_blocked = bool(xy and any(math.hypot(xy[0] - bx, xy[1] - by) <= blocked_radius_m for bx, by in active_blocked))
         is_visited = bool(xy and any(math.hypot(xy[0] - vx, xy[1] - vy) <= visited_radius_m for vx, vy in active_visited))
+        is_near_cur_goal = bool(xy and cur_goal is not None and math.hypot(xy[0] - cur_goal[0], xy[1] - cur_goal[1]) < 2.4)
         is_narrow = clear_m < min_clearance_m
         is_too_close = dist_m > 0.0 and dist_m < min_stride_m
 
         if is_blocked:
             tags.append("BLOCKED")
             score -= 100.0
+        if is_near_cur_goal:
+            tags.append("NEAR_CURRENT_GOAL")
+            score -= 60.0
         if is_visited:
             tags.append("VISITED")
             score -= 45.0
@@ -700,10 +718,10 @@ class EmbodiedExecutive:
                         self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
                 continue
 
-            # 空闲期检查：每次温和走 1~2 段宽敞未访问区域后停下自然驻足，避免短距来回折腾。
+            # 空闲期检查：优先调用 10 Hz 连续 explore(duration_s=18) 平滑散步一段后自然驻足，避免走走停停。
             if self._should_start_idle_patrol():
                 self.submit_goal(
-                    "自主散步观察：挑一处宽敞（clearance>=0.5m）、距离适中（2.5~8m）且最近没去过的未探索区域平滑走过去看看，走一两段即可 finish(speak=false) 原地自然驻足；只有发现非常新鲜的事才简短说一句。",
+                    "自主散步观察：优先调用 explore(duration_s=18) 让底层 10 Hz 连续平滑逛一段，逛完看一眼周围再 finish(speak=false) 原地自然驻足；只有发现非常新鲜的事才简短说一句。",
                     priority="low",
                     source="idle_patrol",
                     max_steps=2,
@@ -911,19 +929,34 @@ class EmbodiedExecutive:
                 continue
 
             if exec_res.get("is_move") and ok:
-                seg_outcome = self._wait_segment_with_lookahead(
-                    goal.epoch,
-                    cur_xy,
-                    target_xy,
-                    start_event_seq=nav_ev_before,
-                    allow_lookahead=(step < goal.max_steps),
-                )
-                end_xy = seg_outcome.get("end_xy")
-                if end_xy is not None:
-                    self._record_visited_spot(end_xy[0], end_xy[1])
-                moved_m = self._xy_dist(cur_xy, end_xy)
-                seg_reason = str(seg_outcome.get("reason") or "")
-                last_outcome_was_lookahead = seg_reason == "lookahead"
+                if exec_res.get("is_explore"):
+                    seg_outcome = self._wait_explore_window(
+                        goal.epoch,
+                        cur_xy,
+                        duration_s=float(exec_res.get("explore_duration_s") or 18.0),
+                        start_event_seq=nav_ev_before,
+                        is_find=(action == "find_and_goto"),
+                    )
+                    end_xy = seg_outcome.get("end_xy")
+                    if end_xy is not None:
+                        self._record_visited_spot(end_xy[0], end_xy[1])
+                    moved_m = float(seg_outcome.get("moved_m") or self._xy_dist(cur_xy, end_xy))
+                    seg_reason = str(seg_outcome.get("reason") or "explore_window_done")
+                    last_outcome_was_lookahead = (seg_reason == "explore_window_done" and step < goal.max_steps)
+                else:
+                    seg_outcome = self._wait_segment_with_lookahead(
+                        goal.epoch,
+                        cur_xy,
+                        target_xy,
+                        start_event_seq=nav_ev_before,
+                        allow_lookahead=(step < goal.max_steps),
+                    )
+                    end_xy = seg_outcome.get("end_xy")
+                    if end_xy is not None:
+                        self._record_visited_spot(end_xy[0], end_xy[1])
+                    moved_m = self._xy_dist(cur_xy, end_xy)
+                    seg_reason = str(seg_outcome.get("reason") or "")
+                    last_outcome_was_lookahead = seg_reason == "lookahead"
                 if seg_reason in ("blocked", "failed", "stuck", "goal_too_narrow"):
                     if isinstance(target_xy, (list, tuple)) and len(target_xy) >= 2:
                         self._record_blocked_spot(float(target_xy[0]), float(target_xy[1]))
@@ -1138,6 +1171,7 @@ class EmbodiedExecutive:
                         raw_fr,
                         visited_spots=visited_copy,
                         blocked_spots=blocked_copy,
+                        current_goal_xy=nav_st.get("goal_xy_m") if is_lookahead else None,
                         now_mono=frame_ts,
                         prefer_forward=True,
                     )
@@ -1368,6 +1402,45 @@ class EmbodiedExecutive:
         ranked_frontiers: list[dict[str, Any]] = (),
         is_idle_patrol: bool = False,
     ) -> dict[str, Any]:
+        if action == "explore":
+            try:
+                duration_s = max(8.0, min(35.0, float(params.get("duration_s", 18.0))))
+            except (TypeError, ValueError):
+                duration_s = 18.0
+            res = self.service.navmesh_explore()
+            return {
+                "ok": bool(res.get("ok")),
+                "reason": str(res.get("reason") or "explore"),
+                "target_xy": None,
+                "is_move": True,
+                "is_explore": True,
+                "explore_duration_s": duration_s,
+                "raw": res,
+            }
+
+        if action == "find_and_goto":
+            query = str(params.get("query") or params.get("label") or "").strip()
+            try:
+                timeout_s = max(10.0, min(40.0, float(params.get("timeout_s", 24.0))))
+            except (TypeError, ValueError):
+                timeout_s = 24.0
+            find_fn = getattr(self.service, "navmesh_find_and_goto", None)
+            if callable(find_fn) and query:
+                res = find_fn(query=query, auto_explore=True)
+            elif query:
+                res = self.service.navmesh_semantic_goto(query=query)
+            else:
+                res = self.service.navmesh_explore()
+            return {
+                "ok": bool(res.get("ok")),
+                "reason": str(res.get("reason") or "find_and_goto"),
+                "target_xy": res.get("goal_xy_m") or res.get("xy_m"),
+                "is_move": True,
+                "is_explore": True,
+                "explore_duration_s": timeout_s,
+                "raw": res,
+            }
+
         if action == "goto_world":
             res = self.service.navmesh_goto(params.get("x"), params.get("y"), clamp=True)
             tx = res.get("goal_xy_m") or (
@@ -1624,6 +1697,79 @@ class EmbodiedExecutive:
 
         self._abort_nav_safely()
         return {"reason": "segment_timeout", "end_xy": latest_xy}
+
+    def _wait_explore_window(
+        self,
+        epoch: int,
+        start_xy: tuple[float, float] | None,
+        *,
+        duration_s: float = 18.0,
+        start_event_seq: int = -1,
+        is_find: bool = False,
+    ) -> dict[str, Any]:
+        """托管 10 Hz 连续探索/寻找（explore / find_and_goto）：期间不打断底层流畅行进，仅实时监护抢占、到点与丢追。"""
+        win_s = max(5.0, min(45.0, float(duration_s)))
+        started = time.monotonic()
+        deadline = started + win_s
+        latest_xy = start_xy
+        prev_xy = start_xy
+        total_path_m = 0.0
+        last_record_xy = start_xy
+
+        while time.monotonic() < deadline:
+            if not self._is_epoch_current(epoch):
+                return {"reason": "superseded", "end_xy": latest_xy, "moved_m": round(total_path_m, 2)}
+            try:
+                st = self.service.navmesh_status(include_grid=False) or {}
+            except Exception:  # noqa: BLE001
+                st = {}
+            pose = normalize_pose_snapshot(st.get("pose"))
+            if pose is not None:
+                cur_xy = (float(pose["x"]), float(pose["y"]))
+                if prev_xy is not None:
+                    step_d = self._xy_dist(prev_xy, cur_xy)
+                    if 0.01 <= step_d <= 3.0:
+                        total_path_m += step_d
+                prev_xy = cur_xy
+                latest_xy = cur_xy
+                if last_record_xy is None or self._xy_dist(last_record_xy, cur_xy) >= 2.2:
+                    self._record_visited_spot(cur_xy[0], cur_xy[1])
+                    last_record_xy = cur_xy
+
+            mode = str(st.get("mode") or "idle").strip().lower()
+            pose_state = str(st.get("pose_state") or "").strip().lower()
+            drive_block = str(st.get("drive_block") or "").strip().lower()
+            last_step = st.get("last_step") if isinstance(st.get("last_step"), Mapping) else {}
+            step_state = str(last_step.get("state") or "").strip().lower()
+            elapsed = time.monotonic() - started
+
+            if (
+                (pose is None and pose_state == "unknown")
+                or step_state == "relocalizing"
+                or drive_block in ("falling", "respawn_reloc_failed", "respawn_relocalizing")
+            ):
+                return {"reason": "tracking_lost", "end_xy": latest_xy, "moved_m": round(total_path_m, 2)}
+
+            cur_ev_seq = self._read_nav_event_seq()
+            new_nav_event = start_event_seq >= 0 and cur_ev_seq > start_event_seq
+            if mode == "done" or step_state == "explore_done":
+                return {"reason": "explore_done", "end_xy": latest_xy, "moved_m": round(total_path_m, 2)}
+            if is_find and mode == "idle" and (new_nav_event or elapsed >= 1.2):
+                return {"reason": step_state or "arrived", "end_xy": latest_xy, "moved_m": round(total_path_m, 2)}
+            if not is_find and mode == "idle" and elapsed >= 1.2:
+                return {"reason": step_state or "idle", "end_xy": latest_xy, "moved_m": round(total_path_m, 2)}
+
+            progress = max(0.0, min(0.99, elapsed / win_s))
+            self.blackboard.update_brief(
+                "",
+                locomotion_state="walking",
+                segment_progress=progress,
+                pose=pose,
+                emit_mirror=False,
+            )
+            self._sleep_abortable(0.25, epoch)
+
+        return {"reason": "explore_window_done", "end_xy": latest_xy, "moved_m": round(total_path_m, 2)}
 
     def _sleep_abortable(self, duration_s: float, epoch: int) -> None:
         end = time.monotonic() + max(0.0, float(duration_s))

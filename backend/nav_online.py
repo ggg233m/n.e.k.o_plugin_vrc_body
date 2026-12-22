@@ -99,7 +99,7 @@ def _rot_z_3x3(rad: float) -> np.ndarray:
 # - 房间水平偏移 > 0.40 m：表演大幅位移/躺卧头移（超过正常待机/行走/转身范围，且 DR 未叠加 playspace 平移）。
 _EXTREME_TILT_COS = math.cos(math.radians(40.0))
 _EXTREME_LOW_HEAD_RATIO = 0.72
-_EXTREME_ROOMSCALE_OFFSET_M = 0.40
+_EXTREME_ROOMSCALE_OFFSET_M = 0.50
 
 
 _SCIPY_PREWARM_LOCK = threading.Lock()
@@ -244,7 +244,8 @@ class OnlineNavConfig:
     cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
     obstacle_escape: bool = True     # goto/explore 遇到 start_obstacle/start_too_narrow 时，转向最近 center 并在双目+栅格确认安全后缓行脱困
     bump_barrier_detect: bool = True # 透明玻璃/空气墙检测：无双目障碍却持续前推零位移时，记录会话级物理碰壁障碍并触发重规划
-    explore_speed_scale: float = 0.7 # 探索闲逛时的速度倍率（goto 仍 1.0），更贴近玩家自然移动节奏
+    explore_speed_scale: float = 0.60 # 探索闲逛时的速度倍率（~2.1 m/s 自然散步，匹配 ARDY 步态不打滑）
+    goto_speed_scale: float = 0.65    # 点到点 goto 的速度倍率（~2.3 m/s 稳健快走，避免 4 m/s 短距急冲急刹）
     explore_pause_s: float = 1.0     # 到达前沿后短暂停顿张望（秒；同时后台规划下一前沿并补帧）
     radius_m: float = 0.25
     yaw_jump_dps: float = 400.0      # 调度器转向上限 360°/s，留点余量
@@ -2092,7 +2093,8 @@ class OnlineNavigator:
         self.mapper = KeyframeGridMapper(c.mapper)
         self.session = NavSession(
             self.mapper, radius_m=c.radius_m, request_update=self._request_map_update,
-            explore_speed_scale=c.explore_speed_scale, explore_pause_s=c.explore_pause_s,
+            explore_speed_scale=c.explore_speed_scale, goto_speed_scale=c.goto_speed_scale,
+            explore_pause_s=c.explore_pause_s,
         )
         self.heading_track = HeadingTrack()
         # 2026-10-28：enable_vertical 时把竖向积分接进 DR（见 DeadReckoner 的文档串）。

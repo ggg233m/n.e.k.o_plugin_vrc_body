@@ -270,7 +270,8 @@ _VRC_DEFAULT_RIGHT_MAX_MPS = 3.00
 _ARDY_VEL_DRIVE_LEAD_S = 0.06
 _ARDY_VEL_DRIVE_PERIOD_S = 0.02
 _ARDY_VEL_DRIVE_AXIS_TTL_S = 0.12
-_ARDY_VEL_DRIVE_START_GRACE_S = 0.55
+_ARDY_VEL_DRIVE_START_GRACE_S = 1.10
+_ARDY_VEL_DRIVE_FALLBACK_MAX_MPS = 1.00
 # 正常停步减速尾迹上限放宽至 0.75 s，完整覆盖慢跑 0.70 s 自然前倾刹停步态（急停 stop_movement 仍 0 ms 硬清零）。
 _ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S = 0.75
 
@@ -559,6 +560,8 @@ class BackendService:
         self._ardy_turn_pre_stop_lead_s: float = 0.24
         self._locomotion_cmd_duration_ms: float = 0.0
         self._turn_prewarm: tuple[float, float] | None = None
+        self._nav_turn_rate_rps: float = 0.0
+        self._nav_turn_last_mono: float = 0.0
         self._locomotion_stop_gen: int = 0
         self._locomotion_stop_event = threading.Event()
         self._idle_source: CompositeIdleSource | None = None
@@ -4001,8 +4004,37 @@ class BackendService:
         # scheduler 的 delta_deg 是相对上一个 target 累加，上一段尚未结束时重发会
         # 超调。correction_deg 则由 scheduler 基于未归一化的当前实际 yaw 计算目标，
         # 既能连续重定向，也不会在 0/360° 边界误转一整圈。
-        result = scheduler.submit("turn", {"correction_deg": float(delta_deg)})
+        ardy = getattr(self, "ardy", None)
+        ardy_active = bool(ardy is not None and callable(getattr(ardy, "is_active", None)) and ardy.is_active())
+        has_move = bool(
+            callable(getattr(self, "_has_active_locomotion_intent", None))
+            and self._has_active_locomotion_intent()
+        )
+        turn_payload: dict[str, Any] = {"correction_deg": float(delta_deg)}
+        wake_ardy_turn = False
+        if ardy_active and not has_move and abs(float(delta_deg)) >= 1.5:
+            # NavMesh 以 10 Hz 发小步 correction_deg；若不限速，scheduler 默认 360°/s 会在 25 ms 内
+            # 抽搐转完、随后僵停 75 ms，且因残角 < pre_stop_deg 导致 ARDY 始终收 0 转速脚底打滑。
+            # 这里按 10 Hz 连续步频限速并把真实角速度喂给 ARDY，实现平滑迈步转身。
+            inst_dps = abs(float(delta_deg)) * 10.0
+            smooth_dps = round(max(65.0, min(140.0, inst_dps * 1.15)), 1)
+            turn_payload["speed_dps"] = smooth_dps
+            now_t = time.monotonic()
+            prev_rate = float(getattr(self, "_nav_turn_rate_rps", 0.0) or 0.0)
+            prev_at = float(getattr(self, "_nav_turn_last_mono", 0.0) or 0.0)
+            new_rate = math.copysign(
+                min(2.1, max(0.85, math.radians(max(inst_dps, 50.0)))),
+                float(delta_deg),
+            )
+            wake_ardy_turn = (now_t - prev_at) > 0.25 or (prev_rate * new_rate) <= 0.0
+            self._nav_turn_rate_rps = new_rate
+            self._nav_turn_last_mono = now_t
+        result = scheduler.submit("turn", turn_payload)
         accepted = bool(result.get("accepted"))
+        if accepted and wake_ardy_turn and ardy is not None:
+            notify_fn = getattr(ardy, "notify_context_changed", None)
+            if callable(notify_fn):
+                notify_fn()
         recorder = getattr(self, "_record_turn_submission", None)
         if recorder is not None:
             recorder("navigator", delta_deg, accepted)
@@ -4367,9 +4399,9 @@ class BackendService:
                     tgt_fwd = vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps)
                     tgt_right = vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps)
                     if not intent.entered_walking and regime != "walking":
-                        # 超过起步宽限仍未进入 walking（例如表演提示占住 ARDY）：安全回退目标移速防死锁。
-                        out_v_fwd = tgt_fwd
-                        out_v_right = tgt_right
+                        # 超过起步宽限仍未进入 walking（例如表演提示占住 ARDY）：限速温和前移防死锁，绝不爆冲 4 m/s 滑步。
+                        out_v_fwd = math.copysign(min(abs(tgt_fwd), _ARDY_VEL_DRIVE_FALLBACK_MAX_MPS), tgt_fwd) if tgt_fwd != 0.0 else 0.0
+                        out_v_right = math.copysign(min(abs(tgt_right), _ARDY_VEL_DRIVE_FALLBACK_MAX_MPS), tgt_right) if tgt_right != 0.0 else 0.0
                     elif regime in ("turning", "expressive"):
                         out_v_fwd = 0.0
                         out_v_right = 0.0
@@ -4489,7 +4521,16 @@ class BackendService:
                     and (normalized_horizontal == 0.0 or prev.horizontal * normalized_horizontal > 0.0)
                 )
                 if not had_active:
-                    awaiting_start = bool(self.ardy is not None and self.ardy.is_standing_idle())
+                    ardy_stab = None
+                    if self.ardy is not None:
+                        try:
+                            ardy_stab = str(self.ardy.snapshot().get("stabilize_mode") or "")
+                        except Exception:
+                            ardy_stab = None
+                    awaiting_start = bool(
+                        self.ardy is not None
+                        and (self.ardy.is_standing_idle() or ardy_stab == "turning")
+                    )
                     entered_walking = not awaiting_start
                     created_at = now
                     started_at = now
@@ -4706,6 +4747,8 @@ class BackendService:
         self._locomotion_cmd_started_mono = 0.0
         self._locomotion_cmd_duration_ms = 0.0
         self._turn_prewarm = None
+        self._nav_turn_rate_rps = 0.0
+        self._nav_turn_last_mono = 0.0
         self._locomotion_stop_event.set()
         direct_reason: str | None = None
         if self.config.input.primary == "anyadance" and self.scheduler is not None:
@@ -4825,6 +4868,8 @@ class BackendService:
         self._locomotion_cmd_started_mono = 0.0
         self._locomotion_cmd_duration_ms = 0.0
         self._turn_prewarm = None
+        self._nav_turn_rate_rps = 0.0
+        self._nav_turn_last_mono = 0.0
         self._locomotion_stop_event.set()
         direct_reason: str | None = None
         if self.scheduler is not None:
@@ -5145,6 +5190,16 @@ class BackendService:
             else:
                 self._turn_prewarm = None
 
+        nav_turn_active = False
+        if (
+            not has_cmd_move
+            and abs(yaw_rate) < 0.05
+            and (now_mono - float(getattr(self, "_nav_turn_last_mono", 0.0) or 0.0)) <= 0.25
+            and abs(float(getattr(self, "_nav_turn_rate_rps", 0.0) or 0.0)) >= 0.30
+        ):
+            yaw_rate = float(self._nav_turn_rate_rps)
+            nav_turn_active = True
+
         scheduler = self.scheduler
         if scheduler is not None:
             try:
@@ -5159,7 +5214,7 @@ class BackendService:
                 # 原地转身预停提前量：接近目标角进入末段平滑减速区（95°/s 时约剩 22.8°，对应 ~0.38 s 减速收尾）时，
                 # 提前把 yaw_rate 归零（同时屏蔽残留 AngularY 反馈），让 ARDY 提前算出收势 idle 段并在停转瞬间落地。
                 pre_stop_deg = min(24.0, max(10.0, turn_spd_dps * self._ardy_turn_pre_stop_lead_s))
-                if not has_cmd_move and not turn_prewarm_active and abs(diff) <= pre_stop_deg:
+                if not has_cmd_move and not turn_prewarm_active and not nav_turn_active and abs(diff) <= pre_stop_deg:
                     yaw_rate = 0.0
                 elif abs(yaw_rate) < 0.05 and abs(diff) > 3.0:
                     # 直接按调度器当前真实转速（例如 95°/s ≈ 1.66 rad/s）驱动 ARDY 转身步频。

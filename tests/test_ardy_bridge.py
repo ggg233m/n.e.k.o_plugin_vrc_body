@@ -1511,3 +1511,93 @@ def test_living_idle_interleaves_ambient_motion_and_returns_calmly():
         assert bridge.latest_frame() is not None
     assert bridge.snapshot()["living_idle_count"] == 1
 
+
+def test_navigator_turn_syncs_ardy_turning_and_vel_drive_fallback_is_gentle(tmp_path):
+    """回归：NavMesh 10 Hz 原地转向必须平滑限速并把角速度喂给 ARDY（消除 360°/s 雕像打滑旋转），
+    且 vel_drive 起步宽限超时后只能温和低速兜底而非爆冲 4 m/s。"""
+    import time
+    from neko_anyadance_body.backend.service import BackendService
+
+    svc = BackendService(
+        {"vmc_idle": {"enabled": False, "manage_host_output": False}, "vision": {"enabled": False}},
+        config_dir=tmp_path,
+        dry_run=True,
+    )
+
+    class _TurnSched:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def submit(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+            self.calls.append((kind, dict(payload)))
+            return {"accepted": True}
+
+        def snapshot(self) -> dict[str, Any]:
+            return {"heading": {"yaw_deg": 0.0, "target_yaw_deg": 4.0, "turning": True, "turn_speed_dps": 100.0}}
+
+    class _IdleArdy:
+        def __init__(self) -> None:
+            self.wakes = 0
+
+        def is_active(self) -> bool:
+            return True
+
+        def is_standing_idle(self) -> bool:
+            return True
+
+        def snapshot(self) -> dict[str, Any]:
+            return {"stabilize_mode": "idle"}
+
+        def notify_context_changed(self) -> None:
+            self.wakes += 1
+
+        def sample_root_velocity(self, *, lead_s: float = 0.06):
+            return (0.0, 0.0, "idle", True)
+
+    class _FakeOsc:
+        def __init__(self) -> None:
+            self.axes_calls: list[tuple[dict[str, float], float]] = []
+
+        def snapshot(self, include_parameters: bool = False) -> dict[str, Any]:
+            return {"active_axes": {}}
+
+        def motion_feedback(self, max_age_ms: int = 350) -> dict[str, Any]:
+            return {"available": False}
+
+        def set_axes(self, axes: dict[str, float], duration_s: float):
+            self.axes_calls.append((dict(axes), duration_s))
+            return True, None
+
+        def stop_axes(self, names):
+            return True, None
+
+        def stop_all_axes(self):
+            return True, None
+
+    sched = _TurnSched()
+    ardy = _IdleArdy()
+    osc = _FakeOsc()
+    svc.scheduler = sched  # type: ignore[assignment]
+    svc.ardy = ardy  # type: ignore[assignment]
+    svc.osc = osc  # type: ignore[assignment]
+
+    # 1) NavMesh 10 Hz 原地发 9.0° 转向 -> 调度器收到平滑 speed_dps（非默认 360°/s），且 ARDY 立即切入 turning
+    assert svc._navigator_send_turn(9.0) is True
+    assert sched.calls[-1][0] == "turn"
+    assert "speed_dps" in sched.calls[-1][1]
+    assert 65.0 <= sched.calls[-1][1]["speed_dps"] <= 140.0
+    assert ardy.wakes >= 1
+    ctx = svc._ardy_motion_context()
+    assert ctx.nav_mode == "turning" and ctx.yaw_rate_rps > 0.8
+
+    # 2) 起步宽限超时（>1.10 s）时 ARDY 仍未进入 walking -> 兜底摇杆限幅在 ~1.0 m/s（轴值 <= 0.35），绝不爆冲 1.0 满轴！
+    ok, err = svc.set_locomotion(1.0, 0.0, 1000)
+    assert ok is True and err is None
+    t0 = time.monotonic()
+    assert svc._step_ardy_vel_drive(t0 + 0.60) is True
+    assert len(osc.axes_calls) == 0  # 0.60 s 仍在 1.10 s 宽限期内，0 滑步！
+    assert svc._step_ardy_vel_drive(t0 + 1.20) is True
+    assert len(osc.axes_calls) == 1
+    assert osc.axes_calls[-1][0]["move_vertical"] <= 0.35
+
+

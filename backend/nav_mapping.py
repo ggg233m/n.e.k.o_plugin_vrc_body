@@ -2374,12 +2374,14 @@ class NavSession:
                  prior: Callable[[], Any] | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  explore_speed_scale: float = 1.0,
+                 goto_speed_scale: float = 1.0,
                  explore_pause_s: float = 0.0) -> None:
         self.mapper = mapper
         self.radius_m = radius_m
         self.keep_m = keep_m
         self.follow_cfg = follow_cfg
         self.explore_speed_scale = float(explore_speed_scale)
+        self.goto_speed_scale = float(goto_speed_scale)
         self.explore_pause_s = max(0.0, float(explore_pause_s))
         # 卡住检测用的时钟。注入是为了让测试不用真等 2.5 s。
         self._clock = clock
@@ -3076,6 +3078,8 @@ class NavSession:
             fcfg = self.follow_cfg
             if mode == "explore" and abs(self.explore_speed_scale - 1.0) > 1e-6:
                 fcfg = _dc_replace(fcfg or FollowConfig(), speed_scale=self.explore_speed_scale)
+            elif mode == "goto" and abs(self.goto_speed_scale - 1.0) > 1e-6:
+                fcfg = _dc_replace(fcfg or FollowConfig(), speed_scale=self.goto_speed_scale)
             res["follower"] = PathFollower(c.waypoints_xy_m, fcfg)
         return res
 
