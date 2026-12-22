@@ -244,8 +244,8 @@ class OnlineNavConfig:
     cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
     obstacle_escape: bool = True     # goto/explore 遇到 start_obstacle/start_too_narrow 时，转向最近 center 并在双目+栅格确认安全后缓行脱困
     bump_barrier_detect: bool = True # 透明玻璃/空气墙检测：无双目障碍却持续前推零位移时，记录会话级物理碰壁障碍并触发重规划
-    explore_speed_scale: float = 0.54 # 探索闲逛时的速度倍率（~1.95 m/s 稳态自然散步，落在单一 ARDY 步行档不切步）
-    goto_speed_scale: float = 0.58    # 点到点 goto 的速度倍率（~2.15 m/s 稳健步行，避免 4 m/s 短距急冲急刹或跨档抖动）
+    explore_speed_scale: float = 0.44 # 探索闲逛时的速度倍率（~1.55 m/s 舒缓室内散步，显著减小瞬态脚滑幅度）
+    goto_speed_scale: float = 0.46    # 点到点 goto 的速度倍率（~1.65 m/s 稳健自然步行，避免 >2.2 m/s 准小跑急刹）
     explore_pause_s: float = 1.0     # 到达前沿后短暂停顿张望（秒；同时后台规划下一前沿并补帧）
     radius_m: float = 0.25
     yaw_jump_dps: float = 400.0      # 调度器转向上限 360°/s，留点余量
@@ -6977,7 +6977,11 @@ class OnlineNavigator:
             self._push_stall_s = 0.0
             self._push_stall_prev_t = -math.inf
         if forward <= 0.0 and turn_rate == 0.0:
-            self._halt(soft=bool(st_out == "arrived" and not near_eff and not steep_drop))
+            _soft_wait_map = bool(
+                st_out == "wait_map"
+                and str(step_info.get("reason") or "") in ("replanning", "frontier_pause", "need_plan", "")
+            )
+            self._halt(soft=bool((st_out == "arrived" or _soft_wait_map) and not near_eff and not steep_drop))
             return
         self._moving = True
         if forward <= 0.0 and self._last_sent_forward:

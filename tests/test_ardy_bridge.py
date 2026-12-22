@@ -1790,5 +1790,81 @@ def test_mood_aware_living_idle_walk_style_and_hard_stop_prompt():
     assert chosen in MOOD_LIVING_IDLE_PROMPTS["curious"] or chosen in MOOD_LIVING_IDLE_PROMPTS["relaxed"]
 
 
+def test_notify_hard_stop_time_brakes_walking_legs_and_clears_or_resumes_cleanly():
+    """回归：硬急停瞬间必须对在播行走段施加 65 ms 时间制动（彻底消灭原地空跑 350–450 ms），
+    根速度立即归零，新停步段从制动落帧分支并即刻激活；若中途立刻恢复行走则无缝解冻不跳帧。"""
+    now = [100.0]
+    ctx = [MotionContext(v_fwd_mps=1.5, nav_mode="walking", mood="neutral")]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.9),
+        BodyProfile(),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+
+    assert bridge.step_once_for_test() is True
+    assert bridge._current_chunk is not None
+    # 给行走段每帧赋予线性递增的左脚 Z 坐标，便于精确量化播放时间推进量
+    for idx, fr in enumerate(bridge._current_chunk.frames):
+        fr.devices["left_foot"].position = (0.0, 0.08, idx * 0.02)
+    bridge._current_chunk.root_vels = [(1.5, 0.0) for _ in bridge._current_chunk.frames]
+
+    # 推进 0.50 s（第 10 帧，z = 0.20）并触发硬急停
+    now[0] += 0.50
+    f_before = bridge.latest_frame()
+    assert f_before is not None
+    assert abs(f_before.devices["left_foot"].position[2] - 0.20) < 1e-4
+
+    bridge.notify_hard_stop()
+    # 根速度立即归零并报 idle，防止反驱再推杆
+    vf, vr, reg, active = bridge.sample_root_velocity(lead_s=0.06)
+    assert (vf, vr, reg, active) == (0.0, 0.0, "idle", True)
+
+    # 350 ms 后（GPU 尚未返回新段时），脚部只平滑推进 <= 65 ms（<= 1.3 帧 = 0.026 m），绝不空跑 7 帧（0.14 m）！
+    now[0] += 0.35
+    f_braked = bridge.latest_frame()
+    assert f_braked is not None
+    z_braked = f_braked.devices["left_foot"].position[2]
+    assert 0.220 <= z_braked <= 0.228, f"expected smooth 65ms brake near 0.226, got {z_braked}"
+
+    # 生成硬急停新段：必须从制动落帧（~11 帧 = round(0.565*20)）分支，并立即激活（不排队 _next_chunk）！
+    ctx[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", mood="neutral")
+    assert bridge.step_once_for_test() is True
+    last_call = client.calls[-1]
+    assert "stops promptly in place" in last_call["prompt"]
+    assert 10 <= int(last_call["branch_frame"]) <= 12
+    assert bridge._current_chunk.seq == 2
+    assert bridge._next_chunk is None
+    assert bridge._hard_stop_brake is None
+    # 跨段淡入不得挂载被硬制动的旧段，只能从冻结快照 _blend_from 淡入，防止旧段跳回未来帧
+    assert bridge._blend_from_chunk is None
+
+    # 场景 2：硬急停后 120 ms 导航立刻恢复行走 -> 自动解冻 _hard_stop_brake 且 started_at 平滑对齐制动落点
+    now[0] += 0.20
+    ctx[0] = MotionContext(v_fwd_mps=1.5, nav_mode="walking", mood="neutral")
+    assert bridge.step_once_for_test() is True
+    assert bridge._current_chunk is not None and bridge._current_chunk.regime == "walking"
+    for idx, fr in enumerate(bridge._current_chunk.frames):
+        fr.devices["left_foot"].position = (0.0, 0.08, idx * 0.02)
+    now[0] += 0.40  # frame 8, z = 0.16
+    bridge.latest_frame()
+    bridge.notify_hard_stop()
+    now[0] += 0.12
+    f_mid_brake = bridge.latest_frame()
+    assert f_mid_brake is not None
+    z_mid = f_mid_brake.devices["left_foot"].position[2]
+    # 恢复行走并触发 producer 刷新
+    ctx[0] = MotionContext(v_fwd_mps=1.5, nav_mode="walking", mood="neutral")
+    bridge.step_once_for_test()
+    assert bridge._hard_stop_brake is None
+    f_resumed = bridge.latest_frame()
+    assert f_resumed is not None
+    assert abs(f_resumed.devices["left_foot"].position[2] - z_mid) < 1e-3
+
+
+
 
 

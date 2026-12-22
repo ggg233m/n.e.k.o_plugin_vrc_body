@@ -2749,6 +2749,44 @@ class NavSession:
         return active, painted
 
     @staticmethod
+    def _prune_route_start_index(
+        here: tuple[float, float],
+        route_pts: Sequence[tuple[float, float]],
+    ) -> int:
+        """返回尚未走过的首个路线锚点下标（至少保留终点），防止重规划时回头折返旧途经点。"""
+        n = len(route_pts)
+        if n <= 1:
+            return 0
+        hx, hy = float(here[0]), float(here[1])
+        start = 0
+        # 1) 若当前位置已经进入任一中间途经点 1.25 m 内，直接跳过到该点之后（支持绕障直抵后段途经点）。
+        for idx in range(n - 1):
+            wx, wy = float(route_pts[idx][0]), float(route_pts[idx][1])
+            if math.hypot(wx - hx, wy - hy) <= 1.25:
+                start = idx + 1
+        # 2) 从当前首个未过锚点开始顺序检查：若已沿当前段推进超过 20% 且处于走廊内并更接近下一点，也永久跳过。
+        while start < n - 1:
+            wx, wy = float(route_pts[start][0]), float(route_pts[start][1])
+            nx, ny = float(route_pts[start + 1][0]), float(route_pts[start + 1][1])
+            vx, vy = nx - wx, ny - wy
+            seg_len = math.hypot(vx, vy)
+            if seg_len <= 0.35:
+                start += 1
+                continue
+            dx, dy = hx - wx, hy - wy
+            proj = (dx * vx + dy * vy) / (seg_len * seg_len)
+            perp = abs(dx * vy - dy * vx) / seg_len
+            if (
+                proj > 0.20
+                and perp <= max(2.5, 0.55 * seg_len)
+                and math.hypot(nx - hx, ny - hy) < seg_len
+            ):
+                start += 1
+                continue
+            break
+        return min(start, n - 1)
+
+    @staticmethod
     def _plan_stitched_route(
         ng: NavGrid,
         here: tuple[float, float],
@@ -2759,26 +2797,10 @@ class NavSession:
         if len(pts) <= 1:
             return ng.plan(here, pts[0]) if pts else PathContract(False, "empty_route")
 
-        # 重规划时自动跳过已经走过或贴身（<= 1.2 m）的中间途经点，绝不回头折返。
-        pruned: list[tuple[float, float]] = []
+        # 重规划时自动跳过已经走过或贴身（<= 1.25 m）的中间途经点，绝不回头折返。
         hx, hy = float(here[0]), float(here[1])
-        for idx, wp in enumerate(pts):
-            is_last = (idx == len(pts) - 1)
-            if is_last:
-                pruned.append(wp)
-                continue
-            d_here = math.hypot(wp[0] - hx, wp[1] - hy)
-            if d_here <= 1.20:
-                continue
-            nxt = pts[idx + 1]
-            # 若人已经在 wp -> nxt 的下游方向且离 nxt 比 wp 离 nxt 更近，也跳过旧途经点。
-            v_seg_x, v_seg_y = nxt[0] - wp[0], nxt[1] - wp[1]
-            seg_len2 = v_seg_x * v_seg_x + v_seg_y * v_seg_y
-            if seg_len2 > 0.25:
-                proj = ((hx - wp[0]) * v_seg_x + (hy - wp[1]) * v_seg_y) / seg_len2
-                if proj > 0.25 and math.hypot(nxt[0] - hx, nxt[1] - hy) < math.hypot(nxt[0] - wp[0], nxt[1] - wp[1]):
-                    continue
-            pruned.append(wp)
+        start_idx = NavSession._prune_route_start_index(here, pts)
+        pruned = pts[start_idx:]
 
         if len(pruned) <= 1:
             return ng.plan(here, pruned[-1], start_snap_m=0.6, goal_snap_m=1.0)
@@ -3178,12 +3200,18 @@ class NavSession:
             res["mode"] = "idle"
             info["reason"] = "goal_anchor_lost"
             return res
-        route_pts: list[tuple[float, float]] = []
+        route_pairs: list[tuple[Any, tuple[float, float]]] = []
         if mode == "goto" and route_anchors:
             for ra in route_anchors:
                 rp = self._resolve(ra)
                 if rp is not None:
-                    route_pts.append(rp)
+                    route_pairs.append((ra, rp))
+        if len(route_pairs) >= 2:
+            _prune_i = self._prune_route_start_index(here, [rp for _, rp in route_pairs])
+            if _prune_i > 0:
+                route_pairs = route_pairs[_prune_i:]
+                res["route_anchors"] = [ra for ra, _ in route_pairs]
+        route_pts = [rp for _, rp in route_pairs]
         _t0 = time.perf_counter()
         c = self._plan_stitched_route(ng, here, route_pts) if len(route_pts) >= 2 else ng.plan(here, goal)
         _t("plan", _t0)

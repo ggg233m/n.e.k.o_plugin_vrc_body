@@ -61,9 +61,9 @@ EXECUTIVE_SYSTEM_PROMPT = (
     "   - 当附带多张图时，IMAGE 1 是我此刻亲眼看到的实时画面，若有俯视地图则 IMAGE 2 是俯视 NavMesh 坐标图，后续图片是我回忆起的旧画面。\n"
     "   - 结合 EPISODIC_MEMORY 记住自己刚看过什么、遇到过谁；普通散步保持安静（speak_zh=\"\"），只有真正新鲜有趣的发现、明确到达用户要求的地方、或卡住求助时才简短开口。\n"
     "5. 驻足自然肢体语言（express_prompt）：\n"
-    "   - 在好风景、地标、玩家前或歇息调用 finish 时，顺手在 params 里附带一句 10-18 词的纯身体英文 express_prompt（如 'A person puts hands lightly behind their back and looks around at the open hall.' / 'A person stretches both arms gently upward and relaxes.' / 'A person waves their right hand warmly.'），绝不写纯面部词（不要 smile/blink/grin）。\n\n"
+    "   - 在好风景、地标、玩家前或歇息调用 finish / walk_route 时，可附带**唯一一句简短纯身体英文** express_prompt（严格 10-20 词、<=160 字符，以 'A person ...' 开头，如 'A person puts hands lightly behind their back and looks around at the open hall.'；绝不写长段落，绝不写 smile/blink 等纯面部词）。\n\n"
     "可用动作与参数（动作名与键名保持英文原样）：\n"
-    "- walk_route: {waypoints: [[x1,y1], [x2,y2], ... (2-5 safe white-area coords from top-down map)], look_at_xy: [tx,ty] (optional point to face on arrival), look_at_yaw_deg: optional, express_prompt: optional 10-18 word pure-body pose}\n"
+    "- walk_route: {waypoints: [[x1,y1], [x2,y2], ... (2-5 safe white-area coords from top-down map)], look_at_xy: [tx,ty] (optional point to face on arrival), look_at_yaw_deg: optional, express_prompt: optional single short 'A person ...' sentence <=20 words}\n"
     "- explore: {duration_s: 12-24}\n"
     "- find_and_goto: {query, timeout_s: 15-35}\n"
     "- recall_view: {query, entity_id, frontier_id, zone_id, x, y, kf_id, include_history, limit}\n"
@@ -74,11 +74,12 @@ EXECUTIVE_SYSTEM_PROMPT = (
     "- goto_relative_anchored: {bearing_deg, dist_m}\n"
     "- follow_player: {target, approach_once}\n"
     "- turn_and_look: {direction: left|right|around, deg}\n"
-    "- express: {motion_prompt: 10-18 word English 'A person ...' full-body motion}\n"
-    "- finish: {summary_zh, speak, express_prompt: optional 10-18 word 'A person ...' pure-body pose}\n"
+    "- express: {motion_prompt: single short 'A person ...' sentence <=20 words}\n"
+    "- finish: {summary_zh, speak, express_prompt: optional single short 'A person ...' sentence <=20 words}\n"
     "- ask_help: {reason_zh}\n"
     "- wait: {seconds}\n\n"
-    "只输出一个合法 JSON 对象，包含键：thought（第一人称内心想法）, action, params, brief_zh（<=45字中文简报）, speak_zh（无重要发现时留空串）。"
+    "输出格式（CRITICAL）：严格只输出一个纯 JSON 对象（不要任何 JSON 之外的解释或前缀文字），必须包含全部 5 个键：\n"
+    "{\"thought\":\"我第一人称的简短想法\",\"action\":\"walk_route\",\"params\":{\"waypoints\":[[1.0,2.0],[3.0,4.0]],\"look_at_xy\":[4.0,6.0]},\"brief_zh\":\"不超过45字的中文简报\",\"speak_zh\":\"\"}"
 )
 
 
@@ -261,13 +262,49 @@ def parse_executive_decision(raw_text: str) -> dict[str, Any]:
             if k not in ("thought", "action", "params", "brief_zh", "speak_zh")
         }
     action, params = normalize_executive_action(str(parsed.get("action") or "wait"), raw_params)
+    thought_raw = (
+        parsed.get("thought")
+        or parsed.get("reasoning")
+        or parsed.get("thinking")
+        or parsed.get("plan")
+        or ""
+    )
+    brief_raw = (
+        parsed.get("brief_zh")
+        or parsed.get("brief")
+        or (params.get("summary_zh") if isinstance(params, Mapping) else "")
+        or parsed.get("summary_zh")
+        or ""
+    )
     return {
-        "thought": str(parsed.get("thought") or "").strip()[:180],
+        "thought": str(thought_raw).strip()[:180],
         "action": action,
         "params": params,
-        "brief_zh": str(parsed.get("brief_zh") or "").strip()[:120],
+        "brief_zh": str(brief_raw).strip()[:120],
         "speak_zh": str(parsed.get("speak_zh") or "").strip()[:180],
     }
+
+
+def _clip_express_prompt(raw: Any, *, max_chars: int = 240) -> str:
+    """将模型偶尔写过长（>320字导致 ARDY 拒绝）的英文表演提示词按自然句界裁短到紧凑单句/双句。"""
+    text = " ".join(str(raw or "").replace("\x00", "").split()).strip()
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    # 优先截取完整的首个句子（或前两句），绝不把英文词从中间腰斩。
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    picked = ""
+    for sent in sentences:
+        cand = f"{picked} {sent}".strip() if picked else sent
+        if len(cand) <= max_chars:
+            picked = cand
+        else:
+            break
+    if picked and len(picked) >= 24:
+        return picked
+    clipped = text[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return (clipped + ".") if clipped else text[:max_chars]
 
 
 def _downscale_jpeg_b64(b64_data: str, *, max_width: int = 512, quality: int = 65) -> str:
@@ -1409,9 +1446,9 @@ class EmbodiedExecutive:
                         fallback_clearance=packet.get("clearance_m"),
                         fallback_facing_wall=bool(packet.get("facing_wall")),
                     )
-                express_prompt = str(
+                express_prompt = _clip_express_prompt(
                     params.get("express_prompt") or params.get("motion_prompt") or ""
-                ).strip()
+                )
                 if express_prompt and self._is_epoch_current(goal.epoch):
                     if was_moving and can_soft_stop:
                         # 等 ARDY 收脚步与软停减速尾迹彻底落地后再衔接驻足表演，彻底消灭半步切表演滑脚。
@@ -2334,7 +2371,9 @@ class EmbodiedExecutive:
                 "is_route": True,
                 "route_timeout_s": route_timeout,
                 "route_has_look_at": bool(look_xy is not None or look_yaw is not None or params.get("express_prompt")),
-                "route_express_prompt": str(params.get("express_prompt") or params.get("motion_prompt") or "").strip(),
+                "route_express_prompt": _clip_express_prompt(
+                    params.get("express_prompt") or params.get("motion_prompt") or ""
+                ),
                 "raw": res,
             }
 
@@ -2529,7 +2568,7 @@ class EmbodiedExecutive:
             return {"ok": bool(ok), "reason": str(reason or ""), "target_xy": None, "is_move": False}
 
         if action == "express":
-            prompt = str(params.get("motion_prompt") or params.get("prompt") or "").strip()
+            prompt = _clip_express_prompt(params.get("motion_prompt") or params.get("prompt") or "")
             if not prompt:
                 return {"ok": False, "reason": "empty_motion_prompt", "is_move": False}
             res = self.service.ardy_set_prompt(prompt, duration_s=4.0, immediate=True)

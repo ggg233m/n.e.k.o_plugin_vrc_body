@@ -475,6 +475,9 @@ class ArdyMotionBridge:
         self._next_living_idle_wait_s: float = self._pick_living_idle_wait_s()
         self._active_walk_style_prompt: str | None = None
         self._hard_stop_until: float = 0.0
+        # 硬急停期间（GPU 还在算原位即停段的 250-350 ms 内）对当前 walking 段做 65 ms 指数时间制动，
+        # 彻底消灭 VRChat 已停稳、双脚仍在原地空跑 0.4 秒的现象。
+        self._hard_stop_brake: tuple[float, float, int] | None = None
 
     def _pick_living_idle_wait_s(self, *, post_walk: bool = False) -> float:
         base = max(3.0, float(self.settings.living_idle_interval_s))
@@ -515,11 +518,17 @@ class ArdyMotionBridge:
         return self._living_idle_rng.choice(variants)
 
     def notify_hard_stop(self) -> None:
-        """硬急停（撞墙/用户停步）：短窗内跳过 2 步前冲刹车段，改为原位即停防墙前原地滑脚。"""
+        """硬急停（撞墙/用户停步）：短窗内跳过 2 步前冲刹车段，并立即对在播行走段施加 65 ms 时间制动防原地空跑。"""
+        now = self._clock()
         with self._lock:
-            self._hard_stop_until = self._clock() + 0.55
+            self._hard_stop_until = now + 0.85
             self._active_walk_style_prompt = None
             self._urgent_cutover = True
+            cur = self._current_chunk
+            if cur is not None and cur.regime == "walking" and cur.started_at is not None:
+                cur_el = max(0.0, now - cur.started_at)
+                if self._hard_stop_brake is None or self._hard_stop_brake[2] != cur.seq:
+                    self._hard_stop_brake = (now, cur_el, cur.seq)
         self._wakeup.set()
 
     def is_braking_or_walking(self) -> bool:
@@ -656,6 +665,13 @@ class ArdyMotionBridge:
             chunk = self._current_chunk
             if chunk is None or chunk.started_at is None:
                 return (0.0, 0.0, "idle", False)
+            if (
+                self._hard_stop_brake is not None
+                and self._hard_stop_brake[2] == chunk.seq
+                and chunk.regime == "walking"
+                and (now - self._hard_stop_brake[0]) <= 1.2
+            ):
+                return (0.0, 0.0, "idle", True)
             elapsed = now - chunk.started_at
             if elapsed - chunk.duration_s > self.settings.stale_after_s:
                 return (0.0, 0.0, "stale", False)
@@ -806,13 +822,24 @@ class ArdyMotionBridge:
             )
 
         if self._last_sampled_frame is not None and blend_ms > 0:
-            # 仅当上一段融合已结束时才挂载 prev_chunk 做双段实时动态融合；若上一段仍在融合半途就被二次打断，
-            # 保留混合后的 _last_sampled_frame 快照即可，避免起跳瞬间跳回未混合的原始 prev_chunk。
+            # 仅当上一段融合已结束且未处于硬急停时间制动时，才挂载 prev_chunk 做双段实时动态融合；
+            # 若 prev_chunk 被硬制动冻在原位，则直接从 _last_sampled_frame 静态快照平滑淡入新段，避免旧段跳回未来帧。
             was_blending = self._blend_started_at is not None
+            was_hard_braked = bool(
+                self._hard_stop_brake is not None
+                and prev_chunk is not None
+                and self._hard_stop_brake[2] == prev_chunk.seq
+            )
             self._blend_from = self._last_sampled_frame.clone()
             self._blend_from_chunk = (
                 prev_chunk
-                if (not was_blending and prev_chunk is not None and prev_chunk.started_at is not None and prev_chunk.frames)
+                if (
+                    not was_blending
+                    and not was_hard_braked
+                    and prev_chunk is not None
+                    and prev_chunk.started_at is not None
+                    and prev_chunk.frames
+                )
                 else None
             )
             self._blend_from_yaw_offset_rad = -handoff if self._blend_from_chunk is not None else 0.0
@@ -829,6 +856,8 @@ class ArdyMotionBridge:
         self._state = "active"
         self._last_prompt = chunk.prompt
         self._last_stabilize_mode = chunk.stabilize_mode
+        if self._hard_stop_brake is not None and self._hard_stop_brake[2] != chunk.seq:
+            self._hard_stop_brake = None
 
     def latest_frame(self) -> FrameState | None:
         """Sample the latest 60 Hz retargeted ARDY frame (O(1), non-blocking)."""
@@ -868,7 +897,14 @@ class ArdyMotionBridge:
                 self._state = "stale"
                 return None
 
-            frame = sample_chunk_at(chunk.frames, max(0.0, elapsed), fps=chunk.fps)
+            sample_elapsed = max(0.0, elapsed)
+            brake = self._hard_stop_brake
+            if brake is not None and brake[2] == chunk.seq and chunk.regime == "walking":
+                dt_b = max(0.0, now - brake[0])
+                if dt_b <= 1.2:
+                    # 65 ms 指数时间制动：约 70 ms 内把原地空跑的双腿平滑刹停，静候 GPU 新段 100 ms 淡入站稳。
+                    sample_elapsed = min(chunk.duration_s, brake[1] + 0.065 * (1.0 - math.exp(-dt_b / 0.065)))
+            frame = sample_chunk_at(chunk.frames, sample_elapsed, fps=chunk.fps)
             if self._blend_from is not None and self._blend_started_at is not None:
                 blend_dur = self._blend_duration_s
                 if blend_dur > 0.0:
@@ -972,6 +1008,22 @@ class ArdyMotionBridge:
             default_prompt=self.settings.default_prompt,
         )
 
+        # 若硬急停后导航/用户迅速恢复行走，立即无缝解冻时间制动并把当前段 started_at 对齐到制动落点，绝不卡死在旧制动帧。
+        if regime == "walking":
+            with self._lock:
+                brake_cur = self._hard_stop_brake
+                if brake_cur is not None:
+                    c_live = self._current_chunk
+                    if c_live is not None and c_live.seq == brake_cur[2] and c_live.started_at is not None:
+                        dt_b = max(0.0, now - brake_cur[0])
+                        braked_el = min(c_live.duration_s, brake_cur[1] + 0.065 * (1.0 - math.exp(-dt_b / 0.065)))
+                        c_live.started_at = now - braked_el
+                    self._hard_stop_brake = None
+                    self._hard_stop_until = 0.0
+                    if explicit is None and c_live is not None and c_live.regime == "walking":
+                        self._urgent_cutover = False
+                        urgent = False
+
         # Trigger immediate neural cutover whenever locomotion regime, gait direction, or speed tier
         # changes (e.g. idle <-> walking <-> turning, walk_back <-> walk_fwd <-> strafe, or walk -> run),
         # even if a stale prefetched `nxt` chunk from the previous regime/direction already exists!
@@ -1071,6 +1123,8 @@ class ArdyMotionBridge:
         with self._lock:
             chain_len = self._chain_len
             rising_chain_len = self._rising_chain_len
+            hard_stop_active = now <= self._hard_stop_until
+            hard_stop_brake = self._hard_stop_brake
         chain_limit = self.settings.max_idle_chain if regime == "idle" else self.settings.max_moving_chain
         periodic_reanchor = (
             not pending_reset
@@ -1125,6 +1179,22 @@ class ArdyMotionBridge:
                     max_nxt = max(1, len(nxt.frames))
                     branch_frame = min(max_nxt, max(1, overflow_frames))
                     branch_seq = nxt.seq
+                elif (
+                    hard_stop_brake is not None
+                    and hard_stop_brake[2] == cur.seq
+                    and cur.regime == "walking"
+                    and regime == "idle"
+                    and explicit is None
+                ):
+                    # 硬急停已把播放时间制动在 el0 + 0.065 s：直接从该刹停落帧分支生成站定段，
+                    # 确保 GPU 返回的站定段与当前静止的双脚同相无缝衔接，绝不跨步跳脚。
+                    branch_target = cur
+                    brake_el = min(cur.duration_s, hard_stop_brake[1] + 0.065)
+                    raw_bf = int(round(brake_el * fps_cur))
+                    min_bf = 4 if cur.seq <= 1 else 1
+                    max_frames = max(min_bf, len(cur.frames))
+                    branch_frame = min(max_frames, max(min_bf, raw_bf))
+                    branch_seq = cur.seq
                 else:
                     branch_target = cur
                     cur_frame = int(math.floor(cur_elapsed * fps_cur))
@@ -1137,7 +1207,6 @@ class ArdyMotionBridge:
         # 行走风格多样性：每次新起步进入前向慢走/正常走时，按当前 mood 锁选 1 条自然步态风格
         # 并在整段连续行走期间保持一致（绝不中途频繁切词造成瘸腿）。
         with self._lock:
-            hard_stop_active = now <= self._hard_stop_until
             if regime == "walking" and explicit is None and "forward" in prompt and live_speed < 2.35:
                 if cur is None or cur.regime != "walking" or not self._active_walk_style_prompt:
                     self._active_walk_style_prompt = self._pick_walk_style_prompt_locked(ctx.mood, prompt)
@@ -1470,8 +1539,10 @@ class ArdyMotionBridge:
                 # 移动起停若离精确分支帧 <= 150 ms 也顺滑等到分支帧（消除“把未来帧硬糊到过去帧”的突兀拉扯），
                 # 仅在提前量过大或已超过分支帧时才立刻走 100 ms 动态快融合切入。
                 loco_immediate = bool(regime_changed and explicit is None)
-                wait_for_exact_branch = (cur_elapsed_now < cutover_elapsed) and (
-                    (not loco_immediate) or ((cutover_elapsed - cur_elapsed_now) <= 0.15)
+                wait_for_exact_branch = (
+                    (not prompt_hard_stop)
+                    and (cur_elapsed_now < cutover_elapsed)
+                    and ((not loco_immediate) or ((cutover_elapsed - cur_elapsed_now) <= 0.15))
                 )
                 if wait_for_exact_branch:
                     # Arrived BEFORE the planned branch frame: schedule exact neural handoff!

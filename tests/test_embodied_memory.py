@@ -626,6 +626,57 @@ class SpatialMemoryAndDriveTests(unittest.TestCase):
         finally:
             ex.stop()
 
+    def test_prune_route_start_index_monotonic_and_u_shape_safe(self) -> None:
+        from neko_anyadance_body.backend.nav_mapping import NavSession
+
+        # 1) 实测折返复现：从 (0.0,-3.0) 出发走 [(0.4,-3.1), (3.3,-8.8), (6.4,-9.9)]
+        pts = [(0.4, -3.1), (3.3, -8.8), (6.4, -9.9)]
+        self.assertEqual(NavSession._prune_route_start_index((0.0, -3.0), pts), 1)
+        # 走到中段接近 W1 时永久跳过 W1，只留终点
+        self.assertEqual(NavSession._prune_route_start_index((2.8, -8.2), pts), 2)
+        # 已经越过 W1 超过 1.5 m 朝向 W2 时同样只留终点，绝不回头折返 W0/W1
+        self.assertEqual(NavSession._prune_route_start_index((4.8, -9.3), pts), 2)
+
+        # 2) U 形路线防误删：刚起步靠近 W0=(0,0) 时，即使人离终点 W3=(4,0) 比 W2=(4,4) 更近，也绝不误剪 W2！
+        u_pts = [(0.0, 0.0), (0.0, 4.0), (4.0, 4.0), (4.0, 0.0)]
+        self.assertEqual(NavSession._prune_route_start_index((0.2, 0.2), u_pts), 1)
+
+    def test_clip_express_prompt_and_parse_aliases_and_walk_speed_defaults(self) -> None:
+        from neko_anyadance_body.backend.executive import _clip_express_prompt, parse_executive_decision
+        from neko_anyadance_body.backend.nav_online import OnlineNavConfig
+
+        # 1) 长段落 express_prompt 必须自动截断在 <= 240 字符（远小于 ARDY 320 字符硬上限），且优先按句号断句
+        long_prompt = (
+            "A person pauses gracefully beside the glowing blue fountain and gently tilts their head. "
+            "Then they slowly reach out one hand to admire the floating particles in the quiet courtyard while smiling warmly. "
+            "After a brief moment of contemplation they shift weight onto the other foot and look around the entire garden. "
+            "Finally they nod happily with relaxed shoulders."
+        )
+        self.assertGreater(len(long_prompt), 320)
+        clipped = _clip_express_prompt(long_prompt)
+        self.assertLessEqual(len(clipped), 240)
+        self.assertTrue(clipped.endswith("."))
+        self.assertIn("glowing blue fountain", clipped)
+
+        # 2) parse_executive_decision 兼容模型偶发字段别名与前缀废话
+        raw_reply = (
+            '好的，我来执行：\n```json\n'
+            '{"reasoning": "前面发光树挺好看，走近看看", "action": "walk_route", '
+            '"params": {"waypoints": [[1.0, 2.0], [2.5, 4.0]]}, '
+            '"brief": "绕去发光树那边看看", "speak_zh": ""}\n```'
+        )
+        parsed = parse_executive_decision(raw_reply)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["action"], "walk_route")
+        self.assertIn("发光树", parsed["thought"])
+        self.assertIn("发光树", parsed["brief_zh"])
+
+        # 3) 室内步行速度倍率默认降至舒缓自然档（<= 0.48）
+        cfg = OnlineNavConfig()
+        self.assertLessEqual(cfg.explore_speed_scale, 0.45)
+        self.assertLessEqual(cfg.goto_speed_scale, 0.48)
+
 
 if __name__ == "__main__":
     unittest.main()
