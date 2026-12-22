@@ -67,6 +67,8 @@ _FORBIDDEN_RELATIVE_PREFIXES: tuple[str, ...] = (
     ".backend.nav_",
     ".backend.las2",
     ".backend.ardy_",
+    ".backend.blackboard",
+    ".backend.executive",
 )
 
 

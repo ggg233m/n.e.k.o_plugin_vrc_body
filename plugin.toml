@@ -62,13 +62,13 @@ id = "panel_command"
 name = "AnyaDance 能力开关（仅调试台）"
 description = "只有用户能操作的能力开关：身体输出、急停与急停授权、自主授权、视觉采集、聊天框转发、VMC 重新校准、ARDY 全身动作开关与重置。Agent 不可分派。"
 metadata = { agent_auto = false }
-input_schema = { type = "object", required = ["command"], properties = { command = { type = "string", enum = ["body_enable", "body_disable", "body_reset", "body_freeze", "llm_freeze_allow", "llm_freeze_deny", "vrc_autonomy_arm", "vrc_autonomy_disarm", "vrc_vision_start", "vrc_vision_stop", "body_chatbox_relay_enable", "body_chatbox_relay_disable", "vmc_recalibrate", "ardy_enable", "ardy_disable", "ardy_reset"] }, arguments = { type = "object", default = {} } } }
+input_schema = { type = "object", required = ["command"], properties = { command = { type = "string", enum = ["body_enable", "body_disable", "body_reset", "body_freeze", "llm_freeze_allow", "llm_freeze_deny", "vrc_autonomy_arm", "vrc_autonomy_disarm", "vrc_vision_start", "vrc_vision_stop", "body_chatbox_relay_enable", "body_chatbox_relay_disable", "vmc_recalibrate", "ardy_enable", "ardy_disable", "ardy_reset", "executive_enable", "executive_disable", "executive_idle_on", "executive_idle_off"] }, arguments = { type = "object", default = {} } } }
 
 [[plugin.entries]]
 id = "debug_command"
 name = "执行 VRChat 身体、观察与导航命令"
 description = "面板共用的有界调试入口；自主移动仍要求用户在调试台手动授权。"
-input_schema = { type = "object", required = ["command"], properties = { command = { type = "string", enum = ["body_stop", "body_status", "body_arm_pose", "body_hand", "body_reach_and_grab", "body_gesture", "body_express", "body_vrchat_input", "body_turn", "body_chatbox", "vrc_autonomy_goal", "vrc_wander_step", "vrc_vision_frame", "vrc_semantic_commit", "world_observe", "navigate_vrchat_world"] }, arguments = { type = "object", default = {} } } }
+input_schema = { type = "object", required = ["command"], properties = { command = { type = "string", enum = ["body_goal", "body_look", "body_stop", "body_status", "body_arm_pose", "body_hand", "body_reach_and_grab", "body_gesture", "body_express", "body_vrchat_input", "body_turn", "body_chatbox", "vrc_autonomy_goal", "vrc_wander_step", "vrc_vision_frame", "vrc_semantic_commit", "world_observe", "navigate_vrchat_world"] }, arguments = { type = "object", default = {} } } }
 
 [plugin.sdk]
 recommended = ">=0.1.0,<0.2.0"

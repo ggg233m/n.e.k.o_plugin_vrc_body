@@ -64,10 +64,13 @@ class PluginSmokeTests(unittest.TestCase):
         # 按钮（填 "panel" 就再也解不开），还白占一份上下文。实现里它叫 _source，
         # 共用派发体会把下划线开头的 arguments 剥掉，所以两条路都填不进来。
         self.assertNotIn("source", stop_properties)
-        self.assertIn("body_status", BODY_AI_INSTRUCTIONS)
+        self.assertEqual(tool_defs.BODY_GOAL["name"], "body_goal")
+        self.assertEqual(tool_defs.BODY_LOOK["name"], "body_look")
+        self.assertIn("body_goal", BODY_AI_INSTRUCTIONS)
+        self.assertIn("body_stop", BODY_AI_INSTRUCTIONS)
+        self.assertIn("body_turn", BODY_AI_INSTRUCTIONS)
+        self.assertIn("body_look", BODY_AI_INSTRUCTIONS)
         self.assertIn("accepted=true", BODY_AI_INSTRUCTIONS)
-        self.assertIn("unsupported_spatial_navigation", BODY_AI_INSTRUCTIONS)
-        self.assertIn("target_ref", BODY_AI_INSTRUCTIONS)
         self.assertIn("overlay.candidates", tool_defs.VRC_VISION_FRAME["description"])
         goal_properties = tool_defs.VRC_AUTONOMY_GOAL["parameters"]["properties"]
         self.assertIn("target_ref", goal_properties)
@@ -129,8 +132,9 @@ class PluginSmokeTests(unittest.TestCase):
         mentioned = [name for name in stripped if re.search(rf"(?<![a-z_]){re.escape(name)}(?![a-z_])", BODY_AI_INSTRUCTIONS)]
         self.assertEqual(mentioned, [], f"instructions.py 提到了主模型调不到的工具：{mentioned}")
 
-        # 反向：留在工具表里的移动/观察闭环工具必须被规则覆盖，否则等于没有指引。
-        for required in ("body_status", "world_observe", "vrc_autonomy_goal", "vrc_semantic_commit"):
+        # 反向：收口后的 5 个高层工具必须全部被规则覆盖，且低层导航工具不再直接暴露给主对话模型。
+        self.assertEqual(live, {"body_goal", "body_stop", "body_turn", "body_look", "body_chatbox"})
+        for required in ("body_goal", "body_stop", "body_turn", "body_look", "body_chatbox"):
             self.assertIn(required, live)
             self.assertIn(required, BODY_AI_INSTRUCTIONS)
 

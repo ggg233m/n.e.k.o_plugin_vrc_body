@@ -158,6 +158,7 @@ class BackendClient:
         self.vision = RemoteVision(self)
         self.navmesh = RemoteNavmesh(self)
         self.ardy = RemoteArdy(self)
+        self.executive = RemoteExecutive(self)
         self._request_lock = threading.RLock()
 
     @property
@@ -1267,4 +1268,259 @@ class RemoteArdy:
             return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
 
 
-__all__ = ["BackendClient", "BackendRejected", "BackendUnavailable", "RemoteArdy", "RemoteNavmesh"]
+class RemoteExecutive:
+    """中层具身行动大脑与共享黑板的薄外壳代理。"""
+
+    def __init__(self, client: BackendClient) -> None:
+        self.client = client
+
+    def status(self) -> dict[str, Any]:
+        try:
+            return self.client.request("GET", "/executive/status", timeout_s=3.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {
+                "enabled": False,
+                "configured": False,
+                "running": False,
+                "reason": "backend_unavailable",
+                "error": str(exc),
+            }
+
+    def blackboard(self) -> dict[str, Any]:
+        try:
+            return self.client.request("GET", "/blackboard", timeout_s=2.5, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"goal_epoch": 0, "body_brief": "", "error": str(exc)}
+
+    def submit_goal(
+        self,
+        intent: str,
+        *,
+        priority: str = "normal",
+        source: str = "neko",
+        context_hint: str = "",
+        max_steps: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "intent": str(intent or ""),
+            "priority": str(priority or "normal"),
+            "source": str(source or "neko"),
+            "context_hint": str(context_hint or ""),
+        }
+        if max_steps is not None:
+            body["max_steps"] = int(max_steps)
+        try:
+            return self.client.request("POST", "/executive/goal", body, timeout_s=2.5, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "accepted": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def stop(self, reason: str = "user_stop") -> dict[str, Any]:
+        try:
+            return self.client.request(
+                "POST",
+                "/executive/stop",
+                {"reason": str(reason or "user_stop")},
+                timeout_s=2.5,
+                concurrent=True,
+            )
+        except BackendUnavailable as exc:
+            return {"ok": False, "stopped": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def update_config(self, updates: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            return self.client.request("POST", "/executive/config", dict(updates), timeout_s=3.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
+
+    def set_speech_state(
+        self,
+        *,
+        user_speaking: bool | None = None,
+        avatar_speaking: bool | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if user_speaking is not None:
+            body["user_speaking"] = bool(user_speaking)
+        if avatar_speaking is not None:
+            body["avatar_speaking"] = bool(avatar_speaking)
+        try:
+            return self.client.request("POST", "/executive/speech_state", body, timeout_s=2.0, concurrent=True)
+        except BackendUnavailable as exc:
+            return {"ok": False, "reason": "backend_unavailable", "error": str(exc)}
+
+
+class BackendEventStream:
+    """纯 stdlib SSE 后台订阅器，替代薄插件高频状态轮询。"""
+
+    def __init__(
+        self,
+        client: BackendClient,
+        on_event: Any,
+        *,
+        logger: Any = None,
+    ) -> None:
+        self.client = client
+        self._on_event = on_event
+        self.logger = logger
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._conn: http.client.HTTPConnection | None = None
+        self._connected: bool = False
+        self._cursor: int = 0
+        self._received_count: int = 0
+        self._reconnect_count: int = 0
+        self._last_error: str | None = None
+        self._last_event_unix: float | None = None
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(
+                target=self._run,
+                name="vrc-backend-sse",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            conn = self._conn
+            self._conn = None
+            self._connected = False
+        if conn is not None:
+            try:
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "mode": "sse",
+                "running": bool(self._thread is not None and self._thread.is_alive()),
+                "connected": self._connected,
+                "cursor": self._cursor,
+                "received_count": self._received_count,
+                "reconnect_count": self._reconnect_count,
+                "last_event_unix": self._last_event_unix,
+                "last_error": self._last_error,
+            }
+
+    def _run(self) -> None:
+        backoff = 0.5
+        while not self._stop.is_set():
+            if not self.client.port:
+                self._stop.wait(timeout=0.5)
+                continue
+            conn: http.client.HTTPConnection | None = None
+            try:
+                conn = http.client.HTTPConnection(self.client.host, self.client.port, timeout=25.0)
+                with self._lock:
+                    self._conn = conn
+                    cursor = self._cursor
+                path = f"{self.client.base_path}/events/stream?cursor={cursor}"
+                headers = {
+                    "X-Neko-Backend-Token": self.client.token,
+                    "Accept": "text/event-stream",
+                    "Cache-Control": "no-cache",
+                }
+                if cursor > 0:
+                    headers["Last-Event-ID"] = str(cursor)
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    raise RuntimeError(f"sse_http_{resp.status}")
+                with self._lock:
+                    self._connected = True
+                    self._last_error = None
+                backoff = 0.5
+                self._consume_stream(resp)
+            except Exception as exc:  # noqa: BLE001
+                if not self._stop.is_set():
+                    with self._lock:
+                        self._connected = False
+                        self._reconnect_count += 1
+                        self._last_error = f"{type(exc).__name__}: {exc}"[:160]
+            finally:
+                with self._lock:
+                    if self._conn is conn:
+                        self._conn = None
+                    self._connected = False
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if not self._stop.is_set():
+                self._stop.wait(timeout=backoff)
+                backoff = min(4.0, backoff * 2.0)
+
+    def _consume_stream(self, resp: http.client.HTTPResponse) -> None:
+        ev_name = "message"
+        ev_id: int | None = None
+        data_lines: list[str] = []
+        while not self._stop.is_set():
+            raw = resp.readline()
+            if not raw:
+                return
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not line:
+                if data_lines:
+                    raw_data = "\n".join(data_lines)
+                    data_lines.clear()
+                    try:
+                        parsed = json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        with self._lock:
+                            if ev_id is not None and ev_id > self._cursor:
+                                self._cursor = ev_id
+                            elif isinstance(parsed.get("cursor"), int) and parsed["cursor"] > self._cursor:
+                                self._cursor = parsed["cursor"]
+                            self._received_count += 1
+                            self._last_event_unix = time.time()
+                        try:
+                            self._on_event(ev_name, parsed)
+                        except Exception as exc:  # noqa: BLE001
+                            if self.logger is not None:
+                                self.logger.warning("SSE callback failed: %s", exc)
+                ev_name = "message"
+                ev_id = None
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                ev_name = line[6:].strip() or "message"
+            elif line.startswith("id:"):
+                try:
+                    ev_id = int(line[3:].strip())
+                except ValueError:
+                    ev_id = None
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+
+
+__all__ = [
+    "BackendClient",
+    "BackendEventStream",
+    "BackendRejected",
+    "BackendUnavailable",
+    "RemoteArdy",
+    "RemoteExecutive",
+    "RemoteNavmesh",
+]

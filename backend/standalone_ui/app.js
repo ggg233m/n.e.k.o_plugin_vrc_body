@@ -14,6 +14,8 @@ const state = {
   las2RestartBusy: false,
   las2AotiBuildBusy: false,
   ardyBusy: false,
+  execBusy: false,
+  executive: null,
 };
 
 const byId = (id) => document.getElementById(id);
@@ -211,6 +213,82 @@ function renderArdy(ardy) {
   if (resetBtn) resetBtn.disabled = state.ardyBusy || !enabled;
   if (sendPromptBtn) sendPromptBtn.disabled = state.ardyBusy || !enabled;
   if (clearPromptBtn) clearPromptBtn.disabled = state.ardyBusy || !enabled;
+}
+
+function renderExecutive(exec) {
+  const info = exec && typeof exec === "object" ? exec : {};
+  const enabled = Boolean(info.enabled);
+  const configured = Boolean(info.configured);
+  const idleOn = info.idle_patrol_enabled !== false;
+  const lookaheadOn = info.lookahead_enabled !== false;
+  const bb = info.blackboard || {};
+  const stats = info.stats || {};
+  const active = info.active_goal || null;
+
+  const badge = byId("execStateBadge");
+  if (badge) {
+    if (!enabled) { badge.textContent = "已关闭"; badge.className = "badge muted"; }
+    else if (!configured) { badge.textContent = "未配置 .env"; badge.className = "badge warning"; }
+    else if (active) { badge.textContent = `执行中 · #${active.epoch}`; badge.className = "badge ok"; }
+    else { badge.textContent = "待命"; badge.className = "badge ok"; }
+  }
+
+  text(
+    "execModelFact",
+    `${info.model || "—"}(${info.reasoning_effort || "—"}) → 升级 ${info.think_model || "—"}(${info.think_effort || "—"})${info.base_url_host ? ` · ${info.base_url_host}` : ""}`,
+  );
+  text(
+    "execGoalFact",
+    active
+      ? `epoch ${active.epoch} [${active.source}] ${active.intent}`
+      : `空闲 · epoch ${bb.goal_epoch ?? 0}`,
+  );
+  text("execBriefFact", bb.body_brief || "—");
+  text(
+    "execStatsFact",
+    `${stats.total_steps ?? 0} 步 · Lookahead ${stats.total_lookaheads ?? 0} · 思考升级 ${stats.total_escalations ?? 0} · 抢占丢旧 ${stats.total_stale_drops ?? 0}`,
+  );
+  text("execErrorFact", info.last_error || "无");
+
+  const traceEl = byId("execTraceLog");
+  if (traceEl) {
+    const trace = Array.isArray(info.recent_trace) ? info.recent_trace : [];
+    if (!trace.length) {
+      traceEl.textContent = "暂无中层决策轨迹。";
+    } else {
+      traceEl.textContent = trace
+        .slice(-10)
+        .reverse()
+        .map((item) => {
+          const ts = Number.isFinite(Number(item.ts))
+            ? new Date(Number(item.ts) * 1000).toLocaleTimeString()
+            : "—";
+          const xy = Array.isArray(item.target_xy) ? ` (${item.target_xy.join(",")})` : "";
+          const okTag = item.ok ? "OK" : `ERR(${item.reason || "fail"})`;
+          return `${ts}  E${item.epoch}#${item.step}  ${okTag}  ${item.action}${xy}  ${item.latency_ms ?? "?"}ms  ${item.brief_zh || ""}`;
+        })
+        .join("\n");
+    }
+  }
+
+  const enableBtn = byId("enableExec");
+  const disableBtn = byId("disableExec");
+  const idleBtn = byId("toggleExecIdle");
+  const laBtn = byId("toggleExecLookahead");
+  const sendBtn = byId("sendExecGoal");
+  const stopBtn = byId("stopExecGoal");
+  if (enableBtn) enableBtn.disabled = state.execBusy || enabled;
+  if (disableBtn) disableBtn.disabled = state.execBusy || !enabled;
+  if (idleBtn) {
+    idleBtn.disabled = state.execBusy;
+    idleBtn.textContent = idleOn ? "闲时自主巡游：开" : "闲时自主巡游：关";
+  }
+  if (laBtn) {
+    laBtn.disabled = state.execBusy;
+    laBtn.textContent = lookaheadOn ? "边走边算：开" : "边走边算：关";
+  }
+  if (sendBtn) sendBtn.disabled = state.execBusy || !enabled || !configured;
+  if (stopBtn) stopBtn.disabled = state.execBusy;
 }
 
 function renderOverview() {
@@ -589,6 +667,31 @@ async function refresh({ includeConfig = false } = {}) {
   } catch (error) {
     // 保留上一次状态，不弹错误刷屏。
   }
+  try {
+    state.executive = await api("/executive/status");
+    renderExecutive(state.executive);
+  } catch (error) {
+    // 保留上一次中层大脑状态，不影响主面板。
+  }
+}
+
+async function execCommand(label, path, payload = {}) {
+  if (state.execBusy) return null;
+  state.execBusy = true;
+  renderExecutive(state.executive || {});
+  try {
+    const result = await post(path, payload);
+    const failed = result.ok === false || result.accepted === false;
+    toast(`${label}：${failed ? (result.reason || result.error || "被拒绝") : "成功"}`, failed);
+    await refresh();
+    return result;
+  } catch (error) {
+    toast(`${label}：${error.message || error}`, true);
+    return null;
+  } finally {
+    state.execBusy = false;
+    renderExecutive(state.executive || {});
+  }
 }
 
 async function command(label, path, payload = {}) {
@@ -840,6 +943,23 @@ function bind() {
   byId("armAutonomy").addEventListener("click", () => command("自主授权", "/autonomy/arm"));
   byId("stopAutonomy").addEventListener("click", () => command("停止自主目标", "/autonomy/stop", { reason: "standalone_ui" }));
   byId("disarmAutonomy").addEventListener("click", () => command("解除自主授权", "/autonomy/disarm", { reason: "standalone_ui" }));
+  const bindExec = (id, fn) => { const el = byId(id); if (el) el.addEventListener("click", fn); };
+  bindExec("enableExec", () => execCommand("启用中层大脑", "/executive/config", { enabled: true }));
+  bindExec("disableExec", () => execCommand("关闭中层大脑", "/executive/config", { enabled: false }));
+  bindExec("toggleExecIdle", () => {
+    const current = get(state.executive, "idle_patrol_enabled", true) !== false;
+    return execCommand(current ? "关闭闲时巡游" : "开启闲时巡游", "/executive/config", { idle_patrol_enabled: !current });
+  });
+  bindExec("toggleExecLookahead", () => {
+    const current = get(state.executive, "lookahead_enabled", true) !== false;
+    return execCommand(current ? "关闭边走边算" : "开启边走边算", "/executive/config", { lookahead_enabled: !current });
+  });
+  bindExec("sendExecGoal", async () => {
+    const intent = value("execGoalInput");
+    if (!intent) { toast("请先输入自然语言目标", true); return; }
+    await execCommand("委派中层目标", "/executive/goal", { intent, source: "standalone_ui", priority: "high" });
+  });
+  bindExec("stopExecGoal", () => execCommand("硬抢占停步", "/executive/stop", { reason: "standalone_ui_stop" }));
   byId("submitGoal").addEventListener("click", async () => {
     const targetId = value("targetId");
     const targetRef = value("targetRef").toUpperCase();

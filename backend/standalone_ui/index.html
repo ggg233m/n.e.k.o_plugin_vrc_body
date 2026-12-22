@@ -106,6 +106,34 @@
             <pre id="runtimeLog" class="log">正在连接本地后端……</pre>
           </article>
         </div>
+
+        <article class="panel" id="executivePanel">
+          <div class="panel-heading">
+            <div><p class="eyebrow">EMBODIED EXECUTIVE</p><h2>中层行动大脑（Executive）</h2></div>
+            <span id="execStateBadge" class="badge muted">未配置</span>
+          </div>
+          <div class="button-row">
+            <button id="enableExec" class="button primary">启用中层大脑</button>
+            <button id="disableExec" class="button secondary">关闭中层大脑</button>
+            <button id="toggleExecIdle" class="button secondary">闲时自主巡游：开</button>
+            <button id="toggleExecLookahead" class="button secondary">边走边算：开</button>
+            <button id="stopExecGoal" class="button danger">硬抢占停步</button>
+          </div>
+          <div class="form-grid">
+            <label class="field span-2"><span>手动委派自然语言目标（20 ms 异步 Fire-and-Ack）</span><input id="execGoalInput" placeholder="例如：回刚才灯笼那条路的出发点 / 自己随便逛逛看看周围"></label>
+          </div>
+          <div class="button-row">
+            <button id="sendExecGoal" class="button secondary">委派目标</button>
+          </div>
+          <dl class="facts">
+            <div><dt>模型 / 思考升级</dt><dd id="execModelFact">—</dd></div>
+            <div><dt>当前目标 / Epoch</dt><dd id="execGoalFact">—</dd></div>
+            <div><dt>实时身体简报（黑板）</dt><dd id="execBriefFact">—</dd></div>
+            <div><dt>统计（步/预取/升级/丢旧）</dt><dd id="execStatsFact">—</dd></div>
+            <div><dt>最近错误</dt><dd id="execErrorFact">—</dd></div>
+          </dl>
+          <pre id="execTraceLog" class="log">暂无中层决策轨迹。</pre>
+        </article>
       </section>
 
       <section id="perception" class="page">

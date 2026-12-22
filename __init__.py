@@ -20,7 +20,7 @@ import uuid
 
 from plugin.sdk.plugin import Err, NekoPluginBase, Ok, lifecycle, llm_tool, neko_plugin, plugin_entry, ui
 
-from .backend.client import BackendClient, BackendUnavailable
+from .backend.client import BackendClient, BackendEventStream, BackendUnavailable
 from .behavior import EXPRESSION_INTENTS
 from .chatbox_relay import ChatboxRelay
 from .config import PluginConfig
@@ -34,6 +34,8 @@ from .tool_defs import (
     BODY_CHATBOX,
     BODY_EXPRESS,
     BODY_GESTURE,
+    BODY_GOAL,
+    BODY_LOOK,
     BODY_STATUS,
     BODY_STOP,
     BODY_TURN,
@@ -156,6 +158,10 @@ _PANEL_SWITCH_NAMES = (
     "ardy_enable",
     "ardy_disable",
     "ardy_reset",
+    "executive_enable",
+    "executive_disable",
+    "executive_idle_on",
+    "executive_idle_off",
 )
 
 # 动作与读取：Agent 和面板共用。能力状态的读取刻意留在这里——摘掉它，
@@ -166,6 +172,8 @@ _PANEL_SWITCH_NAMES = (
 # 拆成同义的多个工具，模型每次都要先选工具再选参数，而选错工具没有报错、
 # 只是没停下来；并进一个入口之后选错至少会落在同一份返回结构里。
 _DEBUG_COMMAND_NAMES = (
+    "body_goal",
+    "body_look",
     "body_stop",
     "body_status",
     "body_arm_pose",
@@ -274,6 +282,10 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 它比 startup 那次 asyncio.run 活得久，必须有自己的线程。
         self._llm_tool_watch_thread: threading.Thread | None = None
         self._llm_tool_watch_stop = threading.Event()
+        # 纯 stdlib SSE 事件订阅器 + 0 ms 内存状态镜像（自动喂给 N.E.K.O. live_state）。
+        self._sse_stream: BackendEventStream | None = None
+        self._live_body_brief: str = ""
+        self._live_body_epoch: int = 0
 
     def _start_chatbox_relay(self) -> None:
         """建立（或重建）对话轮 → VRChat 聊天框的转发器。
@@ -325,6 +337,90 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             "source": "inline_motion_tag",
             "duration_s": 4.0,
         })
+
+    def _start_sse_stream(self) -> None:
+        client = self._backend_client
+        if client is None or self._sse_stream is not None:
+            return
+        self._sse_stream = BackendEventStream(
+            client,
+            self._on_backend_sse_event,
+            logger=self.logger,
+        )
+        self._sse_stream.start()
+
+    def _stop_sse_stream(self) -> None:
+        stream = self._sse_stream
+        self._sse_stream = None
+        if stream is not None:
+            stream.stop()
+
+    def _push_live_state_brief(self, brief: str, *, ttl_s: float = 90.0) -> None:
+        clean = " ".join(str(brief or "").split()).strip()[:240]
+        if not clean:
+            return
+        self._live_body_brief = clean
+        try:
+            self.push_message(
+                source="neko_anyadance_body.live_state",
+                ai_behavior="read",
+                visibility=[],
+                parts=[{"type": "text", "text": clean}],
+                metadata={
+                    "live_state_key": "neko_anyadance_body.brief",
+                    "ttl_s": float(ttl_s),
+                },
+                priority=0,
+            )
+        except Exception as exc:
+            self.logger.debug("Live state push skipped: %s", exc)
+
+    def _on_backend_sse_event(self, event_name: str, data: Mapping[str, Any]) -> None:
+        if event_name == "snapshot":
+            try:
+                epoch = int(data.get("goal_epoch") or 0)
+                if epoch > self._live_body_epoch:
+                    self._live_body_epoch = epoch
+            except (TypeError, ValueError):
+                pass
+            brief = str(data.get("body_brief") or "").strip()
+            if brief:
+                self._push_live_state_brief(brief)
+            return
+
+        tier = str(data.get("tier") or "").strip().lower()
+        try:
+            ev_epoch = int(data.get("epoch") or 0)
+        except (TypeError, ValueError):
+            ev_epoch = 0
+        payload = data.get("payload") if isinstance(data.get("payload"), Mapping) else {}
+
+        if ev_epoch > self._live_body_epoch:
+            self._live_body_epoch = ev_epoch
+
+        if tier == "mirror_only":
+            brief = str(payload.get("brief") or "").strip()
+            if brief:
+                self._push_live_state_brief(brief)
+            return
+
+        if tier == "speak_worthy":
+            if ev_epoch < self._live_body_epoch:
+                return
+            text = str(payload.get("text") or "").strip()
+            if not text:
+                return
+            try:
+                self.push_message(
+                    source="neko_anyadance_body.executive",
+                    ai_behavior="respond",
+                    visibility=[],
+                    parts=[{"type": "text", "text": text}],
+                    coalesce_key="neko_anyadance_body.executive.speak",
+                    priority=1,
+                )
+            except Exception as exc:
+                self.logger.warning("Executive speak_worthy push failed: %s", exc)
 
     def _fetch_conversation_turns(self, max_count: int, since_ts: float | None) -> Any:
         """从宿主的对话总线拉取最近的对话轮。
@@ -541,6 +637,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 转发器依赖 self._osc，必须放在后端连接建立之后。
         self._start_chatbox_relay()
         self._start_motion_tag_relay()
+        self._start_sse_stream()
         conn = self._backend_client.connection_info() if self._backend_client else {"mode": "none", "reachable": False}
         return Ok({"status": "ready", "output_enabled": False, "backend": conn})
 
@@ -549,6 +646,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         await self._stop_llm_tool_reassert_loop()
         # 先停转发器再断后端：反过来的话，最后几轮轮询会拿到一个已经关掉的
         # OSC 代理，白白记一串发送失败。
+        await asyncio.to_thread(self._stop_sse_stream)
         await asyncio.to_thread(self._stop_motion_tag_relay)
         await asyncio.to_thread(self._stop_chatbox_relay)
         await self._stop_world_context_bridge()
@@ -2012,6 +2110,26 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 "service_ready": False,
             }
         )
+        executive = (
+            await asyncio.to_thread(backend_client.executive.status)
+            if backend_client
+            else {
+                "enabled": False,
+                "configured": False,
+                "running": False,
+                "reason": "backend_unavailable",
+            }
+        )
+        sse_stream = (
+            self._sse_stream.snapshot()
+            if self._sse_stream
+            else {
+                "mode": "stopped",
+                "running": False,
+                "connected": False,
+                "cursor": 0,
+            }
+        )
         backend_connection = (
             backend_client.connection_info()
             if backend_client
@@ -2052,6 +2170,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 "last_error": "host VMC controller is not initialized",
             },
             "ardy": ardy,
+            "executive": executive,
+            "sse_stream": sse_stream,
             "backend_connection": backend_connection,
             "motion_tag_relay": motion_tag_relay,
             "world": world,
@@ -2625,6 +2745,10 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 顺序是有意的：先撤目标再清轴。反过来的话导航器会在下一帧把清掉的轴
         # 重新推回去，于是「停了一下又自己走了」。
         if normalized_scope in ("all", "navigation"):
+            if self._backend_client:
+                result["executive"] = await asyncio.to_thread(
+                    self._backend_client.executive.stop, normalized_reason
+                )
             result["navigation"] = await self._stop_autonomy_goal(normalized_reason)
 
         if normalized_scope in ("all", "axes"):
@@ -2790,7 +2914,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
 
     # 身体、自主移动和视觉三份状态合成一个入口。分开时模型要先猜「这个问题属于
     # 哪个子系统」才能选对工具，而它恰恰在不知道状态时才需要读状态。
-    @llm_tool(**BODY_STATUS)
+    # 底层状态查询保留给调试面板 debug_command 与单测；主模型每轮由 live_state 自动获知身体状态。
     async def body_status(self, *, include: Any = None, **_: Any):
         sections = ("body", "autonomy", "vision")
         if include is None:
@@ -2865,7 +2989,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             },
         }
 
-    @llm_tool(**WORLD_OBSERVE)
+    # 底层世界观测保留给调试面板与中层行动大脑；主模型看图用 body_look，行动用 body_goal。
     async def world_observe(self, **_: Any):
         """返回最新世界及 LLM 尚未确认消费的 revision 决策上下文。"""
         if self._vision is None:
@@ -3016,7 +3140,85 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             **{k: v for k, v in result.items() if k != "ok"},
         })
 
-    @llm_tool(**VRC_VISION_FRAME)
+    async def executive_enable(self, **_: Any):
+        client = self._backend_client
+        if client is None:
+            return Ok({"accepted": False, "enabled": False, "reason": "backend_unavailable"})
+        result = await asyncio.to_thread(client.executive.update_config, {"enabled": True})
+        return Ok({"accepted": bool(result.get("enabled", False)), "executive": result})
+
+    async def executive_disable(self, **_: Any):
+        client = self._backend_client
+        if client is None:
+            return Ok({"accepted": False, "enabled": False, "reason": "backend_unavailable"})
+        result = await asyncio.to_thread(client.executive.update_config, {"enabled": False})
+        return Ok({"accepted": not bool(result.get("enabled", True)), "executive": result})
+
+    async def executive_idle_on(self, **_: Any):
+        client = self._backend_client
+        if client is None:
+            return Ok({"accepted": False, "reason": "backend_unavailable"})
+        result = await asyncio.to_thread(client.executive.update_config, {"idle_patrol_enabled": True})
+        return Ok({"accepted": bool(result.get("idle_patrol_enabled", False)), "executive": result})
+
+    async def executive_idle_off(self, **_: Any):
+        client = self._backend_client
+        if client is None:
+            return Ok({"accepted": False, "reason": "backend_unavailable"})
+        result = await asyncio.to_thread(client.executive.update_config, {"idle_patrol_enabled": False})
+        return Ok({"accepted": not bool(result.get("idle_patrol_enabled", True)), "executive": result})
+
+    @llm_tool(**BODY_GOAL)
+    async def body_goal(
+        self,
+        *,
+        intent: Any = "",
+        priority: Any = "normal",
+        context_hint: Any = "",
+        **_: Any,
+    ):
+        """20 ms 异步 Fire-and-Ack 把空间目标委派给后台独立中层行动大脑。"""
+        clean_intent = " ".join(str(intent or "").split()).strip()[:240]
+        if not clean_intent:
+            return Ok({"accepted": False, "reason": "intent_required"})
+        client = self._backend_client
+        if client is None:
+            return Ok({"accepted": False, "reason": "backend_unavailable"})
+        result = await asyncio.to_thread(
+            client.executive.submit_goal,
+            clean_intent,
+            priority=str(priority or "normal"),
+            source="neko",
+            context_hint=str(context_hint or ""),
+        )
+        if result.get("accepted"):
+            try:
+                ep = int(result.get("epoch") or 0)
+                if ep > self._live_body_epoch:
+                    self._live_body_epoch = ep
+            except (TypeError, ValueError):
+                pass
+            brief = str(result.get("body_brief") or "").strip()
+            if brief:
+                self._live_body_brief = brief
+        return Ok(result)
+
+    @llm_tool(**BODY_LOOK)
+    async def body_look(
+        self,
+        *,
+        overlay: Any = False,
+        max_age_ms: Any = 3000,
+        **_: Any,
+    ):
+        """立刻抓拍第一人称画面注入当前回合，并附带 0 ms 本地缓存的最新身体简报。"""
+        res = await self.vrc_vision_frame(max_age_ms=max_age_ms, overlay=overlay)
+        payload = getattr(res, "data", None)
+        if isinstance(payload, dict):
+            payload["body_brief"] = self._live_body_brief or "暂无实时状态简报。"
+        return res
+
+    # 底层拉图入口保留给 debug_command 与 body_look 复用；主模型统一调 body_look。
     async def vrc_vision_frame(self, *, max_age_ms: Any = 3000, overlay: Any = False, **_: Any):
         """把最近一帧画面注入当前回合，工具结果只回报元数据。
 
@@ -3140,7 +3342,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         )
         return Ok(summary)
 
-    @llm_tool(**VRC_SEMANTIC_COMMIT)
+    # 底层语义提交保留给 debug_command；主模型不再承担低层视觉框分类。
     async def vrc_semantic_commit(
         self,
         *,
@@ -3286,7 +3488,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             reason=reason,
         ))
 
-    @llm_tool(**VRC_AUTONOMY_GOAL)
+    # 底层自主目标保留给 debug_command 与单测；主模型统一通过 body_goal 委派中层大脑。
     async def vrc_autonomy_goal(
         self,
         *,
@@ -3402,7 +3604,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 只代表排队，不能以 Ok 结果让模型把它叙述成已开始移动。
         return self._execution_result(Ok(result))
 
-    @llm_tool(**VRC_WANDER_STEP)
+    # 底层单步闲逛保留给 debug_command；主模型统一通过 body_goal 委派中层大脑。
     async def vrc_wander_step(
         self,
         *,
@@ -3502,7 +3704,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 self.logger.debug("NavMesh image push failed: %s", exc)
         return out, pushed
 
-    @llm_tool(**VRC_NAV_BRIEF)
+    # 底层 NavMesh 简报保留给 debug_command 与中层大脑；主模型用 live_state + body_look。
     async def vrc_nav_brief(
         self,
         *,
@@ -3536,7 +3738,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             return Ok(clean)
         return Ok(res)
 
-    @llm_tool(**VRC_NAV_ACT)
+    # 底层单步 NavMesh 动作保留给 debug_command 与中层大脑；主模型统一通过 body_goal 委派。
     async def vrc_nav_act(
         self,
         *,

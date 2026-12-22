@@ -1,0 +1,1125 @@
+"""独立中层具身行动大脑（Embodied Executive Agent）。
+
+运行在 ``vrc_body`` 同进程独立 daemon 线程内：
+- 0 ms 内存直读 NavMesh / 3D 语义地标 / 视觉帧与共享黑板；
+- 世界坐标优先（``goto_world`` / ``goto_landmark`` / ``goto_frontier``），相对方位指令按
+  拍照瞬间 ``pose_at_capture`` 折算为世界坐标，彻底抵抗 1~2.5 s 云端推理延迟；
+- 70% 航段进度 / 剩余 <= 1.2 m 提前触发下一拍边走边算（Lookahead Pipeline）；
+- 单调 ``goal_epoch`` 贯穿全链路，任何新目标或急停立即作废飞行中的旧规划；
+- 连续卡墙自动升级思考强度/强思考模型脱困；空闲时默认按节拍自主巡游观察；
+- 复用 ``nav_semantic_vlm.load_dotenv_file`` 的 ``.env`` 配置，严禁把 ``api_key`` 写入日志、异常或状态接口。
+"""
+
+from __future__ import annotations
+
+import base64
+from collections import deque
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import threading
+import time
+from typing import Any, Callable, Mapping
+import urllib.error
+from urllib.parse import urlsplit
+import urllib.request
+
+from .blackboard import BodyBlackboard, normalize_pose_snapshot
+from .nav_semantic_vlm import load_dotenv_file
+
+
+_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+
+# 字节恒定系统提示词：最大化云端 KV Prefix Cache 命中率。
+EXECUTIVE_SYSTEM_PROMPT = (
+    "You are the embodied spatial executive planner for a VRChat avatar named Ranran.\n"
+    "You control locomotion and spatial exploration via 3D world coordinates (x, y) in the nav_map_xy_world_m frame.\n"
+    "Always prefer explicit world coordinates (x, y), landmark entity_id/query, or frontier_id from the map summary "
+    "so 1-2s planning latency never causes heading drift.\n"
+    "Only use goto_relative_anchored when no landmark/frontier coordinate applies; bearing_deg > 0 means LEFT, < 0 means RIGHT.\n"
+    "Keep each step decisive and smooth. Avoid repeating a blocked direction twice.\n\n"
+    "Respond with ONE strict JSON object (no extra commentary):\n"
+    "{\n"
+    '  "thought": "brief spatial reasoning <= 120 chars",\n'
+    '  "action": "goto_world | goto_landmark | goto_frontier | goto_zone | goto_relative_anchored | follow_player | turn_and_look | express | finish | ask_help | wait",\n'
+    '  "params": {\n'
+    '    // goto_world: {"x": float, "y": float, "label": str}\n'
+    '    // goto_landmark: {"entity_id": str, "query": str}\n'
+    '    // goto_frontier: {"frontier_id": str}\n'
+    '    // goto_zone: {"zone_id": str}\n'
+    '    // goto_relative_anchored: {"bearing_deg": float, "dist_m": float}\n'
+    '    // follow_player: {"target": str, "approach_once": bool}\n'
+    '    // turn_and_look: {"direction": "left"|"right"|"around", "deg": float}\n'
+    '    // express: {"motion_prompt": "A person ... (10-18 English words)"}\n'
+    '    // finish: {"summary_zh": "简短中文结果", "speak": true|false}\n'
+    '    // ask_help: {"reason_zh": "简短中文求助原因"}\n'
+    '    // wait: {"seconds": float}\n'
+    "  },\n"
+    '  "brief_zh": "给上层聊天大脑看的极短中文现状(<=45字，例如：正绕过圣诞树去灯笼出发点，还差约4米)",\n'
+    '  "speak_zh": "可选：仅在到达/卡死/发现非常新鲜的事时写一句自然短述，普通行进留空字符串"\n'
+    "}"
+)
+
+
+def _safe_url_host(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        if parsed.scheme and parsed.hostname:
+            port = f":{parsed.port}" if parsed.port else ""
+            return f"{parsed.scheme}://{parsed.hostname}{port}"
+    except ValueError:
+        return ""
+    return ""
+
+
+def _resolve_chat_endpoint(base_url: str) -> str:
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if base.endswith("/chat/completions"):
+        return base
+    return f"{base}/chat/completions"
+
+
+def resolve_executive_config(dotenv_path: str | Path | None = None) -> dict[str, str]:
+    """解析中层行动大脑的 OpenAI 兼容配置（环境变量优先于 ``.env``，自动回退 ``nav_semantic_vlm`` 配置）。"""
+    dv = load_dotenv_file(dotenv_path)
+
+    def _pick(*names: str, default: str = "") -> str:
+        for name in names:
+            val = os.environ.get(name)
+            if val and val.strip():
+                return val.strip()
+        for name in names:
+            val = dv.get(name)
+            if val and val.strip():
+                return val.strip()
+        return default
+
+    base_url = _pick(
+        "VRC_EXEC_BASE_URL",
+        "VRC_SEMANTIC_VLM_BASE_URL",
+        "G6_VLM_BASE_URL",
+        "OPENAI_BASE_URL",
+    )
+    api_key = _pick(
+        "VRC_EXEC_API_KEY",
+        "VRC_SEMANTIC_VLM_API_KEY",
+        "G6_VLM_API_KEY",
+        "OPENAI_API_KEY",
+    )
+    model = _pick(
+        "VRC_EXEC_MODEL",
+        "VRC_SEMANTIC_VLM_MODEL",
+        "G6_VLM_MODEL",
+        default="gpt-6.1-sol",
+    )
+    effort = _pick("VRC_EXEC_REASONING_EFFORT", default="low")
+    think_model = _pick("VRC_EXEC_THINK_MODEL", default=model)
+    think_effort = _pick("VRC_EXEC_THINK_EFFORT", default="medium")
+    return {
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+        "reasoning_effort": effort,
+        "think_model": think_model or model,
+        "think_effort": think_effort,
+    }
+
+
+def anchor_relative_to_world(
+    pose_at_capture: Mapping[str, Any] | None,
+    bearing_deg: float,
+    dist_m: float,
+) -> tuple[float, float] | None:
+    """将基于拍照帧的相对方位+距离按 ``pose_at_capture`` 折算为 ``nav_map_xy_world_m`` 世界坐标。
+
+    与 ``nav_online.py::goto_relative`` 保持完全一致的右手平面角约定：
+    ``world_ang = theta + radians(bearing_deg)``，正角向左，负角向右。
+    """
+    norm = normalize_pose_snapshot(pose_at_capture)
+    if norm is None or norm.get("yaw_deg") is None:
+        return None
+    if not (math.isfinite(bearing_deg) and math.isfinite(dist_m)):
+        return None
+    clamped_d = max(0.35, min(18.0, float(dist_m)))
+    world_ang = math.radians(float(norm["yaw_deg"]) + float(bearing_deg))
+    tx = float(norm["x"]) + math.cos(world_ang) * clamped_d
+    ty = float(norm["y"]) + math.sin(world_ang) * clamped_d
+    return (round(tx, 3), round(ty, 3))
+
+
+def parse_executive_decision(raw_text: str) -> dict[str, Any]:
+    """从模型文本回复中提取结构化 JSON 决策（容错 Markdown 代码围栏）。"""
+    text = str(raw_text or "").strip()
+    if not text:
+        raise ValueError("empty_executive_response")
+    match = _FENCE_RE.search(text)
+    candidate = match.group(1).strip() if match else text
+    if not candidate.startswith("{"):
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start >= 0 and end > start:
+            candidate = candidate[start : end + 1]
+    parsed = json.loads(candidate)
+    if not isinstance(parsed, dict):
+        raise ValueError("executive_response_not_object")
+    action = str(parsed.get("action") or "wait").strip().lower()
+    params = parsed.get("params")
+    if not isinstance(params, dict):
+        params = {}
+    return {
+        "thought": str(parsed.get("thought") or "").strip()[:180],
+        "action": action,
+        "params": params,
+        "brief_zh": str(parsed.get("brief_zh") or "").strip()[:120],
+        "speak_zh": str(parsed.get("speak_zh") or "").strip()[:180],
+    }
+
+
+def _downscale_jpeg_b64(b64_data: str, *, max_width: int = 640, quality: int = 72) -> str:
+    """将截帧压缩到紧凑尺寸（~25–40 KB），降低云端上传与视觉编码延迟。"""
+    if not b64_data:
+        return ""
+    try:
+        raw = base64.b64decode(b64_data)
+        if len(raw) <= 45_000:
+            return b64_data
+        import cv2  # noqa: PLC0415
+        import numpy as np  # noqa: PLC0415
+
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return b64_data
+        h, w = img.shape[:2]
+        if w > max_width and max_width > 0:
+            nh = max(64, int(round(h * (max_width / float(w)))))
+            img = cv2.resize(img, (int(max_width), nh), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if ok:
+            return base64.b64encode(buf.tobytes()).decode("ascii")
+    except Exception:  # noqa: BLE001
+        return b64_data
+    return b64_data
+
+
+@dataclass
+class ExecutiveSettings:
+    enabled: bool = True
+    idle_patrol_enabled: bool = True
+    idle_patrol_interval_s: float = 18.0
+    lookahead_enabled: bool = True
+    lookahead_progress: float = 0.70
+    lookahead_remaining_m: float = 1.2
+    max_steps_per_goal: int = 15
+    step_timeout_s: float = 20.0
+    segment_wait_timeout_s: float = 14.0
+    stuck_steps_threshold: int = 2
+    stuck_min_displacement_m: float = 0.35
+    frame_max_width: int = 640
+    jpeg_quality: int = 72
+
+
+@dataclass
+class _GoalRequest:
+    epoch: int
+    intent: str
+    priority: str
+    source: str
+    context_hint: str
+    max_steps: int
+    submitted_mono: float
+
+
+LlmCaller = Callable[[list[dict[str, Any]], str, str, float], tuple[str, dict[str, Any]]]
+
+
+class EmbodiedExecutive:
+    """进程内异步中层行动大脑：接管长链路多步导航与闲时自主巡游。"""
+
+    def __init__(
+        self,
+        service: Any,
+        blackboard: BodyBlackboard,
+        *,
+        settings: ExecutiveSettings | None = None,
+        dotenv_path: str | Path | None = None,
+        llm_caller: LlmCaller | None = None,
+        logger: Any = None,
+    ) -> None:
+        self.service = service
+        self.blackboard = blackboard
+        self.settings = settings or ExecutiveSettings()
+        self._dotenv_path = dotenv_path
+        self._llm_caller = llm_caller
+        self.logger = logger
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._wakeup = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self._pending_goal: _GoalRequest | None = None
+        self._active_goal: _GoalRequest | None = None
+        self._trace: deque[dict[str, Any]] = deque(maxlen=24)
+        self._last_error: str | None = None
+        self._total_goals: int = 0
+        self._total_steps: int = 0
+        self._total_lookaheads: int = 0
+        self._total_escalations: int = 0
+        self._total_stale_drops: int = 0
+        self._next_idle_mono: float = time.monotonic() + self.settings.idle_patrol_interval_s
+
+        cfg = resolve_executive_config(dotenv_path)
+        self._base_url: str = cfg["base_url"]
+        self._api_key: str = cfg["api_key"]
+        self._model: str = cfg["model"]
+        self._reasoning_effort: str = cfg["reasoning_effort"]
+        self._think_model: str = cfg["think_model"]
+        self._think_effort: str = cfg["think_effort"]
+
+    @property
+    def configured(self) -> bool:
+        if self._llm_caller is not None:
+            return True
+        return bool(self._base_url and self._model)
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="vrc-embodied-executive",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.blackboard.bump_epoch("executive_shutdown")
+        self._wakeup.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._thread = None
+
+    def _jittered_idle_interval(self) -> float:
+        base = max(6.0, float(self.settings.idle_patrol_interval_s))
+        return base * random.uniform(0.85, 1.35)
+
+    def update_config(self, updates: Mapping[str, Any] | None) -> dict[str, Any]:
+        """运行时更新中层开关与参数（绝不回显或写入密钥）。"""
+        data = dict(updates) if isinstance(updates, Mapping) else {}
+        with self._lock:
+            if "enabled" in data:
+                self.settings.enabled = bool(data["enabled"])
+                if not self.settings.enabled:
+                    self._pending_goal = None
+                    self.blackboard.bump_epoch("executive_disabled")
+                    self.blackboard.set_active_goal(None)
+            if "idle_patrol_enabled" in data:
+                self.settings.idle_patrol_enabled = bool(data["idle_patrol_enabled"])
+                if self.settings.idle_patrol_enabled:
+                    self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
+            if "idle_patrol_interval_s" in data:
+                try:
+                    self.settings.idle_patrol_interval_s = max(6.0, min(120.0, float(data["idle_patrol_interval_s"])))
+                except (TypeError, ValueError):
+                    pass
+            if "lookahead_enabled" in data:
+                self.settings.lookahead_enabled = bool(data["lookahead_enabled"])
+            if "lookahead_progress" in data:
+                try:
+                    self.settings.lookahead_progress = max(0.4, min(0.95, float(data["lookahead_progress"])))
+                except (TypeError, ValueError):
+                    pass
+            if "max_steps_per_goal" in data:
+                try:
+                    self.settings.max_steps_per_goal = max(1, min(30, int(data["max_steps_per_goal"])))
+                except (TypeError, ValueError):
+                    pass
+            if "model" in data and isinstance(data["model"], str) and data["model"].strip():
+                self._model = data["model"].strip()[:96]
+            if "think_model" in data and isinstance(data["think_model"], str) and data["think_model"].strip():
+                self._think_model = data["think_model"].strip()[:96]
+            if "reasoning_effort" in data and isinstance(data["reasoning_effort"], str):
+                self._reasoning_effort = data["reasoning_effort"].strip()[:24]
+            if "think_effort" in data and isinstance(data["think_effort"], str):
+                self._think_effort = data["think_effort"].strip()[:24]
+            self._wakeup.set()
+        return self.status()
+
+    def submit_goal(
+        self,
+        intent: str,
+        *,
+        priority: str = "normal",
+        source: str = "neko",
+        context_hint: str = "",
+        max_steps: int | None = None,
+    ) -> dict[str, Any]:
+        """20 ms 异步 Fire-and-Ack 接收高层意图，递增 ``goal_epoch`` 并立即唤醒后台循环。"""
+        clean_intent = " ".join(str(intent or "").split()).strip()[:240]
+        if not clean_intent:
+            return {"ok": False, "accepted": False, "reason": "intent_required"}
+        with self._lock:
+            if not self.settings.enabled:
+                return {"ok": False, "accepted": False, "reason": "executive_disabled"}
+            if not self.configured:
+                return {"ok": False, "accepted": False, "reason": "executive_not_configured"}
+            epoch = self.blackboard.bump_epoch(f"goal:{source}")
+            steps_cap = (
+                max(1, min(30, int(max_steps)))
+                if max_steps is not None
+                else int(self.settings.max_steps_per_goal)
+            )
+            req = _GoalRequest(
+                epoch=epoch,
+                intent=clean_intent,
+                priority=str(priority or "normal").strip()[:24] or "normal",
+                source=str(source or "neko").strip()[:32] or "neko",
+                context_hint=" ".join(str(context_hint or "").split()).strip()[:220],
+                max_steps=steps_cap,
+                submitted_mono=time.monotonic(),
+            )
+            self._pending_goal = req
+            self._total_goals += 1
+            self._last_error = None
+            self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
+            self.blackboard.set_active_goal({
+                "epoch": epoch,
+                "intent": clean_intent,
+                "priority": req.priority,
+                "source": req.source,
+                "phase": "planning",
+                "step": 0,
+            })
+            short_brief = f"已接下目标：{clean_intent[:38]}，正在规划路线。"
+            self.blackboard.update_brief(short_brief, locomotion_state="planning", segment_progress=0.0)
+            if self._thread is None or not self._thread.is_alive():
+                self.start()
+            self._wakeup.set()
+        return {
+            "ok": True,
+            "accepted": True,
+            "epoch": epoch,
+            "intent": clean_intent,
+            "body_brief": short_brief,
+            "configured": True,
+        }
+
+    def stop_goal(self, reason: str = "user_stop") -> dict[str, Any]:
+        """最高优先级硬抢占：递增 ``goal_epoch``、取消 NavMesh 与全部移动轴。"""
+        with self._lock:
+            epoch = self.blackboard.bump_epoch(f"stop:{reason}")
+            self._pending_goal = None
+            self._active_goal = None
+            self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
+            self.blackboard.set_active_goal(None)
+            self._wakeup.set()
+        try:
+            self.service.navmesh_cancel()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.service.stop_movement()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.service.autonomy_stop(reason)
+        except Exception:  # noqa: BLE001
+            pass
+        self.blackboard.update_brief("已停下，原地待机。", locomotion_state="idle", segment_progress=0.0)
+        return {"ok": True, "stopped": True, "epoch": epoch, "reason": str(reason or "user_stop")}
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            active = (
+                {
+                    "epoch": self._active_goal.epoch,
+                    "intent": self._active_goal.intent,
+                    "source": self._active_goal.source,
+                    "priority": self._active_goal.priority,
+                }
+                if self._active_goal is not None
+                else None
+            )
+            return {
+                "enabled": self.settings.enabled,
+                "configured": self.configured,
+                "running": bool(self._thread is not None and self._thread.is_alive()),
+                "idle_patrol_enabled": self.settings.idle_patrol_enabled,
+                "idle_patrol_interval_s": self.settings.idle_patrol_interval_s,
+                "lookahead_enabled": self.settings.lookahead_enabled,
+                "lookahead_progress": self.settings.lookahead_progress,
+                "max_steps_per_goal": self.settings.max_steps_per_goal,
+                "model": self._model,
+                "reasoning_effort": self._reasoning_effort,
+                "think_model": self._think_model,
+                "think_effort": self._think_effort,
+                "base_url_host": _safe_url_host(self._base_url),
+                "active_goal": active,
+                "last_error": self._last_error,
+                "stats": {
+                    "total_goals": self._total_goals,
+                    "total_steps": self._total_steps,
+                    "total_lookaheads": self._total_lookaheads,
+                    "total_escalations": self._total_escalations,
+                    "total_stale_drops": self._total_stale_drops,
+                },
+                "blackboard": self.blackboard.snapshot(),
+                "recent_trace": list(self._trace),
+            }
+
+    # ── 后台决策循环 ──────────────────────────────────────────────────────
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            goal: _GoalRequest | None = None
+            with self._lock:
+                if self._pending_goal is not None:
+                    goal = self._pending_goal
+                    self._pending_goal = None
+                    self._active_goal = goal
+            if goal is not None:
+                try:
+                    self._execute_goal(goal)
+                except Exception as exc:  # noqa: BLE001
+                    self._record_error(f"{type(exc).__name__}: {exc}")
+                finally:
+                    with self._lock:
+                        if self._active_goal is goal:
+                            self._active_goal = None
+                        if self.blackboard.current_epoch() == goal.epoch:
+                            self.blackboard.set_active_goal(None)
+                        self._next_idle_mono = time.monotonic() + self._jittered_idle_interval()
+                continue
+
+            # 空闲期检查：是否触发默认开启的自主闲逛巡游
+            if self._should_start_idle_patrol():
+                self.submit_goal(
+                    "自主闲逛观察：看看附近有没有值得凑近看的新地标、未探索区域或靠近的玩家；逛一小段即可，普通移动静默，发现特别有趣的事再简短说一句。",
+                    priority="low",
+                    source="idle_patrol",
+                    max_steps=4,
+                )
+                continue
+
+            self._wakeup.wait(timeout=0.5)
+            self._wakeup.clear()
+
+    def _should_start_idle_patrol(self) -> bool:
+        with self._lock:
+            if not (self.settings.enabled and self.settings.idle_patrol_enabled and self.configured):
+                return False
+            if self._pending_goal is not None or self._active_goal is not None:
+                return False
+            if time.monotonic() < self._next_idle_mono:
+                return False
+        if self.blackboard.is_conversation_busy():
+            return False
+        # 只有在 NavMesh 已运行定位或自主模式已开启时才自动闲逛，避免未启动建图时意外乱动。
+        try:
+            nav_st = self.service.navmesh_status(include_grid=False)
+            nav_ready = bool(nav_st.get("running") and nav_st.get("pose"))
+        except Exception:  # noqa: BLE001
+            nav_ready = False
+        if nav_ready:
+            return True
+        try:
+            auto = self.service.autonomy_snapshot()
+            return bool(auto.get("armed"))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _is_epoch_current(self, epoch: int) -> bool:
+        return (not self._stop_event.is_set()) and self.blackboard.current_epoch() == epoch
+
+    def _execute_goal(self, goal: _GoalRequest) -> None:
+        step_history: list[str] = []
+        consecutive_stuck = 0
+        escalated_this_streak = False
+        prev_xy: tuple[float, float] | None = None
+
+        for step in range(1, goal.max_steps + 1):
+            if not self._is_epoch_current(goal.epoch):
+                return
+
+            packet = self._capture_fuser_packet(goal, step, step_history)
+            pose_capture = packet["pose_at_capture"]
+            cur_xy = (
+                (float(pose_capture["x"]), float(pose_capture["y"]))
+                if pose_capture is not None
+                else None
+            )
+
+            use_think = (
+                consecutive_stuck >= self.settings.stuck_steps_threshold
+                and not escalated_this_streak
+            )
+            model = self._think_model if use_think else self._model
+            effort = self._think_effort if use_think else self._reasoning_effort
+            if use_think:
+                escalated_this_streak = True
+                with self._lock:
+                    self._total_escalations += 1
+
+            messages = self._build_messages(packet, escalate_note=use_think)
+            t0 = time.perf_counter()
+            try:
+                raw_text, _usage = self._invoke_llm(messages, model, effort, self.settings.step_timeout_s)
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"llm_failed:{type(exc).__name__}"
+                self._record_error(f"{err_msg}: {exc}")
+                self._append_trace(goal.epoch, step, model, effort, (time.perf_counter() - t0) * 1000.0,
+                                   "error", None, False, err_msg, "")
+                if self._is_epoch_current(goal.epoch):
+                    self.blackboard.update_brief("行动大脑暂时连不上云端，先原地待机。", locomotion_state="idle")
+                return
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            # 关键抢占屏障：云端思考期间若 goal_epoch 已变化，立刻丢弃过时决策。
+            if not self._is_epoch_current(goal.epoch):
+                with self._lock:
+                    self._total_stale_drops += 1
+                self._append_trace(goal.epoch, step, model, effort, latency_ms,
+                                   "stale_drop", None, False, "epoch_superseded", "")
+                return
+
+            try:
+                decision = parse_executive_decision(raw_text)
+            except Exception as exc:  # noqa: BLE001
+                step_history.append(f"step{step}: parse_error({type(exc).__name__})")
+                self._append_trace(goal.epoch, step, model, effort, latency_ms,
+                                   "parse_error", None, False, str(exc)[:80], "")
+                continue
+
+            action = decision["action"]
+            params = decision["params"]
+            brief_zh = decision["brief_zh"]
+            speak_zh = decision["speak_zh"]
+
+            with self._lock:
+                self._total_steps += 1
+                self.blackboard.set_active_goal({
+                    "epoch": goal.epoch,
+                    "intent": goal.intent,
+                    "priority": goal.priority,
+                    "source": goal.source,
+                    "phase": action,
+                    "step": step,
+                })
+
+            exec_res = self._dispatch_action(action, params, pose_capture)
+            target_xy = exec_res.get("target_xy")
+            ok = bool(exec_res.get("ok"))
+            reason = str(exec_res.get("reason") or "")
+            self._append_trace(goal.epoch, step, model, effort, latency_ms,
+                               action, target_xy, ok, reason, brief_zh)
+
+            if brief_zh and self._is_epoch_current(goal.epoch):
+                loco_state = "walking" if exec_res.get("is_move") and ok else ("idle" if action in ("finish", "ask_help", "wait") else "turning")
+                self.blackboard.update_brief(brief_zh, locomotion_state=loco_state, pose=pose_capture)
+
+            if action == "finish":
+                summary = str(params.get("summary_zh") or speak_zh or brief_zh or f"完成了：{goal.intent}").strip()
+                should_speak = bool(params.get("speak", goal.source != "idle_patrol"))
+                if self._is_epoch_current(goal.epoch):
+                    self.blackboard.update_brief(summary, locomotion_state="idle", segment_progress=1.0, pose=pose_capture)
+                    if should_speak and summary:
+                        self.blackboard.publish_event(
+                            "speak_worthy",
+                            "executive_finished",
+                            {"text": summary, "intent": goal.intent, "source": goal.source},
+                            epoch=goal.epoch,
+                        )
+                return
+
+            if action == "ask_help":
+                help_text = str(params.get("reason_zh") or speak_zh or brief_zh or "前面过不去，需要你帮我看看路线。").strip()
+                if self._is_epoch_current(goal.epoch):
+                    self.blackboard.update_brief(help_text, locomotion_state="stuck", pose=pose_capture)
+                    self.blackboard.publish_event(
+                        "speak_worthy",
+                        "executive_help",
+                        {"text": help_text, "intent": goal.intent, "source": goal.source},
+                        epoch=goal.epoch,
+                    )
+                return
+
+            # 偶发里程碑新鲜事播报（非终态）
+            if speak_zh and self._is_epoch_current(goal.epoch):
+                self.blackboard.publish_event(
+                    "speak_worthy",
+                    "executive_note",
+                    {"text": speak_zh, "intent": goal.intent, "source": goal.source},
+                    epoch=goal.epoch,
+                )
+
+            if action == "wait":
+                wait_s = max(0.2, min(5.0, float(params.get("seconds") or 1.0)))
+                self._sleep_abortable(wait_s, goal.epoch)
+                step_history.append(f"step{step}: wait({wait_s:.1f}s)")
+                continue
+
+            if exec_res.get("is_move") and ok:
+                seg_outcome = self._wait_segment_with_lookahead(goal.epoch, cur_xy, target_xy)
+                end_xy = seg_outcome.get("end_xy")
+                moved_m = self._xy_dist(cur_xy, end_xy)
+                step_history.append(
+                    f"step{step}: {action}({target_xy or params}) -> {seg_outcome['reason']} moved={moved_m:.2f}m"
+                )
+                if seg_outcome["reason"] == "superseded":
+                    return
+                if seg_outcome["reason"] == "lookahead":
+                    with self._lock:
+                        self._total_lookaheads += 1
+                if moved_m < self.settings.stuck_min_displacement_m and seg_outcome["reason"] != "lookahead":
+                    consecutive_stuck += 1
+                else:
+                    consecutive_stuck = 0
+                    escalated_this_streak = False
+                prev_xy = end_xy or cur_xy
+                if consecutive_stuck >= self.settings.stuck_steps_threshold + 1:
+                    self._abort_nav_safely()
+                    msg = "前面连续几步都没挪动，好像卡住或贴墙了，要我换条路还是原地停下？"
+                    if self._is_epoch_current(goal.epoch):
+                        self.blackboard.update_brief(msg, locomotion_state="stuck")
+                        self.blackboard.publish_event(
+                            "speak_worthy",
+                            "executive_stuck",
+                            {"text": msg, "intent": goal.intent, "source": goal.source},
+                            epoch=goal.epoch,
+                        )
+                    return
+            else:
+                step_history.append(f"step{step}: {action} -> ok={ok} {reason[:60]}")
+                if exec_res.get("is_move") and not ok:
+                    consecutive_stuck += 1
+                self._sleep_abortable(0.35, goal.epoch)
+
+        # 达到步数上限后平稳收尾
+        if self._is_epoch_current(goal.epoch):
+            done_msg = f"先走到这附近啦（{goal.intent[:24]}）。"
+            self.blackboard.update_brief(done_msg, locomotion_state="idle")
+            if goal.source != "idle_patrol":
+                self.blackboard.publish_event(
+                    "speak_worthy",
+                    "executive_step_cap",
+                    {"text": done_msg, "intent": goal.intent, "source": goal.source},
+                    epoch=goal.epoch,
+                )
+
+    def _capture_fuser_packet(
+        self,
+        goal: _GoalRequest,
+        step: int,
+        step_history: list[str],
+    ) -> dict[str, Any]:
+        """OM1 风格 Fuser：原子采样当前位姿、紧凑地标/边界摘要与单张低清当前帧。"""
+        frame_ts = time.monotonic()
+        nav_st: dict[str, Any] = {}
+        try:
+            nav_st = self.service.navmesh_status(include_grid=False) or {}
+        except Exception:  # noqa: BLE001
+            nav_st = {}
+
+        pose_raw = nav_st.get("pose") if isinstance(nav_st.get("pose"), Mapping) else None
+        pose_at_capture = normalize_pose_snapshot({**pose_raw, "ts": frame_ts}) if pose_raw else None
+
+        nav_brief: dict[str, Any] = {}
+        try:
+            nav_brief = self.service.navmesh_brief(with_image="none", include_history=True) or {}
+        except Exception:  # noqa: BLE001
+            nav_brief = {}
+
+        frontiers: list[dict[str, Any]] = []
+        if nav_st.get("running"):
+            try:
+                fr = self.service.navmesh_frontiers(limit=5) or {}
+                raw_fr = fr.get("frontiers") if isinstance(fr, Mapping) else None
+                if isinstance(raw_fr, list):
+                    frontiers = [item for item in raw_fr[:5] if isinstance(item, Mapping)]
+            except Exception:  # noqa: BLE001
+                frontiers = []
+
+        frame_b64 = ""
+        try:
+            vf = self.service.vision_frame(max_age_ms=2500, overlay=False) or {}
+            raw_b64 = str(vf.get("image_base64") or vf.get("jpeg_base64") or vf.get("data_base64") or "").strip()
+            if raw_b64:
+                frame_b64 = _downscale_jpeg_b64(
+                    raw_b64,
+                    max_width=self.settings.frame_max_width,
+                    quality=self.settings.jpeg_quality,
+                )
+        except Exception:  # noqa: BLE001
+            frame_b64 = ""
+
+        return {
+            "goal": goal,
+            "step": step,
+            "frame_ts": frame_ts,
+            "pose_at_capture": pose_at_capture,
+            "nav_running": bool(nav_st.get("running")),
+            "nav_mode": str(nav_st.get("mode") or "idle"),
+            "nav_goal_xy": nav_st.get("goal_xy_m"),
+            "dynamic_text": str(nav_brief.get("dynamic_text") or "").strip()[:1200],
+            "recovery_options": nav_brief.get("recovery_options") or [],
+            "frontiers": frontiers,
+            "step_history": list(step_history[-10:]),
+            "frame_b64": frame_b64,
+        }
+
+    def _build_messages(self, packet: dict[str, Any], *, escalate_note: bool = False) -> list[dict[str, Any]]:
+        goal: _GoalRequest = packet["goal"]
+        lines = [
+            f"GOAL (step {packet['step']}/{goal.max_steps}, source={goal.source}): {goal.intent}",
+        ]
+        if goal.context_hint:
+            lines.append(f"CONTEXT_HINT: {goal.context_hint}")
+        pose = packet["pose_at_capture"]
+        if pose is not None:
+            lines.append(
+                f"POSE_AT_CAPTURE: x={pose['x']}, y={pose['y']}, yaw_deg={pose.get('yaw_deg', '?')}, "
+                f"nav_running={packet['nav_running']}, mode={packet['nav_mode']}, goal_xy={packet['nav_goal_xy']}"
+            )
+        else:
+            lines.append(f"POSE_AT_CAPTURE: unavailable (nav_running={packet['nav_running']})")
+        if packet["dynamic_text"]:
+            lines.append("LOCAL_MAP:\n" + packet["dynamic_text"])
+        if packet["frontiers"]:
+            fr_parts = []
+            for item in packet["frontiers"][:5]:
+                fid = item.get("id") or item.get("frontier_id") or "?"
+                xy = item.get("xy_m") or item.get("xy") or item.get("center_xy")
+                dist = item.get("dist_m")
+                fr_parts.append(f"{fid}(xy={xy}, dist={dist}m)")
+            lines.append("FRONTIERS: " + ", ".join(fr_parts))
+        if packet["recovery_options"]:
+            lines.append("RECOVERY_OPTIONS: " + json.dumps(packet["recovery_options"][:4], ensure_ascii=False))
+        if packet["step_history"]:
+            lines.append("RECENT_STEPS:\n" + "\n".join(packet["step_history"]))
+        if escalate_note:
+            lines.append("ALERT: Previous move steps had very low displacement (likely stuck/blocked). Plan an alternative detour coordinate or ask_help.")
+
+        user_text = "\n".join(lines)
+        user_content: Any
+        if packet["frame_b64"]:
+            user_content = [
+                {"type": "text", "text": user_text},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{packet['frame_b64']}"},
+                },
+            ]
+        else:
+            user_content = user_text
+        return [
+            {"role": "system", "content": EXECUTIVE_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ]
+
+    def _dispatch_action(
+        self,
+        action: str,
+        params: dict[str, Any],
+        pose_at_capture: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        if action == "goto_world":
+            res = self.service.navmesh_goto(params.get("x"), params.get("y"), clamp=True)
+            tx = res.get("goal_xy_m") or (
+                [float(params["x"]), float(params["y"])]
+                if params.get("x") is not None and params.get("y") is not None
+                else None
+            )
+            return {"ok": bool(res.get("ok")), "reason": res.get("reason", ""), "target_xy": tx, "is_move": True, "raw": res}
+
+        if action == "goto_landmark":
+            res = self.service.navmesh_semantic_goto(
+                entity_id=params.get("entity_id"),
+                query=params.get("query") or params.get("label"),
+            )
+            return {
+                "ok": bool(res.get("ok")),
+                "reason": res.get("reason", ""),
+                "target_xy": res.get("goal_xy_m") or res.get("xy_m"),
+                "is_move": True,
+                "raw": res,
+            }
+
+        if action == "goto_frontier":
+            fid = params.get("frontier_id") or params.get("id")
+            res = self.service.navmesh_goto_frontier(fid) if fid else self.service.navmesh_explore()
+            return {
+                "ok": bool(res.get("ok")),
+                "reason": res.get("reason", ""),
+                "target_xy": res.get("goal_xy_m"),
+                "is_move": True,
+                "raw": res,
+            }
+
+        if action == "goto_zone":
+            zid = params.get("zone_id") or params.get("id")
+            res = self.service.navmesh_goto_zone(zid)
+            return {
+                "ok": bool(res.get("ok")),
+                "reason": res.get("reason", ""),
+                "target_xy": res.get("goal_xy_m"),
+                "is_move": True,
+                "raw": res,
+            }
+
+        if action == "goto_relative_anchored":
+            try:
+                bearing_deg = float(params.get("bearing_deg", 0.0))
+                dist_m = float(params.get("dist_m", 2.5))
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "invalid_relative_params", "is_move": True}
+            anchored = anchor_relative_to_world(pose_at_capture, bearing_deg, dist_m)
+            if anchored is not None:
+                res = self.service.navmesh_goto(anchored[0], anchored[1], clamp=True)
+                return {
+                    "ok": bool(res.get("ok")),
+                    "reason": res.get("reason", "anchored_world_goto"),
+                    "target_xy": [anchored[0], anchored[1]],
+                    "is_move": True,
+                    "raw": res,
+                }
+            res = self.service.navmesh_goto_relative(bearing_deg=bearing_deg, dist_m=dist_m)
+            return {
+                "ok": bool(res.get("ok")),
+                "reason": res.get("reason", "relative_fallback"),
+                "target_xy": res.get("goal_xy_m"),
+                "is_move": True,
+                "raw": res,
+            }
+
+        if action == "follow_player":
+            res = self.service.navmesh_follow_player(
+                target=params.get("target"),
+                approach_once=bool(params.get("approach_once", True)),
+            )
+            return {"ok": bool(res.get("ok")), "reason": res.get("reason", ""), "target_xy": None, "is_move": True, "raw": res}
+
+        if action == "turn_and_look":
+            direction = str(params.get("direction") or "left").strip().lower()
+            try:
+                deg = abs(float(params.get("deg", 180.0 if direction == "around" else 60.0)))
+            except (TypeError, ValueError):
+                deg = 60.0
+            sign = -1.0 if direction == "left" else 1.0
+            dur_ms = int(max(250, min(2600, round((deg / 95.0) * 1000.0))))
+            ok, reason = self.service.set_turn(sign * 0.7, dur_ms, source="executive:turn_and_look")
+            return {"ok": bool(ok), "reason": str(reason or ""), "target_xy": None, "is_move": False}
+
+        if action == "express":
+            prompt = str(params.get("motion_prompt") or params.get("prompt") or "").strip()
+            if not prompt:
+                return {"ok": False, "reason": "empty_motion_prompt", "is_move": False}
+            res = self.service.ardy_set_prompt(prompt, duration_s=4.0, immediate=True)
+            return {"ok": bool(res.get("ok")), "reason": str(res.get("reason") or ""), "target_xy": None, "is_move": False}
+
+        if action in ("finish", "ask_help", "wait"):
+            return {"ok": True, "reason": action, "target_xy": None, "is_move": False}
+
+        return {"ok": False, "reason": f"unknown_action:{action}", "target_xy": None, "is_move": False}
+
+    def _wait_segment_with_lookahead(
+        self,
+        epoch: int,
+        start_xy: tuple[float, float] | None,
+        target_xy: Any,
+    ) -> dict[str, Any]:
+        """以 5 Hz 跟踪航段进度；在 70% 进度或距目标 <= 1.2 m 时提前返回触发边走边算。"""
+        tgt: tuple[float, float] | None = None
+        if isinstance(target_xy, (list, tuple)) and len(target_xy) >= 2:
+            try:
+                tgt = (float(target_xy[0]), float(target_xy[1]))
+            except (TypeError, ValueError):
+                tgt = None
+        total_dist = self._xy_dist(start_xy, tgt) if (start_xy and tgt) else 0.0
+        started = time.monotonic()
+        deadline = started + float(self.settings.segment_wait_timeout_s)
+        latest_xy = start_xy
+
+        while time.monotonic() < deadline:
+            if not self._is_epoch_current(epoch):
+                return {"reason": "superseded", "end_xy": latest_xy}
+            try:
+                st = self.service.navmesh_status(include_grid=False) or {}
+            except Exception:  # noqa: BLE001
+                st = {}
+            pose = normalize_pose_snapshot(st.get("pose"))
+            if pose is not None:
+                latest_xy = (float(pose["x"]), float(pose["y"]))
+            if tgt is None and isinstance(st.get("goal_xy_m"), (list, tuple)) and len(st["goal_xy_m"]) >= 2:
+                try:
+                    tgt = (float(st["goal_xy_m"][0]), float(st["goal_xy_m"][1]))
+                    if start_xy is not None:
+                        total_dist = self._xy_dist(start_xy, tgt)
+                except (TypeError, ValueError):
+                    pass
+
+            mode = str(st.get("mode") or "idle").strip().lower()
+            last_step = st.get("last_step") if isinstance(st.get("last_step"), Mapping) else {}
+            step_state = str(last_step.get("state") or "").strip().lower()
+            elapsed = time.monotonic() - started
+
+            if mode == "idle" and elapsed >= 0.4:
+                return {"reason": step_state or "idle", "end_xy": latest_xy}
+            if step_state in ("arrived", "arrived_view", "failed", "blocked", "cancelled", "stuck"):
+                return {"reason": step_state, "end_xy": latest_xy}
+
+            if latest_xy is not None and tgt is not None:
+                rem = self._xy_dist(latest_xy, tgt)
+                progress = max(0.0, min(1.0, 1.0 - (rem / total_dist))) if total_dist > 0.25 else 0.0
+                self.blackboard.update_brief(
+                    "",
+                    locomotion_state="walking",
+                    segment_progress=progress,
+                    pose=pose,
+                    emit_mirror=False,
+                )
+                if (
+                    self.settings.lookahead_enabled
+                    and total_dist >= 2.2
+                    and elapsed >= 0.8
+                    and (progress >= self.settings.lookahead_progress or rem <= self.settings.lookahead_remaining_m)
+                ):
+                    return {"reason": "lookahead", "end_xy": latest_xy, "remaining_m": round(rem, 2)}
+
+            self._sleep_abortable(0.2, epoch)
+
+        return {"reason": "segment_timeout", "end_xy": latest_xy}
+
+    def _sleep_abortable(self, duration_s: float, epoch: int) -> None:
+        end = time.monotonic() + max(0.0, float(duration_s))
+        while time.monotonic() < end:
+            if not self._is_epoch_current(epoch):
+                return
+            self._wakeup.wait(timeout=min(0.1, max(0.0, end - time.monotonic())))
+            self._wakeup.clear()
+
+    def _abort_nav_safely(self) -> None:
+        try:
+            self.service.navmesh_cancel()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.service.stop_movement()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _xy_dist(a: tuple[float, float] | None, b: tuple[float, float] | None) -> float:
+        if a is None or b is None:
+            return 0.0
+        return math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
+
+    def _invoke_llm(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        reasoning_effort: str,
+        timeout_s: float,
+    ) -> tuple[str, dict[str, Any]]:
+        if self._llm_caller is not None:
+            return self._llm_caller(messages, model, reasoning_effort, timeout_s)
+        endpoint = _resolve_chat_endpoint(self._base_url)
+        if not endpoint:
+            raise RuntimeError("executive_base_url_missing")
+
+        def _post(include_effort: bool) -> tuple[str, dict[str, Any]]:
+            body: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": 360,
+            }
+            eff = str(reasoning_effort or "").strip().lower()
+            if include_effort and eff and eff not in ("none", "off", "disabled"):
+                body["reasoning_effort"] = eff
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+            if self._api_key:
+                headers["Authorization"] = f"Bearer {self._api_key}"
+            req = urllib.request.Request(endpoint, data=raw, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = payload.get("choices") or []
+            if not choices:
+                raise RuntimeError("empty_choices")
+            msg = choices[0].get("message") or {}
+            content = msg.get("content")
+            if isinstance(content, list):
+                text = "".join(
+                    str(part.get("text") or "")
+                    for part in content
+                    if isinstance(part, dict)
+                )
+            else:
+                text = str(content or "")
+            return text, dict(payload.get("usage") or {})
+
+        try:
+            return _post(include_effort=True)
+        except urllib.error.HTTPError as exc:
+            # 部分 OpenAI 兼容端点不支持 reasoning_effort 字段（返回 400），自动去字段重试一次。
+            if exc.code == 400 and reasoning_effort:
+                return _post(include_effort=False)
+            raise RuntimeError(f"http_{exc.code}") from None
+
+    def _append_trace(
+        self,
+        epoch: int,
+        step: int,
+        model: str,
+        effort: str,
+        latency_ms: float,
+        action: str,
+        target_xy: Any,
+        ok: bool,
+        reason: str,
+        brief_zh: str,
+    ) -> None:
+        with self._lock:
+            self._trace.append({
+                "ts": round(time.time(), 2),
+                "epoch": int(epoch),
+                "step": int(step),
+                "model": model,
+                "effort": effort,
+                "latency_ms": round(float(latency_ms), 1),
+                "action": action,
+                "target_xy": target_xy,
+                "ok": bool(ok),
+                "reason": str(reason or "")[:80],
+                "brief_zh": str(brief_zh or "")[:96],
+            })
+
+    def _record_error(self, message: str) -> None:
+        safe = str(message or "")[:200]
+        if self._api_key:
+            safe = safe.replace(self._api_key, "***")
+        with self._lock:
+            self._last_error = safe
+        if self.logger is not None:
+            try:
+                self.logger.warning("EmbodiedExecutive error: %s", safe)
+            except Exception:  # noqa: BLE001
+                pass

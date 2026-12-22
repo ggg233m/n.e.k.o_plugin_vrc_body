@@ -62,6 +62,10 @@ class HostedUiTests(unittest.TestCase):
                 "ardy_enable",
                 "ardy_disable",
                 "ardy_reset",
+                "executive_enable",
+                "executive_disable",
+                "executive_idle_on",
+                "executive_idle_off",
             },
         )
         self.assertEqual(set(switches) & set(debug_commands), set())
@@ -278,6 +282,8 @@ class HostedUiTests(unittest.TestCase):
         self.assertIn("ardy.reset", ardy_reset_source)
 
         world_observe_source = ast.unparse(methods["world_observe"])
+        body_goal_source = ast.unparse(methods["body_goal"])
+        body_look_source = ast.unparse(methods["body_look"])
         navigate_source = ast.unparse(methods["navigate_vrchat_world"])
         cancel_source = ast.unparse(methods["_replace_cancelled_semantic_push"])
         navigation_outcome_source = ast.unparse(methods["_push_navigation_outcome"])
@@ -286,7 +292,12 @@ class HostedUiTests(unittest.TestCase):
         world_loop_source = ast.unparse(methods["_world_context_loop_run"])
         semantic_text_source = ast.unparse(methods["_semantic_request_text"])
         semantic_push_source = ast.unparse(methods["_push_passive_semantic_parts"])
-        self.assertIn("llm_tool", world_observe_source)
+        self.assertNotIn("llm_tool", world_observe_source)
+        self.assertIn("llm_tool", body_goal_source)
+        self.assertIn("llm_tool", body_look_source)
+        self.assertIn("executive.submit_goal", body_goal_source)
+        self.assertIn("sse_stream", context_source)
+        self.assertIn("executive.status", context_source)
         self.assertIn("plugin_entry", navigate_source)
         self.assertIn("manual_arm_required", navigate_source)
         self.assertIn("autonomy.intent", navigate_source)
@@ -357,6 +368,8 @@ class HostedUiTests(unittest.TestCase):
         self.assertIn('toggle("body_chatbox_relay_enable", "body_chatbox_relay_disable")', source)
         self.assertIn('toggle("ardy_enable", "ardy_disable")', source)
         self.assertIn('runSwitch("ardy_reset")', source)
+        self.assertIn('toggle("executive_enable", "executive_disable")', source)
+        self.assertIn('toggle("executive_idle_on", "executive_idle_off")', source)
         # 默认允许，所以只有显式 false 才算关闭：写成 Boolean(...) 会让旧版本
         # 后端（没有 permissions 段）把「默认允许」显示成「已禁止」。
         self.assertIn("permissions.llm_freeze !== false", source)
@@ -385,6 +398,10 @@ class HostedUiTests(unittest.TestCase):
             "ardy_enable",
             "ardy_disable",
             "ardy_reset",
+            "executive_enable",
+            "executive_disable",
+            "executive_idle_on",
+            "executive_idle_off",
         ):
             self.assertNotIn(f'run("{switch}"', source)
         self.assertIn("wrist_pitch_deg: wristPitch", source)

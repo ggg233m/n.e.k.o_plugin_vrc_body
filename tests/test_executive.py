@@ -1,0 +1,276 @@
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+
+from tests import _bootstrap  # noqa: F401
+from neko_anyadance_body.backend.blackboard import BodyBlackboard
+from neko_anyadance_body.backend.executive import (
+    EmbodiedExecutive,
+    ExecutiveSettings,
+    anchor_relative_to_world,
+    parse_executive_decision,
+    resolve_executive_config,
+)
+
+
+class _FakeNavService:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.pose = {"xy_m": [0.0, 0.0], "theta_rad": 0.0}
+        self.mode = "idle"
+        self.goal_xy: list[float] | None = None
+        self.last_step: dict = {"state": "idle"}
+        self.goto_calls: list[tuple[float, float, bool]] = []
+        self.cancel_count = 0
+        self.stop_count = 0
+        self.autonomy_stop_count = 0
+        self.nav_running = True
+        self.auto_move_progress = False
+
+    def navmesh_status(self, *, include_grid: bool = False) -> dict:
+        with self.lock:
+            return {
+                "running": self.nav_running,
+                "mode": self.mode,
+                "pose": dict(self.pose),
+                "goal_xy_m": list(self.goal_xy) if self.goal_xy else None,
+                "last_step": dict(self.last_step),
+            }
+
+    def navmesh_brief(self, **kwargs) -> dict:
+        return {
+            "ok": True,
+            "available": True,
+            "running": self.nav_running,
+            "dynamic_text": "POSE (0,0) LANDMARKS: tree(4.0, 0.0)",
+            "recovery_options": [],
+        }
+
+    def navmesh_frontiers(self, limit: int = 5) -> dict:
+        return {"ok": True, "frontiers": [{"id": "F1", "xy_m": [5.0, 1.0], "dist_m": 5.1}]}
+
+    def vision_frame(self, **kwargs) -> dict:
+        return {"available": False}
+
+    def navmesh_goto(self, x, y, clamp: bool = False) -> dict:
+        with self.lock:
+            fx, fy = float(x), float(y)
+            self.goto_calls.append((fx, fy, clamp))
+            self.goal_xy = [fx, fy]
+            self.mode = "goto"
+            self.last_step = {"state": "moving"}
+        return {"ok": True, "goal_xy_m": [fx, fy]}
+
+    def navmesh_semantic_goto(self, entity_id=None, query=None) -> dict:
+        return self.navmesh_goto(4.0, 0.0, clamp=True)
+
+    def navmesh_goto_frontier(self, fid) -> dict:
+        return self.navmesh_goto(5.0, 1.0, clamp=True)
+
+    def navmesh_goto_zone(self, zid) -> dict:
+        return self.navmesh_goto(2.0, 2.0, clamp=True)
+
+    def navmesh_explore(self) -> dict:
+        return self.navmesh_goto(5.0, 1.0, clamp=True)
+
+    def navmesh_goto_relative(self, **kwargs) -> dict:
+        return {"ok": True, "goal_xy_m": [2.0, 0.0]}
+
+    def navmesh_follow_player(self, **kwargs) -> dict:
+        return {"ok": True}
+
+    def navmesh_cancel(self) -> dict:
+        with self.lock:
+            self.cancel_count += 1
+            self.mode = "idle"
+            self.last_step = {"state": "cancelled"}
+        return {"ok": True}
+
+    def stop_movement(self) -> tuple[bool, None]:
+        with self.lock:
+            self.stop_count += 1
+        return True, None
+
+    def autonomy_stop(self, reason: str = "") -> dict:
+        with self.lock:
+            self.autonomy_stop_count += 1
+        return {"accepted": True}
+
+    def autonomy_snapshot(self) -> dict:
+        return {"armed": True}
+
+    def set_turn(self, horizontal, duration_ms, source="") -> tuple[bool, None]:
+        return True, None
+
+    def ardy_set_prompt(self, prompt, **kwargs) -> dict:
+        return {"ok": True}
+
+
+class ExecutiveTests(unittest.TestCase):
+    def test_anchor_relative_to_world_uses_capture_pose_and_right_hand_angle(self) -> None:
+        # Facing +Y (yaw_deg=90), bearing_deg=-90 (right) at 3m -> +X by 3m
+        anchored = anchor_relative_to_world({"x": 1.0, "y": 2.0, "yaw_deg": 90.0}, -90.0, 3.0)
+        self.assertIsNotNone(anchored)
+        assert anchored is not None
+        self.assertAlmostEqual(anchored[0], 4.0, places=2)
+        self.assertAlmostEqual(anchored[1], 2.0, places=2)
+
+        # Facing +X (yaw_deg=0), bearing_deg=+90 (left) at 2m -> +Y by 2m
+        anchored_left = anchor_relative_to_world({"x": 0.0, "y": 0.0, "yaw_deg": 0.0}, 90.0, 2.0)
+        assert anchored_left is not None
+        self.assertAlmostEqual(anchored_left[0], 0.0, places=2)
+        self.assertAlmostEqual(anchored_left[1], 2.0, places=2)
+
+    def test_config_reuse_and_zero_secret_leak_in_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "G6_VLM_BASE_URL=https://api.example.test/v1\n"
+                "G6_VLM_API_KEY=sk-super-secret-value-12345\n"
+                "G6_VLM_MODEL=fast-vlm-1\n"
+                "VRC_EXEC_THINK_MODEL=think-vlm-2\n",
+                encoding="utf-8",
+            )
+            cfg = resolve_executive_config(env_file)
+            self.assertEqual(cfg["base_url"], "https://api.example.test/v1")
+            self.assertEqual(cfg["api_key"], "sk-super-secret-value-12345")
+            self.assertEqual(cfg["model"], "fast-vlm-1")
+            self.assertEqual(cfg["think_model"], "think-vlm-2")
+
+            bb = BodyBlackboard()
+            svc = _FakeNavService()
+            ex = EmbodiedExecutive(svc, bb, dotenv_path=env_file)
+            ex._record_error("upstream failed with sk-super-secret-value-12345")
+            serialized = json.dumps(ex.status(), ensure_ascii=False)
+            self.assertNotIn("sk-super-secret-value-12345", serialized)
+            self.assertIn("https://api.example.test", serialized)
+
+    def test_fire_and_ack_anchored_goto_and_epoch_preemption_drops_stale_reply(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeNavService()
+        in_llm = threading.Event()
+        release_llm = threading.Event()
+
+        def _slow_llm(messages, model, effort, timeout_s):
+            in_llm.set()
+            release_llm.wait(timeout=3.0)
+            return json.dumps({
+                "thought": "old turn should be dropped",
+                "action": "goto_world",
+                "params": {"x": 9.0, "y": 9.0},
+                "brief_zh": "旧计划不该执行",
+                "speak_zh": "",
+            }), {}
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=False, max_steps_per_goal=5),
+            llm_caller=_slow_llm,
+        )
+        try:
+            t0 = time.perf_counter()
+            ack = ex.submit_goal("去很远的地方")
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 200.0)
+            self.assertTrue(ack["accepted"])
+            self.assertTrue(in_llm.wait(timeout=2.0))
+
+            # User says stop while LLM is in-flight -> epoch bumps
+            stop_res = ex.stop_goal("user_stop")
+            self.assertTrue(stop_res["stopped"])
+            self.assertGreater(stop_res["epoch"], ack["epoch"])
+
+            release_llm.set()
+            time.sleep(0.25)
+
+            # Stale LLM reply MUST NOT invoke navmesh_goto!
+            self.assertEqual(svc.goto_calls, [])
+            self.assertGreaterEqual(ex.status()["stats"]["total_stale_drops"], 1)
+        finally:
+            ex.stop()
+
+    def test_lookahead_and_stuck_escalation_to_think_model(self) -> None:
+        bb = BodyBlackboard()
+        svc = _FakeNavService()
+        calls: list[tuple[str, str]] = []
+        finished = threading.Event()
+
+        def _llm(messages, model, effort, timeout_s):
+            calls.append((model, effort))
+            idx = len(calls)
+            if idx == 1:
+                # Trigger a 5m move; another thread will advance pose to 75% to fire lookahead!
+                def _walk_sim():
+                    time.sleep(0.9)
+                    with svc.lock:
+                        svc.pose = {"xy_m": [3.8, 0.0], "theta_rad": 0.0}
+                threading.Thread(target=_walk_sim, daemon=True).start()
+                return json.dumps({
+                    "action": "goto_world",
+                    "params": {"x": 5.0, "y": 0.0, "label": "tree"},
+                    "brief_zh": "正去圣诞树",
+                }), {}
+            if idx in (2, 3):
+                # Simulate two blocked moves with zero displacement -> triggers think escalation on idx=4!
+                with svc.lock:
+                    svc.mode = "idle"
+                    svc.last_step = {"state": "blocked"}
+                return json.dumps({
+                    "action": "goto_relative_anchored",
+                    "params": {"bearing_deg": 0.0, "dist_m": 2.0},
+                    "brief_zh": "尝试往前",
+                }), {}
+            finished.set()
+            return json.dumps({
+                "action": "finish",
+                "params": {"summary_zh": "绕路到达目标啦", "speak": True},
+                "brief_zh": "已到达目标",
+            }), {}
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(
+                idle_patrol_enabled=False,
+                lookahead_enabled=True,
+                lookahead_progress=0.70,
+                stuck_steps_threshold=2,
+                segment_wait_timeout_s=2.5,
+            ),
+            llm_caller=_llm,
+        )
+        ex._model = "fast-model"
+        ex._reasoning_effort = "low"
+        ex._think_model = "think-model"
+        ex._think_effort = "medium"
+
+        try:
+            ex.submit_goal("去圣诞树旁")
+            self.assertTrue(finished.wait(timeout=8.0), f"calls so far: {calls}")
+            time.sleep(0.15)
+            st = ex.status()
+            self.assertGreaterEqual(st["stats"]["total_lookaheads"], 1)
+            self.assertGreaterEqual(st["stats"]["total_escalations"], 1)
+            # 4th call must have escalated to think-model / medium!
+            self.assertEqual(calls[3], ("think-model", "medium"))
+            events, _, _ = bb.poll_events(after_cursor=0, timeout_s=0.1)
+            speak_events = [e for e in events if e["tier"] == "speak_worthy"]
+            self.assertTrue(any("绕路到达目标啦" in e["payload"].get("text", "") for e in speak_events))
+        finally:
+            ex.stop()
+
+    def test_parse_fenced_json_decision(self) -> None:
+        raw = '```json\n{"thought":"ok","action":"goto_world","params":{"x":1.5,"y":-2},"brief_zh":"前进中"}\n```'
+        parsed = parse_executive_decision(raw)
+        self.assertEqual(parsed["action"], "goto_world")
+        self.assertEqual(parsed["params"]["x"], 1.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

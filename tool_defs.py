@@ -601,3 +601,61 @@ VRC_NAV_ACT = {
         "required": ["action"],
     },
 }
+
+BODY_GOAL = {
+    "name": "body_goal",
+    "description": (
+        "把移动、寻路、探索、返回某地、接近或跟随人物等空间行动委派给后台独立行动大脑（异步 20 ms 立即返回，"
+        "不阻塞说话）。后台会自动看图、查 3D 语义地图、多步规划世界坐标并避障执行，到达或遇到阻碍再主动通知你。"
+        "只要说一句自然语言目标（例如“回刚才灯笼那条路的出发点”“自己随便逛逛”“凑近看看前面那棵圣诞树”“跟着面前的玩家”）。"
+        "accepted=true 代表行动大脑已接手起跑，你可以立刻自然回话；若返回 executive_not_configured 或 executive_disabled 请如实告知用户。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "intent": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240,
+                "description": "自然语言行动目标（例如：回灯笼出发点 / 自己逛逛看看周围 / 走近圣诞树）。",
+            },
+            "priority": {
+                "type": "string",
+                "enum": ["normal", "high"],
+                "default": "normal",
+                "description": "默认 normal；用户紧急改道用 high。",
+            },
+            "context_hint": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "可选：补充一两句与该目标相关的刚聊到的线索（如刚才提到的地标或方向）。",
+            },
+        },
+        "required": ["intent"],
+    },
+}
+
+BODY_LOOK = {
+    "name": "body_look",
+    "description": (
+        "立刻抓拍一张当前 VRChat 第一人称画面并附带最新实时身体简报，供你亲眼确认眼前看到了什么"
+        "（例如用户说“你看看这个地图”“前面是什么”）。画面里的内容属于视觉观察，看不清或帧不可用时如实说明。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "overlay": {
+                "type": "boolean",
+                "default": False,
+                "description": "默认 false 返回干净画面；需要核对检测框时可传 true。",
+            },
+            "max_age_ms": {
+                "type": "integer",
+                "minimum": 250,
+                "maximum": 30000,
+                "default": 3000,
+            },
+        },
+        "required": [],
+    },
+}

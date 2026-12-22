@@ -61,6 +61,8 @@ from .time_alignment import TimeAlignmentBuffer
 from .nav_memory import NavMemoryStore, config_from_plugin as nav_memory_config, world_dir_name
 from .nav_online import OnlineNavConfig, OnlineNavigator
 from .nav_prior import prior_meta
+from .blackboard import BodyBlackboard
+from .executive import EmbodiedExecutive, ExecutiveSettings
 
 
 _VMC_CALIBRATION_RETRY_SECONDS = 5.0
@@ -651,6 +653,14 @@ class BackendService:
             # 显式传：StateEstimator 拿 observed_at 与 now 比较，必须和 vision 侧同域。
             # 跨域的后果是 min(now, observed_at) 把新鲜的观测钳成 ~0 age，且 sources.stale 乱翻。
             clock=time.perf_counter,
+        )
+        # 进程内共享状态黑板 + 独立中层行动大脑（0 ms 直读 NavMesh/视觉/语义地图）。
+        self.blackboard = BodyBlackboard()
+        self.executive = EmbodiedExecutive(
+            self,
+            self.blackboard,
+            settings=ExecutiveSettings(),
+            logger=self.logger,
         )
 
     def _sync_osc_alignment_samples(self) -> None:
@@ -2081,6 +2091,7 @@ class BackendService:
                 # LAS2 预热放后台：首帧编译 ~80 s（热缓存）起，等到开 navmesh 会话才编就会卡住首帧。
                 # 子进程模式下这里拉起的是 .venv_las 的 3.14 进程，主后端不必自带 torch，仍是非阻塞。
                 self.navmesh.prewarm()
+                self.executive.start()
                 self._started = True
                 self._last_error = None
             except Exception as exc:
@@ -2259,6 +2270,9 @@ class BackendService:
         把「关机为什么慢」变成可直接读到的数字（以前它只表现为「关不掉」）。
         """
         timings: dict[str, float] = {}
+        # 先停中层大脑与 SSE 黑板，避免停机途中再发新航点或阻塞 SSE 长连接。
+        self._run_stop_step(timings, "executive_stop", self.executive.stop)
+        self._run_stop_step(timings, "blackboard_close", self.blackboard.close)
         # 先停 navmesh 控制环（它会在 OSC/scheduler 拆除前发一次停车）。
         self._run_stop_step(timings, "navmesh_stop", self.navmesh.stop)
         # 会话 stop 不关 LAS2 子进程（已编译的进程要跨会话复用），只有后端收工才释放它。
@@ -5594,6 +5608,54 @@ class BackendService:
 
     def cognition_feedback(self, feedback: Mapping[str, Any] | None) -> dict[str, Any]:
         return self.cognition.feedback(feedback)
+
+    # ── 共享黑板与中层行动大脑接口 ──────────────────────────────────────
+
+    def blackboard_snapshot(self) -> dict[str, Any]:
+        return self.blackboard.snapshot()
+
+    def executive_status(self) -> dict[str, Any]:
+        return self.executive.status()
+
+    def executive_submit_goal(
+        self,
+        intent: Any,
+        *,
+        priority: Any = "normal",
+        source: Any = "neko",
+        context_hint: Any = "",
+        max_steps: Any = None,
+    ) -> dict[str, Any]:
+        parsed_steps: int | None = None
+        if max_steps is not None and str(max_steps).strip() != "":
+            try:
+                parsed_steps = int(max_steps)
+            except (TypeError, ValueError):
+                parsed_steps = None
+        return self.executive.submit_goal(
+            str(intent or ""),
+            priority=str(priority or "normal"),
+            source=str(source or "neko"),
+            context_hint=str(context_hint or ""),
+            max_steps=parsed_steps,
+        )
+
+    def executive_stop(self, reason: Any = "user_stop") -> dict[str, Any]:
+        return self.executive.stop_goal(str(reason or "user_stop"))
+
+    def executive_update_config(self, updates: Mapping[str, Any] | None) -> dict[str, Any]:
+        return self.executive.update_config(updates)
+
+    def executive_set_speech_state(
+        self,
+        *,
+        user_speaking: Any = None,
+        avatar_speaking: Any = None,
+    ) -> dict[str, Any]:
+        return self.blackboard.set_speech_state(
+            user_speaking=None if user_speaking is None else bool(user_speaking),
+            avatar_speaking=None if avatar_speaking is None else bool(avatar_speaking),
+        )
 
 
 __all__ = ["BackendService"]

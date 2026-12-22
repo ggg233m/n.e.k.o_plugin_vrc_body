@@ -268,9 +268,9 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         if self.headers.get("X-Neko-Backend-Token") == self.server.token:
             return True
-        # <img> 无法附加自定义 header；仅对回环 MJPEG 预览允许查询参数令牌，
-        # 其他接口仍必须使用 header，避免扩大控制 API 的认证面。
-        if urlsplit(self.path).path == "/vision/mjpeg":
+        # <img> / EventSource 无法附加自定义 header；仅对回环只读流允许查询参数令牌，
+        # 控制类 API 仍必须使用 header，避免扩大写操作认证面。
+        if urlsplit(self.path).path in {"/vision/mjpeg", "/events/stream"}:
             return parse_qs(urlsplit(self.path).query).get("token", [None])[0] == self.server.token
         return False
 
@@ -302,6 +302,67 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return
         # multipart 响应已经在头里声明了 Connection: close，这里补上同一个意图，
         # 让 handle_one_request 的循环不再进入下一条请求。
+        self.close_connection = True
+
+    def _sse(self) -> None:
+        """基于共享黑板的纯 stdlib SSE 长连接，替代高频轮询。"""
+        query = parse_qs(urlsplit(self.path).query)
+        raw_cursor = query.get("cursor", [None])[0] or self.headers.get("Last-Event-ID") or "0"
+        try:
+            cursor = max(0, int(raw_cursor))
+        except (TypeError, ValueError):
+            cursor = 0
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+
+        bb = self.server.service.blackboard
+        try:
+            snap = bb.snapshot()
+            snap_cursor = int(snap.get("cursor") or 0)
+            init_line = (
+                f"id: {snap_cursor}\n"
+                f"event: snapshot\n"
+                f"data: {json.dumps(_json_safe(snap), ensure_ascii=False, separators=(',', ':'), allow_nan=False)}\n\n"
+            ).encode("utf-8")
+            self.wfile.write(init_line)
+            self.wfile.flush()
+            if cursor == 0:
+                cursor = snap_cursor
+
+            while not self.server.shutting_down.is_set():
+                events, latest_cursor, closed = bb.poll_events(
+                    after_cursor=cursor,
+                    timeout_s=15.0,
+                    stop_event=self.server.shutting_down,
+                )
+                if events:
+                    chunks: list[bytes] = []
+                    for ev in events:
+                        ev_id = int(ev.get("cursor") or 0)
+                        ev_kind = str(ev.get("kind") or "event").replace("\n", "")
+                        data = json.dumps(
+                            _json_safe(ev),
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        )
+                        chunks.append(f"id: {ev_id}\nevent: {ev_kind}\ndata: {data}\n\n".encode("utf-8"))
+                    self.wfile.write(b"".join(chunks))
+                    self.wfile.flush()
+                    cursor = latest_cursor
+                else:
+                    if closed or self.server.shutting_down.is_set():
+                        break
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
         self.close_connection = True
 
     def _json(self, status: int, payload: Mapping[str, Any]) -> None:
@@ -372,6 +433,15 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/vision/mjpeg":
             self._mjpeg()
+            return
+        if path == "/events/stream":
+            self._sse()
+            return
+        if path == "/blackboard":
+            self._json(200, self.server.service.blackboard_snapshot())
+            return
+        if path == "/executive/status":
+            self._json(200, self.server.service.executive_status())
             return
         if path == "/health":
             # stopping 让探测方（插件侧 BackendClient、测试、运维）能分清
@@ -788,6 +858,23 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 )
             elif self.path == "/ardy/reset":
                 result = self.server.service.ardy_reset()
+            elif self.path == "/executive/goal":
+                result = self.server.service.executive_submit_goal(
+                    value.get("intent") or value.get("goal") or value.get("text"),
+                    priority=value.get("priority", "normal"),
+                    source=value.get("source", "neko"),
+                    context_hint=value.get("context_hint", ""),
+                    max_steps=value.get("max_steps"),
+                )
+            elif self.path == "/executive/stop":
+                result = self.server.service.executive_stop(value.get("reason", "user_stop"))
+            elif self.path == "/executive/config":
+                result = self.server.service.executive_update_config(value)
+            elif self.path == "/executive/speech_state":
+                result = self.server.service.executive_set_speech_state(
+                    user_speaking=value.get("user_speaking"),
+                    avatar_speaking=value.get("avatar_speaking"),
+                )
             elif self.path == "/shutdown":
                 result = {"accepted": True, "stopping": True}
                 shutdown_reason = "http:/shutdown"
@@ -800,6 +887,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 or self.path.startswith("/autonomy/")
                 or self.path.startswith("/vision/")
                 or self.path.startswith("/worldmodel/")
+                or self.path.startswith("/executive/")
             ):
                 dispatch_latency_ms = self.server.service.record_control_dispatch(self.path, started_at)
                 if isinstance(result, dict):
@@ -877,6 +965,10 @@ class BackendHttpServer(ThreadingHTTPServer):
             if self.shutting_down.is_set():
                 return False
             self.shutting_down.set()
+            try:
+                self.service.blackboard.close()
+            except Exception:  # noqa: BLE001
+                pass
             with self._connections_lock:
                 connections = list(self._connections)
                 self._connections.clear()

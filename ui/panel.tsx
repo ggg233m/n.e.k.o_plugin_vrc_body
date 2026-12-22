@@ -170,6 +170,18 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
       return `${timestamp(item.at_unix)}  ${status}  ${src}${textPrompt}`
     })
   const ardyHistoryText = ardyHistoryLines.join("\n") || "暂无动作提示词记录。"
+  const executive = state.executive || {}
+  const execBlackboard = executive.blackboard || {}
+  const execStats = executive.stats || {}
+  const sseStream = state.sse_stream || {}
+  const execTraceLines = (Array.isArray(executive.recent_trace) ? executive.recent_trace : [])
+    .slice(-6)
+    .reverse()
+    .map((item) => {
+      const xy = Array.isArray(item.target_xy) ? ` (${item.target_xy.join(",")})` : ""
+      return `${timestamp(item.ts)}  E${item.epoch}#${item.step}  ${item.ok ? "OK" : "ERR"}  ${item.action}${xy}  ${item.latency_ms ?? "?"}ms`
+    })
+  const execTraceText = execTraceLines.join("\n") || "暂无中层决策轨迹。"
   // 手腕朝向和手指弯曲的零点。锁错之后每一帧都带着同样的偏移，而中转一个错误
   // 都不报——所以这段状态必须显式渲染出来，否则用户只能看着动作歪着干瞪眼。
   const calibration = idleRelay.calibration || {}
@@ -390,6 +402,9 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
           </StatusBadge>
           <StatusBadge tone={ardy.enabled ? (ardy.service_ready ? "success" : "warning") : "info"}>
             ARDY {ardy.enabled ? (ardy.service_ready ? (ardy.state || "running") : "未就绪") : "关闭"}
+          </StatusBadge>
+          <StatusBadge tone={executive.enabled ? (executive.configured ? "success" : "warning") : "info"}>
+            行动大脑 {executive.enabled ? (executive.configured ? (executive.active_goal ? "执行中" : "待命") : "未配置") : "关闭"}
           </StatusBadge>
           <StatusBadge tone="info">行为 {behavior.mode || "disabled"}</StatusBadge>
           <StatusBadge tone={autonomy.armed ? "success" : "warning"}>
@@ -710,6 +725,59 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
             ) : null}
             {ardy.error ? <Alert tone="danger">ARDY 状态读取失败：{String(ardy.error)}</Alert> : null}
             {motionTagRelay.last_error ? <Alert tone="warning">内联动作标签转发异常：{String(motionTagRelay.last_error)}</Alert> : null}
+          </Stack>
+        </Card>
+
+        <Card title="中层行动大脑（Executive）">
+          <Stack>
+            <Switch
+              checked={Boolean(executive.enabled)}
+              disabled={busy || !panelAction}
+              label={executive.enabled ? "中层行动大脑：已启用" : "中层行动大脑：已关闭"}
+              onChange={toggle("executive_enable", "executive_disable")}
+            />
+            <Switch
+              checked={executive.idle_patrol_enabled !== false}
+              disabled={busy || !panelAction || !executive.enabled}
+              label={executive.idle_patrol_enabled !== false ? "闲时自主巡游：已开启" : "闲时自主巡游：已关闭"}
+              onChange={toggle("executive_idle_on", "executive_idle_off")}
+            />
+            <KeyValue
+              items={[
+                {
+                  key: "execModel",
+                  label: "云端模型",
+                  value: `${executive.model || "—"} (${executive.reasoning_effort || "—"}) · 升级 ${executive.think_model || "—"}`,
+                },
+                {
+                  key: "execGoal",
+                  label: "当前目标",
+                  value: executive.active_goal
+                    ? `E${executive.active_goal.epoch} · ${executive.active_goal.intent}`
+                    : `空闲（epoch ${execBlackboard.goal_epoch ?? 0}）`,
+                },
+                {
+                  key: "execBrief",
+                  label: "实时身体简报",
+                  value: execBlackboard.body_brief || "—",
+                },
+                {
+                  key: "execSse",
+                  label: "SSE 事件流",
+                  value: `${sseStream.connected ? "已连通" : "未连"} · cursor ${sseStream.cursor ?? 0} · 收包 ${sseStream.received_count ?? 0}`,
+                },
+                {
+                  key: "execStats",
+                  label: "执行统计",
+                  value: `${execStats.total_steps ?? 0} 步 · Lookahead ${execStats.total_lookaheads ?? 0} · 升级 ${execStats.total_escalations ?? 0} · 丢旧 ${execStats.total_stale_drops ?? 0}`,
+                },
+              ]}
+            />
+            <LogViewer text={execTraceText} deps={[execTraceText]} />
+            {executive.enabled && !executive.configured ? (
+              <Alert tone="warning">中层大脑尚未读取到 .env 中的 OpenAI 兼容端点配置（VRC_EXEC_* 或 VRC_SEMANTIC_VLM_*）。</Alert>
+            ) : null}
+            {executive.last_error ? <Alert tone="danger">中层大脑最近错误：{String(executive.last_error)}</Alert> : null}
           </Stack>
         </Card>
       </Grid>
