@@ -570,6 +570,8 @@ class BackendService:
         self._nav_curve_yaw_rps: float = 0.0
         self._nav_curve_last_mono: float = 0.0
         self._locomotion_stop_gen: int = 0
+        self._expression_generation: int | None = None
+        self._expression_block: str | None = None
         self._locomotion_stop_event = threading.Event()
         self._idle_source: CompositeIdleSource | None = None
         self.host_vmc: HostVmcController | None = None
@@ -2106,6 +2108,7 @@ class BackendService:
                     self.config.profile,
                     self.config.safety,
                     context_provider=self._ardy_motion_context,
+                    path_limit=self.navmesh.expression_path_limit,
                     logger=self.logger,
                 )
                 if ardy_enabled:
@@ -4328,6 +4331,9 @@ class BackendService:
         """清空 ARDY 根速度闭环驱动意图与减速尾迹；急停路径在锁内串行化防止旧包覆盖归零。"""
         with self._vel_drive_lock:
             self._locomotion_stop_gen += 1
+            if self._expression_generation is not None and self.ardy is not None:
+                self.ardy.cancel_expression_travel(self._expression_generation)
+            self._expression_generation = None
             self._locomotion_intent = None
             self._locomotion_decel_tail = None
             self._vel_drive_last_axes = (0.0, 0.0)
@@ -4375,6 +4381,27 @@ class BackendService:
             self._vel_drive_wakeup.wait(timeout=timeout)
             self._vel_drive_wakeup.clear()
 
+    def _expression_velocity(self, generation: int) -> tuple[float, float, str | None]:
+        """取表演溢出的根速度，地图检查在轴锁外完成，写轴前再核对代次。"""
+        try:
+            sample = self.ardy.sample_expression_velocity(generation)
+            if sample is None:
+                return 0.0, 0.0, "finished"
+            fwd, right = sample
+            speed = math.hypot(fwd, right)
+            if not math.isfinite(speed):
+                return 0.0, 0.0, "invalid_velocity"
+            if speed < 0.10:
+                return 0.0, 0.0, None
+            scale = min(1.0, 1.6 / speed)
+            fwd, right = fwd * scale, right * scale
+            block = self.navmesh.expression_motion_block(fwd, right)
+            if block:
+                return 0.0, 0.0, block
+            return fwd, right, None
+        except Exception:
+            return 0.0, 0.0, "expression_check_failed"
+
     def _step_ardy_vel_drive(self, now: float | None = None) -> bool:
         """执行一拍（50 Hz）ARDY 瞬时根速度 -> VRChat 线性摇杆闭环换算。
 
@@ -4388,12 +4415,26 @@ class BackendService:
         notify_ardy = False
         bridge = self.ardy
         osc = self.osc
+        generation = self._expression_generation
+        travel = self._expression_velocity(generation) if generation is not None else None
         with self._vel_drive_lock:
             intent = self._locomotion_intent
             decel = self._locomotion_decel_tail
+            if generation != self._expression_generation:
+                travel = None
+            if intent is not None or decel is not None:
+                self._expression_generation = None
+                travel = None
+            if travel is not None and travel[2]:
+                if travel[2] != "finished" and bridge is not None:
+                    bridge.cancel_expression_travel(generation)
+                self._expression_generation = None
+                self._expression_block = travel[2]
+                self._last_locomotion_stop_mono = t
+                travel = None
             last_axes = self._vel_drive_last_axes
             last_vel = self._vel_drive_last_ardy_vel
-            if intent is None and decel is None and last_axes == (0.0, 0.0):
+            if travel is None and intent is None and decel is None and last_axes == (0.0, 0.0):
                 return False
             if osc is None:
                 self._locomotion_intent = None
@@ -4440,8 +4481,7 @@ class BackendService:
                 self._vel_drive_nonzero_since = 0.0
                 return False
 
-            out_v_fwd = 0.0
-            out_v_right = 0.0
+            out_v_fwd, out_v_right = travel[:2] if travel is not None else (0.0, 0.0)
 
             if intent is not None:
                 if regime == "walking":
@@ -4630,6 +4670,7 @@ class BackendService:
                     entered_walking = bool(prev.entered_walking) if prev is not None else False
                     created_at = prev.created_at if prev is not None else now
                     started_at = prev.started_at if (prev is not None and same_dir) else now
+                self._expression_generation = None
                 self._locomotion_intent = _LocomotionIntent(
                     vertical=normalized_vertical,
                     horizontal=normalized_horizontal,
@@ -4855,7 +4896,7 @@ class BackendService:
 
         安全守卫：若 ARDY 未启用、未在行走、当前速度极低或 NavMesh 前方近障，自动降级为 0 ms 硬急停。
         """
-        if not self._ardy_vel_drive_active() or self._navmesh_near_obstacle_stop():
+        if self._expression_generation is not None or not self._ardy_vel_drive_active() or self._navmesh_near_obstacle_stop():
             return self.stop_movement()
 
         now = time.monotonic()
@@ -5199,6 +5240,7 @@ class BackendService:
         # 0) ARDY 根速度闭环驱动期间，优先从上层 _locomotion_intent 读取期望速度（与跟随环输出解耦，绝不产生反馈震荡）。
         with self._vel_drive_lock:
             intent = self._locomotion_intent
+            expression_active = self._expression_generation is not None
             sent_mv_axis, sent_mh_axis = self._vel_drive_last_axes
             if self._vel_drive_nonzero_since > 0.0:
                 vel_drive_pushing_s = max(0.0, now_mono - self._vel_drive_nonzero_since)
@@ -5234,7 +5276,7 @@ class BackendService:
                 mv = active_axes.get("move_vertical")
                 mh = active_axes.get("move_horizontal")
                 lh = active_axes.get("look_horizontal")
-                if not intent_active:
+                if not intent_active and not expression_active:
                     if isinstance(mv, Mapping):
                         mv_rem = float(mv.get("remaining_ms") or 0.0)
                         val = float(mv.get("value") or 0.0)
@@ -5287,6 +5329,7 @@ class BackendService:
                 not has_cmd_move
                 and (
                     walk_pre_stopping
+                    or expression_active
                     or decel_tail_active
                     or (
                         self._last_locomotion_stop_mono > 0.0
@@ -5528,6 +5571,8 @@ class BackendService:
                 "enabled": bool(self._ardy_vel_drive_enabled),
                 "active": bool(self._ardy_vel_drive_active()),
                 "intent_active": intent is not None,
+                "expression_active": self._expression_generation is not None,
+                "expression_block": self._expression_block,
                 "awaiting_walk_start": bool(intent.awaiting_walk_start) if intent is not None else False,
                 "decel_tail_active": self._locomotion_decel_tail is not None,
                 "lead_ms": int(round(_ARDY_VEL_DRIVE_LEAD_S * 1000.0)),
@@ -5590,7 +5635,19 @@ class BackendService:
             return {"ok": True, **res}
         clean_prompt = str(prompt).strip()
         try:
-            res = bridge.set_prompt(clean_prompt, duration_s=float(duration_s), immediate=bool(immediate))
+            # 仅给已武装、空闲时新接收的显式动作授权，随机待机和旧队列不能借用。
+            stop_gen = self._locomotion_stop_gen
+            allow = (isinstance(bridge, ArdyMotionBridge)
+                     and self._ardy_vel_drive_active() and self._navmesh_drive_block() is None
+                     and self.navmesh.running and self.navmesh.drive_enabled
+                     and self._locomotion_intent is None and self._locomotion_decel_tail is None)
+            res = bridge.set_prompt(clean_prompt, duration_s=float(duration_s), immediate=bool(immediate),
+                                    **({"allow_travel": True} if allow else {}))
+            with self._vel_drive_lock:
+                if stop_gen == self._locomotion_stop_gen and res.get("accepted"):
+                    self._expression_generation = res.get("travel_generation") if allow else None
+                    self._expression_block = None
+                    self._vel_drive_wakeup.set()
         except ValueError as exc:
             self._record_ardy_prompt_event(
                 source="api",

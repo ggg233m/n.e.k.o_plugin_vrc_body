@@ -2339,6 +2339,7 @@ class OnlineNavigator:
             self._semantic_save_thread: threading.Thread | None = None
         self._semantic_dark_skipped = 0
         self._active_landmark: dict[str, Any] | None = None
+        self._route_look_at: dict[str, Any] | None = None
         self._landmark_fallback_tried = False
         self._last_yaw_rate_dps = 0.0
         self._semantic_loop_at = -math.inf
@@ -3170,7 +3171,7 @@ class OnlineNavigator:
             self._mirror_planes_snap = ()
         self._semantic_dark_skipped = 0
         self._active_landmark = None
-        self._route_look_at: dict[str, Any] | None = None
+        self._route_look_at = None
         self._semantic_loop_at = -math.inf
         self._semantic_carve_seq = 0
         self._semantic_pose_dirty = False
@@ -7210,6 +7211,75 @@ class OnlineNavigator:
         "s": -90.0, "south": -90.0,
         "se": -45.0, "southeast": -45.0,
     }
+
+    def expression_motion_block(self, forward: float, right: float) -> str | None:
+        """播放中每拍复核，保留松杆距离。"""
+        speed = math.hypot(forward, right)
+        if speed <= 0.0:
+            return None
+        k = (0.45 + 0.35 * speed) / speed
+        return self.expression_path_limit([(forward * k, right * k)])[1]
+
+    def expression_path_limit(self, path: list[tuple[float, float]]) -> tuple[float, str | None]:
+        """按角色局部坐标的折线逐格检查，返回连续可走长度和首个阻断原因。"""
+        if not self.running or not self.drive_enabled or self._moving:
+            return 0.0, "navmesh_unavailable"
+        block = self._drive_block_reason()
+        if block:
+            return 0.0, block
+        with self._nav_lock:
+            if self.session.mode not in ("idle", "done") or self._route_look_at is not None:
+                return 0.0, "navigation_busy"
+            ng = self.session.ng
+        with self._state_lock:
+            at, near, floor = self._stereo_at, self._near, self._floor_safe
+        if self._dashboard_visible or at is None or not 0 <= self._clock() - at <= self.cfg.stereo_stale_s:
+            return 0.0, "stereo_unavailable"
+        if self._fall_active or self._recovering:
+            return 0.0, "fall_or_recovery"
+        est = self._est()
+        if ng is None or est.get("state") != "localized" or est.get("xy") is None or est.get("theta") is None:
+            return 0.0, "not_localized"
+        x, y = est["xy"]
+        theta = float(est["theta"])
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        rc = ng.to_cell((x, y))
+        if not ng.inside(rc) or ng.grid[rc] != FREE:
+            return 0.0, "start_not_free"
+        # 不吸附到远处格子。狭窄起点只能沿已知地面、净空不减的方向退回中心区。
+        centered = bool(ng.center[rc])
+        clearance = float(ng.clearance[rc])
+        step = max(0.01, ng.meta.cell_world_m * 0.45)
+        pf = pr = length = 0.0
+        for fwd, right in path:
+            if not math.isfinite(fwd) or not math.isfinite(right):
+                return length, "invalid_trajectory"
+            df, dr = fwd - pf, right - pr
+            dist = math.hypot(df, dr)
+            if dist > 8.0:
+                return length, "invalid_trajectory"
+            # 双目近障和地面采样均朝前，后退、侧移仍严格验证实际经过的地图格。
+            if fwd > 0 and fwd >= 0.5 * abs(right):
+                if near:
+                    return length, "front_obstacle"
+                if floor[3] or (not floor[0] and floor[2] > 0):
+                    return length, "front_drop"
+            count = max(1, math.ceil(dist / step))
+            for i in range(1, count + 1):
+                a, b = pf + df*i/count, pr + dr*i/count
+                rc = ng.to_cell((x + cos_t*a + sin_t*b, y + sin_t*a - cos_t*b))
+                if not ng.inside(rc) or ng.grid[rc] != FREE:
+                    return length, "corridor_blocked"
+                gap = float(ng.clearance[rc])
+                if not ng.center[rc]:
+                    if centered or gap < clearance or length >= 0.35:
+                        return length, "corridor_blocked"
+                else:
+                    centered = True
+                clearance = gap
+                length += dist / count
+            pf, pr = fwd, right
+        return (length, None) if centered else (0.0, "no_exit")
 
     def goto_relative(
         self,
