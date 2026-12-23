@@ -171,8 +171,8 @@ class OnlineNavConfig:
     # ⚠️ 采集（read_stereo）仍留在位姿线程：D3D11 立即上下文不是线程安全的，
     #    OpenVRSensors 的方法只能在感知线程里调（见 OpenVRSensors 文档串）。
     decoupled: bool = True
-    # 视差后端（backend/stereo_backend.py）："las2"（LAS2-M，XPU）或 "sgbm"（CPU）。
-    # las2 载不起来（发行包 / `.venv` 没有 torch、没有 XPU、缺权重）⇒ errors 里记 stereo_backend、退回 sgbm。
+    # 视差后端（backend/stereo_backend.py）："las2"（LAS2-M，CUDA / XPU）或 "sgbm"（CPU）。
+    # las2 载不起来（发行包 / `.venv` 没有 torch、没有 GPU、缺权重）⇒ errors 里记 stereo_backend、退回 sgbm。
     # las2 首帧要编译 70–330 s，期间没有双目 ⇒ 控制按 stereo_stale 停车，不会盲走。
     # 实测（A770，部署块 p50）：720 档 51 vs SGBM 21 ms；1080 档 58.7 vs 64.6 ms；
     # 20261025_202630 真机（VRChat 同跑）SGBM 1080 档 85.9 ms，队列满丢了 16% 关键帧决策。

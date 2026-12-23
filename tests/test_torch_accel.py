@@ -1,0 +1,223 @@
+"""LAS2 设备抽象（NVIDIA CUDA / Intel XPU）：选卡、显存上限、致命错误识别、工具链判定。
+
+全部用假 torch，不需要 GPU，也不需要装 torch。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests import _bootstrap  # noqa: F401
+from neko_anyadance_body.backend import las2_aoti, local_perception, stereo_backend, torch_accel
+from neko_anyadance_body.backend.torch_accel import AccelDevice
+
+GB = 10 ** 9
+
+
+def fake_torch(*, cuda: int = 0, xpu: int = 0, total: int = 8 * GB) -> types.SimpleNamespace:
+    calls: list[tuple] = []
+
+    def api(kind: str, count: int) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            is_available=lambda: count > 0,
+            device_count=lambda: count,
+            set_device=lambda i: calls.append((kind, "set_device", i)),
+            get_device_properties=lambda i: types.SimpleNamespace(total_memory=total),
+            set_per_process_memory_fraction=lambda f, i: calls.append((kind, "fraction", round(f, 4), i)),
+        )
+
+    return types.SimpleNamespace(
+        __version__="2.14.1+fake", calls=calls,
+        cuda=api("cuda", cuda), xpu=api("xpu", xpu),
+        device=lambda *a: a,
+        backends=types.SimpleNamespace(cudnn=types.SimpleNamespace(benchmark=False)),
+    )
+
+
+def env(**kv: str | None):
+    """设/删环境变量；值为 None 表示删掉。"""
+    patcher = mock.patch.dict(os.environ, {k: v for k, v in kv.items() if v is not None}, clear=False)
+
+    class _Ctx:
+        def __enter__(self):
+            patcher.start()
+            for k, v in kv.items():
+                if v is None:
+                    os.environ.pop(k, None)
+
+        def __exit__(self, *exc):
+            patcher.stop()
+
+    return _Ctx()
+
+
+class ResolveDeviceTest(unittest.TestCase):
+    def test_auto_prefers_cuda_then_xpu_and_never_cpu(self) -> None:
+        with env(NEKO_LAS_DEVICE=None):
+            self.assertEqual(torch_accel.resolve_device(fake_torch(cuda=1, xpu=1)), AccelDevice("cuda", 0))
+            self.assertEqual(torch_accel.resolve_device(fake_torch(xpu=1)), AccelDevice("xpu", 0))
+            with self.assertRaises(RuntimeError):
+                torch_accel.resolve_device(fake_torch())
+
+    def test_explicit_index_is_honoured_and_range_checked(self) -> None:
+        with env(NEKO_LAS_DEVICE="cuda:1"):
+            self.assertEqual(torch_accel.resolve_device(fake_torch(cuda=2)), AccelDevice("cuda", 1))
+            with self.assertRaisesRegex(RuntimeError, "超出范围"):
+                torch_accel.resolve_device(fake_torch(cuda=1))
+            with self.assertRaisesRegex(RuntimeError, "不可用"):
+                torch_accel.resolve_device(fake_torch(xpu=1))
+
+    def test_bad_value_raises_instead_of_silently_switching(self) -> None:
+        for bad in ("gpu", "cuda:", "cuda:x", "cpu:0"):
+            with self.subTest(bad), env(NEKO_LAS_DEVICE=bad), self.assertRaises(ValueError):
+                torch_accel.resolve_device(fake_torch(cuda=1))
+
+
+class MemoryCapTest(unittest.TestCase):
+    def test_cap_is_absolute_so_8gb_card_can_hold_the_model(self) -> None:
+        # 回归防线：沿用 XPU 的 0.25 比例，8 GB 卡只剩 2 GB，比 LAS2 自身的 ~2.3 GB 还小。
+        with env(NEKO_LAS_MEM_GB=None, NEKO_LAS_XPU_MEM_FRACTION=None):
+            for total_gb in (6, 8, 12, 16, 24):
+                frac = torch_accel.memory_fraction(AccelDevice("cuda"), total_gb * GB)
+                assert frac is not None
+                self.assertGreater(frac * total_gb, 2.3, total_gb)
+                self.assertLessEqual(frac * total_gb, torch_accel.DEFAULT_MEM_GB + 1e-6)
+
+    def test_overrides(self) -> None:
+        dev = AccelDevice("cuda")
+        with env(NEKO_LAS_MEM_GB="0"):
+            self.assertIsNone(torch_accel.memory_fraction(dev, 8 * GB))
+        with env(NEKO_LAS_MEM_GB="3"):
+            self.assertAlmostEqual(torch_accel.memory_fraction(dev, 8 * GB), 0.375)
+        # 旧的 XPU 变量只管 XPU
+        with env(NEKO_LAS_MEM_GB=None, NEKO_LAS_XPU_MEM_FRACTION="0.25"):
+            self.assertEqual(torch_accel.memory_fraction(AccelDevice("xpu"), 16 * GB), 0.25)
+            self.assertAlmostEqual(torch_accel.memory_fraction(dev, 8 * GB), 0.525)
+
+    def test_setup_selects_card_and_enables_cudnn_benchmark(self) -> None:
+        torch = fake_torch(cuda=2)
+        with env(NEKO_LAS_MEM_GB=None):
+            self.assertEqual(torch_accel.setup_device(torch, AccelDevice("cuda", 1)), ("cuda", 1))
+        self.assertEqual(torch.calls, [("cuda", "set_device", 1), ("cuda", "fraction", 0.525, 1)])
+        self.assertTrue(torch.backends.cudnn.benchmark)
+
+
+class FatalErrorTest(unittest.TestCase):
+    def test_cuda_and_xpu_context_errors_are_fatal(self) -> None:
+        for text in (
+            "RuntimeError: CUDA error: unspecified launch failure",
+            "OutOfMemoryError: CUDA out of memory. Tried to allocate 64.00 MiB.",
+            "RuntimeError: cuDNN error: CUDNN_STATUS_EXECUTION_FAILED",
+            "RuntimeError: level_zero backend failed with error: 20 (UR_RESULT_ERROR_DEVICE_LOST)",
+        ):
+            self.assertTrue(torch_accel.is_fatal_error(text), text)
+        for text in ("", "ValueError: shape mismatch", "RuntimeError: size of tensor a (3) must match"):
+            self.assertFalse(torch_accel.is_fatal_error(text), text)
+
+
+class CompileBlockerTest(unittest.TestCase):
+    def test_missing_triton_blocks_cuda_only(self) -> None:
+        with env(NEKO_LAS_COMPILE=None), mock.patch("importlib.util.find_spec", return_value=None):
+            self.assertIn("triton", torch_accel.compile_blocker(AccelDevice("cuda")) or "")
+            self.assertIsNone(torch_accel.compile_blocker(AccelDevice("xpu")))
+        with env(NEKO_LAS_COMPILE="0"):
+            self.assertIn("disabled", torch_accel.compile_blocker(AccelDevice("xpu")) or "")
+
+
+class InstalledFlavorTest(unittest.TestCase):
+    def _venv(self, td: str, body: str) -> str:
+        site = Path(td) / "Lib" / "site-packages" / "torch"
+        site.mkdir(parents=True)
+        (site / "version.py").write_text(body, encoding="utf-8")
+        exe = Path(td) / "Scripts" / "python.exe"
+        exe.parent.mkdir()
+        exe.write_bytes(b"")
+        return str(exe)
+
+    def test_reads_torch_build_without_importing_it(self) -> None:
+        cases = {
+            "cuda: Optional[str] = '13.0'\nxpu: Optional[str] = None\n": ("cuda", "13.0"),
+            "cuda: Optional[str] = None\nxpu: Optional[str] = '20260100'\n": ("xpu", "20260100"),
+            "cuda: Optional[str] = None\nxpu: Optional[str] = None\n": (None, None),
+        }
+        for body, want in cases.items():
+            with self.subTest(want), tempfile.TemporaryDirectory() as td:
+                exe = self._venv(td, body)
+                self.assertEqual(torch_accel.torch_build_of(exe), want)
+                if want[0]:
+                    with env(NEKO_LAS_DEVICE=None):
+                        self.assertEqual(torch_accel.installed_device_type(exe), want[0])
+
+
+class AotiPerDeviceTest(unittest.TestCase):
+    def test_packages_do_not_collide_and_xpu_name_is_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_AOTI_DIR=td):
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            xpu, _ = las2_aoti.aoti_package_path((606, 1080), ckpt_path=str(ckpt), device_type="xpu")
+            cuda, _ = las2_aoti.aoti_package_path((606, 1080), ckpt_path=str(ckpt), device_type="cuda")
+        self.assertTrue(os.path.basename(xpu).startswith("las2_m_608x1088_"))
+        self.assertTrue(os.path.basename(cuda).startswith("las2_m_cuda_608x1088_"))
+
+    def test_cuda_build_reports_what_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td, env(
+            NEKO_LAS_AOTI_DIR=td, NEKO_LAS_DISABLE="0", NEKO_LAS_DEVICE="cuda", NEKO_LAS_SKIP_CUDA_TOOLKIT="1",
+        ):
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            res = las2_aoti.las2_aoti_build_start((606, 1080), ckpt_path=str(ckpt))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "cuda_toolchain_missing")
+        self.assertIn("CUDA Toolkit", res["error"])
+        self.assertEqual(res["aoti"]["device_type"], "cuda")
+        self.assertFalse(res["aoti"]["can_build"])
+        self.assertTrue(res["aoti"]["toolchain_missing"])
+
+    def test_toolkit_major_must_match_torch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "v12.8"
+            (home / "include" / "crt").mkdir(parents=True)
+            (home / "include" / "crt" / "host_defines.h").write_text("")
+            (home / "lib" / "x64").mkdir(parents=True)
+            (home / "lib" / "x64" / "cudart.lib").write_bytes(b"")
+            with mock.patch.object(las2_aoti, "_cuda_toolkit_candidates", return_value=[str(home)]):
+                self.assertEqual(las2_aoti.find_cuda_toolkit("12.6"), str(home))
+                self.assertIsNone(las2_aoti.find_cuda_toolkit("13.0"))
+
+    def test_child_env_for_cuda(self) -> None:
+        with env(NEKO_LAS_DEVICE="cuda", TORCHINDUCTOR_COMPILE_THREADS=None, CUDA_DEVICE_ORDER=None):
+            child = stereo_backend._las2_env()
+        self.assertLessEqual(int(child["TORCHINDUCTOR_COMPILE_THREADS"]), 8)
+        self.assertEqual(child["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+
+
+class OrtPreloadTest(unittest.TestCase):
+    def test_preload_runs_once_and_captures_printed_diagnostics(self) -> None:
+        count = []
+
+        def preload_dlls() -> None:
+            count.append(1)
+            print("Failed to load cudnn64_9.dll")
+
+        ort = types.SimpleNamespace(preload_dlls=preload_dlls)
+        with mock.patch.dict(local_perception._ORT_CUDA_DLLS, clear=True), \
+                mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(sys, "stdout"):
+            first = local_perception.preload_cuda_dlls(ort)
+            second = local_perception.preload_cuda_dlls(ort)
+        self.assertEqual(len(count), 1)
+        self.assertIn("cudnn64_9.dll", first or "")
+        self.assertEqual(first, second)
+
+    def test_old_onnxruntime_without_preload_is_fine(self) -> None:
+        with mock.patch.dict(local_perception._ORT_CUDA_DLLS, clear=True), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            self.assertIsNone(local_perception.preload_cuda_dlls(types.SimpleNamespace()))
+
+
+if __name__ == "__main__":
+    unittest.main()

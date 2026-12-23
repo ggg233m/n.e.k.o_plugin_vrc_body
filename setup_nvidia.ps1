@@ -1,0 +1,115 @@
+﻿<#
+.SYNOPSIS
+  在 NVIDIA 机器上装好运行环境：主后端 .venv（onnxruntime-gpu）+ 双目 .venv_las（torch CUDA）+ LAS2 权重，最后跑自检。
+.DESCRIPTION
+  只动仓库目录里的 .venv、.venv_las、las_ckpt，不改系统 Python、不装驱动、不装 CUDA Toolkit。
+  可重复运行：已装好的部分会直接跳过。下载量约 5-6 GB。
+.PARAMETER Cuda
+  cu130（默认，RTX 20 系及以上，驱动 580+）或 cu126（GTX 10 系，或驱动暂时升不了）。
+.PARAMETER Device
+  只影响本次自检用哪块卡：auto / cuda:0 / cuda:1，编号与 nvidia-smi 一致。
+.PARAMETER HfEndpoint
+  Hugging Face 地址，访问不了官网时可换镜像；权重会校验 SHA-256，换源不影响可信度。
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\setup_nvidia.ps1
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\setup_nvidia.ps1 -Device cuda:1
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet("cu130", "cu126")][string]$Cuda = "cu130",
+    [string]$Device = "auto",
+    [string]$HfEndpoint = "https://huggingface.co",
+    [switch]$SkipCheck
+)
+
+$ErrorActionPreference = "Stop"
+$Root = $PSScriptRoot
+Set-Location $Root
+
+$TorchVersion = "2.14.1"
+$VisionVersion = "0.29.1"
+$PythonVersion = "3.12"
+$WeightsSha256 = "c41b61efce9b36e6b8b38b580421cd20cc9e84a47f0f45361767281938f69696"
+# onnxruntime-gpu 1.27 起按 CUDA 13 构建，1.26 及以前是 CUDA 12。
+$OrtSpec = if ($Cuda -eq "cu130") { "onnxruntime-gpu[cuda,cudnn]>=1.27,<2" } else { "onnxruntime-gpu[cuda,cudnn]>=1.21,<1.27" }
+$MinDriver = if ($Cuda -eq "cu130") { 580 } else { 528 }
+
+function Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
+function Fail([string]$Text) { Write-Host "[错误] $Text" -ForegroundColor Red; exit 1 }
+function Run([string]$Exe, [string[]]$Arguments) {
+    & $Exe @Arguments
+    if ($LASTEXITCODE -ne 0) { Fail "命令失败（退出码 $LASTEXITCODE）：$Exe $($Arguments -join ' ')" }
+}
+
+Step "检查显卡与驱动"
+if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) { Fail "找不到 nvidia-smi，请先安装 NVIDIA 驱动。" }
+$gpus = @(& nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader)
+if ($LASTEXITCODE -ne 0 -or $gpus.Count -eq 0) { Fail "nvidia-smi 没有返回显卡信息。" }
+$gpus | ForEach-Object { Write-Host "  $_" }
+$driver = [int](($gpus[0] -split ",")[-1].Trim() -split "\.")[0]
+if ($driver -lt $MinDriver) { Fail "驱动 $driver 太旧，$Cuda 需要 $MinDriver 以上。请升级驱动，或改用 -Cuda cu126。" }
+
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { Fail "需要 uv。请先运行：winget install astral-sh.uv，然后重开终端再执行本脚本。" }
+
+Step "主后端 .venv（采集、检测、导航）"
+$MainPy = Join-Path $Root ".venv\Scripts\python.exe"
+if (-not (Test-Path $MainPy)) { Run "uv" @("venv", "--python", $PythonVersion, ".venv") }
+# 依赖以 pyproject.toml 为准，uv.lock 只用来约束版本：lock 里锁的还是旧的 opencv-python-headless，不能直接照装。
+New-Item -ItemType Directory -Force (Join-Path $Root "build") | Out-Null
+$Lock = Join-Path $Root "build\nvidia-constraints.txt"
+Run "uv" @("export", "--quiet", "--frozen", "--no-dev", "--no-emit-project", "--no-hashes", "--format", "requirements-txt", "--output-file", $Lock)
+Run "uv" @("pip", "install", "--python", $MainPy, "-r", "pyproject.toml", "-c", $Lock)
+# CPU 版与 GPU 版共用同一个 onnxruntime 目录，并存会互相覆盖，必须先卸掉。没装时 uv 只给提示。
+& uv pip uninstall --python $MainPy onnxruntime
+Run "uv" @("pip", "install", "--python", $MainPy, $OrtSpec)
+
+Step "双目 .venv_las（PyTorch $TorchVersion + $Cuda）"
+$LasPy = Join-Path $Root ".venv_las\Scripts\python.exe"
+if (-not (Test-Path $LasPy)) { Run "uv" @("venv", "--python", $PythonVersion, ".venv_las") }
+# 带上本地版本号（+cu130），否则已装的 CPU / XPU 版会被当成「版本已满足」而跳过。
+Run "uv" @("pip", "install", "--python", $LasPy, "torch==$TorchVersion+$Cuda", "torchvision==$VisionVersion+$Cuda",
+    "--index-url", "https://download.pytorch.org/whl/$Cuda")
+# torch 2.14 配 Triton 3.8；torch.compile 靠它，缺了会自动退回 eager。
+Run "uv" @("pip", "install", "--python", $LasPy, "timm>=1.0,<2", "numpy>=1.26,<3",
+    "opencv-contrib-python-headless>=4.10,<5", "triton-windows>=3.8,<3.9")
+
+Step "LAS2-M 权重"
+$Weights = Join-Path $Root "las_ckpt\LAS2_M.pth"
+function Test-Weights([string]$Path) {
+    (Test-Path $Path) -and ((Get-FileHash $Path -Algorithm SHA256).Hash.ToLowerInvariant() -eq $WeightsSha256)
+}
+if (Test-Weights $Weights) {
+    Write-Host "  已存在且校验通过"
+} else {
+    New-Item -ItemType Directory -Force (Split-Path $Weights) | Out-Null
+    $Part = "$Weights.part"
+    $ProgressPreference = "SilentlyContinue"
+    $Url = "$($HfEndpoint.TrimEnd('/'))/tomtomtommi/LiteAnyStereoV2/resolve/main/LAS2_M.pth"
+    Write-Host "  下载 $Url"
+    try { Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Part } catch { Fail "权重下载失败：$($_.Exception.Message)" }
+    if (-not (Test-Weights $Part)) {
+        Remove-Item $Part -Force
+        Fail "权重 SHA-256 不符，已丢弃。上游可能更新了文件，请核对 THIRD_PARTY_NOTICES.md 里记录的哈希。"
+    }
+    Move-Item -Force $Part $Weights
+    Write-Host "  校验通过"
+}
+
+if (-not $SkipCheck) {
+    $env:NEKO_LAS_DEVICE = $Device
+    $env:PYTHONUTF8 = "1"
+    Step "自检：双目（首次含编译，可能要几分钟）"
+    & $LasPy -m backend.gpu_selfcheck stereo
+    $StereoOk = $LASTEXITCODE -eq 0
+    Step "自检：人物检测"
+    & $MainPy -m backend.gpu_selfcheck detector
+    $DetectorOk = $LASTEXITCODE -eq 0
+    if (-not ($StereoOk -and $DetectorOk)) { Fail "自检没有全部通过，请把上面的输出发出来排查。" }
+}
+
+Step "完成"
+Write-Host "启动后端：.\.venv\Scripts\python.exe backend\process.py --standalone --open-ui"
+if ($gpus.Count -gt 1) {
+    Write-Host "多显卡：启动前设 `$env:NEKO_LAS_DEVICE = `"cuda:1`" 可让双目跑在另一块卡上（编号同 nvidia-smi）。"
+}

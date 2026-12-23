@@ -317,11 +317,11 @@ labels_path = "models/person_detect_v1.3_s/person_detect_v1.3_s_labels.json"
 # GPU 默认跑 FP16，但分数偏差只有 0.004（CPU 0.7846 vs GPU 0.7847），过 0.25
 # 阈值的框两边都是 9 个，所以下面的 confidence_threshold 不需要跟着改。
 device = "AUTO"
-# ONNX 模型的可选 NVIDIA 后端。auto 在 OpenVINO NPU/GPU 不可用时探测
-# ONNX Runtime 的 CUDAExecutionProvider；prefer 可让 NVIDIA 抢在 OpenVINO
-# NPU/GPU 前，disabled 完全跳过。没有 onnxruntime-gpu、CUDA 或 cuDNN 时记录
-# 原因并继续回落，不影响启动。
-onnxruntime_cuda = "auto"
+# ONNX 模型的 NVIDIA 后端。prefer 让 CUDA 抢在 OpenVINO NPU/GPU 前（N 卡机器
+# 多半还带 Intel 核显，auto 会先选中核显）；auto 只在 OpenVINO 加速器不可用时
+# 才探测 CUDA；disabled 完全跳过。没有 onnxruntime-gpu、CUDA 或 cuDNN 时记录
+# 原因并继续回落，不影响启动，所以 Intel 机器用 prefer 也没有损失。
+onnxruntime_cuda = "prefer"
 onnxruntime_cuda_device_id = 0
 # none（默认），或显式启用降级的 OpenCV HOG 仅人形回退。
 fallback_backend = "none"

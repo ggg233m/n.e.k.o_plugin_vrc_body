@@ -32,7 +32,7 @@ Python，每次重取都要等满 Windows 定时器量化后的超时（15.625 m
 5     HEARTBEAT    子进程每 100 ms 自增（父进程看它判断「卡住」而不是「忙」）
 6/7   H / W        尺寸回读（父进程拿错尺寸就是协议错，立刻报）
 8     VERSION      协议版本，必须等于 `PROTOCOL_VERSION`
-10–12 UPLOAD/     numpy→XPU+pad / 前向返回 / .cpu() 同步 三段 ms（诊断用）
+10–12 UPLOAD/     numpy→GPU+pad / 前向返回 / .cpu() 同步 三段 ms（诊断用）
       LAUNCH/
       SYNC
 13    MAIN_HEARTBEAT 子进程主线程每 100 ms（空闲）及每帧完成后自增（区分主线程卡死与心跳线程存活）
@@ -140,6 +140,10 @@ class EchoEngine:
 class _LAS2Engine:
     """真 LAS2：包一层 `compute`，顺手把 `last_timing` 带出来。"""
 
+    # cuDNN 的执行计划缓存是**线程局部**的：预热线程选好的卷积实现，主线程用不上，会在首个真实帧
+    # 重新选一遍（可能超过单帧 0.5 s 预算）。所以预热完再在主线程补跑一帧，见 run()。
+    warm_main_thread = True
+
     def __init__(self, matcher: Any) -> None:
         self._m = matcher
 
@@ -189,7 +193,7 @@ def _open_bus(spec: dict[str, Any]) -> tuple[Any, Any, Any, Any, Any]:
 
 
 class _ParentGone(RuntimeError):
-    """父进程没了：别再算，也别留着占 XPU。"""
+    """父进程没了：别再算，也别留着占显存。"""
 
 
 def _start_heartbeat(ctrl: np.ndarray, alive: Any) -> tuple[threading.Event, threading.Thread]:
@@ -267,6 +271,9 @@ def run(spec: dict[str, Any]) -> int:
             # 预热：跑一帧全零图。有匹配 AOTI .pt2 时直接跑 C++ 原生加载；无包时走 torch.compile。
             ctrl[PHASE] = PHASE_COMPILING
             _warmup(engine, h, w, alive)
+            if getattr(engine, "warm_main_thread", False):
+                zero = np.zeros((h, w, 3), np.uint8)
+                engine.compute(zero, zero)
             mode = str(getattr(engine, "accel_mode", "compile"))
             if engine.compiled is False:
                 # 编译失败退回 eager（慢一倍但结果相同）。原因要留给父进程：否则 status 里只有
@@ -300,7 +307,7 @@ def run(spec: dict[str, Any]) -> int:
 
         while True:
             # 用带超时的 acquire 而不是无限等：空闲期（父进程还没送帧）也要推主线程心跳，
-            # 这样父进程可以把「主线程在 XPU 死锁」和「心跳线程仍活着」区分开。
+            # 这样父进程可以把「主线程在 GPU 上死锁」和「心跳线程仍活着」区分开。
             if not sem_ready.acquire(HEARTBEAT_S):
                 last_beat = _beat(ctrl, last_beat)
                 if not alive():

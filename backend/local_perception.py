@@ -14,7 +14,9 @@ HOG 人形检测器。HOG 路径会标记为 ``degraded``，不会声称识别�
 from __future__ import annotations
 
 from dataclasses import dataclass
+import contextlib
 import ctypes
+import io
 import json
 import math
 import os
@@ -75,6 +77,40 @@ def import_onnxruntime() -> Any:
         raise
     _ORT_IMPORT["module"] = ort
     return ort
+
+
+# ``onnxruntime.preload_dlls()`` 的结果。DLL 加载是进程级的，做一次就够。
+_ORT_CUDA_DLLS: dict[str, Any] = {}
+
+
+def preload_cuda_dlls(ort: Any) -> str | None:
+    """建 CUDA Session 之前先把 CUDA / cuDNN 的 DLL 拉进进程，返回诊断文本（没话说就是 None）。
+
+    ``pip install onnxruntime-gpu[cuda,cudnn]`` 把 DLL 装在 ``site-packages/nvidia/`` 下，不在
+    PATH 上。不预加载的话 ORT 找不到它们，CUDA provider 静默掉回 CPU——表现是「明明装了 GPU 版
+    却还在用 CPU」。要 ORT >= 1.21；老版本没有这个函数，只能靠系统 PATH 上的 CUDA Toolkit。
+
+    它的失败信息是 ``print`` 出来的，这里截下来放进状态，不然永远没人看见。
+    """
+    if "done" in _ORT_CUDA_DLLS:
+        return _ORT_CUDA_DLLS.get("note")
+    # 与 LAS2 子进程同一口径：设备编号按 PCI 顺序，和 nvidia-smi 对得上。CUDA 初始化前设才有效。
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    preload = getattr(ort, "preload_dlls", None)
+    if not callable(preload):
+        return None
+    output = io.StringIO()
+    note: str | None = None
+    try:
+        with contextlib.redirect_stdout(output):
+            preload()
+    except Exception as exc:
+        note = f"preload_dlls: {type(exc).__name__}: {exc}"[:200]
+    text = " ".join(output.getvalue().split())
+    if note is None and text:
+        note = f"preload_dlls: {text}"[:200]
+    _ORT_CUDA_DLLS.update(done=True, note=note)
+    return note
 
 
 def preload_inference_runtime() -> dict[str, Any]:
@@ -542,6 +578,7 @@ class OpenVinoLocalDetector:
         self._onnx_available_providers: tuple[str, ...] = ()
         self._onnx_session_providers: tuple[str, ...] = ()
         self._onnx_cuda_error: str | None = None
+        self._onnx_cuda_preload_note: str | None = None
         self._uncertainties: list[str] = []
         self._frames = 0
         self._last_inference_ms: float | None = None
@@ -829,6 +866,7 @@ class OpenVinoLocalDetector:
                     raise RuntimeError(
                         f"CUDAExecutionProvider is unavailable; providers={providers}"
                     )
+                self._onnx_cuda_preload_note = preload_cuda_dlls(ort)
 
             options = self._onnx_session_options(ort)
             if use_cuda:
@@ -861,7 +899,11 @@ class OpenVinoLocalDetector:
                 or self._onnx_session_providers[0] != "CUDAExecutionProvider"
             ):
                 active = ", ".join(self._onnx_session_providers) or "none reported"
-                raise RuntimeError(f"CUDA provider did not activate; session providers={active}")
+                note = self._onnx_cuda_preload_note
+                raise RuntimeError(
+                    f"CUDA provider did not activate; session providers={active}"
+                    + (f"; {note}" if note else "")
+                )
             inputs = session.get_inputs()
             if not inputs:
                 raise RuntimeError("ONNX model has no inputs")

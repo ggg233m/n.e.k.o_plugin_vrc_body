@@ -372,9 +372,11 @@ class ChildEnvIsolationTest(unittest.TestCase):
 
     def test_default_inductor_compile_threads_is_sixteen_and_overridable(self) -> None:
         # 保留默认 16 线程以保证 LAS2 首次编译速度，仍允许环境变量覆盖。
+        # 这是 XPU 的默认值；CUDA 见 tests/test_torch_accel.py。
         saved = os.environ.pop("TORCHINDUCTOR_COMPILE_THREADS", None)
         try:
-            env_default = stereo_backend._las2_env()
+            with mock.patch.dict(os.environ, {"NEKO_LAS_DEVICE": "xpu"}, clear=False):
+                env_default = stereo_backend._las2_env()
             self.assertEqual(env_default.get("TORCHINDUCTOR_COMPILE_THREADS"), "16")
             with mock.patch.dict(os.environ, {"TORCHINDUCTOR_COMPILE_THREADS": "8"}, clear=False):
                 env_override = stereo_backend._las2_env()
@@ -1244,7 +1246,9 @@ class LAS2AOTITest(unittest.TestCase):
             aoti_d = Path(td) / "aoti"
             aoti_d.mkdir()
             with mock.patch.dict(
-                os.environ, {"NEKO_LAS_AOTI_DIR": str(aoti_d), "NEKO_LAS_DISABLE": "0"}, clear=False
+                os.environ,
+                {"NEKO_LAS_AOTI_DIR": str(aoti_d), "NEKO_LAS_DISABLE": "0", "NEKO_LAS_DEVICE": "xpu"},
+                clear=False,
             ):
                 miss = las2_aoti.inspect_aoti_package((606, 1080), ckpt_path=str(ckpt))
                 self.assertFalse(miss["exists"])
@@ -1336,7 +1340,8 @@ class LAS2AOTITest(unittest.TestCase):
             ckpt.write_bytes(b"fake-las2-weights")
             with mock.patch.dict(
                 os.environ,
-                {"NEKO_LAS_AOTI_DIR": td, "NEKO_LAS_SKIP_ONEAPI": "1", "NEKO_LAS_DISABLE": "0"},
+                {"NEKO_LAS_AOTI_DIR": td, "NEKO_LAS_SKIP_ONEAPI": "1", "NEKO_LAS_DISABLE": "0",
+                 "NEKO_LAS_DEVICE": "xpu"},
                 clear=False,
             ):
                 res = las2_aoti.las2_aoti_build_start((606, 1080), ckpt_path=str(ckpt))

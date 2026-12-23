@@ -478,7 +478,8 @@ function render(s, auto, ardy) {
         aotiBtn.textContent = aoti.ready ? "重编加速包" : "编译加速包";
       }
       if (!canBuild && aoti.toolchain_available === false) {
-        aotiBtn.title = "未检测到 Intel oneAPI (setvars.bat / icx-cl)，无法编译 AOTInductor .pt2 加速包";
+        const missing = Array.isArray(aoti.toolchain_missing) ? aoti.toolchain_missing.join("、") : "";
+        aotiBtn.title = `无法编译 AOTInductor .pt2 加速包，缺少：${missing || "编译工具链"}（不编包也能正常运行）`;
       } else if (aoti.ready) {
         aotiBtn.title = `当前尺寸已有 .pt2（${aoti.size_mb ?? "?"} MB，mae ${aoti.mae ?? "—"}）；点击可重编（约 10 分钟，后台低优先级）`;
       } else {
