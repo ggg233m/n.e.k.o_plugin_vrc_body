@@ -118,6 +118,11 @@ def check_detector() -> bool:
         det._infer(frame)
         ms.append((time.perf_counter() - t) * 1e3)
     print(f"单次推理（含预处理）中位数 {np.median(ms[3:]):.1f} ms")
+    # ONNX Runtime 可能在推理出错后把会话换成 CPU 重试，所以跑完再确认一次。
+    live = list(det._onnx_session.get_providers()) if ok and det._onnx_session is not None else []
+    if ok and live[:1] != ["CUDAExecutionProvider"]:
+        _say(False, f"推理过程中掉回了 {live[:1] or '未知'}")
+        ok = False
     return ok
 
 

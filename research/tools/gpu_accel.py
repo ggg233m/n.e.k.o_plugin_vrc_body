@@ -16,7 +16,15 @@ def default_device() -> str:
 
 
 def gpu_api(device):
-    """返回 ``torch.cuda`` / ``torch.xpu``；设备是 CPU 或不可用时返回 None。"""
-    kind = torch.device(device).type
-    api = getattr(torch, kind, None) if kind in ("cuda", "xpu") else None
-    return api if api is not None and api.is_available() else None
+    """返回 ``torch.cuda`` / ``torch.xpu``；设备是 CPU 或不可用时返回 None。
+
+    指定了编号（如 ``cuda:1``）时顺便设成当前设备：显存上限、统计和同步接口都默认作用于
+    **当前设备**，只把模型搬过去的话，``--mem-frac`` 会限制到 0 号卡上。
+    """
+    dev = torch.device(device)
+    api = getattr(torch, dev.type, None) if dev.type in ("cuda", "xpu") else None
+    if api is None or not api.is_available():
+        return None
+    if dev.index is not None:
+        api.set_device(dev.index)
+    return api

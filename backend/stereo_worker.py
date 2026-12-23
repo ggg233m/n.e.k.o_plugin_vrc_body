@@ -86,6 +86,8 @@ MODE_COMPILE, MODE_AOTI, MODE_EAGER = 0.0, 1.0, 2.0
 
 # 子进程心跳间隔。父进程用它区分「在编译」和「死了」。
 HEARTBEAT_S = 0.1
+# 父进程消失后留给主线程自己收尾的时间；超过就由心跳线程强制退出。
+PARENT_GONE_GRACE_S = 5.0
 
 
 def control(view: memoryview) -> np.ndarray:
@@ -212,6 +214,9 @@ def _start_heartbeat(ctrl: np.ndarray, alive: Any) -> tuple[threading.Event, thr
     def beat() -> None:
         while not stop.wait(HEARTBEAT_S):
             if not alive():
+                # 主线程可能正卡在推理/编译里，轮不到它检查父进程；不强退就会一直占着显存。
+                if not stop.wait(PARENT_GONE_GRACE_S):
+                    os._exit(0)
                 return
             ctrl[HEARTBEAT] = float(ctrl[HEARTBEAT]) + 1.0
 

@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -194,6 +196,51 @@ class AotiPerDeviceTest(unittest.TestCase):
             child = stereo_backend._las2_env()
         self.assertLessEqual(int(child["TORCHINDUCTOR_COMPILE_THREADS"]), 8)
         self.assertEqual(child["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+
+
+    def test_build_env_uses_same_device_numbering_as_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td, CUDA_DEVICE_ORDER=None):
+                self.assertEqual(las2_aoti.aoti_build_env()["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+            with env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td, CUDA_DEVICE_ORDER="FASTEST_FIRST"):
+                self.assertEqual(las2_aoti.aoti_build_env()["CUDA_DEVICE_ORDER"], "FASTEST_FIRST")
+
+    def test_silent_build_child_times_out_instead_of_blocking_forever(self) -> None:
+        real_popen = las2_aoti._subprocess.Popen
+
+        def silent_child(args, **kw):
+            if "backend.las2_aoti" not in args:      # Windows 上收尸要起 taskkill，放行
+                return real_popen(args, **kw)
+            return real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kw)
+
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cpu", NEKO_LAS_AOTI_DIR=td), \
+                mock.patch.object(las2_aoti, "_BUILD_MIN_TIMEOUT_S", 1.0), \
+                mock.patch.object(las2_aoti._subprocess, "Popen", side_effect=silent_child), \
+                mock.patch.dict(las2_aoti._BUILD_STATE):
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            las2_aoti._BUILD_STOP.clear()
+            t = threading.Thread(target=las2_aoti._run_aoti_build_worker, daemon=True,
+                                 args=((64, 64), str(ckpt), sys.executable, 1.0))
+            t.start()
+            t.join(20.0)
+            self.assertFalse(t.is_alive(), "静默的编包子进程把读线程卡死了")
+            self.assertEqual(las2_aoti._BUILD_STATE["state"], "failed")
+            self.assertIn("超过上限", las2_aoti._BUILD_STATE["error"])
+
+
+class ParentGoneTest(unittest.TestCase):
+    def test_worker_exits_even_if_main_thread_is_blocked(self) -> None:
+        code = (
+            "import time, numpy as np\n"
+            "from backend import stereo_worker as w\n"
+            "w.PARENT_GONE_GRACE_S = 0.3\n"
+            "w._start_heartbeat(np.zeros(32, np.float32), lambda: False)\n"
+            "time.sleep(60)\n"
+        )
+        root = Path(torch_accel.PROJECT_DIR)
+        rc = subprocess.run([sys.executable, "-c", code], cwd=root, timeout=30).returncode
+        self.assertEqual(rc, 0)
 
 
 class OrtPreloadTest(unittest.TestCase):

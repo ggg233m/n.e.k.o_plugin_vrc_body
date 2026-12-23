@@ -932,6 +932,9 @@ class OpenVinoLocalDetector:
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             if use_cuda:
+                note = self._onnx_cuda_preload_note
+                if note and note not in message:
+                    message = f"{message}; {note}"
                 self._record_cuda_failure(message)
             else:
                 entry = f"ONNX Runtime CPU: {message}"[:360]

@@ -87,6 +87,8 @@ _BUILD_PROC: Any = None
 _BUILD_JOB: Any = None
 _BUILD_THREAD: threading.Thread | None = None
 _BUILD_STOP = threading.Event()
+# 编包总时长的下限：调用方给得再短也至少等这么久。
+_BUILD_MIN_TIMEOUT_S = 60.0
 
 
 def format_tag(device_type: str) -> str:
@@ -504,6 +506,8 @@ def aoti_build_env() -> dict[str, str]:
         home = find_cuda_toolkit(torch_build_of(las2_python())[1])
         if home:
             merge_env_case_insensitive(env, {"CUDA_HOME": home, "CUDA_PATH": home})
+        # 与运行时子进程（stereo_backend._las2_env）同一编号口径，否则多卡机器上 cuda:N 会指到另一块卡。
+        env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     tmp_dir = aoti_tmp_dir()
     os.makedirs(tmp_dir, exist_ok=True)
     os.makedirs(aoti_dir(), exist_ok=True)
@@ -701,6 +705,19 @@ def las2_aoti_build_start(
         return {"ok": True, "already_building": False, "already_ready": False, "aoti": st}
 
 
+def _kill_build_tree(proc: Any) -> None:
+    """杀掉编包进程整棵树，让阻塞在 ``readline`` 上的读线程醒来。
+
+    只 ``proc.kill()`` 不够：Windows 上它是 venv 启动器，真正干活的解释器是它的子进程，
+    仍握着 stderr 写端，管道不会 EOF。
+    """
+    from .stereo_backend import _kill_tree
+    with contextlib.suppress(Exception):
+        _kill_tree(int(proc.pid), wait_s=5.0)
+    with contextlib.suppress(Exception):
+        proc.kill()
+
+
 def _run_aoti_build_worker(
     shape_hw: tuple[int, int],
     ckpt_path: str,
@@ -720,6 +737,8 @@ def _run_aoti_build_worker(
     }
     proc = None
     job = None
+    watchdog: threading.Timer | None = None
+    timed_out = threading.Event()
     log_ring: collections.deque[str] = collections.deque(maxlen=40)
     try:
         env = aoti_build_env()
@@ -748,7 +767,17 @@ def _run_aoti_build_worker(
             _BUILD_STATE["pid"] = int(proc.pid)
             _BUILD_STATE["stage"] = "loading"
 
-        deadline = time.monotonic() + max(60.0, timeout_s)
+        limit_s = max(_BUILD_MIN_TIMEOUT_S, timeout_s)
+        deadline = time.monotonic() + limit_s
+
+        # 子进程可能卡住且一行不写：下面的 readline 会一直阻塞，只在读到行时查 deadline 是不够的。
+        def on_timeout(p: Any = proc) -> None:
+            timed_out.set()
+            _kill_build_tree(p)
+
+        watchdog = threading.Timer(limit_s, on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
         stream = proc.stderr
         if stream is not None:
             for raw in iter(stream.readline, b""):
@@ -766,7 +795,9 @@ def _run_aoti_build_worker(
                     with _BUILD_LOCK:
                         _BUILD_STATE["log"] = list(log_ring)[-12:]
                 if time.monotonic() > deadline:
-                    raise TimeoutError(f"AOTI 编译超过上限 {timeout_s:.0f}s")
+                    break
+        if timed_out.is_set() or time.monotonic() > deadline:
+            raise TimeoutError(f"AOTI 编译超过上限 {limit_s:.0f}s")
 
         remaining = max(1.0, deadline - time.monotonic())
         if _BUILD_STOP.is_set():
@@ -796,6 +827,8 @@ def _run_aoti_build_worker(
                 error=f"{type(exc).__name__}: {exc}"[:300],
             )
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         _cleanup_build_handles(proc, job)
 
 
