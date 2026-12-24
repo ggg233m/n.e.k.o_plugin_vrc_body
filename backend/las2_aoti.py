@@ -44,7 +44,7 @@ import numpy as np
 
 from .torch_accel import (
     AccelDevice, device_name, installed_device_type, las2_python, resolve_device, setup_device,
-    site_packages_of, synchronize, torch_build_of,
+    site_packages_of, synchronize, torch_build_of, torch_version_of,
 )
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -83,10 +83,9 @@ _BUILD_STATE: dict[str, Any] = {
     "size_mb": None,
     "mae": None,
     "log": [],
-    "python_exe": None,    # 这次构建用的解释器，状态视图据此判断设备
+    "python_exe": None,    # 这次构建用的解释器：只有问的是同一个解释器，才把上面这些报给它
 }
 _BUILD_PROC: Any = None
-_BUILD_JOB: Any = None
 _BUILD_THREAD: threading.Thread | None = None
 _BUILD_STOP = threading.Event()
 # 编包总时长的下限：调用方给得再短也至少等这么久。
@@ -97,12 +96,12 @@ def format_tag(device_type: str) -> str:
     return _FORMAT_TAGS[device_type]
 
 
-def compile_threads() -> int:
+def compile_threads(python_exe: str | None = None) -> int:
     """Inductor 编译池进程数。每个 ``spawn`` 进程约吃 430 MB 内存（16 个 ~6.9 GB，XPU 实测）。
 
     XPU 维持原来的 16；CUDA 按核数取且不超过 8，给 VRChat 留内存。
     """
-    if installed_device_type() != "cuda":
+    if installed_device_type(python_exe) != "cuda":
         return 16
     return max(1, min(8, os.cpu_count() or 4))
 
@@ -518,7 +517,7 @@ def aoti_build_env(python_exe: str | None = None) -> dict[str, str]:
     merge_env_case_insensitive(env, {
         "PYTHONUTF8": "1",
         "TORCHINDUCTOR_COMPILE_THREADS": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS")
-        or str(compile_threads()),
+        or str(compile_threads(python_exe)),
         "TORCHINDUCTOR_WORKER_START": "spawn",
         "TORCHINDUCTOR_CACHE_DIR": cache_ind,
         "TRITON_CACHE_DIR": cache_tri,
@@ -590,19 +589,24 @@ def try_load_aoti_model(
 
 
 # ---- 后台按需构建管理器（供 UI 按钮调用，跑在独立 .venv_las 低优先级子进程）---------------
+def _inspect_for(shape_hw: tuple[int, int], *, ckpt_path: str | None, python_exe: str, device_type: str) -> dict[str, Any]:
+    """按该解释器的 torch 版本检查包：与 worker 加载时同一口径，别把它会拒绝的包报成「已就绪」。"""
+    return inspect_aoti_package(shape_hw, ckpt_path=ckpt_path, device_type=device_type,
+                                expected_torch_version=torch_version_of(python_exe))
+
+
 def _build_view_locked(
     shape_hw: tuple[int, int] | None, *, ckpt_path: str | None, python_exe: str | None = None,
 ) -> dict[str, Any]:
+    """一份视图只描述**一个**解释器（默认 = 运行时 worker 用的那个）：它能加载的包、它缺的工具链。
+
+    最近一次构建若是用别的解释器做的，进度、报错和日志都不混进来；要看那次构建，就点名那个解释器。
+    """
     target = shape_hw or tuple(_BUILD_STATE["shape"] or (606, 1080))
-    st = str(_BUILD_STATE["state"] or "idle")
-    # 看哪个设备的包、缺哪套工具链，由目标解释器决定。没点名时：正在编 / 刚编失败就跟着那次构建走，
-    # 其余情况看默认解释器——运行时加载的就是它的包。
-    built_by = _BUILD_STATE.get("python_exe")
-    py = python_exe or (built_by if st in ("building", "failed") else None)
-    if st == "failed" and built_by and py != built_by:
-        st = "idle"          # 那是另一个解释器的失败，别把它的报错和日志安到这次头上
+    py = python_exe or las2_python()
+    st = str(_BUILD_STATE["state"] or "idle") if _BUILD_STATE.get("python_exe") in (None, py) else "idle"
     kind = installed_device_type(py)
-    info = inspect_aoti_package(target, ckpt_path=ckpt_path, device_type=kind)
+    info = _inspect_for(target, ckpt_path=ckpt_path, python_exe=py, device_type=kind)
     t0 = _BUILD_STATE.get("started")
     t1 = _BUILD_STATE.get("done")
     elapsed = None if t0 is None else round((t1 if t1 is not None else time.perf_counter()) - t0, 1)
@@ -684,10 +688,10 @@ def las2_aoti_build_start(
 
     with _BUILD_LOCK:
         if _BUILD_STATE["state"] == "building" and _BUILD_THREAD is not None and _BUILD_THREAD.is_alive():
-            st = _build_view_locked((h, w), ckpt_path=ckpt)
+            st = _build_view_locked((h, w), ckpt_path=ckpt, python_exe=_BUILD_STATE.get("python_exe"))
             return {"ok": True, "already_building": True, "aoti": st}
         if not force:
-            info = inspect_aoti_package((h, w), ckpt_path=ckpt, device_type=kind)
+            info = _inspect_for((h, w), ckpt_path=ckpt, python_exe=py, device_type=kind)
             if info["valid"]:
                 st = _build_view_locked((h, w), ckpt_path=ckpt, python_exe=py)
                 return {"ok": True, "already_ready": True, "already_building": False, "aoti": st}
@@ -721,19 +725,22 @@ def las2_aoti_build_start(
 
 
 def _kill_build_tree(proc: Any, *, wait_s: float = 5.0) -> None:
-    """杀掉编包进程整棵树，让阻塞在 ``readline`` 上的读线程醒来。
+    """结束编包进程整棵树。只负责杀；等待、关管道、关 Job 都由构建线程自己收尾。
 
-    只 ``proc.kill()`` 不够：Windows 上它是 venv 启动器，真正干活的解释器是它的子进程，
-    仍握着 stderr 写端，管道不会 EOF。POSIX 上握着它的是编译池子进程，所以编包进程自成一组
-    （``start_new_session``），这里整组结束。
+    要杀整棵：Windows 上 ``proc`` 只是 venv 启动器，真正干活的是它的子进程；POSIX 上编译池子进程
+    会握着 stderr 写端，只杀组长的话构建线程一直读不到 EOF。
+
+    ⚠️ 先杀组、后 ``proc.kill()``：后者会顺手回收组长。组长回收前 pid 不会被系统挪作他用，所以
+    ``returncode is None`` 时按 pid（= pgid，见 ``start_new_session``）杀组是安全的，组长自己先退出了也一样。
     """
-    from .stereo_backend import _kill_tree
-    if os.name != "nt":
-        with contextlib.suppress(Exception):
-            if os.getpgid(int(proc.pid)) == int(proc.pid):      # 不是组长就别动，免得误伤自己这组
-                os.killpg(int(proc.pid), signal.SIGKILL)
-    with contextlib.suppress(Exception):
+    if proc.returncode is not None:
+        return
+    if os.name == "nt":
+        from .stereo_backend import _kill_tree
         _kill_tree(int(proc.pid), wait_s=wait_s)
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(int(proc.pid), signal.SIGKILL)
     with contextlib.suppress(Exception):
         proc.kill()
 
@@ -744,7 +751,7 @@ def _run_aoti_build_worker(
     python_exe: str,
     timeout_s: float,
 ) -> None:
-    global _BUILD_PROC, _BUILD_JOB
+    global _BUILD_PROC
     h, w = shape_hw
     kind = installed_device_type(python_exe)
     pt2_path, meta_path = aoti_package_path((h, w), ckpt_path=ckpt_path, device_type=kind)
@@ -785,9 +792,11 @@ def _run_aoti_build_worker(
         job = _job_for_pid(int(proc.pid))
         with _BUILD_LOCK:
             _BUILD_PROC = proc
-            _BUILD_JOB = job
             _BUILD_STATE["pid"] = int(proc.pid)
             _BUILD_STATE["stage"] = "loading"
+        # 取消请求可能刚好落在 Popen 与登记之间，那一刻它还看不到 proc，只能由这里补查。
+        if _BUILD_STOP.is_set():
+            raise RuntimeError("构建已取消")
 
         limit_s = max(_BUILD_MIN_TIMEOUT_S, timeout_s)
         deadline = time.monotonic() + limit_s
@@ -818,14 +827,15 @@ def _run_aoti_build_worker(
                         _BUILD_STATE["log"] = list(log_ring)[-12:]
                 if time.monotonic() > deadline:
                     break
-        if timed_out.is_set() or time.monotonic() > deadline:
-            raise TimeoutError(f"AOTI 编译超过上限 {limit_s:.0f}s")
-
-        remaining = max(1.0, deadline - time.monotonic())
-        if _BUILD_STOP.is_set():
-            raise RuntimeError("构建已取消")
-        rc = proc.wait(timeout=remaining)
+        # 走到这里 = 管道 EOF、收到取消或超时。中途跳出循环的，进程由 finally 结束。
+        rc = None
+        if not (_BUILD_STOP.is_set() or timed_out.is_set() or time.monotonic() > deadline):
+            rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()) + 10.0)
         if rc != 0:
+            if _BUILD_STOP.is_set():
+                raise RuntimeError("构建已取消")
+            if rc is None or timed_out.is_set():
+                raise TimeoutError(f"AOTI 编译超过上限 {limit_s:.0f}s")
             tail = " | ".join(list(log_ring)[-3:]) if log_ring else f"rc={rc}"
             raise RuntimeError(f"AOTI 编译子进程失败（rc={rc}）：{tail}")
         info = inspect_aoti_package((h, w), ckpt_path=ckpt_path, device_type=kind)
@@ -851,44 +861,37 @@ def _run_aoti_build_worker(
     finally:
         if watchdog is not None:
             watchdog.cancel()
-        _cleanup_build_handles(proc, job)
-
-
-def _cleanup_build_handles(proc: Any, job: Any) -> None:
-    global _BUILD_PROC, _BUILD_JOB
-    with _BUILD_LOCK:
-        if _BUILD_PROC is proc:
-            _BUILD_PROC = None
-        if _BUILD_JOB is job:
-            _BUILD_JOB = None
-    if proc is not None:
-        if proc.stderr is not None:
+        with _BUILD_LOCK:
+            if _BUILD_PROC is proc:
+                _BUILD_PROC = None
+        if proc is not None:
+            _kill_build_tree(proc, wait_s=2.0)          # 正常结束的已经回收过，这里什么都不做
             with contextlib.suppress(Exception):
-                proc.stderr.close()
-        if proc.poll() is None:
-            if job is not None:
+                proc.wait(timeout=5.0)
+            if proc.stderr is not None:
                 with contextlib.suppress(Exception):
-                    import ctypes
-                    from .stereo_backend import _kernel32
-                    _kernel32(ctypes).CloseHandle(job)
-                job = None
-            _kill_build_tree(proc, wait_s=2.0)
+                    proc.stderr.close()
+        if job is not None:
             with contextlib.suppress(Exception):
-                proc.wait(timeout=1.0)
-    if job is not None:
-        with contextlib.suppress(Exception):
-            import ctypes
-            from .stereo_backend import _kernel32
-            _kernel32(ctypes).CloseHandle(job)
+                import ctypes
+                from .stereo_backend import _kernel32
+                _kernel32(ctypes).CloseHandle(job)
 
 
 def stop_las2_aoti_build() -> None:
-    """取消并回收后台 AOTI 编译子进程树（后端退出路径 / atexit 调用）。"""
+    """取消后台编包并回收整棵进程树（后端退出路径 / atexit 调用，可重复调，约 3 s 内返回）。
+
+    这里只杀进程、不碰管道：构建线程正阻塞在 ``readline`` 里，从别的线程关同一个管道会互相等死。
+    进程一死它就读到 EOF，由它自己收尾。
+    """
     _BUILD_STOP.set()
     with _BUILD_LOCK:
         proc = _BUILD_PROC
-        job = _BUILD_JOB
-    _cleanup_build_handles(proc, job)
+        thread = _BUILD_THREAD
+    if proc is not None:
+        _kill_build_tree(proc, wait_s=2.0)
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=1.0)
 
 
 atexit.register(stop_las2_aoti_build)

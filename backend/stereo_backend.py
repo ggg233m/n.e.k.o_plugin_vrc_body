@@ -201,11 +201,17 @@ class NamedSemaphore:
                 _kernel32(ctypes).CloseHandle(self._handle)
             except Exception:  # noqa: BLE001 - 关闭失败不能挡住退出
                 pass
-        elif self._owner and self._name:
-            with contextlib.suppress(OSError):
-                import _multiprocessing
-                _multiprocessing.sem_unlink(self._name)
+        self.unlink()
         self._handle = None
+
+    def unlink(self) -> None:
+        """仅 POSIX：把名字从系统里摘掉，已打开的两端照常能用（Windows 上名字随最后一个句柄消失）。"""
+        if os.name == "nt" or not self._owner:
+            return
+        self._owner = False
+        with contextlib.suppress(OSError):
+            import _multiprocessing
+            _multiprocessing.sem_unlink(self._name)
 
 
 _K32: Any = None
@@ -1560,6 +1566,9 @@ def _spawn_las2(*, shape_hw: tuple[int, int], fx: float, engine: str, timeout_s:
         st = adapter.prewarm_state()
         if st["state"] in ("failed", "exited"):
             raise StereoWorkerError(f"LAS2 worker 载入失败：{st['error']}")
+        # 两端都已打开，名字没用了：现在就摘掉，父进程之后即使被强杀也不会在系统里留下信号量。
+        for sem in (sem_ready, sem_done):
+            sem.unlink()
         return adapter
     except BaseException:
         # 起不来就把已经建的对象全部收掉，别留孤儿进程/Job 句柄/命名对象。

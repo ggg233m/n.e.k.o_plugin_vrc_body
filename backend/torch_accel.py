@@ -71,7 +71,7 @@ def requested_device() -> AccelDevice | None:
 
 # ---- 不 import torch 的探测（主后端用）-------------------------------------------
 _FLAVOR_LOCK = threading.Lock()
-_FLAVOR_CACHE: dict[tuple[str, int], tuple[str | None, str | None]] = {}
+_FLAVOR_CACHE: dict[tuple[str, int], tuple[str | None, str | None, str | None]] = {}
 
 
 def site_packages_of(python_exe: str) -> list[str]:
@@ -89,8 +89,8 @@ def site_packages_of(python_exe: str) -> list[str]:
     return [p for p in dict.fromkeys(out) if os.path.isdir(p)]
 
 
-def torch_build_of(python_exe: str) -> tuple[str | None, str | None]:
-    """读目标解释器的 ``torch/version.py``，返回 ``(设备类型, 工具链版本)``，如 ``("cuda", "13.0")``。
+def _torch_info(python_exe: str) -> tuple[str | None, str | None, str | None]:
+    """读目标解释器的 ``torch/version.py``：``(设备类型, 工具链版本, torch 版本)``，没装就全是 None。
 
     不起子进程、不 import torch：状态接口会被 UI 反复轮询，而 ``import torch`` 要好几秒。
     """
@@ -108,16 +108,26 @@ def torch_build_of(python_exe: str) -> tuple[str | None, str | None]:
                 text = f.read()
         except OSError:
             continue
-        res: tuple[str | None, str | None] = (None, None)
-        for kind in ("cuda", "xpu"):
-            m = re.search(rf"^{kind}\b[^=\n]*=\s*['\"]([^'\"]+)['\"]", text, re.M)
-            if m:
-                res = (kind, m.group(1))
-                break
+        def value(name: str, text: str = text) -> str | None:
+            m = re.search(rf"^{name}\b[^=\n]*=\s*['\"]([^'\"]+)['\"]", text, re.M)
+            return m.group(1) if m else None
+
+        kind = next((k for k in ("cuda", "xpu") if value(k)), None)
+        res = (kind, value(kind) if kind else None, value("__version__"))
         with _FLAVOR_LOCK:
             _FLAVOR_CACHE[key] = res
         return res
-    return None, None
+    return None, None, None
+
+
+def torch_build_of(python_exe: str) -> tuple[str | None, str | None]:
+    """目标解释器里 torch 的 ``(设备类型, 工具链版本)``，如 ``("cuda", "13.0")``。"""
+    return _torch_info(python_exe)[:2]
+
+
+def torch_version_of(python_exe: str) -> str | None:
+    """目标解释器里 torch 的完整版本，如 ``"2.14.1+cu130"``；没装或读不出就是 None。"""
+    return _torch_info(python_exe)[2]
 
 
 def las2_python() -> str:

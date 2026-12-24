@@ -4,11 +4,13 @@
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -222,11 +224,14 @@ class AotiPerDeviceTest(unittest.TestCase):
             default = las2_aoti.las2_aoti_status((606, 1080), ckpt_path=str(ckpt))
             las2_aoti._BUILD_STATE.update(state="failed", python_exe="xpu-python")
             after_failure = las2_aoti.las2_aoti_status((606, 1080), ckpt_path=str(ckpt))
+            named = las2_aoti.las2_aoti_status((606, 1080), ckpt_path=str(ckpt), python_exe="xpu-python")
         self.assertTrue(res["already_ready"])
         self.assertTrue(res["aoti"]["ready"])
         self.assertEqual(res["aoti"]["device_type"], "xpu")
         self.assertEqual(default["device_type"], "cuda")
-        self.assertEqual(after_failure["device_type"], "xpu")
+        # 默认视图永远说默认 worker 的事，不管上次是谁编的
+        self.assertEqual((after_failure["device_type"], after_failure["state"]), ("cuda", "idle"))
+        self.assertEqual(named["device_type"], "xpu")
 
     def test_rejection_is_not_mixed_with_another_interpreters_failure(self) -> None:
         # 上次点名 XPU 编包失败，这次用默认 CUDA 被拒：设备、缺失清单、报错都只能说 CUDA 的事。
@@ -243,12 +248,33 @@ class AotiPerDeviceTest(unittest.TestCase):
             missing_ckpt = las2_aoti.las2_aoti_build_start((606, 1080), ckpt_path=str(ckpt))
             ckpt.write_bytes(b"w")
             res = las2_aoti.las2_aoti_build_start((606, 1080), ckpt_path=str(ckpt))
-            same = las2_aoti.las2_aoti_status((606, 1080), ckpt_path=str(ckpt))
+            named = las2_aoti.las2_aoti_status((606, 1080), ckpt_path=str(ckpt), python_exe="xpu-python")
         self.assertEqual(res["reason"], "cuda_toolchain_missing")
         for view in (res["aoti"], missing_ckpt["aoti"]):
             self.assertEqual((view["device_type"], view["toolchain_missing"]), ("cuda", ["cuda"]))
             self.assertEqual((view["error"], view["log"], view["elapsed_s"]), (None, [], None))
-        self.assertEqual((same["device_type"], same["error"]), ("xpu", "xpu boom"))
+        self.assertEqual((named["device_type"], named["error"], named["log"]), ("xpu", "xpu boom", ["xpu log"]))
+
+    def test_package_from_another_torch_is_not_reported_ready(self) -> None:
+        # cu126 / cu130 的包同名：换过 torch 后 worker 会拒绝旧包，状态和「已就绪」判断必须跟它一致。
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td), \
+                mock.patch.dict(las2_aoti._BUILD_STATE, {"state": "idle", "python_exe": None}):
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            pt2, meta = las2_aoti.aoti_package_path((64, 64), ckpt_path=str(ckpt))
+            Path(pt2).write_bytes(b"pt2")
+            Path(meta).write_text('{"torch_version": "2.14.1+cu126"}', encoding="utf-8")
+            for installed, ready in (("2.14.1+cu130", False), ("2.14.1+cu126", True), (None, True)):
+                with self.subTest(installed=installed), \
+                        mock.patch.object(las2_aoti, "torch_version_of", return_value=installed):
+                    view = las2_aoti.las2_aoti_status((64, 64), ckpt_path=str(ckpt))
+                    self.assertEqual(view["ready"], ready)
+
+    def test_compile_threads_follow_the_requested_interpreter(self) -> None:
+        with mock.patch.object(las2_aoti, "installed_device_type",
+                               side_effect=lambda exe=None: "xpu" if exe == "xpu-python" else "cuda"):
+            self.assertLessEqual(las2_aoti.compile_threads(), 8)
+            self.assertEqual(las2_aoti.compile_threads("xpu-python"), 16)
 
     def test_toolkit_major_must_match_torch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -275,32 +301,110 @@ class AotiPerDeviceTest(unittest.TestCase):
             with env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td, CUDA_DEVICE_ORDER="FASTEST_FIRST"):
                 self.assertEqual(las2_aoti.aoti_build_env()["CUDA_DEVICE_ORDER"], "FASTEST_FIRST")
 
-    def test_silent_build_child_times_out_instead_of_blocking_forever(self) -> None:
+    @contextlib.contextmanager
+    def _stuck_build(self, *, limit_s: float, leader_exits: bool = False):
+        """起一次注定卡住的编包：组长一行不写，孙进程（像编译池那样）握着 stderr 并不停写心跳文件。"""
         real_popen = las2_aoti._subprocess.Popen
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cpu", NEKO_LAS_AOTI_DIR=td), \
+                mock.patch.object(las2_aoti, "_BUILD_MIN_TIMEOUT_S", limit_s), \
+                mock.patch.dict(las2_aoti._BUILD_STATE), \
+                mock.patch.object(las2_aoti, "_BUILD_THREAD", None):
+            beat = Path(td) / "beat"
+            pool = f"import time\nwhile True:\n    open({str(beat)!r}, 'ab').write(b'.'); time.sleep(0.05)\n"
+            code = (f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {pool!r}])\n"
+                    + ("" if leader_exits else "time.sleep(60)\n"))
 
-        def silent_child(args, **kw):
-            if "backend.las2_aoti" not in args:      # Windows 上收尸要起 taskkill，放行
+            def stuck_child(args, **kw):
+                if "backend.las2_aoti" not in args:      # Windows 上收尸要起 taskkill，放行
+                    return real_popen(args, **kw)
+                return real_popen([sys.executable, "-c", code], **kw)
+
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            las2_aoti._BUILD_STOP.clear()
+            with mock.patch.object(las2_aoti._subprocess, "Popen", side_effect=stuck_child):
+                las2_aoti._BUILD_THREAD = threading.Thread(
+                    target=las2_aoti._run_aoti_build_worker, daemon=True,
+                    args=((64, 64), str(ckpt), sys.executable, limit_s))
+                las2_aoti._BUILD_THREAD.start()
+                deadline = time.monotonic() + 15.0
+                while not beat.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(beat.exists(), "测试用的孙进程没起来")
+                yield las2_aoti._BUILD_THREAD
+                size = beat.stat().st_size
+                time.sleep(0.5)
+                self.assertEqual(beat.stat().st_size, size, "孙进程还活着")
+            las2_aoti._BUILD_STOP.clear()
+
+    def test_silent_build_child_times_out_and_whole_tree_dies(self) -> None:
+        with self._stuck_build(limit_s=2.0) as thread:
+            thread.join(20.0)
+            self.assertFalse(thread.is_alive(), "静默的编包子进程把构建线程卡死了")
+            self.assertEqual(las2_aoti._BUILD_STATE["state"], "failed")
+            self.assertIn("超过上限", las2_aoti._BUILD_STATE["error"])
+
+    def test_stop_returns_quickly_and_whole_tree_dies(self) -> None:
+        with self._stuck_build(limit_s=60.0) as thread:
+            t0 = time.monotonic()
+            las2_aoti.stop_las2_aoti_build()
+            self.assertLess(time.monotonic() - t0, 4.0)
+            thread.join(10.0)
+            self.assertFalse(thread.is_alive())
+            self.assertIn("已取消", las2_aoti._BUILD_STATE["error"])
+            self.assertIsNone(las2_aoti._BUILD_PROC)
+            las2_aoti.stop_las2_aoti_build()             # 可重复调
+
+    @unittest.skipIf(os.name == "nt", "Windows 上孙进程不继承管道，组长退出就是 EOF")
+    def test_stop_still_kills_the_pool_when_the_leader_died_first(self) -> None:
+        with self._stuck_build(limit_s=60.0, leader_exits=True) as thread:
+            time.sleep(0.3)                              # 等组长退出；它此时未被回收
+            self.assertTrue(thread.is_alive())
+            las2_aoti.stop_las2_aoti_build()
+            thread.join(10.0)
+            self.assertFalse(thread.is_alive())
+
+    def test_stop_during_spawn_is_not_lost(self) -> None:
+        # 取消落在 Popen 与登记之间：stop 看不到 proc，构建线程必须自己发现。
+        real_popen = las2_aoti._subprocess.Popen
+        started = []
+
+        def spawn_then_stop(args, **kw):
+            if "backend.las2_aoti" not in args:
                 return real_popen(args, **kw)
-            # 再起一个孙进程，像编译池那样握着 stderr 写端：只杀直接子进程的话管道不会 EOF。
-            code = ("import subprocess, sys, time\n"
-                    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'])\n"
-                    "time.sleep(60)\n")
-            return real_popen([sys.executable, "-c", code], **kw)
+            started.append(real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kw))
+            las2_aoti._BUILD_STOP.set()
+            return started[0]
 
         with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cpu", NEKO_LAS_AOTI_DIR=td), \
-                mock.patch.object(las2_aoti, "_BUILD_MIN_TIMEOUT_S", 1.0), \
-                mock.patch.object(las2_aoti._subprocess, "Popen", side_effect=silent_child), \
-                mock.patch.dict(las2_aoti._BUILD_STATE):
+                mock.patch.dict(las2_aoti._BUILD_STATE), \
+                mock.patch.object(las2_aoti._subprocess, "Popen", side_effect=spawn_then_stop):
             ckpt = Path(td) / "w.pth"
             ckpt.write_bytes(b"w")
             las2_aoti._BUILD_STOP.clear()
             t = threading.Thread(target=las2_aoti._run_aoti_build_worker, daemon=True,
-                                 args=((64, 64), str(ckpt), sys.executable, 1.0))
+                                 args=((64, 64), str(ckpt), sys.executable, 60.0))
             t.start()
-            t.join(20.0)
-            self.assertFalse(t.is_alive(), "静默的编包子进程把读线程卡死了")
-            self.assertEqual(las2_aoti._BUILD_STATE["state"], "failed")
-            self.assertIn("超过上限", las2_aoti._BUILD_STATE["error"])
+            t.join(15.0)
+            self.assertFalse(t.is_alive())
+            self.assertIn("已取消", las2_aoti._BUILD_STATE["error"])
+            self.assertIsNotNone(started[0].poll())
+        las2_aoti._BUILD_STOP.clear()
+
+
+@unittest.skipIf(os.name == "nt", "Windows 的命名信号量随最后一个句柄消失")
+class PosixSemaphoreTest(unittest.TestCase):
+    def test_unlinked_semaphore_keeps_working_but_leaves_no_name(self) -> None:
+        name = f"neko_test_{os.getpid()}"
+        a = stereo_backend.NamedSemaphore.create(name)
+        b = stereo_backend.NamedSemaphore.open(name)
+        a.unlink()
+        self.assertTrue(a.release())
+        self.assertTrue(b.acquire(1.0))
+        with self.assertRaises(OSError):
+            stereo_backend.NamedSemaphore.open(name)
+        a.close()
+        b.close()
 
 
 class ParentGoneTest(unittest.TestCase):

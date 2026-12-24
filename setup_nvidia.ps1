@@ -4,6 +4,7 @@
 .DESCRIPTION
   只动仓库目录里的 .venv、.venv_las、las_ckpt，不改系统 Python、不装驱动、不装 CUDA Toolkit。
   可重复运行：已装好的部分会直接跳过。下载量约 5-6 GB。
+  环境原来就在的话，改动前会把依赖清单存到 build\，并给出恢复命令。
 .PARAMETER Cuda
   cu130（默认，RTX 20 系及以上，驱动 580+）或 cu126（GTX 10 系，或驱动暂时升不了）。
 .PARAMETER Device
@@ -42,6 +43,22 @@ function Run([string]$Exe, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { Fail "命令失败（退出码 $LASTEXITCODE）：$Exe $($Arguments -join ' ')" }
 }
 
+# 依赖是就地替换的，装坏了或自检不过都不会自动复原，所以改动前先把原来的清单存下来。
+$Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+function Backup-Env([string]$Py, [string]$Name) {
+    if (-not (Test-Path $Py)) { return }
+    $lines = @(& uv pip freeze --python $Py)
+    if ($LASTEXITCODE -ne 0) { Fail "读不出 $Name 现有的依赖清单，已停止，环境没有改动。" }
+    if ($lines.Count -eq 0) { return }
+    $file = Join-Path $Root "build\$Name-before-$Stamp.txt"
+    [IO.File]::WriteAllLines($file, [string[]]$lines)
+    # torch 的 +xpu / +cuXXX 版不在 PyPI 上，恢复时要带上它自己的源。
+    $torch = $lines | Where-Object { $_ -match '^torch==[^+]+\+(\w+)' } | Select-Object -First 1
+    $index = if ($torch -match '\+(\w+)') { " --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/$($Matches[1])" } else { "" }
+    Write-Host "  原依赖清单：$file"
+    Write-Host "  想退回原环境时运行：uv pip sync --python `"$Py`"$index `"$file`""
+}
+
 Step "检查显卡与驱动"
 if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) { Fail "找不到 nvidia-smi，请先安装 NVIDIA 驱动。" }
 $gpus = @(& nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader)
@@ -53,10 +70,11 @@ if ($driver -lt $MinDriver) { Fail "驱动 $driver 太旧，$Cuda 需要 $MinDri
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { Fail "需要 uv。请先运行：winget install astral-sh.uv，然后重开终端再执行本脚本。" }
 
 Step "主后端 .venv（采集、检测、导航）"
+New-Item -ItemType Directory -Force (Join-Path $Root "build") | Out-Null
 $MainPy = Join-Path $Root ".venv\Scripts\python.exe"
+Backup-Env $MainPy "venv"
 if (-not (Test-Path $MainPy)) { Run "uv" @("venv", "--python", $PythonVersion, ".venv") }
 # 依赖以 pyproject.toml 为准，uv.lock 只用来约束版本：lock 里锁的还是旧的 opencv-python-headless，不能直接照装。
-New-Item -ItemType Directory -Force (Join-Path $Root "build") | Out-Null
 $Lock = Join-Path $Root "build\nvidia-constraints.txt"
 Run "uv" @("export", "--quiet", "--frozen", "--no-dev", "--no-emit-project", "--no-hashes", "--format", "requirements-txt", "--output-file", $Lock)
 Run "uv" @("pip", "install", "--python", $MainPy, "-r", "pyproject.toml", "-c", $Lock)
@@ -66,6 +84,7 @@ Run "uv" @("pip", "install", "--python", $MainPy, $OrtSpec)
 
 Step "双目 .venv_las（PyTorch $TorchVersion + $Cuda）"
 $LasPy = Join-Path $Root ".venv_las\Scripts\python.exe"
+Backup-Env $LasPy "venv_las"
 if (-not (Test-Path $LasPy)) { Run "uv" @("venv", "--python", $PythonVersion, ".venv_las") }
 # 带上本地版本号（+cu130），否则已装的 CPU / XPU 版会被当成「版本已满足」而跳过。
 Run "uv" @("pip", "install", "--python", $LasPy, "torch==$TorchVersion+$Cuda", "torchvision==$VisionVersion+$Cuda",
@@ -105,7 +124,7 @@ if (-not $SkipCheck) {
     Step "自检：人物检测"
     & $MainPy -m backend.gpu_selfcheck detector
     $DetectorOk = $LASTEXITCODE -eq 0
-    if (-not ($StereoOk -and $DetectorOk)) { Fail "自检没有全部通过，请把上面的输出发出来排查。" }
+    if (-not ($StereoOk -and $DetectorOk)) { Fail "自检没有全部通过，请把上面的输出发出来排查；想先退回原环境，用上面「想退回原环境时运行」那行命令。" }
 }
 
 Step "完成"

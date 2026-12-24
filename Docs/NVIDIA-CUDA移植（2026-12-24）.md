@@ -13,6 +13,9 @@ powershell -ExecutionPolicy Bypass -File .\setup_nvidia.ps1
 前提：NVIDIA 驱动 580+、已装 [uv](https://docs.astral.sh/uv/)。脚本建 `.venv`（onnxruntime-gpu）与 `.venv_las`（torch 2.14.1+cu130、triton-windows 3.8），
 下载 `las_ckpt/LAS2_M.pth` 并按 `THIRD_PARTY_NOTICES.md` 里的 SHA-256 校验，最后跑自检。GTX 10 系或驱动升不了时加 `-Cuda cu126`。
 
+环境原来就有的话，依赖是**就地替换**的，装坏了不会自动复原。脚本改动前会把原清单存到 `build\venv-before-*.txt`、
+`build\venv_las-before-*.txt`，并打印对应的恢复命令（`uv pip sync …`）。
+
 ## 2. 哪些部分和显卡有关
 
 | 模块 | 原来 | 现在 |
@@ -49,6 +52,7 @@ powershell -ExecutionPolicy Bypass -File .\setup_nvidia.ps1
 
 **编 `.pt2` 加速包（可选，实验）**：需要与 torch 同大版本的 CUDA Toolkit（cu130 → 13.x）、VS 安装器里的 C++ Clang 工具、triton-windows。
 缺什么会写在按钮提示和 `stereo_backend.aoti.toolchain_missing` 里。不编包不影响使用。
+`.pt2` 与 torch 版本绑定：换过 torch（例如 cu126 ↔ cu130）之后旧包会显示为失配，需要重编。
 
 **ARDY**：本仓库只有 HTTP 桥（`/pcvr/step`），不含服务端，桥本身与显卡无关。把 `[ardy].service_url` 指向一个实现了
 `GET /health` 与 `POST /pcvr/step`、`/pcvr/reset` 的服务即可。原作者的 `motion-service` 没有开源在这里，它的 N 卡版本需要另外取得。

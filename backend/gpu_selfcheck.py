@@ -84,7 +84,8 @@ def check_stereo(h: int, w: int, frames: int) -> bool:
     _say(True if abs(med - 24) < 2 else None,
          f"已知视差 24 px，测得中位数 {med:.2f} px" + ("" if abs(med - 24) < 2 else "（偏差偏大，请核对权重文件）"))
 
-    _say(p90 < 100, f"单帧 p50 {p50:.1f} ms / p90 {p90:.1f} ms，模式 {info['accel_mode']}（在线预算 100 ms）")
+    _say(True if p90 < 100 else None, f"单帧 p50 {p50:.1f} ms / p90 {p90:.1f} ms，模式 {info['accel_mode']}（在线预算 100 ms）"
+         + ("" if p90 < 100 else "：偏慢，先确认显卡没有被别的程序占满"))
     if info.get("compile_error"):
         _say(None, f"没有用上编译加速：{info['compile_error']}")
     if accel.type == "cuda":
