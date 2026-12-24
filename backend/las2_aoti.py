@@ -82,6 +82,7 @@ _BUILD_STATE: dict[str, Any] = {
     "size_mb": None,
     "mae": None,
     "log": [],
+    "python_exe": None,    # 这次构建用的解释器，状态视图据此判断设备
 }
 _BUILD_PROC: Any = None
 _BUILD_JOB: Any = None
@@ -588,10 +589,16 @@ def try_load_aoti_model(
 
 
 # ---- 后台按需构建管理器（供 UI 按钮调用，跑在独立 .venv_las 低优先级子进程）---------------
-def _build_view_locked(shape_hw: tuple[int, int] | None, *, ckpt_path: str | None) -> dict[str, Any]:
+def _build_view_locked(
+    shape_hw: tuple[int, int] | None, *, ckpt_path: str | None, python_exe: str | None = None,
+) -> dict[str, Any]:
     target = shape_hw or tuple(_BUILD_STATE["shape"] or (606, 1080))
-    info = inspect_aoti_package(target, ckpt_path=ckpt_path)
     st = str(_BUILD_STATE["state"] or "idle")
+    # 看哪个设备的包、缺哪套工具链，由目标解释器决定。没点名时：正在编 / 刚编失败就跟着那次构建走，
+    # 其余情况看默认解释器——运行时加载的就是它的包。
+    py = python_exe or (_BUILD_STATE.get("python_exe") if st in ("building", "failed") else None)
+    kind = installed_device_type(py)
+    info = inspect_aoti_package(target, ckpt_path=ckpt_path, device_type=kind)
     t0 = _BUILD_STATE.get("started")
     t1 = _BUILD_STATE.get("done")
     elapsed = None if t0 is None else round((t1 if t1 is not None else time.perf_counter()) - t0, 1)
@@ -599,7 +606,7 @@ def _build_view_locked(shape_hw: tuple[int, int] | None, *, ckpt_path: str | Non
     if st == "building" and not building:
         st = "ready" if info["valid"] else "failed"
     effective_state = "building" if building else ("ready" if info["valid"] else (st if st == "failed" else "idle"))
-    tc_missing = aoti_toolchain_missing()
+    tc_missing = aoti_toolchain_missing(kind, py)
     tc_ok = not tc_missing
     disabled = os.environ.get("NEKO_LAS_DISABLE") == "1"
     return {
@@ -631,10 +638,11 @@ def las2_aoti_status(
     shape_hw: tuple[int, int] | None = None,
     *,
     ckpt_path: str | None = None,
+    python_exe: str | None = None,
 ) -> dict[str, Any]:
     """查询 LAS2 AOTInductor 加速包当前状态（是否已就绪 / 是否正在后台编译 / 工具链是否可用）。"""
     with _BUILD_LOCK:
-        return _build_view_locked(shape_hw, ckpt_path=ckpt_path)
+        return _build_view_locked(shape_hw, ckpt_path=ckpt_path, python_exe=python_exe)
 
 
 def las2_aoti_build_start(
@@ -652,17 +660,17 @@ def las2_aoti_build_start(
     ckpt = os.path.abspath(ckpt_path or LAS2_CKPT)
 
     if os.environ.get("NEKO_LAS_DISABLE") == "1":
-        st = las2_aoti_status((h, w), ckpt_path=ckpt)
+        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=python_exe)
         return {"ok": False, "reason": "las2_disabled", "aoti": st}
     if not os.path.isfile(ckpt):
-        st = las2_aoti_status((h, w), ckpt_path=ckpt)
+        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=python_exe)
         return {"ok": False, "reason": "ckpt_missing", "error": f"找不到权重文件：{ckpt}", "aoti": st}
     # 设备类型与工具链都按**真正执行编包的解释器**判断：调用方可以显式指定另一个 venv。
     py = python_exe or las2_python()
     kind = installed_device_type(py)
     missing = aoti_toolchain_missing(kind, py)
     if missing:
-        st = las2_aoti_status((h, w), ckpt_path=ckpt)
+        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=python_exe)
         return {
             "ok": False,
             "reason": "oneapi_toolchain_missing" if kind == "xpu" else f"{kind}_toolchain_missing",
@@ -677,7 +685,7 @@ def las2_aoti_build_start(
         if not force:
             info = inspect_aoti_package((h, w), ckpt_path=ckpt, device_type=kind)
             if info["valid"]:
-                st = _build_view_locked((h, w), ckpt_path=ckpt)
+                st = _build_view_locked((h, w), ckpt_path=ckpt, python_exe=py)
                 return {"ok": True, "already_ready": True, "already_building": False, "aoti": st}
 
         _BUILD_STOP.clear()
@@ -694,6 +702,7 @@ def las2_aoti_build_start(
             size_mb=None,
             mae=None,
             log=[],
+            python_exe=py,
         )
         th = threading.Thread(
             target=_run_aoti_build_worker,
@@ -703,7 +712,7 @@ def las2_aoti_build_start(
         )
         _BUILD_THREAD = th
         th.start()
-        st = _build_view_locked((h, w), ckpt_path=ckpt)
+        st = _build_view_locked((h, w), ckpt_path=ckpt, python_exe=py)
         return {"ok": True, "already_building": False, "already_ready": False, "aoti": st}
 
 

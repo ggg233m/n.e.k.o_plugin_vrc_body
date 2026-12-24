@@ -1309,7 +1309,7 @@ class LAS2AOTITest(unittest.TestCase):
                 }), encoding="utf-8")
 
                 # 未显式传 force=True 且包已有效时，build_start 直接返回 already_ready，不重复起编译
-                with mock.patch.object(las2_aoti, "aoti_toolchain_available", return_value=True):
+                with mock.patch.object(las2_aoti, "aoti_toolchain_missing", return_value=[]):
                     res = las2_aoti.las2_aoti_build_start((606, 1080), force=False, ckpt_path=str(ckpt))
                 self.assertTrue(res["ok"])
                 self.assertTrue(res["already_ready"])

@@ -321,6 +321,8 @@ device = "AUTO"
 # 多半还带 Intel 核显，auto 会先选中核显）；auto 只在 OpenVINO 加速器不可用时
 # 才探测 CUDA；disabled 完全跳过。没有 onnxruntime-gpu、CUDA 或 cuDNN 时记录
 # 原因并继续回落，不影响启动，所以 Intel 机器用 prefer 也没有损失。
+# 注意 prefer 也抢在上面显式指定的 device 前：在 N 卡机器上想固定用 device 写的
+# 设备（比如把显卡让给 VRChat、检测留在 CPU），请改回 auto 或 disabled。
 onnxruntime_cuda = "prefer"
 onnxruntime_cuda_device_id = 0
 # none（默认），或显式启用降级的 OpenCV HOG 仅人形回退。

@@ -21,6 +21,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -83,6 +84,10 @@ def import_onnxruntime() -> Any:
 _ORT_CUDA_DLLS: dict[str, Any] = {}
 
 
+# Windows 路径的目录部分（可含空格），以及 POSIX 的绝对目录；网址不动。
+_DLL_DIR_RE = re.compile(r"""(?<![A-Za-z])[A-Za-z]:[\\/](?:[^\\/:*?"'<>|]+[\\/])*|(?<![\w.:/])/(?:[^\s/:"']+/)+""")
+
+
 def preload_cuda_dlls(ort: Any) -> str | None:
     """建 CUDA Session 之前先把 CUDA / cuDNN 的 DLL 拉进进程，返回诊断文本（没话说就是 None）。
 
@@ -105,8 +110,9 @@ def preload_cuda_dlls(ort: Any) -> str | None:
         with contextlib.redirect_stdout(output):
             preload()
     except Exception as exc:
-        note = f"preload_dlls: {type(exc).__name__}: {exc}"[:200]
-    text = " ".join(output.getvalue().split())
+        note = _DLL_DIR_RE.sub("", f"preload_dlls: {type(exc).__name__}: {exc}")[:200]
+    # 只留文件名：site-packages 的完整路径动辄上百字符，会把真正有用的 DLL 名挤出状态字段。
+    text = _DLL_DIR_RE.sub("", " ".join(output.getvalue().split()))
     if note is None and text:
         note = f"preload_dlls: {text}"[:200]
     _ORT_CUDA_DLLS.update(done=True, note=note)
@@ -935,7 +941,8 @@ class OpenVinoLocalDetector:
                 note = self._onnx_cuda_preload_note
                 if note and note not in message:
                     # 诊断放前面：状态里只留 300 字符，ORT 的异常正文常常就不止这么长。
-                    message = f"{note[:150]}; {message}"
+                    # 两条都放得下就都不截；放不下时至少给诊断 150 字符。
+                    message = f"{note[:max(150, 298 - len(message))]}; {message}"
                 self._record_cuda_failure(message)
             else:
                 entry = f"ONNX Runtime CPU: {message}"[:360]

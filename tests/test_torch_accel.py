@@ -200,6 +200,34 @@ class AotiPerDeviceTest(unittest.TestCase):
         self.assertEqual(seen[0], ("xpu", "xpu-python"))
         self.assertEqual(res["reason"], "oneapi_toolchain_missing")
 
+    def test_status_describes_the_requested_interpreter(self) -> None:
+        # 默认 CUDA、点名 XPU，且只有 XPU 包：响应里的 already_ready 与 aoti 必须说的是同一个包。
+        def flavor(exe: str | None = None) -> str:
+            return "xpu" if exe == "xpu-python" else "cuda"
+
+        def inspect(shape, *, device_type=None, **_kw):
+            ok = device_type == "xpu"
+            return {"valid": ok, "exists": ok, "shape": shape, "padded_shape": shape, "path": f"{device_type}.pt2",
+                    "size_mb": None, "built_at": None, "build_s": None, "torch_version": None, "format": None,
+                    "mae": None, "stale_reason": None, "device_type": device_type}
+
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_AOTI_DIR=td, NEKO_LAS_DISABLE="0"), \
+                mock.patch.dict(las2_aoti._BUILD_STATE, {"state": "idle"}), \
+                mock.patch.object(las2_aoti, "installed_device_type", side_effect=flavor), \
+                mock.patch.object(las2_aoti, "inspect_aoti_package", side_effect=inspect), \
+                mock.patch.object(las2_aoti, "aoti_toolchain_missing", return_value=[]):
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            res = las2_aoti.las2_aoti_build_start((606, 1080), ckpt_path=str(ckpt), python_exe="xpu-python")
+            default = las2_aoti.las2_aoti_status((606, 1080), ckpt_path=str(ckpt))
+            las2_aoti._BUILD_STATE.update(state="failed", python_exe="xpu-python")
+            after_failure = las2_aoti.las2_aoti_status((606, 1080), ckpt_path=str(ckpt))
+        self.assertTrue(res["already_ready"])
+        self.assertTrue(res["aoti"]["ready"])
+        self.assertEqual(res["aoti"]["device_type"], "xpu")
+        self.assertEqual(default["device_type"], "cuda")
+        self.assertEqual(after_failure["device_type"], "xpu")
+
     def test_toolkit_major_must_match_torch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "v12.8"
@@ -280,22 +308,37 @@ class OrtPreloadTest(unittest.TestCase):
         self.assertIn("cudnn64_9.dll", first or "")
         self.assertEqual(first, second)
 
-    def test_preload_note_survives_a_long_session_error(self) -> None:
+    def _cuda_error(self, error: str, printed: str) -> str:
+        """让 CUDA Session 抛 ``error``、preload 打印 ``printed``，返回状态里留下的那句话。"""
         def session(*_args, **_kw):
-            raise RuntimeError("E" * 1000)
+            raise RuntimeError(error)
 
         ort = types.SimpleNamespace(
             get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
             InferenceSession=session,
-            preload_dlls=lambda: print("Failed to load cudnn64_9.dll"),
+            preload_dlls=lambda: print(printed),
         )
         base = Path(torch_accel.PROJECT_DIR) / "models" / "person_detect_v1.3_s" / "person_detect_v1.3_s_"
+        # _ORT_IMPORT 也要隔离：不然用到的可能是别的测试缓存的 ORT，假 ORT 也会漏给后面的测试。
         with mock.patch.dict(local_perception._ORT_CUDA_DLLS, clear=True), \
+                mock.patch.dict(local_perception._ORT_IMPORT, clear=True), \
                 mock.patch.dict(os.environ, {}, clear=False), mock.patch.dict(sys.modules, {"onnxruntime": ort}):
             det = local_perception.OpenVinoLocalDetector(
                 model_path=f"{base}model.onnx", labels_path=f"{base}labels.json", onnxruntime_cuda="prefer")
-        self.assertIn("cudnn64_9.dll", det._onnx_cuda_error or "")
-        self.assertIn("RuntimeError", det._onnx_cuda_error or "")
+        return det._onnx_cuda_error or ""
+
+    def test_preload_note_survives_a_long_session_error(self) -> None:
+        text = self._cuda_error("E" * 1000, "Failed to load cudnn64_9.dll")
+        self.assertIn("cudnn64_9.dll", text)
+        self.assertIn("RuntimeError", text)
+
+    def test_preload_note_keeps_dll_name_behind_a_long_path(self) -> None:
+        folder = "C:\\Program Files\\" + "very long folder\\" * 12
+        for error in ("short", "E" * 1000):
+            with self.subTest(error=error[:5]):
+                text = self._cuda_error(error, f"Failed to load {folder}cudnn64_9.dll: Could not find module")
+                self.assertIn("Failed to load cudnn64_9.dll: Could not find module", text)
+                self.assertIn("RuntimeError", text)
 
     def test_old_onnxruntime_without_preload_is_fine(self) -> None:
         with mock.patch.dict(local_perception._ORT_CUDA_DLLS, clear=True), \
