@@ -32,6 +32,7 @@ import datetime
 import hashlib
 import json
 import os
+import signal
 import shutil
 import subprocess as _subprocess
 import sys
@@ -596,7 +597,10 @@ def _build_view_locked(
     st = str(_BUILD_STATE["state"] or "idle")
     # 看哪个设备的包、缺哪套工具链，由目标解释器决定。没点名时：正在编 / 刚编失败就跟着那次构建走，
     # 其余情况看默认解释器——运行时加载的就是它的包。
-    py = python_exe or (_BUILD_STATE.get("python_exe") if st in ("building", "failed") else None)
+    built_by = _BUILD_STATE.get("python_exe")
+    py = python_exe or (built_by if st in ("building", "failed") else None)
+    if st == "failed" and built_by and py != built_by:
+        st = "idle"          # 那是另一个解释器的失败，别把它的报错和日志安到这次头上
     kind = installed_device_type(py)
     info = inspect_aoti_package(target, ckpt_path=ckpt_path, device_type=kind)
     t0 = _BUILD_STATE.get("started")
@@ -630,7 +634,7 @@ def _build_view_locked(
         "toolchain_available": tc_ok,
         "toolchain_missing": tc_missing,
         "can_build": bool(tc_ok and not disabled and os.path.isfile(ckpt_path or LAS2_CKPT)),
-        "log": list(_BUILD_STATE.get("log") or [])[-8:],
+        "log": [] if st == "idle" else list(_BUILD_STATE.get("log") or [])[-8:],
     }
 
 
@@ -658,19 +662,19 @@ def las2_aoti_build_start(
     h, w = int(shape_hw[0]), int(shape_hw[1])
     hp, wp = padded_shape((h, w))
     ckpt = os.path.abspath(ckpt_path or LAS2_CKPT)
+    # 设备类型、工具链与返回的状态都按**真正执行编包的解释器**判断：调用方可以显式指定另一个 venv。
+    py = python_exe or las2_python()
 
     if os.environ.get("NEKO_LAS_DISABLE") == "1":
-        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=python_exe)
+        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=py)
         return {"ok": False, "reason": "las2_disabled", "aoti": st}
     if not os.path.isfile(ckpt):
-        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=python_exe)
+        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=py)
         return {"ok": False, "reason": "ckpt_missing", "error": f"找不到权重文件：{ckpt}", "aoti": st}
-    # 设备类型与工具链都按**真正执行编包的解释器**判断：调用方可以显式指定另一个 venv。
-    py = python_exe or las2_python()
     kind = installed_device_type(py)
     missing = aoti_toolchain_missing(kind, py)
     if missing:
-        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=python_exe)
+        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=py)
         return {
             "ok": False,
             "reason": "oneapi_toolchain_missing" if kind == "xpu" else f"{kind}_toolchain_missing",
@@ -716,15 +720,20 @@ def las2_aoti_build_start(
         return {"ok": True, "already_building": False, "already_ready": False, "aoti": st}
 
 
-def _kill_build_tree(proc: Any) -> None:
+def _kill_build_tree(proc: Any, *, wait_s: float = 5.0) -> None:
     """杀掉编包进程整棵树，让阻塞在 ``readline`` 上的读线程醒来。
 
     只 ``proc.kill()`` 不够：Windows 上它是 venv 启动器，真正干活的解释器是它的子进程，
-    仍握着 stderr 写端，管道不会 EOF。
+    仍握着 stderr 写端，管道不会 EOF。POSIX 上握着它的是编译池子进程，所以编包进程自成一组
+    （``start_new_session``），这里整组结束。
     """
     from .stereo_backend import _kill_tree
+    if os.name != "nt":
+        with contextlib.suppress(Exception):
+            if os.getpgid(int(proc.pid)) == int(proc.pid):      # 不是组长就别动，免得误伤自己这组
+                os.killpg(int(proc.pid), signal.SIGKILL)
     with contextlib.suppress(Exception):
-        _kill_tree(int(proc.pid), wait_s=5.0)
+        _kill_tree(int(proc.pid), wait_s=wait_s)
     with contextlib.suppress(Exception):
         proc.kill()
 
@@ -769,6 +778,7 @@ def _run_aoti_build_worker(
             stdout=_subprocess.DEVNULL,
             stderr=_subprocess.PIPE,
             creationflags=creationflags,
+            start_new_session=os.name != "nt",
         )
         # 用 Job Object (KILL_ON_JOB_CLOSE) 兜底：后端退出或取消构建时连带 16 个编译池子进程一起清光。
         from .stereo_backend import _job_for_pid
@@ -862,11 +872,8 @@ def _cleanup_build_handles(proc: Any, job: Any) -> None:
                     from .stereo_backend import _kernel32
                     _kernel32(ctypes).CloseHandle(job)
                 job = None
+            _kill_build_tree(proc, wait_s=2.0)
             with contextlib.suppress(Exception):
-                from .stereo_backend import _kill_tree
-                _kill_tree(int(proc.pid), wait_s=2.0)
-            with contextlib.suppress(Exception):
-                proc.kill()
                 proc.wait(timeout=1.0)
     if job is not None:
         with contextlib.suppress(Exception):

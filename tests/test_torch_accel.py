@@ -228,6 +228,28 @@ class AotiPerDeviceTest(unittest.TestCase):
         self.assertEqual(default["device_type"], "cuda")
         self.assertEqual(after_failure["device_type"], "xpu")
 
+    def test_rejection_is_not_mixed_with_another_interpreters_failure(self) -> None:
+        # 上次点名 XPU 编包失败，这次用默认 CUDA 被拒：设备、缺失清单、报错都只能说 CUDA 的事。
+        def flavor(exe: str | None = None) -> str:
+            return "xpu" if exe == "xpu-python" else "cuda"
+
+        failed = {"state": "failed", "python_exe": "xpu-python", "error": "xpu boom", "log": ["xpu log"],
+                  "started": 1.0, "done": 2.0}
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_AOTI_DIR=td, NEKO_LAS_DISABLE="0"), \
+                mock.patch.dict(las2_aoti._BUILD_STATE, failed), \
+                mock.patch.object(las2_aoti, "installed_device_type", side_effect=flavor), \
+                mock.patch.object(las2_aoti, "aoti_toolchain_missing", side_effect=lambda kind, _exe: [kind]):
+            ckpt = Path(td) / "w.pth"
+            missing_ckpt = las2_aoti.las2_aoti_build_start((606, 1080), ckpt_path=str(ckpt))
+            ckpt.write_bytes(b"w")
+            res = las2_aoti.las2_aoti_build_start((606, 1080), ckpt_path=str(ckpt))
+            same = las2_aoti.las2_aoti_status((606, 1080), ckpt_path=str(ckpt))
+        self.assertEqual(res["reason"], "cuda_toolchain_missing")
+        for view in (res["aoti"], missing_ckpt["aoti"]):
+            self.assertEqual((view["device_type"], view["toolchain_missing"]), ("cuda", ["cuda"]))
+            self.assertEqual((view["error"], view["log"], view["elapsed_s"]), (None, [], None))
+        self.assertEqual((same["device_type"], same["error"]), ("xpu", "xpu boom"))
+
     def test_toolkit_major_must_match_torch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "v12.8"
@@ -259,7 +281,11 @@ class AotiPerDeviceTest(unittest.TestCase):
         def silent_child(args, **kw):
             if "backend.las2_aoti" not in args:      # Windows 上收尸要起 taskkill，放行
                 return real_popen(args, **kw)
-            return real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kw)
+            # 再起一个孙进程，像编译池那样握着 stderr 写端：只杀直接子进程的话管道不会 EOF。
+            code = ("import subprocess, sys, time\n"
+                    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'])\n"
+                    "time.sleep(60)\n")
+            return real_popen([sys.executable, "-c", code], **kw)
 
         with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cpu", NEKO_LAS_AOTI_DIR=td), \
                 mock.patch.object(las2_aoti, "_BUILD_MIN_TIMEOUT_S", 1.0), \
