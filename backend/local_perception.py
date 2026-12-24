@@ -934,7 +934,8 @@ class OpenVinoLocalDetector:
             if use_cuda:
                 note = self._onnx_cuda_preload_note
                 if note and note not in message:
-                    message = f"{message}; {note}"
+                    # 诊断放前面：状态里只留 300 字符，ORT 的异常正文常常就不止这么长。
+                    message = f"{note[:150]}; {message}"
                 self._record_cuda_failure(message)
             else:
                 entry = f"ONNX Runtime CPU: {message}"[:360]

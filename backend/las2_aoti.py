@@ -416,13 +416,13 @@ def find_clang_cl() -> str | None:
     return next((p for p in cands if os.path.isfile(p)), None)
 
 
-def aoti_toolchain_missing(device_type: str | None = None) -> list[str]:
-    """编包还缺什么（给人看的清单）；空列表 = 可以编。"""
-    kind = device_type or installed_device_type()
+def aoti_toolchain_missing(device_type: str | None = None, python_exe: str | None = None) -> list[str]:
+    """编包还缺什么（给人看的清单）；空列表 = 可以编。``python_exe`` 为空 = 默认 LAS2 解释器。"""
+    kind = device_type or installed_device_type(python_exe)
     if kind == "cuda":
         if os.environ.get("NEKO_LAS_SKIP_CUDA_TOOLKIT") == "1":
             return ["CUDA Toolkit（被 NEKO_LAS_SKIP_CUDA_TOOLKIT=1 屏蔽）"]
-        py = las2_python()
+        py = python_exe or las2_python()
         _kind, cuda_ver = torch_build_of(py)
         missing = []
         if find_cuda_toolkit(cuda_ver) is None:
@@ -476,7 +476,7 @@ def _capture_oneapi_env() -> dict[str, str]:
     return dict(captured)
 
 
-def aoti_build_env() -> dict[str, str]:
+def aoti_build_env(python_exe: str | None = None) -> dict[str, str]:
     """组装 AOTInductor 打包子进程环境：该后端的编译器 + 独立临时目录。
 
     * XPU：oneAPI setvars + ``CXX=icx-cl``；
@@ -485,7 +485,7 @@ def aoti_build_env() -> dict[str, str]:
     env = dict(os.environ)
     for key in _XPU_POLICY_ONLY_ENV:
         env.pop(key, None)
-    kind = installed_device_type()
+    kind = installed_device_type(python_exe)
     cxx = os.environ.get("NEKO_LAS_AOTI_CXX")
     if kind == "xpu":
         oneapi = _capture_oneapi_env()
@@ -503,7 +503,7 @@ def aoti_build_env() -> dict[str, str]:
                 env, {"PATH": os.path.dirname(clang) + os.pathsep + env.get(path_key, "")})
             cxx = "clang-cl"
     if kind == "cuda":
-        home = find_cuda_toolkit(torch_build_of(las2_python())[1])
+        home = find_cuda_toolkit(torch_build_of(python_exe or las2_python())[1])
         if home:
             merge_env_case_insensitive(env, {"CUDA_HOME": home, "CUDA_PATH": home})
         # 与运行时子进程（stereo_backend._las2_env）同一编号口径，否则多卡机器上 cuda:N 会指到另一块卡。
@@ -657,13 +657,16 @@ def las2_aoti_build_start(
     if not os.path.isfile(ckpt):
         st = las2_aoti_status((h, w), ckpt_path=ckpt)
         return {"ok": False, "reason": "ckpt_missing", "error": f"找不到权重文件：{ckpt}", "aoti": st}
-    if not aoti_toolchain_available():
+    # 设备类型与工具链都按**真正执行编包的解释器**判断：调用方可以显式指定另一个 venv。
+    py = python_exe or las2_python()
+    kind = installed_device_type(py)
+    missing = aoti_toolchain_missing(kind, py)
+    if missing:
         st = las2_aoti_status((h, w), ckpt_path=ckpt)
-        kind = installed_device_type()
         return {
             "ok": False,
             "reason": "oneapi_toolchain_missing" if kind == "xpu" else f"{kind}_toolchain_missing",
-            "error": "无法编译 .pt2 加速包，缺少：" + "、".join(aoti_toolchain_missing(kind)),
+            "error": "无法编译 .pt2 加速包，缺少：" + "、".join(missing),
             "aoti": st,
         }
 
@@ -672,7 +675,7 @@ def las2_aoti_build_start(
             st = _build_view_locked((h, w), ckpt_path=ckpt)
             return {"ok": True, "already_building": True, "aoti": st}
         if not force:
-            info = inspect_aoti_package((h, w), ckpt_path=ckpt)
+            info = inspect_aoti_package((h, w), ckpt_path=ckpt, device_type=kind)
             if info["valid"]:
                 st = _build_view_locked((h, w), ckpt_path=ckpt)
                 return {"ok": True, "already_ready": True, "already_building": False, "aoti": st}
@@ -692,7 +695,6 @@ def las2_aoti_build_start(
             mae=None,
             log=[],
         )
-        py = python_exe or las2_python()
         th = threading.Thread(
             target=_run_aoti_build_worker,
             name="las2-aoti-build",
@@ -726,7 +728,8 @@ def _run_aoti_build_worker(
 ) -> None:
     global _BUILD_PROC, _BUILD_JOB
     h, w = shape_hw
-    pt2_path, meta_path = aoti_package_path((h, w), ckpt_path=ckpt_path)
+    kind = installed_device_type(python_exe)
+    pt2_path, meta_path = aoti_package_path((h, w), ckpt_path=ckpt_path, device_type=kind)
     spec = {
         "h": h,
         "w": w,
@@ -741,7 +744,7 @@ def _run_aoti_build_worker(
     timed_out = threading.Event()
     log_ring: collections.deque[str] = collections.deque(maxlen=40)
     try:
-        env = aoti_build_env()
+        env = aoti_build_env(python_exe)
         if _BUILD_STOP.is_set():
             raise RuntimeError("构建已取消")
         creationflags = 0
@@ -806,7 +809,7 @@ def _run_aoti_build_worker(
         if rc != 0:
             tail = " | ".join(list(log_ring)[-3:]) if log_ring else f"rc={rc}"
             raise RuntimeError(f"AOTI 编译子进程失败（rc={rc}）：{tail}")
-        info = inspect_aoti_package((h, w), ckpt_path=ckpt_path)
+        info = inspect_aoti_package((h, w), ckpt_path=ckpt_path, device_type=kind)
         if not info["valid"]:
             raise RuntimeError(f"AOTI 打包产物校验未通过：{info.get('stale_reason') or 'missing'}")
         with _BUILD_LOCK:

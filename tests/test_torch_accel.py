@@ -180,6 +180,26 @@ class AotiPerDeviceTest(unittest.TestCase):
         self.assertFalse(res["aoti"]["can_build"])
         self.assertTrue(res["aoti"]["toolchain_missing"])
 
+    def test_explicit_interpreter_decides_device_and_toolchain(self) -> None:
+        # 默认解释器是 CUDA 版、但调用方点名用另一个 XPU 环境编包：必须按后者判断。
+        def flavor(exe: str | None = None) -> str:
+            return "xpu" if exe == "xpu-python" else "cuda"
+
+        seen: list[tuple] = []
+
+        def missing(kind: str | None = None, exe: str | None = None) -> list[str]:
+            seen.append((kind, exe))
+            return ["x"]
+
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_AOTI_DIR=td, NEKO_LAS_DISABLE="0"), \
+                mock.patch.object(las2_aoti, "installed_device_type", side_effect=flavor), \
+                mock.patch.object(las2_aoti, "aoti_toolchain_missing", side_effect=missing):
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            res = las2_aoti.las2_aoti_build_start((606, 1080), ckpt_path=str(ckpt), python_exe="xpu-python")
+        self.assertEqual(seen[0], ("xpu", "xpu-python"))
+        self.assertEqual(res["reason"], "oneapi_toolchain_missing")
+
     def test_toolkit_major_must_match_torch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "v12.8"
@@ -259,6 +279,23 @@ class OrtPreloadTest(unittest.TestCase):
         self.assertEqual(len(count), 1)
         self.assertIn("cudnn64_9.dll", first or "")
         self.assertEqual(first, second)
+
+    def test_preload_note_survives_a_long_session_error(self) -> None:
+        def session(*_args, **_kw):
+            raise RuntimeError("E" * 1000)
+
+        ort = types.SimpleNamespace(
+            get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            InferenceSession=session,
+            preload_dlls=lambda: print("Failed to load cudnn64_9.dll"),
+        )
+        base = Path(torch_accel.PROJECT_DIR) / "models" / "person_detect_v1.3_s" / "person_detect_v1.3_s_"
+        with mock.patch.dict(local_perception._ORT_CUDA_DLLS, clear=True), \
+                mock.patch.dict(os.environ, {}, clear=False), mock.patch.dict(sys.modules, {"onnxruntime": ort}):
+            det = local_perception.OpenVinoLocalDetector(
+                model_path=f"{base}model.onnx", labels_path=f"{base}labels.json", onnxruntime_cuda="prefer")
+        self.assertIn("cudnn64_9.dll", det._onnx_cuda_error or "")
+        self.assertIn("RuntimeError", det._onnx_cuda_error or "")
 
     def test_old_onnxruntime_without_preload_is_fine(self) -> None:
         with mock.patch.dict(local_perception._ORT_CUDA_DLLS, clear=True), \
