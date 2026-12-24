@@ -52,7 +52,8 @@ powershell -ExecutionPolicy Bypass -File .\setup_nvidia.ps1
 
 **编 `.pt2` 加速包（可选，实验）**：需要与 torch 同大版本的 CUDA Toolkit（cu130 → 13.x）、VS 安装器里的 C++ Clang 工具、triton-windows。
 缺什么会写在按钮提示和 `stereo_backend.aoti.toolchain_missing` 里。不编包不影响使用。
-`.pt2` 与 torch 版本绑定：换过 torch（例如 cu126 ↔ cu130）之后旧包会显示为失配，需要重编。
+`.pt2` 与 torch 版本绑定：换过 torch（例如 cu126 ↔ cu130）之后旧包会显示为失配，需要重编；
+两者同名，重编会覆盖旧包，所以之后再退回原来的 torch 也要重编一次。XPU 的包单独命名，不受影响。
 
 **ARDY**：本仓库只有 HTTP 桥（`/pcvr/step`），不含服务端，桥本身与显卡无关。把 `[ardy].service_url` 指向一个实现了
 `GET /health` 与 `POST /pcvr/step`、`/pcvr/reset` 的服务即可。原作者的 `motion-service` 没有开源在这里，它的 N 卡版本需要另外取得。

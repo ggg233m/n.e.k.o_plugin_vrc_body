@@ -78,8 +78,9 @@ if (-not (Test-Path $MainPy)) { Run "uv" @("venv", "--python", $PythonVersion, "
 $Lock = Join-Path $Root "build\nvidia-constraints.txt"
 Run "uv" @("export", "--quiet", "--frozen", "--no-dev", "--no-emit-project", "--no-hashes", "--format", "requirements-txt", "--output-file", $Lock)
 Run "uv" @("pip", "install", "--python", $MainPy, "-r", "pyproject.toml", "-c", $Lock)
-# CPU 版与 GPU 版共用同一个 onnxruntime 目录，并存会互相覆盖，必须先卸掉。没装时 uv 只给提示。
-& uv pip uninstall --python $MainPy onnxruntime
+# CPU 版与 GPU 版共用同一个 onnxruntime 目录，并存会互相覆盖，必须先卸掉。没装时 uv 只给提示、仍返回 0；
+# 返回非 0 是真没卸干净（多半是后端还开着、文件被占用），不能接着往上装。
+Run "uv" @("pip", "uninstall", "--python", $MainPy, "onnxruntime")
 Run "uv" @("pip", "install", "--python", $MainPy, $OrtSpec)
 
 Step "双目 .venv_las（PyTorch $TorchVersion + $Cuda）"

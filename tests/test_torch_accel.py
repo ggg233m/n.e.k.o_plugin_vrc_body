@@ -255,6 +255,15 @@ class AotiPerDeviceTest(unittest.TestCase):
             self.assertEqual((view["error"], view["log"], view["elapsed_s"]), (None, [], None))
         self.assertEqual((named["device_type"], named["error"], named["log"]), ("xpu", "xpu boom", ["xpu log"]))
 
+    def test_same_interpreter_spelled_differently_is_still_the_same_build(self) -> None:
+        exe = os.path.join(os.getcwd(), "venv", "python")
+        failed = {"state": "failed", "python_exe": exe, "error": "boom", "started": 1.0, "done": 2.0}
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cpu", NEKO_LAS_AOTI_DIR=td), \
+                mock.patch.dict(las2_aoti._BUILD_STATE, failed):
+            for other in (os.path.join("venv", "python"), os.path.join("venv", "..", "venv", "python")):
+                with self.subTest(other=other):
+                    self.assertEqual(las2_aoti.las2_aoti_status((64, 64), python_exe=other)["error"], "boom")
+
     def test_package_from_another_torch_is_not_reported_ready(self) -> None:
         # cu126 / cu130 的包同名：换过 torch 后 worker 会拒绝旧包，状态和「已就绪」判断必须跟它一致。
         with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td), \
@@ -327,15 +336,20 @@ class AotiPerDeviceTest(unittest.TestCase):
                     target=las2_aoti._run_aoti_build_worker, daemon=True,
                     args=((64, 64), str(ckpt), sys.executable, limit_s))
                 las2_aoti._BUILD_THREAD.start()
-                deadline = time.monotonic() + 15.0
-                while not beat.exists() and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                self.assertTrue(beat.exists(), "测试用的孙进程没起来")
-                yield las2_aoti._BUILD_THREAD
-                size = beat.stat().st_size
-                time.sleep(0.5)
-                self.assertEqual(beat.stat().st_size, size, "孙进程还活着")
-            las2_aoti._BUILD_STOP.clear()
+                try:
+                    deadline = time.monotonic() + 15.0
+                    while not beat.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(beat.exists(), "测试用的孙进程没起来")
+                    yield las2_aoti._BUILD_THREAD
+                    size = beat.stat().st_size
+                    time.sleep(0.5)
+                    self.assertEqual(beat.stat().st_size, size, "孙进程还活着")
+                finally:
+                    # 断言失败也要收干净：否则构建线程会在补丁撤掉之后改真的 _BUILD_STATE，连累后面的测试。
+                    las2_aoti.stop_las2_aoti_build()
+                    las2_aoti._BUILD_THREAD.join(10.0)
+                    las2_aoti._BUILD_STOP.clear()
 
     def test_silent_build_child_times_out_and_whole_tree_dies(self) -> None:
         with self._stuck_build(limit_s=2.0) as thread:
@@ -385,11 +399,16 @@ class AotiPerDeviceTest(unittest.TestCase):
             t = threading.Thread(target=las2_aoti._run_aoti_build_worker, daemon=True,
                                  args=((64, 64), str(ckpt), sys.executable, 60.0))
             t.start()
-            t.join(15.0)
-            self.assertFalse(t.is_alive())
-            self.assertIn("已取消", las2_aoti._BUILD_STATE["error"])
-            self.assertIsNotNone(started[0].poll())
-        las2_aoti._BUILD_STOP.clear()
+            try:
+                t.join(15.0)
+                self.assertFalse(t.is_alive())
+                self.assertIn("已取消", las2_aoti._BUILD_STATE["error"])
+                self.assertIsNotNone(started[0].poll())
+            finally:
+                for proc in started:
+                    proc.kill()
+                t.join(10.0)
+                las2_aoti._BUILD_STOP.clear()
 
 
 @unittest.skipIf(os.name == "nt", "Windows 的命名信号量随最后一个句柄消失")

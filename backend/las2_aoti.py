@@ -595,6 +595,11 @@ def _inspect_for(shape_hw: tuple[int, int], *, ckpt_path: str | None, python_exe
                                 expected_torch_version=torch_version_of(python_exe))
 
 
+def _same_python(a: str, b: str) -> bool:
+    """同一个解释器可能有不同写法（大小写、分隔符、相对路径）；只用于比较，不改实际执行的路径。"""
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
 def _build_view_locked(
     shape_hw: tuple[int, int] | None, *, ckpt_path: str | None, python_exe: str | None = None,
 ) -> dict[str, Any]:
@@ -604,7 +609,8 @@ def _build_view_locked(
     """
     target = shape_hw or tuple(_BUILD_STATE["shape"] or (606, 1080))
     py = python_exe or las2_python()
-    st = str(_BUILD_STATE["state"] or "idle") if _BUILD_STATE.get("python_exe") in (None, py) else "idle"
+    built_by = _BUILD_STATE.get("python_exe")
+    st = str(_BUILD_STATE["state"] or "idle") if built_by is None or _same_python(built_by, py) else "idle"
     kind = installed_device_type(py)
     info = _inspect_for(target, ckpt_path=ckpt_path, python_exe=py, device_type=kind)
     t0 = _BUILD_STATE.get("started")

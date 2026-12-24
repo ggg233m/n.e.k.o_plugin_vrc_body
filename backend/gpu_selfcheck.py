@@ -81,8 +81,9 @@ def check_stereo(h: int, w: int, frames: int) -> bool:
     _say(good, f"半精度与单精度的平均差 {mae:.4f} px（要求 < 0.5）")
 
     med = float(np.median(disp[:, 64:]))
-    _say(True if abs(med - 24) < 2 else None,
-         f"已知视差 24 px，测得中位数 {med:.2f} px" + ("" if abs(med - 24) < 2 else "（偏差偏大，请核对权重文件）"))
+    good = abs(med - 24) < 2          # 上一项比的是同一网络的两种精度，查不出两边一起错；这里对真值
+    ok &= good
+    _say(good, f"已知视差 24 px，测得中位数 {med:.2f} px" + ("" if good else "（要求偏差 < 2，请核对权重文件）"))
 
     _say(True if p90 < 100 else None, f"单帧 p50 {p50:.1f} ms / p90 {p90:.1f} ms，模式 {info['accel_mode']}（在线预算 100 ms）"
          + ("" if p90 < 100 else "：偏慢，先确认显卡没有被别的程序占满"))
