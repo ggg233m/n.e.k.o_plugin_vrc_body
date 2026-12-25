@@ -316,13 +316,24 @@ class AotiPerDeviceTest(unittest.TestCase):
 
     def test_cuda_device_arch_follows_requested_index_and_pci_order(self) -> None:
         with mock.patch.object(torch_accel, "_probe_cuda_caps", return_value=("sm_86", "sm_89")):
-            with env(NEKO_LAS_DEVICE=None, CUDA_DEVICE_ORDER=None):
+            with env(NEKO_LAS_DEVICE=None, CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES=None):
                 self.assertEqual(torch_accel.cuda_device_arch(), "sm_86")
-            with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER=None):
+            with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES=None):
                 self.assertEqual(torch_accel.cuda_device_arch(), "sm_89")
-            with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER="FASTEST_FIRST"):
+            with env(NEKO_LAS_DEVICE="cuda:0", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES="1,0"):
+                self.assertEqual(torch_accel.cuda_device_arch(), "sm_89")
+            with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES="1,0"):
+                self.assertEqual(torch_accel.cuda_device_arch(), "sm_86")
+            with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES="1"):
                 self.assertIsNone(torch_accel.cuda_device_arch())
-            with env(NEKO_LAS_DEVICE="xpu", CUDA_DEVICE_ORDER=None):
+            for unmappable in ("", "GPU-1234", "0,-1", "0,5", "0,0"):
+                with self.subTest(cvd=unmappable), env(
+                    NEKO_LAS_DEVICE="cuda:0", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES=unmappable
+                ):
+                    self.assertIsNone(torch_accel.cuda_device_arch())
+            with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER="FASTEST_FIRST", CUDA_VISIBLE_DEVICES=None):
+                self.assertIsNone(torch_accel.cuda_device_arch())
+            with env(NEKO_LAS_DEVICE="xpu", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES=None):
                 self.assertIsNone(torch_accel.cuda_device_arch())
 
     def test_compile_threads_follow_the_requested_interpreter(self) -> None:

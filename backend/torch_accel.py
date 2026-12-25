@@ -182,6 +182,31 @@ def _probe_cuda_caps() -> tuple[str, ...]:
     return res
 
 
+def _visible_cuda_physical_index(logical_idx: int, total: int) -> int | None:
+    """按 ``CUDA_VISIBLE_DEVICES`` 把逻辑卡号映成物理卡号；无法可靠映射时返回 None。"""
+    if logical_idx < 0:
+        return None
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return logical_idx if logical_idx < total else None
+    raw = raw.strip()
+    if not raw:
+        return None
+    phys_list: list[int] = []
+    seen: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok.isdigit():
+            # 含 UUID / MIG / 负数 / 非法项时不猜测物理序号，交由运行时 torch 实测架构。
+            return None
+        pid = int(tok)
+        if not (0 <= pid < total) or pid in seen:
+            return None
+        seen.add(pid)
+        phys_list.append(pid)
+    return phys_list[logical_idx] if logical_idx < len(phys_list) else None
+
+
 def cuda_device_arch(index: int | None = None) -> str | None:
     """主后端视角（不 import torch）获取目标 CUDA 设备的 SM 架构（如 ``sm_86``）。"""
     order = (os.environ.get("CUDA_DEVICE_ORDER") or "PCI_BUS_ID").strip().upper()
@@ -198,7 +223,8 @@ def cuda_device_arch(index: int | None = None) -> str | None:
     else:
         idx = int(index)
     caps = _probe_cuda_caps()
-    return caps[idx] if 0 <= idx < len(caps) else None
+    phys = _visible_cuda_physical_index(idx, len(caps))
+    return caps[phys] if phys is not None else None
 
 
 def installed_device_type(python_exe: str | None = None) -> str:
