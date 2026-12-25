@@ -91,7 +91,9 @@ def test_rest_tpose_anatomical_positions_and_index_hand_basis():
     for fbt_dev in ("hip", "left_foot", "right_foot"):
         assert np.allclose(f0.devices[fbt_dev].position, nf.devices[fbt_dev].position, atol=1e-4), fbt_dev
     assert abs(f0.devices["left_controller"].position[0] + f0.devices["right_controller"].position[0]) < 1e-6
-    assert f0.devices["right_controller"].position[0] > 0.75
+    # 动作臂展随 1.22 倍肩掌距离计算，校准姿势仍为 136 cm。
+    assert f0.devices["right_controller"].position[0] == pytest.approx(.74391, abs=.0001)
+    assert nf.devices["right_controller"].position[0] == pytest.approx(.68)
     assert 1.12 <= f0.devices["right_controller"].position[1] <= 1.22  # level with anime avatar shoulders (~1.16 m)
     assert abs(f0.devices["right_controller"].position[2]) < 0.03  # zero artificial forward bias
 
@@ -125,6 +127,22 @@ def test_rest_tpose_anatomical_positions_and_index_hand_basis():
     mrd = _quat_to_mat(fd.devices["right_controller"].rotation)
     assert np.allclose(mld @ np.asarray(_vmd_bake._NEUTRAL_INDEX_LEFT), [0.0, -1.0, 0.0], atol=1e-4)
     assert np.allclose(mrd @ np.asarray(_vmd_bake._NEUTRAL_INDEX_RIGHT), [0.0, -1.0, 0.0], atol=1e-4)
+
+
+@pytest.mark.parametrize("side,wrist", [("left", 16), ("right", 10)])
+def test_palm_follows_wrist_in_rotated_forearm_space(side, wrist):
+    target = ArdyRetargeter(BodyProfile(height_m=1.50))
+    rots, roots, headings = _rest_pose(frames=2, heading_deg=42.)
+    rots[:, wrist - 1] = _ry(35.)
+    rots[1, wrist] = _rz(60.)
+    frames = target.retarget_arrays(rots, roots, headings, stabilize_mode="off")
+    dev = side + "_controller"
+    shift = np.subtract(frames[1].devices[dev].position, frames[0].devices[dev].position)
+    forearm = CORE27_NEUTRAL_JOINTS[wrist] - CORE27_NEUTRAL_JOINTS[wrist - 1]
+    expected = _ry(180.) @ _ry(35.) @ (_rz(60.) - np.eye(3)) @ forearm
+    assert np.allclose(shift, expected * .21 * 1.22 * target._scale)
+    for other in set(DEVICE_IDS) - {dev}:
+        assert frames[0].devices[other].position == pytest.approx(frames[1].devices[other].position)
 
 
 def test_preserve_relative_yaw_allows_in_place_spin_without_owl_neck():
@@ -215,6 +233,85 @@ def test_root_lock_invariance_under_world_translation_and_heading():
     for dev in DEVICE_IDS:
         assert np.allclose(f0.devices[dev].position, f1.devices[dev].position, atol=1e-5), dev
         assert _quat_angle_deg(f0.devices[dev].rotation, f1.devices[dev].rotation) < 1e-3, dev
+
+
+@pytest.mark.parametrize("course,with_heading", [(0., True), (179., True), (-68., False)])
+def test_straight_walk_keeps_sway_and_twist_out_of_velocity(course, with_heading):
+    from neko_anyadance_body.backend.ardy_retarget import compute_local_root_velocities
+
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    rots, roots, headings = _rest_pose(5, course, (12., 6.))
+    twist = [0., 6., 0., -6., 0.]
+    rots[:, 0] = [_ry(course + a) for a in twist]
+    headings = (headings + np.radians(twist) + math.pi) % (2 * math.pi) - math.pi
+    progress = [0., .06, .14, .27, .42]
+    sway = [0., .03, 0., -.03, 0.]
+    roots += np.column_stack((sway, np.zeros(5), progress)) @ _ry(course).T
+    anchors = []
+    frames = target.retarget_arrays(
+        rots, roots, headings if with_heading else None, stabilize_mode="walking", out_anchors=anchors,
+    )
+    velocities = np.array(compute_local_root_velocities(anchors, scale=target._scale))
+    assert np.allclose(velocities[:, 1], 0.)
+    assert velocities[[0, -1], 0] == pytest.approx(np.array([.06, .15]) * 20 * target._scale)
+    for i, frame in enumerate(frames):
+        assert np.allclose(_quat_to_mat(frame.devices["hip"].rotation), _ry(twist[i]))
+        assert np.allclose(anchors[i][1], roots[0, [0, 2]] + _ry(course)[[0, 2], 2] * progress[i])
+    assert frames[1].devices["hip"].position[0] < -.015
+    assert frames[3].devices["hip"].position[0] > .015
+
+
+def test_straight_walk_branch_preserves_subcentimeter_sway_and_small_course_change():
+    from neko_anyadance_body.backend.ardy_retarget import rotate_frame_yaw
+
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    rots, roots, headings = _rest_pose(12, heading_deg=6.)
+    roots[:, 2] = np.linspace(0., .9, 12)
+    roots[5, 0] = .003
+    anchors = []
+    frames = target.retarget_arrays(rots, roots, headings, stabilize_mode="walking", out_anchors=anchors)
+    # 预取从第 5 帧分支。新段首帧保持原姿态，行进方向仅偏转 0.7°。
+    heading, origin = anchors[5]
+    roots2 = roots[5] + np.linspace(0., .9, 12)[:, None] * _ry(.7)[:, 2]
+    handoff, next_anchors = [], []
+    continued = target.retarget_arrays(
+        rots, roots2, headings, stabilize_mode="walking",
+        anchor_heading_rad=heading, anchor_origin_xz=origin,
+        out_yaw_handoff=handoff, out_anchors=next_anchors,
+    )
+    assert handoff == pytest.approx([math.radians(.7)])
+    start = rotate_frame_yaw(continued[0], handoff[0])
+    for dev in DEVICE_IDS:
+        assert np.allclose(start.devices[dev].position, frames[5].devices[dev].position, atol=1e-5)
+        assert _quat_angle_deg(start.devices[dev].rotation, frames[5].devices[dev].rotation) < 1e-3
+    assert np.allclose(next_anchors[-1][1], roots2[-1, [0, 2]])
+
+
+@pytest.mark.parametrize("case", ["side", "back", "bend", "reverse", "turn", "short", "explicit", "brake"])
+def test_only_ordinary_straight_walk_uses_path_projection(case):
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    rots, roots, headings = _rest_pose(5)
+    roots[:, 2] = np.linspace(0., .8, 5)
+    roots[2, 0] = .02
+    if case == "side":
+        roots[:, [0, 2]] = roots[:, [2, 0]]
+    elif case == "back":
+        roots[:, 2] *= -1
+    elif case == "bend":
+        roots[2, 0] = .18
+    elif case == "reverse":
+        roots[2, 2] = .05
+    elif case == "turn":
+        headings[-1] = math.radians(35.)
+    elif case == "short":
+        roots[:, 2] *= .2
+    anchors = []
+    target.retarget_arrays(
+        rots, roots, headings, stabilize_mode="walking", out_anchors=anchors,
+        preserve_gait=case != "explicit", is_braking=case == "brake",
+    )
+    assert np.allclose([origin for _, origin in anchors], roots[:, [0, 2]])
+    assert np.allclose([angle for angle, _ in anchors], headings)
 
 
 def test_head_rotation_axis_signs_match_anyadance():
@@ -681,6 +778,80 @@ def test_lying_flat_zero_turntable_spin_and_atomic_yaw_handoff_invariance():
         if next_mode == "idle":
             world_end = rotate_frame_yaw(fn[-1], ho_n[0])
             assert _quat_angle_deg(world_after.devices["hip"].rotation, world_end.devices["hip"].rotation) < 1e-3
+
+
+@pytest.mark.parametrize("distance", [.14, .15, .18, .22, .30])
+def test_navigation_idle_preserves_planted_feet_across_chunks(distance):
+    """双脚没有移动时，继承位置不应触发回中或半径收缩。"""
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    pose = _rest_pose(frames=40)
+    origin = (0., -distance)
+    for _ in range(3):
+        anchors = []
+        frames = target.retarget_arrays(
+            *pose, navigation_settle=True, anchor_origin_xz=origin, out_anchors=anchors,
+        )
+        for foot in ("left_foot", "right_foot"):
+            pos = frames[0].devices[foot].position
+            assert all(math.dist(f.devices[foot].position, pos) < 1e-8 for f in frames)
+        assert all(a[1] == pytest.approx(origin) for a in anchors)
+        origin = anchors[-1][1]
+    # 新起步仍能把偏移随行走接走，原本的普通待机规则也不变。
+    walking = []
+    target.retarget_arrays(*pose, stabilize_mode="walking", anchor_origin_xz=origin, out_anchors=walking)
+    assert walking[-1][1] == pytest.approx((0., 0.))
+    if distance > .14:
+        ordinary = target.retarget_arrays(*pose, anchor_origin_xz=origin)
+        assert math.dist(ordinary[0].devices["hip"].position, ordinary[-1].devices["hip"].position) > .1
+
+
+@pytest.mark.parametrize("contacts", [True, False])
+def test_navigation_brake_waits_through_gait_valley(contacts):
+    """骨盆短暂停顿后还有最后一步，落地后的小幅重心变化留在局部空间。"""
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    rots, roots, hdgs = _rest_pose(frames=26)
+    roots[:, 2] = np.interp(np.arange(26), [0, 3, 8, 14, 25], [0., .15, .15, .45, .485])
+    weights = np.ones((26, 4)) if contacts else None
+    if contacts:
+        weights[8:14, 2:] = 0.
+    anchors = []
+    frames = target.retarget_arrays(
+        rots, roots, hdgs, is_braking=True, navigation_settle=True,
+        foot_contacts=weights, out_anchors=anchors,
+    )
+    assert anchors[14][1] == pytest.approx((0., .45))
+    assert all(a[1] == pytest.approx(anchors[14][1]) for a in anchors[14:])
+    assert math.dist(frames[14].devices["hip"].position, frames[-1].devices["hip"].position) > .02
+
+
+def test_navigation_plant_requires_both_support_and_low_foot_speed():
+    from neko_anyadance_body.backend.ardy_retarget import _navigation_plant_frame
+
+    rots, roots, _ = _rest_pose(frames=24)
+    _, joints = fk_core27(rots, roots)
+    weights = np.ones((24, 4))
+    # 先单脚着地，后右脚虽报告接触仍在动。最后只有右脚前掌是稳定支撑点。
+    weights[:8, 2:] = 0.
+    weights[8:, 2] = 0.
+    joints[8:15, 22, 2] += np.arange(7) * .014
+    joints[15:, 22, 2] += .084
+    assert _navigation_plant_frame(joints, roots, weights, .83, 20.) == 14
+    weights[:, 2:] = 0.
+    assert _navigation_plant_frame(joints, roots, weights, .83, 20.) is None
+    weights[:] = 1.
+    weights[14:18, 2:] = 0.
+    assert _navigation_plant_frame(joints, roots, weights, .83, 20.) == 18
+
+
+def test_navigation_idle_room_for_sway_without_moving_floor():
+    target = ArdyRetargeter()
+    rots, roots, hdgs = _rest_pose(frames=40)
+    roots[:, 2] = .03 * np.sin(np.linspace(0., math.pi, len(roots)))
+    anchors = []
+    target.retarget_arrays(
+        rots, roots, hdgs, anchor_origin_xz=(0., -.18), navigation_settle=True, out_anchors=anchors,
+    )
+    assert all(a[1] == pytest.approx((0., -.18)) for a in anchors)
 
 
 def test_braking_hybrid_anchor_freezes_floor_once_feet_plant():

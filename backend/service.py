@@ -320,6 +320,7 @@ class _LocomotionIntent:
     expires_at: float
     awaiting_walk_start: bool = False
     entered_walking: bool = False
+    navigation: bool = False
 
 
 @dataclass
@@ -332,6 +333,7 @@ class _DecelTail:
     max_fwd_mps: float
     max_right_mps: float
     low_vel_since: float = 0.0
+    navigation: bool = False
 
 
 class _DryRunDatagramTransport:
@@ -635,7 +637,7 @@ class BackendService:
             vertical_history=self._navmesh_vertical_history,
             param_history=self._navmesh_param_history,
             avatar_snapshot=self._navmesh_avatar_snapshot,
-            send_move=lambda forward, ms: self.set_locomotion(forward, 0.0, ms),
+            send_move=lambda forward, ms: self.set_locomotion(forward, 0.0, ms, navigation=True),
             send_turn=self._navigator_send_turn,
             stop_motion=self.stop_movement,
             soft_stop_motion=self.soft_stop_locomotion,
@@ -4412,7 +4414,6 @@ class BackendService:
         4. 按实测死区 0.10 + 线性斜率反解摇杆值，发 120 ms 短 TTL 死人保护包，急停时在锁内立刻硬清零。
         """
         t = time.monotonic() if now is None else float(now)
-        notify_ardy = False
         bridge = self.ardy
         osc = self.osc
         generation = self._expression_generation
@@ -4427,7 +4428,9 @@ class BackendService:
                 travel = None
             if travel is not None and travel[2]:
                 if travel[2] != "finished" and bridge is not None:
-                    bridge.cancel_expression_travel(generation)
+                    bridge.cancel_expression_travel(generation, obstacle=travel[2] in {
+                        "corridor_blocked", "front_obstacle", "front_drop", "start_not_free", "no_exit",
+                    })
                 self._expression_generation = None
                 self._expression_block = travel[2]
                 self._last_locomotion_stop_mono = t
@@ -4498,10 +4501,11 @@ class BackendService:
                     out_v_fwd = 0.0
                     out_v_right = 0.0
                 elif t >= intent.expires_at:
-                    # 正常定时走位自然到期：若刚在走，切入有界减速尾迹（<= 0.35 s）跟 ARDY 收脚落地。
+                    # 定时走位自然到期，切入有界减速尾迹跟 ARDY 收脚落地。
                     if intent.entered_walking and (abs(last_vel[0]) > 0.12 or abs(last_vel[1]) > 0.12):
                         decel = _DecelTail(
                             started_at=t,
+                            navigation=intent.navigation,
                             sign_fwd=(1.0 if intent.vertical > 0.0 else (-1.0 if intent.vertical < 0.0 else 0.0)),
                             sign_right=(1.0 if intent.horizontal > 0.0 else (-1.0 if intent.horizontal < 0.0 else 0.0)),
                             max_fwd_mps=abs(last_vel[0]),
@@ -4510,7 +4514,8 @@ class BackendService:
                         self._locomotion_decel_tail = decel
                     self._locomotion_intent = None
                     intent = None
-                    notify_ardy = True
+                    self._last_locomotion_stop_mono = t
+                    self._notify_ardy_walk_stopped()
                 else:
                     tgt_fwd = vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps)
                     tgt_right = vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps)
@@ -4576,6 +4581,9 @@ class BackendService:
                     else:
                         decel.low_vel_since = 0.0
 
+            # 长收脚可能超过最初的反馈屏蔽窗口。以最后一次松杆为准，隔离迟到的速度回传。
+            if intent is None and decel is None and travel is None and last_axes != (0.0, 0.0):
+                self._last_locomotion_stop_mono = t
             ax_v = vrc_speed_mps_to_axis(out_v_fwd, self._vrc_fwd_max_mps)
             ax_h = vrc_speed_mps_to_axis(out_v_right, self._vrc_right_max_mps)
             set_axes = getattr(osc, "set_axes", None)
@@ -4603,14 +4611,26 @@ class BackendService:
             keep_running = bool(
                 self._locomotion_intent is not None
                 or self._locomotion_decel_tail is not None
+                # 表演起步和换脚间隙也要按 50 Hz 采样，不能降到 80 ms 才发现短步。
+                or self._expression_generation is not None
                 or self._vel_drive_last_axes != (0.0, 0.0)
             )
 
-        if notify_ardy and bridge is not None:
-            bridge.notify_context_changed()
         return keep_running
 
-    def set_locomotion(self, vertical: Any, horizontal: Any, duration_ms: Any) -> tuple[bool, str | None]:
+    def _notify_ardy_walk_stopped(self) -> None:
+        """在移动意图撤销时同步作废旧步态，避免下一条起步请求被迟到的停车通知误清。"""
+        bridge = self.ardy
+        if bridge is not None:
+            notify = getattr(bridge, "notify_locomotion_stopped", None)
+            if callable(notify):
+                notify()
+            else:
+                bridge.notify_context_changed()
+
+    def set_locomotion(
+        self, vertical: Any, horizontal: Any, duration_ms: Any, *, navigation: bool = False,
+    ) -> tuple[bool, str | None]:
         """走位固定走 VRChat OSC，不经过 ``input.primary`` 路由。
 
         移动是游戏输入，不是骨骼姿态。VMC 那条路把摇杆值写成 avatar 的手臂
@@ -4672,6 +4692,7 @@ class BackendService:
                     started_at = prev.started_at if (prev is not None and same_dir) else now
                 self._expression_generation = None
                 self._locomotion_intent = _LocomotionIntent(
+                    navigation=navigation,
                     vertical=normalized_vertical,
                     horizontal=normalized_horizontal,
                     duration_s=duration_s,
@@ -4933,12 +4954,14 @@ class BackendService:
                 if sign_f != 0.0 or sign_r != 0.0:
                     self._locomotion_decel_tail = _DecelTail(
                         started_at=now,
+                        navigation=bool(intent and intent.navigation),
                         sign_fwd=sign_f,
                         sign_right=sign_r,
                         max_fwd_mps=max(0.25, init_f),
                         max_right_mps=max(0.25, init_r),
                     )
                     self._locomotion_intent = None
+                    self._notify_ardy_walk_stopped()
                     entered_soft = True
 
         if not entered_soft:
@@ -4955,8 +4978,6 @@ class BackendService:
         self._last_locomotion_stop_mono = now
         if self.scheduler is not None:
             self.scheduler.submit("turn", {"halt": True})
-        if self.ardy is not None:
-            self.ardy.notify_context_changed()
         self._vel_drive_wakeup.set()
         return True, None
 
@@ -5241,6 +5262,9 @@ class BackendService:
         with self._vel_drive_lock:
             intent = self._locomotion_intent
             expression_active = self._expression_generation is not None
+            # 已到期但尚未被驱动线程回收的意图，也仍然拥有上一拍的摇杆输出。
+            motion = intent or self._locomotion_decel_tail
+            drive_owns_axes = motion is not None or expression_active
             sent_mv_axis, sent_mh_axis = self._vel_drive_last_axes
             if self._vel_drive_nonzero_since > 0.0:
                 vel_drive_pushing_s = max(0.0, now_mono - self._vel_drive_nonzero_since)
@@ -5276,7 +5300,8 @@ class BackendService:
                 mv = active_axes.get("move_vertical")
                 mh = active_axes.get("move_horizontal")
                 lh = active_axes.get("look_horizontal")
-                if not intent_active and not expression_active:
+                # 仅直发模式从摇杆推断移动。减速时依旧推杆，但不能由此生成新的走路动作。
+                if not drive_owns_axes:
                     if isinstance(mv, Mapping):
                         mv_rem = float(mv.get("remaining_ms") or 0.0)
                         val = float(mv.get("value") or 0.0)
@@ -5324,13 +5349,11 @@ class BackendService:
             # 2) 收紧到 350 ms 的实测 OSC 速度反馈（避免停止后沿用 2 秒过期速度原地踏步）；
             #    显式调用 stop_movement 后 450 ms 内、定时行走预停窗内、或软停减速尾迹运行期间忽略残留速度，
             #    防止软停尾迹推杆产生的 VRChat VelocityZ 反向喂回 ARDY 导致停不下来。
-            decel_tail_active = self._locomotion_decel_tail is not None
             recently_stopped = (
                 not has_cmd_move
                 and (
                     walk_pre_stopping
-                    or expression_active
-                    or decel_tail_active
+                    or drive_owns_axes
                     or (
                         self._last_locomotion_stop_mono > 0.0
                         and (now_mono - self._last_locomotion_stop_mono) < 0.45
@@ -5490,6 +5513,7 @@ class BackendService:
             yaw_rate_rps=yaw_rate,
             nav_mode=nav_mode,
             mood=mood_tag,
+            navigation=bool(motion and motion.navigation),
         )
 
     def _record_ardy_prompt_event(
@@ -5605,6 +5629,20 @@ class BackendService:
         bridge.set_living_idle(bool(enabled))
         return {"ok": True, "ardy": self.ardy_status()}
 
+    def _release_expression_axes_locked(self) -> None:
+        """只撤销表演占用的轴，不能影响独立导航和减速尾段。"""
+        self._expression_block = None
+        if self._expression_generation is None:
+            return
+        self._expression_generation = None
+        if self._locomotion_intent is not None or self._locomotion_decel_tail is not None:
+            return
+        if self._vel_drive_last_axes != (0.0, 0.0) and self.osc is not None:
+            self.osc.stop_axes(("move_vertical", "move_horizontal"))
+        self._vel_drive_last_axes = (0.0, 0.0)
+        self._vel_drive_last_ardy_vel = (0.0, 0.0)
+        self._vel_drive_nonzero_since = 0.0
+
     def ardy_set_prompt(
         self,
         prompt: str | None,
@@ -5624,7 +5662,9 @@ class BackendService:
             )
             return {"ok": False, "accepted": False, "reason": "ardy_not_initialized"}
         if prompt is None or not str(prompt).strip():
-            res = bridge.clear_prompt()
+            with self._vel_drive_lock:
+                self._release_expression_axes_locked()
+                res = bridge.clear_prompt()
             self._record_ardy_prompt_event(
                 source="api",
                 raw_prompt=None,
@@ -5641,12 +5681,13 @@ class BackendService:
                      and self._ardy_vel_drive_active() and self._navmesh_drive_block() is None
                      and self.navmesh.running and self.navmesh.drive_enabled
                      and self._locomotion_intent is None and self._locomotion_decel_tail is None)
-            res = bridge.set_prompt(clean_prompt, duration_s=float(duration_s), immediate=bool(immediate),
-                                    **({"allow_travel": True} if allow else {}))
             with self._vel_drive_lock:
+                allow = allow and stop_gen == self._locomotion_stop_gen
+                res = bridge.set_prompt(clean_prompt, duration_s=float(duration_s), immediate=bool(immediate),
+                                        **({"allow_travel": True} if allow else {}))
                 if stop_gen == self._locomotion_stop_gen and res.get("accepted"):
+                    self._release_expression_axes_locked()
                     self._expression_generation = res.get("travel_generation") if allow else None
-                    self._expression_block = None
                     self._vel_drive_wakeup.set()
         except ValueError as exc:
             self._record_ardy_prompt_event(
@@ -5672,7 +5713,9 @@ class BackendService:
         bridge = self.ardy
         if bridge is None:
             return {"ok": False, "reason": "ardy_not_initialized"}
-        return {"ok": True, **bridge.reset()}
+        with self._vel_drive_lock:
+            self._release_expression_axes_locked()
+            return {"ok": True, **bridge.reset()}
 
     def semantic_express(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """在后端选择 VMD，然后提交生成的动作；若提供英文 motion_prompt 且 ARDY 在线则优先交由 ARDY 生成。"""

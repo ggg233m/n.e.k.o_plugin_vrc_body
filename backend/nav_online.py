@@ -7243,8 +7243,16 @@ class OnlineNavigator:
         x, y = est["xy"]
         theta = float(est["theta"])
         cos_t, sin_t = math.cos(theta), math.sin(theta)
+        # 已走过的地面即便双目暂时看不到，也可由 NavGrid.build 认定为中心格。
+        # 起点和沿途用同一判据。窄处仍只允许从观测空地向外退，真实障碍始终优先。
+        def traversable(cell: tuple[int, int]) -> bool:
+            if not ng.inside(cell):
+                return False
+            raw = ng.grid[cell]
+            return raw == FREE or (raw == UNK and bool(ng.center[cell]))
+
         rc = ng.to_cell((x, y))
-        if not ng.inside(rc) or ng.grid[rc] != FREE:
+        if not traversable(rc):
             return 0.0, "start_not_free"
         # 不吸附到远处格子。狭窄起点只能沿已知地面、净空不减的方向退回中心区。
         centered = bool(ng.center[rc])
@@ -7268,7 +7276,7 @@ class OnlineNavigator:
             for i in range(1, count + 1):
                 a, b = pf + df*i/count, pr + dr*i/count
                 rc = ng.to_cell((x + cos_t*a + sin_t*b, y + sin_t*a - cos_t*b))
-                if not ng.inside(rc) or ng.grid[rc] != FREE:
+                if not traversable(rc):
                     return length, "corridor_blocked"
                 gap = float(ng.clearance[rc])
                 if not ng.center[rc]:

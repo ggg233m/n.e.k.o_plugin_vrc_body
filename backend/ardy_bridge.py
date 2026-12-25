@@ -278,6 +278,7 @@ class MotionContext:
     yaw_rate_rps: float = 0.0
     nav_mode: str = "idle"  # walking | turning | following | holding | idle
     mood: str = ""  # curious | excited | relaxed | sociable | cautious | content | ""
+    navigation: bool = False  # 仅导航发起的走位及其减速阶段
 
 
 @dataclass
@@ -299,9 +300,16 @@ class _MotionChunk:
     target_speed_mps: float = 0.0
     start_offset_s: float = 0.0
     is_braking: bool = False
+    navigation: bool = False  # 行走来源，或尚在继承导航落脚位置的后续段
     is_rising: bool = False
     is_living_idle: bool = False
     travel_generation: int | None = None
+    stop_span_s: float = 0.065
+    stop_prompt: str | None = None
+    prompt_generation: int | None = None
+    wave_hit: bool = False
+    tail_start: tuple[float, float] | None = None
+    tail_delay: float = 0.0
     yaw_handoff_rad: float = 0.0
 
     @property
@@ -309,6 +317,22 @@ class _MotionChunk:
         if len(self.frames) <= 1:
             return 0.0
         return (len(self.frames) - 1) / max(1.0, self.fps)
+
+    def ease_idle_tail(self, now: float) -> None:
+        """无可接续段时平滑放慢最后半秒，全身同相且不倒放，最多借用 550 ms。"""
+        if self.started_at is None or self.explicit or self.regime != "idle" or self.travel_generation is not None:
+            return
+        if self.tail_start is None:
+            remaining = self.duration_s - (now - self.started_at)
+            if not 0 < remaining <= .55:
+                return
+            self.tail_start = (now, remaining)
+        start, span = self.tail_start
+        # 速度由 1 线性降至 0，实际播放时间为 2*span；所有消费者共用修正后的时钟。
+        elapsed = min(2 * span, max(0., now - start))
+        delay = elapsed * elapsed / (4 * span)
+        self.started_at += delay - self.tail_delay
+        self.tail_delay = delay
 
 
 def compile_motion_directive(
@@ -363,6 +387,75 @@ def compile_motion_directive(
     return (default_prompt or DEFAULT_ARDY_PROMPT), "idle", "idle"
 
 
+def _stationary_prompt(prompt: str) -> str:
+    """只保留明确的并行动作，避免把走路指令或否定句重新送进收步段。"""
+    base = "A person gently gathers their feet and shifts their weight in place"
+    text = prompt.lower()
+    if re.search(r"\b(?:not|never|without|avoid|don't|doesn't|no)\b", text):
+        return base + "."
+    # 手别只在手势子句内查找，避免把“向左走”误作“用左手指”。
+    action = re.search(r"\b(waves?|waving|points?|pointing|claps?|clapping|applauds?|applauding)\b", text)
+    if action:
+        verb = action[0]
+        if verb.startswith(("clap", "applaud")):
+            return f"{base} while clapping their hands."
+        clause = re.split(r"[,.;]|\b(?:while|then|and)\b", text[action.end():], maxsplit=1)[0]
+        side = re.search(r"\b(left|right|both) (?:hands?|arms?|index fingers?)\b", clause)
+        hand = "one hand"
+        if side:
+            hand = "both hands" if side[1] == "both" else f"their {side[1]} hand"
+        if verb.startswith("wav"):
+            return f"A person keeps waving {hand} while coming to a gentle stop in place."
+        direction = re.search(r"\b(?:to (?:the )?(?:left|right)|ahead|forward|upwards?|downwards?|up|down)\b", clause)
+        where = " " + direction[0] if direction else ""
+        return f"{base} while pointing{where} with {hand}."
+    if _gesture_target(text) == "overhead":
+        return f"{base} while raising both hands overhead."
+    return base + "."
+
+
+def _walk_gesture_velocity(prompt: str, target: str | None) -> tuple[float, float] | None:
+    """只为明确的同步直线步行给出源骨架速度，转身、分段表演和带目的地的路线沿用原生成方式。"""
+    if target not in ("wave_left", "wave_right", "clap", "point_forward_left", "point_forward_right"):
+        return None
+    text = " ".join(prompt.lower().strip(" .!").split())
+    parts = re.split(r"\s+(?:while|and)\s+", text)
+    if len(parts) != 2 or re.search(r"\b(?:then|before|after|stops?|turns?|turning|instead|avoids?)\b", text):
+        return None
+    for walk, hand in (parts, parts[::-1]):
+        # 不能从“伸左手”推断向左走，也不能把连续动作中的其他描述丢掉。
+        if not re.fullmatch(
+            r"(?:a person )?(?:(?:waves?|waving) (?:with )?(?:(?:their|the) )?(?:left|right) hand"
+            r"(?: beside their head)?|(?:claps?|clapping)(?: their hands)?|applauds?|applauding"
+            r"|(?:points?|pointing) (?:ahead|forward) with (?:(?:their|the) )?(?:left|right) hand)", hand
+        ):
+            continue
+        if not re.fullmatch(
+            r"(?:a person )?(?:(?:slowly )?(?:walks?|walking)(?: slowly)?|takes? (?:two |two confident |a few )?steps?)"
+            r"(?: (?:forwards?|backwards?|to the left|to the right))?"
+            r"(?: slowly| at a steady pace| for two steps)?", walk
+        ):
+            continue
+        speed = .62 if "slowly" in walk or "two " in walk else .90
+        if "to the left" in walk or "to the right" in walk:
+            return 0., -.55 if "left" in walk else .55
+        return (-min(speed, .62) if "backward" in walk else speed), 0.
+    return None
+
+
+def _stop_span(chunk: _MotionChunk, elapsed: float) -> float:
+    """仅当摆动脚即将落地时延长全身制动，绝不追到下一步。"""
+    start = max(0, math.ceil((elapsed + .065) * chunk.fps))
+    end = min(len(chunk.frames), math.floor((elapsed + .18) * chunk.fps) + 1)
+    def height(i: int) -> float:
+        return max(chunk.frames[i].devices[key].position[1] for key in ("left_foot", "right_foot"))
+    if end > start + 1:
+        best = min(range(start, end), key=height)
+        if height(start) - height(best) > .015:
+            return best / chunk.fps - elapsed
+    return .065
+
+
 def _gesture_target(prompt: str) -> str | None:
     """只验收肯定、单义的动作，复合方向和否定句不做自动纠偏。"""
     text = prompt.lower()
@@ -372,14 +465,96 @@ def _gesture_target(prompt: str) -> str | None:
             and re.search(r"\b(?:overhead|above (?:the|their|her|his) head|over (?:the|their|her|his) head)\b", text)
             and not re.search(r"\b(?:starts?|begins?|lowers?) (?:with |from )?both\b", text)):
         return "overhead"
-    if re.search(r"\b(?:side ?steps?|steps? sideways|steps?) (?:to (?:the )?)?(?:right|left)\b", text):
+    if (re.search(r"\b(?:side ?steps?|steps? sideways|steps?) (?:to (?:the )?)?(?:right|left)\b", text)
+            and not re.search(r"\b(?:waves?|waving|claps?|clapping|applauds?|applauding|points?|pointing)\b", text)):
         dirs = set(re.findall(r"\b(?:right|left)\b", text))
         if len(dirs) == 1 and not re.search(r"\b(?:turns?|spins?|back|forward|then)\b", text):
             return dirs.pop()
+    wave = re.search(r"\b(?:waves?|waving)\b[^,.;]*?\b(left|right) hand\b", text)
+    if wave and not re.search(r"\b(?:then|both|lowers?)\b", text):
+        return "wave_" + wave[1]
+    if not re.search(r"\bthen\b|\b(?:stops?|stopping|finishes?|finishing)\s+(?:clapping|pointing)\b", text):
+        if re.search(r"\b(?:claps?|clapping|applauds?|applauding)\b", text):
+            return "clap"
+        point = re.search(r"\b(?:points?|pointing) (?:ahead|forward) with (?:their |the )?(left|right) hand\b", text)
+        if point:
+            return "point_forward_" + point[1]
     return None
 
 
+def _wave_hit(side: str, frames: list[FrameState], scale: float) -> bool:
+    """以骨盆局部横轴计量，排除全身平移和转身。要求抬手后至少一个完整往返。"""
+    threshold = .055 * scale / .83
+    low = high = None
+    direction = 0
+    for frame in frames:
+        hand = frame.devices[side + "_controller"].position
+        if hand[1] < frame.devices["hmd"].position[1] - .34 * scale / .83:
+            low = high = None
+            direction = 0
+            continue
+        hip = frame.devices["hip"]
+        x, y, z, w = hip.rotation
+        dx, dz = hand[0] - hip.position[0], hand[2] - hip.position[2]
+        lateral = (1 - 2 * (y*y + z*z)) * dx + 2 * (x*z - y*w) * dz
+        if low is None:
+            low = high = lateral
+        low, high = min(low, lateral), max(high, lateral)
+        if direction == 0:
+            if lateral - low >= threshold:
+                direction = 1
+            elif high - lateral >= threshold:
+                direction = -1
+        elif (direction == 1 and high - lateral >= threshold) or (
+                direction == -1 and lateral - low >= threshold):
+            return True
+    return False
+
+
+def _hand_forward(frame: FrameState, key: str) -> float:
+    """在骨盆局部坐标下测量手柄前伸，消除角色转身和整体平移。"""
+    hip = frame.devices["hip"]
+    x, y, z, w = hip.rotation
+    hand = frame.devices[key].position
+    dx, dz = hand[0] - hip.position[0], hand[2] - hip.position[2]
+    return -2 * (x*z + y*w) * dx - (1 - 2 * (x*x + y*y)) * dz
+
+
 def _gesture_hit(target: str, frames: list[FrameState], pose: Mapping[str, Any], scale: float) -> bool:
+    if target.startswith("wave_"):
+        return _wave_hit(target[5:], frames, scale)
+    if target == "clap":
+        # 双手从分开到靠拢再分开，排除双臂下垂、一直合掌和单帧交叉。
+        separated = False
+        together = 0
+        unit = scale / .83
+        for frame in frames:
+            d = frame.devices
+            left, right = (d[s + "_controller"].position for s in ("left", "right"))
+            gap = math.dist(left, right)
+            if gap >= .21 * unit:
+                if together >= 2:
+                    return True
+                separated, together = True, 0
+            elif (separated and gap <= .13 * unit
+                  and min(left[1], right[1]) > d["hip"].position[1] - .10 * unit
+                  and min(_hand_forward(frame, side + "_controller") for side in ("left", "right")) > .14 * unit):
+                together += 1
+            elif together < 2:
+                together = 0
+        return False
+    if target.startswith("point_forward_"):
+        # 只验收指定手相对骨盆的持续前伸，无法由手柄位置判断食指弯曲。
+        key = target.removeprefix("point_forward_") + "_controller"
+        count = 0
+        for frame in frames:
+            hip = frame.devices["hip"]
+            hand = frame.devices[key].position
+            forward = _hand_forward(frame, key)
+            count = count + 1 if forward >= .40 * scale / .83 and hand[1] > hip.position[1] else 0
+            if count >= 3:
+                return True
+        return False
     if target == "overhead":
         # 要求双手同时越过头显，连续两帧才算，避免单帧尖峰误报。
         prev = False
@@ -493,6 +668,7 @@ class ArdyMotionBridge:
         self._explicit_prompt: str | None = None
         self._explicit_expires_at: float | None = None
         self._explicit_generation = 0
+        self._walk_generation = 0
         self._travel_generation: int | None = None
         self._urgent_cutover = False
         self._pending_reset = False
@@ -509,6 +685,8 @@ class ArdyMotionBridge:
         self._reset_ms: float | None = None
         self._wrist_repairs = 0
         self._gesture_result: dict[str, Any] | None = None
+        self._settle_gesture_result: dict[str, Any] | None = None
+        self._gesture_playback: str | None = None
         self._gen_ms_ema: float | None = None
         self._last_chunk_at: float | None = None
         self._last_prompt: str = settings.default_prompt
@@ -565,12 +743,30 @@ class ArdyMotionBridge:
             return default_walk_prompt
         return self._living_idle_rng.choice(variants)
 
+    def _invalidate_walk_locked(self) -> None:
+        """停车打断待播和推理中的普通行走。保留当前段供收脚分支和显式表演使用。"""
+        self._walk_generation += 1
+        self._active_walk_style_prompt = None
+        nxt = self._next_chunk
+        queued = self._queued_after_next
+        if nxt is not None and nxt.regime == "walking" and not nxt.explicit:
+            # 后继段以被丢弃的帧为起点，不能单独接到当前段。
+            self._next_chunk = None
+            self._queued_after_next = None
+        elif queued is not None and queued.regime == "walking" and not queued.explicit:
+            self._queued_after_next = None
+
+    def notify_locomotion_stopped(self) -> None:
+        with self._lock:
+            self._invalidate_walk_locked()
+        self._wakeup.set()
+
     def notify_hard_stop(self) -> None:
         """硬急停（撞墙/用户停步）：短窗内跳过 2 步前冲刹车段，并立即对在播行走段施加 65 ms 时间制动防原地空跑。"""
         now = self._clock()
         with self._lock:
             self._hard_stop_until = now + 0.85
-            self._active_walk_style_prompt = None
+            self._invalidate_walk_locked()
             self._urgent_cutover = True
             cur = self._current_chunk
             if cur is not None and cur.regime == "walking" and cur.started_at is not None:
@@ -624,6 +820,8 @@ class ArdyMotionBridge:
             self._enabled = flag
             if not flag:
                 self._state = "disabled"
+                self._invalidate_prompt_locked()
+                self._hard_stop_brake = None
                 self._current_chunk = None
                 self._next_chunk = None
                 self._queued_after_next = None
@@ -643,6 +841,25 @@ class ArdyMotionBridge:
         self._wakeup.set()
         return self.snapshot()
 
+    def _drop_prompt_queue_locked(self) -> None:
+        """旧表演不能用作断粮兜底。若丢弃了分支基段，其后继也必须一同丢弃。"""
+        if self._next_chunk is not None and self._next_chunk.explicit:
+            self._next_chunk = None
+            self._queued_after_next = None
+        elif self._queued_after_next is not None and self._queued_after_next.explicit:
+            self._queued_after_next = None
+
+    def _invalidate_prompt_locked(self) -> None:
+        self._explicit_generation += 1
+        self._explicit_prompt = None
+        self._explicit_expires_at = None
+        self._travel_generation = None
+        self._travel_plan = None
+        self._gesture_result = None
+        self._settle_gesture_result = None
+        self._gesture_playback = None
+        self._drop_prompt_queue_locked()
+
     def set_prompt(
         self,
         prompt: str,
@@ -659,17 +876,14 @@ class ArdyMotionBridge:
         now = self._clock()
         clean = prompt.strip()
         with self._lock:
+            self._invalidate_prompt_locked()
             self._explicit_prompt = clean
             self._explicit_expires_at = now + dur
-            self._explicit_generation += 1
             travel = self._explicit_generation if allow_travel else None
             self._travel_generation = travel
-            self._travel_plan = None
-            self._gesture_result = None
             self._calm_idle_since = None
             if immediate:
-                # 绝不清空已预取好的 _next_chunk！保留它作为断粮兜底缓冲，防止旧段剩 100-300 ms
-                # 时新段还在 GPU 推理，导致角色在切换瞬间僵死冻结数百毫秒。
+                # 待机、导航预取段仍可用于推理期间衔接。
                 self._queued_after_next = None
                 self._urgent_cutover = True
         self._wakeup.set()
@@ -705,7 +919,7 @@ class ArdyMotionBridge:
                 return False
             return self._last_stabilize_mode == "idle"
 
-    def cancel_expression_travel(self, generation: int) -> None:
+    def cancel_expression_travel(self, generation: int, *, obstacle: bool = False) -> None:
         """受阻时打断本次移步，不能清掉刚到的新表演或导航段。"""
         with self._lock:
             if generation != self._explicit_generation or generation != self._travel_generation:
@@ -715,17 +929,29 @@ class ArdyMotionBridge:
             if cur and cur.travel_generation == generation and cur.started_at is not None:
                 now = self._clock()
                 self._hard_stop_brake = (now, max(0.0, now - cur.started_at), cur.seq)
+                if obstacle:
+                    cur.stop_span_s = _stop_span(cur, self._hard_stop_brake[1])
+                    cur.stop_prompt = _stationary_prompt(cur.prompt)
                 self._blend_from_chunk = None
+            if self._gesture_result:
+                self._gesture_playback = "interrupted" if self._gesture_playback == "started" else "cancelled"
             self._explicit_generation += 1
             self._explicit_prompt = None
             self._explicit_expires_at = None
             self._travel_generation = None
             self._urgent_cutover = True
-            if self._next_chunk and self._next_chunk.travel_generation == generation:
-                self._next_chunk = None
-            if self._queued_after_next and self._queued_after_next.travel_generation == generation:
-                self._queued_after_next = None
+            self._drop_prompt_queue_locked()
         self._wakeup.set()
+
+    def _reject_replanned_travel(self, generation: int) -> None:
+        """新路线无法播放时清除旧候选的命中结果，禁止下一拍恢复受阻的行走。"""
+        with self._lock:
+            if generation != self._explicit_generation or generation != self._travel_generation:
+                return
+            self._travel_plan = {**(self._travel_plan or {}), "action": "cancel"}
+            self._gesture_result = None
+            self._gesture_playback = "cancelled"
+        self.cancel_expression_travel(generation)
 
     def sample_expression_velocity(self, generation: int) -> tuple[float, float] | None:
         """只取当前表演实际剥离的位移。等待新段时静止，过期或被抢占后永久失效。"""
@@ -733,6 +959,7 @@ class ArdyMotionBridge:
             now = self._clock()
             if (not self._enabled or self._state != "active"
                     or generation != self._explicit_generation
+                    or generation != self._travel_generation
                     or not self._active_explicit_prompt_locked(now)):
                 return None
             chunk = self._current_chunk
@@ -804,10 +1031,7 @@ class ArdyMotionBridge:
 
     def clear_prompt(self) -> dict[str, Any]:
         with self._lock:
-            self._explicit_prompt = None
-            self._explicit_expires_at = None
-            self._explicit_generation += 1
-            self._travel_generation = None
+            self._invalidate_prompt_locked()
             self._queued_after_next = None
             self._urgent_cutover = True
         self._wakeup.set()
@@ -823,9 +1047,10 @@ class ArdyMotionBridge:
             self._blend_from_yaw_offset_rad = 0.0
             self._blend_started_at = None
             self._pending_yaw_handoff_rad = 0.0
-            self._explicit_prompt = None
-            self._explicit_expires_at = None
-            self._travel_generation = None
+            self._invalidate_prompt_locked()
+            self._hard_stop_brake = None
+            self._last_prompt = self.settings.default_prompt
+            self._last_stabilize_mode = "idle"
             self._pending_reset = True
             self._urgent_cutover = False
             self._chain_len = 0
@@ -852,6 +1077,10 @@ class ArdyMotionBridge:
         if self._explicit_expires_at is not None and now >= self._explicit_expires_at:
             self._explicit_prompt = None
             self._explicit_expires_at = None
+            self._travel_generation = None
+            self._drop_prompt_queue_locked()
+            if self._gesture_playback == "candidate":
+                self._gesture_playback = "expired"
             return None
         return self._explicit_prompt
 
@@ -948,6 +1177,13 @@ class ArdyMotionBridge:
             self._blend_duration_s = 0.0
         chunk.started_at = now - max(0.0, float(chunk.start_offset_s))
         self._current_chunk = chunk
+        if chunk.wave_hit and chunk.prompt_generation == self._explicit_generation and self._gesture_result:
+            # 慢起手可能在第二段才挥起来，未播出的预取段不能提前报命中。
+            self._gesture_result = {**self._gesture_result, "hit": True}
+        if chunk.prompt_generation == self._explicit_generation and self._gesture_playback == "candidate":
+            self._gesture_playback = "started"
+        elif self._gesture_playback == "started" and chunk.prompt_generation != self._explicit_generation:
+            self._gesture_playback = "finished"
         self._state = "active"
         self._last_prompt = chunk.prompt
         self._last_stabilize_mode = chunk.stabilize_mode
@@ -961,7 +1197,8 @@ class ArdyMotionBridge:
             if not self._enabled:
                 return None
 
-            # Promote prefetched chunk cleanly at its scheduled cutover (or end of current).
+            # 播放线程必须独立检查到期，不能依赖状态页轮询或生产线程及时返回。
+            self._active_explicit_prompt_locked(now)
             # 注意：不再用 _urgent_cutover 抢先推进旧预取段，_urgent_cutover 仅作为生产者触发标志，
             # 新动作算完后会精准切入或按 branch_frame 排程，彻底杜绝切换冻结与漏生成。
             if self._current_chunk is None and self._next_chunk is not None:
@@ -985,6 +1222,9 @@ class ArdyMotionBridge:
             if chunk is None or chunk.started_at is None:
                 return None
 
+            if (self._urgent_cutover and self._explicit_prompt is not None
+                    and self._next_chunk is None and self._hard_stop_brake is None):
+                chunk.ease_idle_tail(now)
             elapsed = now - chunk.started_at
             overflow = elapsed - chunk.duration_s
             if overflow > self.settings.stale_after_s:
@@ -999,8 +1239,8 @@ class ArdyMotionBridge:
             ):
                 dt_b = max(0.0, now - brake[0])
                 if dt_b <= 1.2 or chunk.travel_generation is not None:
-                    # 65 ms 指数时间制动：约 70 ms 内把原地空跑的双腿平滑刹停，静候 GPU 新段 100 ms 淡入站稳。
-                    sample_elapsed = min(chunk.duration_s, brake[1] + 0.065 * (1.0 - math.exp(-dt_b / 0.065)))
+                    span = chunk.stop_span_s
+                    sample_elapsed = min(chunk.duration_s, brake[1] + span * (1.0 - math.exp(-dt_b / span)))
             frame = sample_chunk_at(chunk.frames, sample_elapsed, fps=chunk.fps)
             if self._blend_from is not None and self._blend_started_at is not None:
                 blend_dur = self._blend_duration_s
@@ -1038,13 +1278,26 @@ class ArdyMotionBridge:
                 return out_frame
             return frame
 
+    def _prefetch_lead(self, chunk: _MotionChunk | None) -> float:
+        """移动段覆盖实测约 1.1 秒的偶发慢帧，同时只预取一段。"""
+        if chunk is None:
+            return self._prefetch_s
+        lead = self._prefetch_s
+        if chunk.regime == "walking" or chunk.travel_generation is not None or chunk.is_braking:
+            lead = max(lead, 1.25)
+        limit = self.settings.max_idle_chain if chunk.regime == "idle" else self.settings.max_moving_chain
+        if self._reset_ms and limit > 0 and self._chain_len >= limit:
+            lead = max(lead, self._reset_ms / 1000 + .2)
+        return max(self.settings.prefetch_lead_s, min(lead, chunk.duration_s * .8))
+
     def snapshot(self) -> dict[str, Any]:
         now = self._clock()
         with self._lock:
             explicit = self._active_explicit_prompt_locked(now)
             remaining = 0.0
-            if self._current_chunk is not None and self._current_chunk.started_at is not None:
-                remaining = max(0.0, self._current_chunk.duration_s - (now - self._current_chunk.started_at))
+            cur = self._current_chunk
+            if cur is not None and cur.started_at is not None:
+                remaining = max(0.0, cur.duration_s - (now - cur.started_at))
             if self._next_chunk is not None:
                 remaining += self._next_chunk.duration_s
             return {
@@ -1055,6 +1308,7 @@ class ArdyMotionBridge:
                 "text_encoder_mode": self._text_encoder_mode,
                 "hmd_stabilize": self.settings.hmd_stabilize,
                 "stabilize_mode": self._last_stabilize_mode,
+                "navigation_settle": bool(cur and cur.navigation and cur.regime != "walking"),
                 "active_prompt": self._last_prompt if self._enabled else None,
                 "travel_plan": self._travel_plan,
                 "explicit_prompt": explicit,
@@ -1066,9 +1320,12 @@ class ArdyMotionBridge:
                 "last_generation_ms": self._last_generation_ms,
                 "step_roundtrip_ms": self._step_ms,
                 "history_free_ms": self._reset_ms,
-                "prefetch_s": round(self._prefetch_s, 3),
+                "prefetch_s": round(self._prefetch_lead(self._current_chunk), 3),
                 "wrist_repairs": self._wrist_repairs,
                 "gesture_result": self._gesture_result,
+                "settle_gesture_result": self._settle_gesture_result,
+                "wrist_constraints": None,  # 保留旧版状态字段，原生手势不指定腕部路点。
+                "gesture_playback": self._gesture_playback,
                 "buffer_remaining_s": round(remaining, 3),
                 "last_error": self._last_error,
                 "living_idle": self._living_idle_enabled,
@@ -1127,9 +1384,10 @@ class ArdyMotionBridge:
             pending_reset = self._pending_reset
             session_id = self._session_id
             cur = self._current_chunk
-            nxt = self._next_chunk
             explicit_now = self._active_explicit_prompt_locked(now)
+            nxt = self._next_chunk
             explicit_gen = self._explicit_generation
+            walk_gen = self._walk_generation
             travel_gen = self._travel_generation
             if retry is not None and (retry[0] != explicit_gen or explicit_now is None):
                 return False
@@ -1152,14 +1410,18 @@ class ArdyMotionBridge:
         )
 
         # 若硬急停后导航/用户迅速恢复行走，立即无缝解冻时间制动并把当前段 started_at 对齐到制动落点，绝不卡死在旧制动帧。
+        ordinary_walk = regime == "walking" and explicit is None
         if regime == "walking":
             with self._lock:
+                if ordinary_walk and walk_gen != self._walk_generation:
+                    return True
                 brake_cur = self._hard_stop_brake
                 if brake_cur is not None:
                     c_live = self._current_chunk
                     if c_live is not None and c_live.seq == brake_cur[2] and c_live.started_at is not None:
                         dt_b = max(0.0, now - brake_cur[0])
-                        braked_el = min(c_live.duration_s, brake_cur[1] + 0.065 * (1.0 - math.exp(-dt_b / 0.065)))
+                        span = c_live.stop_span_s
+                        braked_el = min(c_live.duration_s, brake_cur[1] + span * (1.0 - math.exp(-dt_b / span)))
                         c_live.started_at = now - braked_el
                     self._hard_stop_brake = None
                     self._hard_stop_until = 0.0
@@ -1191,6 +1453,7 @@ class ArdyMotionBridge:
             and explicit is None
             and (
                 cur.regime != regime
+                or (ordinary_walk and cur.navigation != ctx.navigation)
                 or (
                     not cur.explicit
                     and not (cur.is_braking and regime == "idle")
@@ -1205,6 +1468,7 @@ class ArdyMotionBridge:
         nxt_already_matches = (
             nxt is not None
             and nxt.regime == regime
+            and (not ordinary_walk or nxt.navigation == ctx.navigation)
             and (
                 explicit is not None
                 or (
@@ -1255,12 +1519,7 @@ class ArdyMotionBridge:
             need_chunk = True
         elif nxt is None and cur.started_at is not None:
             remaining = cur.duration_s - (now - cur.started_at)
-            prefetch = self._prefetch_s
-            # 周期重锚不带历史，单独预留首段的生成时间。
-            limit = self.settings.max_idle_chain if regime == "idle" else self.settings.max_moving_chain
-            if self._reset_ms and limit > 0 and self._chain_len >= limit:
-                prefetch = max(prefetch, self._reset_ms / 1000 + .2)
-            if remaining <= max(self.settings.prefetch_lead_s, min(prefetch, cur.duration_s * .8)):
+            if remaining <= self._prefetch_lead(cur):
                 need_chunk = True
 
         if not need_chunk:
@@ -1342,10 +1601,10 @@ class ArdyMotionBridge:
                     and regime == "idle"
                     and explicit is None
                 ):
-                    # 硬急停已把播放时间制动在 el0 + 0.065 s：直接从该刹停落帧分支生成站定段，
+                    # 从实际制动落帧分支生成站定段，
                     # 确保 GPU 返回的站定段与当前静止的双脚同相无缝衔接，绝不跨步跳脚。
                     branch_target = cur
-                    brake_el = min(cur.duration_s, hard_stop_brake[1] + 0.065)
+                    brake_el = min(cur.duration_s, hard_stop_brake[1] + cur.stop_span_s)
                     raw_bf = int(round(brake_el * fps_cur))
                     min_bf = 4 if cur.seq <= 1 else 1
                     max_frames = max(min_bf, len(cur.frames))
@@ -1444,12 +1703,10 @@ class ArdyMotionBridge:
                     do_reset = True
                     rising_reanchor = True
 
-        # 约束模式对齐原生 ARDY：
-        # - 表演、低胯起身、以及平静待机（非刹停）全走无约束 free 2-pass（~50 ms 更快，且切回待机无路点打架）：
-        #   * 平静待机使用预热好的 cfg_text=2.0（对齐原生 demo 默认权重，柔和放松不僵硬）；
-        #   * 显式表演/起身使用服务端默认 cfg_text=3.5（预热好的强文本 2-pass 图，干脆响应动作指令）；
-        # - 原地转身走 heading_only；行走与刹停减速段走稀疏路点 waypoints。
-        calm_idle_free = bool(regime == "idle" and explicit is None and not braking_from_walk and not rising_to_stand)
+        # 显式表演和待机对齐网页默认文本权重。普通起身仍沿用服务端的自由生成设置。
+        # 转身只约束朝向，行走和刹停只约束根轨迹。
+        calm_idle_free = bool(regime == "idle" and explicit is None and not braking_from_walk
+                              and not rising_to_stand and not settling)
         living_idle_chunk = False
         with self._lock:
             if not calm_idle_free or do_reset or prompt_hard_stop:
@@ -1477,12 +1734,8 @@ class ArdyMotionBridge:
                     self._calm_idle_since = None
                     if cur.is_braking:
                         self._next_living_idle_wait_s = self._pick_living_idle_wait_s(post_walk=True)
-        cfg_text_override: float | None = None
-        if expressive_stationary or rising_to_stand:
+        if expressive_stationary or rising_to_stand or calm_idle_free:
             constraint_mode = "free"
-        elif calm_idle_free:
-            constraint_mode = "free"
-            cfg_text_override = 2.0
         elif regime == "turning":
             constraint_mode = "heading_only"
         else:
@@ -1514,26 +1767,36 @@ class ArdyMotionBridge:
             "reset_history": do_reset,
             "constraint_mode": constraint_mode,
         }
-        target = _gesture_target(explicit) if explicit and expressive_stationary and urgent else None
+        requested = _gesture_target(explicit) if expressive_stationary else None
+        target = requested if urgent else None
+        wave = bool(requested and requested.startswith("wave_"))
+        travel_enabled = expressive_stationary and travel_gen == explicit_gen
+        walk = (_walk_gesture_velocity(explicit, requested)
+                if travel_enabled and self._path_limit is not None else None)
+        attempt = retry[1] if retry else {}
+        gesture_retry = bool(attempt.get("gesture"))
+        path_retry = "reason" in attempt
+        stationary_retry = False
+        # 同一条原始指令驱动全身；手势未命中时只重新采样，不指定抬手幅度或节拍。
         if settling:
-            # 稀疏零速路点保留全身自然卸力；不再让旧段向前播放等待推理。
-            prompt = "A person gently gathers their feet, balances their weight and settles naturally in place."
+            prompt = cur.stop_prompt or "A person gently gathers their feet, balances their weight and settles naturally in place."
             payload.update(prompt=prompt, constraint_mode="waypoints", v_fwd_mps=0.0,
                            v_right_mps=0.0, yaw_rate_rps=0.0)
-        elif retry is not None:
-            plan = retry[1]
-            if plan.get("gesture") == "overhead":
-                payload["prompt"] = "A person reaches both hands straight up high above their head, then relaxes."
-            elif not plan["forward"] and not plan["right"]:
-                prompt = "A person pauses naturally, shifting their weight gently and looking around in place."
-            if plan.get("gesture") != "overhead":
-                payload.update(prompt=prompt, constraint_mode="waypoints",
-                               v_fwd_mps=plan["forward"]/stride_scale, v_right_mps=plan["right"]/stride_scale,
-                               yaw_rate_rps=0.0)
+        elif path_retry or attempt.get("gesture") in ("left", "right"):
+            # 地图复检和侧移纠偏使用世界米；停止位移时保留手势，去掉被阻断的走路指令。
+            fwd, right = attempt["forward"] / stride_scale, attempt["right"] / stride_scale
+            if not fwd and not right:
+                stationary_retry = True
+                prompt = _stationary_prompt(explicit)
+            payload.update(prompt=prompt, constraint_mode="waypoints",
+                           v_fwd_mps=fwd, v_right_mps=right, yaw_rate_rps=0.0)
+        elif walk is not None:
+            payload.update(constraint_mode="waypoints", v_fwd_mps=walk[0],
+                           v_right_mps=walk[1], yaw_rate_rps=0.0)
         if history_frames is not None:
             payload["history_frames"] = history_frames
-        if cfg_text_override is not None:
-            payload["cfg_text"] = cfg_text_override
+        if explicit is not None or calm_idle_free or settling:
+            payload["cfg_text"] = 2.0
         if branch_frame is not None:
             payload["branch_frame"] = branch_frame
             if branch_seq is not None:
@@ -1550,6 +1813,8 @@ class ArdyMotionBridge:
                     self._state = "offline"
                 else:
                     self._state = "error"
+            if path_retry:
+                self._reject_replanned_travel(explicit_gen)
             return False
 
         # 以往返耗时覆盖服务端排队与传输。首段和重置不代表稳定推理耗时。
@@ -1560,18 +1825,23 @@ class ArdyMotionBridge:
                 self._reset_ms = self._step_ms
             else:
                 self._prefetch_s = max(self.settings.prefetch_lead_s,
-                                       min(1.55, max(elapsed_s + .18, self._prefetch_s * .92)))
+                                       min(1.55, max(elapsed_s + .18, self._prefetch_s * .98)))
         if not resp.get("ok") or not isinstance(resp.get("pose"), Mapping):
             with self._lock:
                 self._last_error = f"invalid /pcvr/step response: {resp.get('error') or 'missing pose'}"
                 self._state = "error"
+            if path_retry:
+                self._reject_replanned_travel(explicit_gen)
             return False
 
         with self._lock:
             # 取消前尚在推理的表演不能再触发健康重置、冲掉正在等待的收步分支。
             if session_id != self._session_id or not self._enabled:
                 return False
-            if travel_gen == explicit_gen and explicit_gen != self._explicit_generation:
+            if ordinary_walk and walk_gen != self._walk_generation:
+                return True
+            if explicit and (explicit_gen != self._explicit_generation
+                             or self._active_explicit_prompt_locked(self._clock()) is None):
                 return True
         fps = float(resp.get("fps") or 20.0)
         pose_dict = resp["pose"]
@@ -1605,8 +1875,18 @@ class ArdyMotionBridge:
 
         frame_anchors: list[tuple[float, tuple[float, float]]] = []
         yaw_handoff_out: list[float] = []
-        effective_stab_mode = "expressive" if rising_to_stand else stab_mode
-        travel_enabled = expressive_stationary and travel_gen == explicit_gen
+        expressive_stop = settling and cur.stop_prompt is not None and " while " in prompt
+        effective_stab_mode = "expressive" if rising_to_stand or expressive_stop else stab_mode
+        # 减速尾迹通常早于收脚动画结束。让自然续接的待机段继承落脚点，
+        # 不跨越独立转身、显式表演、起身、急停或历史重置。
+        navigation_settle = bool(
+            cur is not None and not cur.explicit and explicit is None
+            and not (hard_stop_active or do_reset or rising_to_stand or settling)
+            and (
+                (regime == "idle" and (cur.navigation or ctx.navigation))
+                or (regime == "turning" and cur.regime == "walking" and cur.navigation)
+            )
+        )
         frames = self.retargeter.retarget_pose_dict(
             pose_dict,
             fps=fps,
@@ -1615,13 +1895,15 @@ class ArdyMotionBridge:
             preserve_relative_yaw=(expressive_stationary or rising_to_stand),
             expressive_travel=travel_enabled,
             is_braking=braking_from_walk,
+            navigation_settle=navigation_settle,
+            preserve_gait=ordinary_walk and ctx.v_fwd_mps > abs(ctx.v_right_mps),
             anchor_heading_rad=inherited_heading,
             anchor_origin_xz=inherited_origin,
             out_anchors=frame_anchors,
             out_yaw_handoff=yaw_handoff_out,
         )
         # 刹停段属于动态屈膝卸力动作，起身段起步处于低胯/平躺姿态，均不可套用平静待机的 0.80 弯腰看门狗。
-        if rising_to_stand:
+        if rising_to_stand or expressive_stop:
             health_mode = "expressive"
         elif braking_from_walk:
             health_mode = "walking"
@@ -1653,19 +1935,31 @@ class ArdyMotionBridge:
                 self._chain_len = 0
                 self._rising_chain_len = 0
                 self._next_chunk = None
+            if path_retry:
+                self._reject_replanned_travel(explicit_gen)
             return True
 
-        if target and (retry is None or retry[1].get("gesture")):
-            hit = _gesture_hit(target, frames, pose_dict, stride_scale)
+        settle_target = _gesture_target(prompt) if settling and cur.stop_prompt else None
+        settle_hit = _gesture_hit(settle_target, frames, pose_dict, stride_scale) if settle_target else False
+        hit = _gesture_hit(requested, frames, pose_dict, stride_scale) if (target or wave) else False
+        if target:
             with self._lock:
                 if self._explicit_generation != explicit_gen:
                     return True
                 remaining_s = (self._explicit_expires_at or 0) - self._clock()
-                self._gesture_result = {"target": target, "hit": hit, "retried": retry is not None}
+                self._gesture_result = {"target": target, "hit": hit, "retried": gesture_retry}
+                if self._gesture_playback != "started":
+                    self._gesture_playback = "candidate"
             # 只重试首段一次，不能在收势时强行再抬手或再次迈步。侧移仍须地图复检。
+            # 复合步行先验路线，避免在一条会被地图否决的路线上浪费手势重试。
+            solo_wave = wave and re.fullmatch(
+                r"(?:a person )?waves? (?:with )?(?:their |the )?(?:left|right) hand[.!]?",
+                explicit, re.IGNORECASE,
+            )
             if (not hit and retry is None and not do_reset and cur is not None
                     and remaining_s > max(1.0, elapsed_s * 2 + .3)
-                    and (target == "overhead" or (travel_enabled and self._path_limit is not None))):
+                    and (target == "overhead" or solo_wave
+                         or (target in ("left", "right") and travel_enabled and self._path_limit is not None))):
                 return self._produce_once((explicit_gen, {
                     "gesture": target, "forward": 0.0,
                     "right": {"left": -.38, "right": .38}.get(target, 0.0),
@@ -1680,15 +1974,48 @@ class ArdyMotionBridge:
                 frame_anchors, fps, float(getattr(self.retargeter, "_scale", 1.0)), velocity_anchors[0][0]
             )
             if plan is not None:
+                # 前探偏移触发正前方近障时，改试纯侧移。生成后的整条轨迹仍须复检。
+                if retry is None and target in ("left", "right") and plan["reason"] == "front_obstacle":
+                    plan.update(forward=0.0, right=-.38 if target == "left" else .38)
                 with self._lock:
                     if explicit_gen != self._explicit_generation:
                         return True
-                    self._travel_plan = {**plan, "action": "cancel" if retry else "replan"}
-                if retry is not None:
+                    rem_plan_s = (self._explicit_expires_at or 0.0) - self._clock()
+                    # 复合步行首轮缩短步距后若仍遇障（例如模型自由步幅偏大触碰走廊边缘），
+                    # 再兜底一次原地手势，避免整次挥手/拍手/指向直接消失；原地段仍不安全则坚决取消。
+                    stationary_fallback = bool(
+                        walk is not None
+                        and path_retry
+                        and not stationary_retry
+                        and (attempt.get("forward") or attempt.get("right"))
+                        and not do_reset
+                        and cur is not None
+                        and rem_plan_s > max(0.8, elapsed_s + 0.3)
+                    )
+                    if stationary_fallback:
+                        plan.update(forward=0.0, right=0.0)
+                    # 同一路线只重算一次，单纯换过手势不消耗地图重算机会；
+                    # 但纯侧移在手势重试后若已完全无空间（0 速），无需再做空转重算。
+                    no_room_after_gesture = bool(
+                        retry is not None and walk is None and not plan["forward"] and not plan["right"]
+                    )
+                    cancel = (path_retry and not stationary_fallback) or no_room_after_gesture
+                    self._travel_plan = {
+                        **plan, "action": "cancel" if cancel else "replan",
+                        "path_retried": path_retry or not cancel,
+                    }
+                if cancel:
                     self.cancel_expression_travel(explicit_gen)
                     return True
                 # 只重算一次，按此刻真正播放的帧重新选择历史分支。
+                if walk is not None and gesture_retry:
+                    plan["gesture"] = requested
                 return self._produce_once((explicit_gen, plan))
+        if (walk is not None and target and not hit and not gesture_retry
+                and not do_reset and cur is not None
+                and remaining_s > max(1., elapsed_s * 2 + .3)):
+            # 沿用已缩短或清零的速度；新候选仍要整段通过地图检查。
+            return self._produce_once((explicit_gen, {**attempt, "gesture": target}))
         root_vels = compute_local_root_velocities(
             velocity_anchors,
             fps=fps,
@@ -1707,24 +2034,30 @@ class ArdyMotionBridge:
             frame_anchors=frame_anchors,
             root_vels=root_vels,
             target_speed_mps=live_speed,
-            is_braking=braking_from_walk,
+            is_braking=braking_from_walk or settling,
+            navigation=(ordinary_walk and ctx.navigation) or navigation_settle,
+            prompt_generation=explicit_gen if explicit else None,
+            wave_hit=wave and hit,
             is_rising=rising_to_stand,
             is_living_idle=living_idle_chunk,
-            travel_generation=travel_gen if travel_enabled else None,
+            travel_generation=travel_gen if travel_enabled and not stationary_retry else None,
             yaw_handoff_rad=float(yaw_handoff_out[0]) if yaw_handoff_out else 0.0,
         )
         gen_ms = resp.get("generation_ms")
+        # 推理和重定向期间可能已进入预停窗或停止直发。锁外读取，避免和驱动线程反向拿锁。
+        still_walking = not ordinary_walk or compile_motion_directive(self._current_context())[2] == "walking"
         now_done = self._clock()
         with self._lock:
             if not self._enabled or session_id != self._session_id:
                 return False
-            if chunk.travel_generation is not None and not self._active_explicit_prompt_locked(now_done):
+            if ordinary_walk and (walk_gen != self._walk_generation or not still_walking):
+                return True
+            if explicit and not self._active_explicit_prompt_locked(now_done):
                 return True
             if self._explicit_generation != explicit_gen:
-                if chunk.travel_generation is not None:
+                if explicit:
                     return True
-                # 推理途中来了更新的提示词：若是旧动作的普通续段预取且当前段快播完（< 1.0 s）且 _next_chunk 为空，
-                # 仍先泊入 _next_chunk 防止播放断粮冻结，同时保留 _urgent_cutover 立即进入下一轮生成新提示词！
+                # 仅保留普通非表演续段兜底，不能复活已取消的动作。
                 if (
                     not urgent
                     and not regime_changed
@@ -1737,6 +2070,15 @@ class ArdyMotionBridge:
                     chunk.seamless_seam = (not do_reset)
                     self._next_chunk = chunk
                 return True
+            if settle_target:
+                self._settle_gesture_result = {"target": settle_target, "hit": settle_hit}
+            if stationary_retry:
+                # 原地替代段及其续段不再发送移动轴，也不重复尝试被阻断的路线。
+                self._explicit_prompt = prompt
+                self._travel_generation = None
+                self._travel_plan = {**(self._travel_plan or {}), "action": "stationary"}
+                if target in ("left", "right"):
+                    self._gesture_playback = "replaced"
             self._pending_reset = False
             self._consecutive_failures = 0
             self._last_error = None
@@ -1787,7 +2129,7 @@ class ArdyMotionBridge:
                 # 仅在提前量过大或已超过分支帧时才立刻走 100 ms 动态快融合切入。
                 loco_immediate = bool(regime_changed and explicit is None)
                 wait_for_exact_branch = (
-                    (not prompt_hard_stop and not settling)
+                    (not prompt_hard_stop and not settling and branch_target.tail_start is None)
                     and (cur_elapsed_now < cutover_elapsed)
                     and ((not loco_immediate) or ((cutover_elapsed - cur_elapsed_now) <= 0.15))
                 )

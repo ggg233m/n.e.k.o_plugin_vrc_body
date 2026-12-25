@@ -1311,7 +1311,7 @@ def test_native_ardy_alignment_midpoint_expiry_stooped_bow_and_arbitrary_branch(
     assert bridge.step_once_for_test() is True
     assert client.calls[-1]["branch_frame"] == 10  # arbitrary non-%4 frame!
     assert client.calls[-1]["constraint_mode"] == "free"
-    assert "cfg_text" not in client.calls[-1]  # uses prewarmed expressive 3.5!
+    assert client.calls[-1]["cfg_text"] == 2.0  # 显式表演也使用网页默认权重。
 
     # Promote bow chunk at branch boundary t=0.50s (now = 102.55s; explicit expires at 104.45s)
     now[0] += 0.40
@@ -1623,6 +1623,189 @@ def test_navigator_turn_syncs_ardy_turning_and_vel_drive_fallback_is_gentle(tmp_
     ctx_b[0] = MotionContext(v_fwd_mps=-1.2, nav_mode="walking")
     assert br.step_once_for_test() is True
     assert len(cli_b.calls) == 2
+
+
+@pytest.mark.parametrize("navigation", [True, False])
+@pytest.mark.parametrize("travel", [True, False])
+def test_navigation_settle_inherits_only_until_expression(navigation, travel, monkeypatch):
+    """导航收脚和待机共享落脚点，后续鞠躬或授权侧步均走原有表演路径。"""
+    now = [100.]
+    ctx = [MotionContext(v_fwd_mps=1.3, nav_mode="walking", navigation=navigation)]
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False), BodyProfile(), SafetyConfig(),
+        context_provider=lambda: ctx[0], client=_FakeArdyClient(), clock=lambda: now[0],
+    )
+    recorded = []
+    original = bridge.retargeter.retarget_pose_dict
+
+    def observe(pose, **kwargs):
+        recorded.append(kwargs)
+        return original(pose, **kwargs)
+
+    monkeypatch.setattr(bridge.retargeter, "retarget_pose_dict", observe)
+    assert bridge.step_once_for_test()
+    assert recorded[-1]["preserve_gait"]
+    assert not bridge.snapshot()["navigation_settle"]
+    ctx[0] = MotionContext()
+    now[0] += .5
+    assert bridge.step_once_for_test()
+    assert recorded[-1]["is_braking"]
+    assert not recorded[-1]["preserve_gait"]
+    assert recorded[-1]["navigation_settle"] is navigation
+    now[0] += 1.3
+    assert bridge.latest_frame() is not None
+    assert bridge.snapshot()["navigation_settle"] is navigation
+    assert bridge.step_once_for_test()
+    assert not recorded[-1]["is_braking"]
+    assert recorded[-1]["navigation_settle"] is navigation
+    now[0] += 1.
+    assert bridge.latest_frame() is not None
+    assert bridge.snapshot()["navigation_settle"] is navigation
+    prompt = "A person takes two side steps." if travel else "A person bows deeply."
+    bridge.set_prompt(prompt, allow_travel=travel)
+    assert bridge.step_once_for_test()
+    assert not recorded[-1]["navigation_settle"]
+    assert recorded[-1]["preserve_relative_yaw"]
+    assert not recorded[-1]["preserve_gait"]
+    assert recorded[-1]["expressive_travel"] is travel
+
+
+@pytest.mark.parametrize("timed", [False, True])
+@pytest.mark.parametrize("sideways", [False, True])
+def test_brake_output_cannot_restart_walk(tmp_path, monkeypatch, timed, sideways):
+    """真实摇杆快照会包含自己的制动输出。仅隔离发包，不把快照替换成空字典。"""
+    import time
+    from neko_anyadance_body.config import VrchatOscConfig
+    from neko_anyadance_body.osc import VrchatOscBridge
+
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    svc = BackendService({}, config_dir=tmp_path, state_dir=tmp_path)
+    osc = VrchatOscBridge(VrchatOscConfig(), clock=lambda: now[0])
+    monkeypatch.setattr(osc, "_send", lambda *args: (True, None))
+    svc.osc = osc
+    svc._vrc_fwd_max_mps = 4.11
+    svc._vrc_right_max_mps = 3.
+    monkeypatch.setattr(svc, "_navmesh_near_obstacle_stop", lambda: False)
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False), BodyProfile(), SafetyConfig(),
+        context_provider=svc._ardy_motion_context, client=_FakeArdyClient(), clock=lambda: now[0],
+    )
+    svc.ardy = bridge
+    assert bridge.step_once_for_test()
+    def axes(speed):
+        return (0., -speed) if sideways else (speed, 0.)
+
+    def sample(speed, mode):
+        monkeypatch.setattr(bridge, "sample_root_velocity", lambda **kw: (*axes(speed), mode, True))
+
+    sample(1.4, "walking")
+    if sideways:
+        assert svc.set_locomotion(*axes(.58), 400)[0]
+    else:
+        assert svc.navmesh._send_move(.58, 400)[0]
+    assert svc._ardy_motion_context().navigation == (not sideways)
+    assert svc._step_ardy_vel_drive()
+    assert svc._ardy_motion_context().nav_mode == "walking"
+    if timed:
+        now[0] += .41
+        assert svc._step_ardy_vel_drive()
+    else:
+        assert svc.soft_stop_locomotion()[0]
+
+    # 复现直走样本。制动维持时间长于原来的 450 ms 反馈屏蔽窗口。
+    now[0] += .55
+    sample(.267, "idle")
+    assert svc._step_ardy_vel_drive()
+    assert svc._locomotion_decel_tail is not None
+    assert svc._ardy_motion_context().navigation == (not sideways)
+    active = osc.snapshot()["active_axes"]
+    assert active["move_vertical"]["value"] == pytest.approx(0. if sideways else .15847, abs=.00001)
+    assert active["move_horizontal"]["value"] == pytest.approx(-.1801 if sideways else 0.)
+    assert svc._ardy_motion_context().nav_mode == "idle"
+    monkeypatch.setattr(osc, "motion_feedback", lambda **kw: {"available": True, "velocity_z": .36})
+    now[0] += .02
+    sample(.16, "idle")
+    assert not svc._step_ardy_vel_drive()
+    assert not osc.snapshot()["active_axes"]
+    assert svc._ardy_motion_context().nav_mode == "idle"
+    assert svc.set_locomotion(*axes(.58), 400)[0]
+    assert svc._ardy_motion_context().nav_mode == "walking"
+    assert not svc._ardy_motion_context().navigation
+
+
+@pytest.mark.parametrize("stop", ["context", "soft", "hard"])
+def test_delayed_walk_cannot_interrupt_braking(monkeypatch, stop):
+    """行走段返回时指令已撤销。即使立即重新起步，旧结果也不能抢占当前收脚段。"""
+    now = [100.0]
+    walk = MotionContext(v_fwd_mps=1.2, nav_mode="walking")
+    ctx = [walk]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False), BodyProfile(), SafetyConfig(),
+        context_provider=lambda: ctx[0], client=client, clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test()
+    now[0] += .5
+    ctx[0] = MotionContext()
+    assert bridge.step_once_for_test()
+    now[0] += .4
+    assert bridge.latest_frame() is not None
+    braking = bridge._current_chunk
+    assert braking.is_braking
+    real_step = client.step
+
+    def delayed_step(*args, **kwargs):
+        result = real_step(*args, **kwargs)
+        now[0] += .553
+        ctx[0] = MotionContext()
+        if stop == "soft":
+            bridge.notify_locomotion_stopped()
+            ctx[0] = walk
+        elif stop == "hard":
+            bridge.notify_hard_stop()
+        return result
+
+    ctx[0] = walk
+    monkeypatch.setattr(client, "step", delayed_step)
+    assert bridge.step_once_for_test()
+    assert bridge._current_chunk is braking
+    assert bridge._next_chunk is None
+    monkeypatch.setattr(client, "step", real_step)
+    ctx[0] = walk
+    assert bridge.step_once_for_test()
+    now[0] += .5
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk.regime == "walking"
+    assert bridge._current_chunk.seq == 4
+
+
+@pytest.mark.parametrize("hard", [False, True])
+def test_stop_drops_prefetched_walk_without_cutting_current_step(hard):
+    """停车不能再接上预取的行走续段，也不能提前切掉当前帧。"""
+    now = [100.]
+    ctx = [MotionContext(v_fwd_mps=1.2, nav_mode="walking")]
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False), BodyProfile(), SafetyConfig(),
+        context_provider=lambda: ctx[0], client=_FakeArdyClient(), clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test()
+    current = bridge._current_chunk
+    now[0] += 1.1
+    assert bridge.step_once_for_test()
+    assert bridge._next_chunk.regime == "walking"
+    ctx[0] = MotionContext()
+    if hard:
+        bridge.notify_hard_stop()
+    else:
+        bridge.notify_locomotion_stopped()
+    assert bridge._next_chunk is None
+    assert bridge._current_chunk is current
+    assert bridge.step_once_for_test()
+    now[0] += .5
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk.regime == "idle"
+    assert bridge._current_chunk.is_braking == (not hard)
 
 
 def test_soft_stop_decel_tail_prevents_walk_to_stop_foot_slide_and_hard_stop_guard(tmp_path):
