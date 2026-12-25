@@ -280,8 +280,10 @@ class AotiPerDeviceTest(unittest.TestCase):
                     self.assertEqual(view["ready"], ready)
 
     def test_cuda_package_from_another_gpu_arch_is_rejected(self) -> None:
-        # CUDA AOTI 含架构绑定内核：换卡或异构双卡上 SM 版本不一致时必须判为过期，回退 torch.compile。
-        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td):
+        # CUDA AOTI 含架构绑定内核：换卡或异构双卡上 SM 版本不一致时，状态查询、非强制构建与运行时加载必须一致判为过期。
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td, NEKO_LAS_DISABLE="0"), \
+                mock.patch.dict(las2_aoti._BUILD_STATE, {"state": "idle", "python_exe": None}), \
+                mock.patch.object(las2_aoti, "_BUILD_THREAD", None):
             ckpt = Path(td) / "w.pth"
             ckpt.write_bytes(b"w")
             pt2, meta = las2_aoti.aoti_package_path((64, 64), ckpt_path=str(ckpt))
@@ -298,9 +300,30 @@ class AotiPerDeviceTest(unittest.TestCase):
                 (64, 64), ckpt_path=str(ckpt), device_type="cuda",
                 expected_torch_version="2.14.1+cu130", expected_device_arch="sm_89",
             )
+            with mock.patch.object(las2_aoti, "torch_version_of", return_value="2.14.1+cu130"), \
+                    mock.patch.object(las2_aoti, "cuda_device_arch", return_value="sm_89"), \
+                    mock.patch.object(las2_aoti, "aoti_toolchain_missing", return_value=[]):
+                status_mismatch = las2_aoti.las2_aoti_status((64, 64), ckpt_path=str(ckpt))
+                with mock.patch.object(las2_aoti.threading, "Thread") as fake_thread:
+                    build_res = las2_aoti.las2_aoti_build_start((64, 64), force=False, ckpt_path=str(ckpt))
+                fake_thread.assert_called_once()
         self.assertTrue(ok["valid"])
         self.assertFalse(bad["valid"])
         self.assertIn("device_arch_mismatch", bad["stale_reason"] or "")
+        self.assertFalse(status_mismatch["ready"])
+        self.assertIn("device_arch_mismatch", status_mismatch["stale_reason"] or "")
+        self.assertFalse(build_res["already_ready"])
+
+    def test_cuda_device_arch_follows_requested_index_and_pci_order(self) -> None:
+        with mock.patch.object(torch_accel, "_probe_cuda_caps", return_value=("sm_86", "sm_89")):
+            with env(NEKO_LAS_DEVICE=None, CUDA_DEVICE_ORDER=None):
+                self.assertEqual(torch_accel.cuda_device_arch(), "sm_86")
+            with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER=None):
+                self.assertEqual(torch_accel.cuda_device_arch(), "sm_89")
+            with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER="FASTEST_FIRST"):
+                self.assertIsNone(torch_accel.cuda_device_arch())
+            with env(NEKO_LAS_DEVICE="xpu", CUDA_DEVICE_ORDER=None):
+                self.assertIsNone(torch_accel.cuda_device_arch())
 
     def test_compile_threads_follow_the_requested_interpreter(self) -> None:
         with mock.patch.object(las2_aoti, "installed_device_type",

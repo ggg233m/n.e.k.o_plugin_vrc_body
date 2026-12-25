@@ -69,12 +69,18 @@ def import_onnxruntime() -> Any:
         return module
     cached_error = _ORT_IMPORT.get("error")
     if cached_error is not None:
+        if _ORT_IMPORT.get("missing"):
+            raise ModuleNotFoundError(cached_error, name="onnxruntime")
         raise ImportError(cached_error)
     try:
         import onnxruntime as ort  # type: ignore[import-not-found]
     except BaseException as exc:
         # 原样保留消息文本，status() 里的降级链读起来和直接导入时一致。
         _ORT_IMPORT["error"] = f"{exc}"
+        _ORT_IMPORT["missing"] = (
+            isinstance(exc, ModuleNotFoundError)
+            and (exc.name == "onnxruntime" or str(exc) == "No module named 'onnxruntime'")
+        )
         raise
     _ORT_IMPORT["module"] = ort
     return ort
@@ -930,7 +936,15 @@ class OpenVinoLocalDetector:
         provider_unavailable = False
         try:
             self._cap_openmp_before_import()
-            ort = import_onnxruntime()
+            try:
+                ort = import_onnxruntime()
+            except ModuleNotFoundError as exc:
+                if use_cuda and (
+                    exc.name == "onnxruntime" or str(exc) == "No module named 'onnxruntime'"
+                ):
+                    self._onnx_cuda_probed = True
+                    provider_unavailable = True
+                raise
             getter = getattr(ort, "get_available_providers", None)
             if callable(getter):
                 self._onnx_available_providers = tuple(str(item) for item in getter())

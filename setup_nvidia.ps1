@@ -39,7 +39,7 @@ $MinDriver = if ($Cuda -eq "cu130") { 580 } else { 528 }
 function Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
 function Fail([string]$Text) { Write-Host "[错误] $Text" -ForegroundColor Red; exit 1 }
 function Run([string]$Exe, [string[]]$Arguments) {
-    & $Exe @Arguments
+    & $Exe @Arguments | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "命令失败（退出码 $LASTEXITCODE）：$Exe $($Arguments -join ' ')" }
 }
 function Test-Package([string]$Py, [string]$Pkg) {
@@ -48,6 +48,24 @@ function Test-Package([string]$Py, [string]$Pkg) {
     if ($LASTEXITCODE -ne 0) { return $false }
     $pat = "^$([regex]::Escape($Pkg))(?===| @)"
     return [bool]($lines | Where-Object { $_ -imatch $pat } | Select-Object -First 1)
+}
+function Test-ModuleReady([string]$Py, [string]$Module) {
+    if (-not (Test-Path $Py)) { return $false }
+    & $Py -c "import importlib.util, os, sys; s = importlib.util.find_spec(sys.argv[1]); sys.exit(0 if (s and s.origin and os.path.isfile(s.origin)) else 1)" $Module | Out-Null
+    return $LASTEXITCODE -eq 0
+}
+function Ensure-ReinstallArgs([string]$Py, [string]$OldPkg, [string]$NewPkg, [string]$Module) {
+    # 两个包共用同一模块目录时，卸载旧包会删掉共享文件；若新包已存在或上次重装中途失败，
+    # 仅靠元数据检查会跳过恢复，因此同时校验替代模块文件是否完整，按需强制重装。
+    $uninstalled = $false
+    if (Test-Package $Py $OldPkg) {
+        Run "uv" @("pip", "uninstall", "--python", $Py, $OldPkg)
+        $uninstalled = $true
+    }
+    if ((Test-Package $Py $NewPkg) -and ($uninstalled -or -not (Test-ModuleReady $Py $Module))) {
+        return @("--reinstall-package", $NewPkg)
+    }
+    return @()
 }
 
 # 依赖是就地替换的，装坏了或自检不过都不会自动复原，所以改动前先把原来的清单存下来。
@@ -84,32 +102,24 @@ if (-not (Test-Path $MainPy)) { Run "uv" @("venv", "--python", $PythonVersion, "
 # 依赖以 pyproject.toml 为准，uv.lock 只用来约束版本：lock 里锁的还是旧的 opencv-python-headless，不能直接照装。
 $Lock = Join-Path $Root "build\nvidia-constraints.txt"
 Run "uv" @("export", "--quiet", "--frozen", "--no-dev", "--no-emit-project", "--no-hashes", "--format", "requirements-txt", "--output-file", $Lock)
-# 旧环境若装过 opencv-python-headless，卸掉并强制重装 contrib 版：两者共用 cv2 目录，卸任一会删掉 cv2 本体（见 pyproject.toml）。
-$MainInstallArgs = @("pip", "install", "--python", $MainPy, "-r", "pyproject.toml", "-c", $Lock)
-if (Test-Package $MainPy "opencv-python-headless") {
-    Run "uv" @("pip", "uninstall", "--python", $MainPy, "opencv-python-headless")
-    $MainInstallArgs += @("--reinstall-package", "opencv-contrib-python-headless")
-}
+# 旧环境若装过 opencv-python-headless，卸掉并按模块完整性强制重装 contrib 版（两者共用 cv2 目录，见 pyproject.toml）。
+$MainInstallArgs = @("pip", "install", "--python", $MainPy, "-r", "pyproject.toml", "-c", $Lock) +
+    @(Ensure-ReinstallArgs $MainPy "opencv-python-headless" "opencv-contrib-python-headless" "cv2")
 Run "uv" $MainInstallArgs
-# CPU 版与 GPU 版共用同一个 onnxruntime 目录，并存会互相覆盖，必须先卸掉。没装时 uv 只给提示、仍返回 0；
-# 返回非 0 是真没卸干净（多半是后端还开着、文件被占用），不能接着往上装。
-Run "uv" @("pip", "uninstall", "--python", $MainPy, "onnxruntime")
-Run "uv" @("pip", "install", "--python", $MainPy, $OrtSpec)
+# CPU 版与 GPU 版共用同一个 onnxruntime 目录，并存会互相覆盖，必须先卸掉；
+# 若原本同时装了 GPU 版或上次重装失败，须强制重装以恢复共享文件。
+$OrtArgs = @("pip", "install", "--python", $MainPy, $OrtSpec) +
+    @(Ensure-ReinstallArgs $MainPy "onnxruntime" "onnxruntime-gpu" "onnxruntime")
+Run "uv" $OrtArgs
 
 Step "双目 .venv_las（PyTorch $TorchVersion + $Cuda）"
 $LasPy = Join-Path $Root ".venv_las\Scripts\python.exe"
 Backup-Env $LasPy "venv_las"
 if (-not (Test-Path $LasPy)) { Run "uv" @("venv", "--python", $PythonVersion, ".venv_las") }
-# 若是从 XPU / 旧依赖切过来的已有 .venv_las，先清掉会与 triton-windows / contrib cv2 撞目录的旧包，并重装对应替代包。
-$LasReinstall = @()
-if (Test-Package $LasPy "pytorch-triton-xpu") {
-    Run "uv" @("pip", "uninstall", "--python", $LasPy, "pytorch-triton-xpu")
-    $LasReinstall += @("--reinstall-package", "triton-windows")
-}
-if (Test-Package $LasPy "opencv-python-headless") {
-    Run "uv" @("pip", "uninstall", "--python", $LasPy, "opencv-python-headless")
-    $LasReinstall += @("--reinstall-package", "opencv-contrib-python-headless")
-}
+# 若是从 XPU / 旧依赖切过来的已有 .venv_las，先清掉会与 triton-windows / contrib cv2 撞目录的旧包，
+# 并跨失败重跑持续校验替代模块完整性，必要时强制重装。
+$LasReinstall = @(Ensure-ReinstallArgs $LasPy "pytorch-triton-xpu" "triton-windows" "triton") +
+    @(Ensure-ReinstallArgs $LasPy "opencv-python-headless" "opencv-contrib-python-headless" "cv2")
 # 带上本地版本号（+cu130），否则已装的 CPU / XPU 版会被当成「版本已满足」而跳过。
 Run "uv" @("pip", "install", "--python", $LasPy, "torch==$TorchVersion+$Cuda", "torchvision==$VisionVersion+$Cuda",
     "--index-url", "https://download.pytorch.org/whl/$Cuda")

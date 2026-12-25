@@ -43,8 +43,8 @@ from typing import Any
 import numpy as np
 
 from .torch_accel import (
-    AccelDevice, device_arch, device_name, installed_device_type, las2_python, resolve_device, setup_device,
-    site_packages_of, synchronize, torch_build_of, torch_version_of,
+    AccelDevice, cuda_device_arch, device_arch, device_name, installed_device_type, las2_python,
+    resolve_device, setup_device, site_packages_of, synchronize, torch_build_of, torch_version_of,
 )
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -598,9 +598,14 @@ def try_load_aoti_model(
 
 # ---- 后台按需构建管理器（供 UI 按钮调用，跑在独立 .venv_las 低优先级子进程）---------------
 def _inspect_for(shape_hw: tuple[int, int], *, ckpt_path: str | None, python_exe: str, device_type: str) -> dict[str, Any]:
-    """按该解释器的 torch 版本检查包：与 worker 加载时同一口径，别把它会拒绝的包报成「已就绪」。"""
-    return inspect_aoti_package(shape_hw, ckpt_path=ckpt_path, device_type=device_type,
-                                expected_torch_version=torch_version_of(python_exe))
+    """按该解释器的 torch 版本与目标 GPU 架构检查包：与 worker 加载时同一口径，别把它会拒绝的包报成「已就绪」。"""
+    return inspect_aoti_package(
+        shape_hw,
+        ckpt_path=ckpt_path,
+        device_type=device_type,
+        expected_torch_version=torch_version_of(python_exe),
+        expected_device_arch=cuda_device_arch() if device_type == "cuda" else None,
+    )
 
 
 def _same_python(a: str, b: str) -> bool:

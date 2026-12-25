@@ -1138,6 +1138,37 @@ class LocalPerceptionTests(unittest.TestCase):
         self.assertEqual(st["resolved_device"], "CPU")
         self.assertEqual(core.compile_calls, ["CPU"])
 
+        # 6) Intel 纯核显 + 未安装 onnxruntime（含缓存后的二次构造）：核显成功时不污染降级链，但保留 cuda_error。
+        import builtins
+        real_import = builtins.__import__
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "model.onnx"
+            model.write_bytes(b"fake")
+            missing_exc = ModuleNotFoundError("No module named 'onnxruntime'", name="onnxruntime")
+
+            def _missing_ort(name, *args, **kwargs):
+                if name == "onnxruntime":
+                    raise missing_exc
+                return real_import(name, *args, **kwargs)
+
+            with patch.dict(_lp._ORT_IMPORT, clear=True), \
+                    patch.dict(sys.modules, {"onnxruntime": None}), \
+                    patch.object(builtins, "__import__", side_effect=_missing_ort):
+                for _ in range(2):
+                    core = _Core(["CPU", "GPU"], {"GPU": "Type.INTEGRATED"})
+                    det = OpenVinoLocalDetector(
+                        model_path=str(model),
+                        openvino_core=core,
+                        device="AUTO",
+                        onnxruntime_cuda="auto",
+                        intra_op_threads=0,
+                    )
+                    st = det.status()
+                    self.assertEqual(st["runtime"], "openvino")
+                    self.assertEqual(st["resolved_device"], "GPU")
+                    self.assertEqual(st["device_fallbacks"], [])
+                    self.assertIn("No module named 'onnxruntime'", st["onnxruntime"]["cuda_error"])
+
     def test_config_exposes_explicit_model_and_degraded_fallback_options(self) -> None:
         config = PluginConfig.from_mapping({
             "vision": {

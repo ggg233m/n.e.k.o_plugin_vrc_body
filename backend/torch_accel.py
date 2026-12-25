@@ -72,6 +72,8 @@ def requested_device() -> AccelDevice | None:
 # ---- 不 import torch 的探测（主后端用）-------------------------------------------
 _FLAVOR_LOCK = threading.Lock()
 _FLAVOR_CACHE: dict[tuple[str, int], tuple[str | None, str | None, str | None]] = {}
+_CUDA_CAPS_PROBED = False
+_CUDA_CAPS_CACHE: tuple[str, ...] = ()
 
 
 def site_packages_of(python_exe: str) -> list[str]:
@@ -149,6 +151,54 @@ def nvidia_present() -> bool:
         root = os.environ.get("SystemRoot", r"C:\Windows")
         return os.path.isfile(os.path.join(root, "System32", "nvcuda.dll"))
     return os.path.exists("/proc/driver/nvidia/version") or shutil.which("nvidia-smi") is not None
+
+
+def _probe_cuda_caps() -> tuple[str, ...]:
+    """用 ``nvidia-smi`` 一次性读出各 N 卡的 SM 架构（如 ``sm_86``）；不可用时返回空元组。"""
+    global _CUDA_CAPS_PROBED, _CUDA_CAPS_CACHE
+    with _FLAVOR_LOCK:
+        if _CUDA_CAPS_PROBED:
+            return _CUDA_CAPS_CACHE
+    caps: list[str] = []
+    smi = shutil.which("nvidia-smi")
+    if smi and nvidia_present():
+        import subprocess
+        kw: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 5.0}
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run([smi, "--query-gpu=compute_cap", "--format=csv,noheader"], **kw)
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    parts = line.strip().split(".")
+                    if len(parts) == 2 and all(p.isdigit() for p in parts):
+                        caps.append(f"sm_{int(parts[0])}{int(parts[1])}")
+        except Exception:  # noqa: BLE001 - 探测失败不影响状态查询
+            pass
+    res = tuple(caps)
+    with _FLAVOR_LOCK:
+        _CUDA_CAPS_CACHE = res
+        _CUDA_CAPS_PROBED = True
+    return res
+
+
+def cuda_device_arch(index: int | None = None) -> str | None:
+    """主后端视角（不 import torch）获取目标 CUDA 设备的 SM 架构（如 ``sm_86``）。"""
+    order = (os.environ.get("CUDA_DEVICE_ORDER") or "PCI_BUS_ID").strip().upper()
+    if order != "PCI_BUS_ID":
+        return None
+    if index is None:
+        try:
+            req = requested_device()
+        except ValueError:
+            return None
+        if req is not None and req.type != "cuda":
+            return None
+        idx = req.index if req is not None else 0
+    else:
+        idx = int(index)
+    caps = _probe_cuda_caps()
+    return caps[idx] if 0 <= idx < len(caps) else None
 
 
 def installed_device_type(python_exe: str | None = None) -> str:
