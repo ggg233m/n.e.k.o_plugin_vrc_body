@@ -14,11 +14,14 @@ HOG 人形检测器。HOG 路径会标记为 ``degraded``，不会声称识别�
 from __future__ import annotations
 
 from dataclasses import dataclass
+import contextlib
 import ctypes
+import io
 import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -66,15 +69,62 @@ def import_onnxruntime() -> Any:
         return module
     cached_error = _ORT_IMPORT.get("error")
     if cached_error is not None:
+        if _ORT_IMPORT.get("missing"):
+            raise ModuleNotFoundError(cached_error, name="onnxruntime")
         raise ImportError(cached_error)
     try:
         import onnxruntime as ort  # type: ignore[import-not-found]
     except BaseException as exc:
         # 原样保留消息文本，status() 里的降级链读起来和直接导入时一致。
         _ORT_IMPORT["error"] = f"{exc}"
+        _ORT_IMPORT["missing"] = (
+            isinstance(exc, ModuleNotFoundError)
+            and (exc.name == "onnxruntime" or str(exc) == "No module named 'onnxruntime'")
+        )
         raise
     _ORT_IMPORT["module"] = ort
     return ort
+
+
+# ``onnxruntime.preload_dlls()`` 的结果。DLL 加载是进程级的，做一次就够。
+_ORT_CUDA_DLLS_LOCK = threading.Lock()
+_ORT_CUDA_DLLS: dict[str, Any] = {}
+
+
+# Windows 路径的目录部分（可含空格），以及 POSIX 的绝对目录；网址不动。
+_DLL_DIR_RE = re.compile(r"""(?<![A-Za-z])[A-Za-z]:[\\/](?:[^\\/:*?"'<>|]+[\\/])*|(?<![\w.:/])/(?:[^\s/:"']+/)+""")
+
+
+def preload_cuda_dlls(ort: Any) -> str | None:
+    """建 CUDA Session 之前先把 CUDA / cuDNN 的 DLL 拉进进程，返回诊断文本（没话说就是 None）。
+
+    ``pip install onnxruntime-gpu[cuda,cudnn]`` 把 DLL 装在 ``site-packages/nvidia/`` 下，不在
+    PATH 上。不预加载的话 ORT 找不到它们，CUDA provider 静默掉回 CPU——表现是「明明装了 GPU 版
+    却还在用 CPU」。要 ORT >= 1.21；老版本没有这个函数，只能靠系统 PATH 上的 CUDA Toolkit。
+
+    它的失败信息是 ``print`` 出来的，这里截下来放进状态，不然永远没人看见。
+    """
+    with _ORT_CUDA_DLLS_LOCK:
+        if "done" in _ORT_CUDA_DLLS:
+            return _ORT_CUDA_DLLS.get("note")
+        # 与 LAS2 子进程同一口径：设备编号按 PCI 顺序，和 nvidia-smi 对得上。CUDA 初始化前设才有效。
+        os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+        preload = getattr(ort, "preload_dlls", None)
+        if not callable(preload):
+            return None
+        output = io.StringIO()
+        note: str | None = None
+        try:
+            with contextlib.redirect_stdout(output):
+                preload()
+        except Exception as exc:
+            note = _DLL_DIR_RE.sub("", f"preload_dlls: {type(exc).__name__}: {exc}")[:200]
+        # 只留文件名：site-packages 的完整路径动辄上百字符，会把真正有用的 DLL 名挤出状态字段。
+        text = _DLL_DIR_RE.sub("", " ".join(output.getvalue().split()))
+        if note is None and text:
+            note = f"preload_dlls: {text}"[:200]
+        _ORT_CUDA_DLLS.update(done=True, note=note)
+        return note
 
 
 def preload_inference_runtime() -> dict[str, Any]:
@@ -542,6 +592,8 @@ class OpenVinoLocalDetector:
         self._onnx_available_providers: tuple[str, ...] = ()
         self._onnx_session_providers: tuple[str, ...] = ()
         self._onnx_cuda_error: str | None = None
+        self._onnx_cuda_preload_note: str | None = None
+        self._core_device_types: dict[str, str] = {}
         self._uncertainties: list[str] = []
         self._frames = 0
         self._last_inference_ms: float | None = None
@@ -601,6 +653,9 @@ class OpenVinoLocalDetector:
                 # 注入的测试替身通常没有这个属性。留空表示「不知道有哪些设备」，
                 # 候选列表会退化成照单全试——比假装设备不存在要好。
                 self._core_devices = ()
+            self._core_device_types = self._query_openvino_device_types(
+                core, self._core_devices
+            )
             try:
                 model = core.read_model(model=str(path))
             except Exception as exc:
@@ -616,22 +671,52 @@ class OpenVinoLocalDetector:
         remaining_candidates = [
             item for item in openvino_candidates if item not in accelerator_candidates
         ]
+        auto_device = self._device.upper() == "AUTO"
+        # AUTO 模式下区分 OpenVINO 独显与核显：N 卡 + Intel 核显的机器上不让核显截胡
+        # ORT CUDA；用户显式指定 device 时仍按显式配置优先。
+        integrated_gpu_candidates = (
+            [
+                item for item in accelerator_candidates
+                if item.split(".", 1)[0].upper() == "GPU"
+                and self._core_device_types.get(item) == "INTEGRATED"
+            ]
+            if auto_device
+            else []
+        )
+        primary_accelerators = [
+            item for item in accelerator_candidates if item not in integrated_gpu_candidates
+        ]
 
         if is_onnx and self._onnx_cuda_mode == "prefer":
             self._initialize_onnxruntime(path, use_cuda=True)
             if self._available:
                 return
 
-        if model is not None and accelerator_candidates:
-            if self._compile_openvino(core, model, accelerator_candidates):
+        if model is not None and primary_accelerators:
+            if self._compile_openvino(core, model, primary_accelerators):
                 return
 
         # 只在 AUTO 模式探测可选 CUDA；显式指定 OpenVINO CPU/GPU/NPU 时尊重
-        # 调用方。provider 缺失或 Session 初始化失败都只记录并继续 CPU 回落。
-        if is_onnx and self._onnx_cuda_mode == "auto" and self._device.upper() == "AUTO":
-            self._initialize_onnxruntime(path, use_cuda=True)
+        # 调用方。若后面还有 OpenVINO 核显候选，且本机只是未装 GPU 版 ORT（并非
+        # CUDA/cuDNN 故障），则先暂存原因，核显成功后不再污染面板降级链。
+        deferred_cuda_fallback: str | None = None
+        if is_onnx and self._onnx_cuda_mode == "auto" and auto_device:
+            deferred_cuda_fallback = self._initialize_onnxruntime(
+                path,
+                use_cuda=True,
+                defer_unavailable_fallback=bool(
+                    model is not None and integrated_gpu_candidates
+                ),
+            )
             if self._available:
                 return
+
+        if model is not None and integrated_gpu_candidates:
+            if self._compile_openvino(core, model, integrated_gpu_candidates):
+                return
+
+        if deferred_cuda_fallback and deferred_cuda_fallback not in self._device_fallbacks:
+            self._device_fallbacks = (*self._device_fallbacks, deferred_cuda_fallback)
 
         if model is not None and remaining_candidates:
             if self._compile_openvino(core, model, remaining_candidates):
@@ -649,6 +734,26 @@ class OpenVinoLocalDetector:
                 f"no runtime could load {path.name}"
                 + (f"; openvino: {self._openvino_error}" if self._openvino_error else "")
             )
+
+    @staticmethod
+    def _query_openvino_device_types(core: Any, devices: Sequence[str]) -> dict[str, str]:
+        """读取 OpenVINO 设备的 DISCRETE / INTEGRATED 分类；不支持 get_property 时留空。"""
+        getter = getattr(core, "get_property", None)
+        if not callable(getter):
+            return {}
+        found: dict[str, str] = {}
+        for device in devices:
+            if device.split(".", 1)[0].upper() != "GPU":
+                continue
+            try:
+                raw = getter(device, "DEVICE_TYPE")
+            except Exception:
+                continue
+            name = getattr(raw, "name", None)
+            text = str(name if name is not None else raw).strip().rsplit(".", 1)[-1].upper()
+            if text in {"DISCRETE", "INTEGRATED"}:
+                found[device] = text
+        return found
 
     def _openvino_device_candidates(self) -> list[str]:
         """按优先级排出要试的设备，CPU 兜底。
@@ -680,9 +785,14 @@ class OpenVinoLocalDetector:
             # 「用这块加速器」，不是「没有加速器就整个瞎掉」。
             order = [configured]
         else:
+            # 独显（DISCRETE）排在核显（INTEGRATED）前，避免核显+Arc 独显机器
+            # 先命中排在 GPU.0 的核显；未知类型保持原序以兼容未实现 get_property 的替身。
+            gpus = devices("GPU")
+            primary_gpus = [d for d in gpus if self._core_device_types.get(d) != "INTEGRATED"]
+            integrated_gpus = [d for d in gpus if self._core_device_types.get(d) == "INTEGRATED"]
             # NPU 排在 GPU 前：有 NPU 的机器上它功耗低得多，而这个模型小到
             # 两者都远快于 CPU，此时省电比省几毫秒更值。
-            order = devices("NPU") + devices("GPU")
+            order = devices("NPU") + primary_gpus + integrated_gpus
 
         candidates = list(order)
         candidates.extend(cpu_devices)
@@ -798,14 +908,23 @@ class OpenVinoLocalDetector:
         """
         self._openmp = cap_openmp_threads(self._intra_op_threads)
 
-    def _record_cuda_failure(self, message: str) -> None:
+    def _record_cuda_failure(
+        self, message: str, *, record_fallback: bool = True
+    ) -> str:
         normalized = str(message or "CUDA initialization failed")[:300]
         self._onnx_cuda_error = normalized
         entry = f"CUDA: {normalized}"[:360]
-        if entry not in self._device_fallbacks:
+        if record_fallback and entry not in self._device_fallbacks:
             self._device_fallbacks = (*self._device_fallbacks, entry)
+        return entry
 
-    def _initialize_onnxruntime(self, path: Path, *, use_cuda: bool) -> None:
+    def _initialize_onnxruntime(
+        self,
+        path: Path,
+        *,
+        use_cuda: bool,
+        defer_unavailable_fallback: bool = False,
+    ) -> str | None:
         """用 ONNX Runtime 加载 ONNX；CUDA 探测失败时不冒充成功。
 
         CUDA wheel、CUDA/cuDNN 动态库和显卡驱动都是可选项。先用
@@ -814,9 +933,18 @@ class OpenVinoLocalDetector:
         都留下可观测原因，并由调用方继续 OpenVINO/ORT CPU 回落。
         """
         label = "ONNX Runtime CUDA" if use_cuda else "ONNX Runtime"
+        provider_unavailable = False
         try:
             self._cap_openmp_before_import()
-            ort = import_onnxruntime()
+            try:
+                ort = import_onnxruntime()
+            except ModuleNotFoundError as exc:
+                if use_cuda and (
+                    exc.name == "onnxruntime" or str(exc) == "No module named 'onnxruntime'"
+                ):
+                    self._onnx_cuda_probed = True
+                    provider_unavailable = True
+                raise
             getter = getattr(ort, "get_available_providers", None)
             if callable(getter):
                 self._onnx_available_providers = tuple(str(item) for item in getter())
@@ -825,10 +953,12 @@ class OpenVinoLocalDetector:
             if use_cuda:
                 self._onnx_cuda_probed = True
                 if "CUDAExecutionProvider" not in self._onnx_available_providers:
+                    provider_unavailable = True
                     providers = ", ".join(self._onnx_available_providers) or "none reported"
                     raise RuntimeError(
                         f"CUDAExecutionProvider is unavailable; providers={providers}"
                     )
+                self._onnx_cuda_preload_note = preload_cuda_dlls(ort)
 
             options = self._onnx_session_options(ort)
             if use_cuda:
@@ -861,7 +991,11 @@ class OpenVinoLocalDetector:
                 or self._onnx_session_providers[0] != "CUDAExecutionProvider"
             ):
                 active = ", ".join(self._onnx_session_providers) or "none reported"
-                raise RuntimeError(f"CUDA provider did not activate; session providers={active}")
+                note = self._onnx_cuda_preload_note
+                raise RuntimeError(
+                    f"CUDA provider did not activate; session providers={active}"
+                    + (f"; {note}" if note else "")
+                )
             inputs = session.get_inputs()
             if not inputs:
                 raise RuntimeError("ONNX model has no inputs")
@@ -887,15 +1021,24 @@ class OpenVinoLocalDetector:
             if use_cuda:
                 self._onnx_cuda_error = None
             self._last_error = None
+            return None
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             if use_cuda:
-                self._record_cuda_failure(message)
+                note = self._onnx_cuda_preload_note
+                if note and note not in message:
+                    # 诊断放前面：状态里只留 300 字符，ORT 的异常正文常常就不止这么长。
+                    # 两条都放得下就都不截；放不下时至少给诊断 150 字符。
+                    message = f"{note[:max(150, 298 - len(message))]}; {message}"
+                defer = provider_unavailable and defer_unavailable_fallback
+                entry = self._record_cuda_failure(message, record_fallback=not defer)
+                return entry if defer else None
             else:
                 entry = f"ONNX Runtime CPU: {message}"[:360]
                 if entry not in self._device_fallbacks:
                     self._device_fallbacks = (*self._device_fallbacks, entry)
                 self._last_error = f"{label} unavailable: {message}"[:500]
+                return None
 
     def _run_onnxruntime(self, frame: Any) -> Any:
         session = self._onnx_session

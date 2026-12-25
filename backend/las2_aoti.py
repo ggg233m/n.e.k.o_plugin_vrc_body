@@ -10,10 +10,14 @@
      与 1–3 min 编译池开销），实测重启从 126–292 s 降至 ~60 s、全链路单帧 58–68 ms → ~44 ms。
    * 若没有匹配 ``.pt2``、或 PyTorch 版本/权重哈希变化、或加载失败，无痛回退现有 ``torch.compile``。
 2. **构建只在用户显式点击按钮时后台执行**：
-   * 构建一次约 10 min（调用 Intel oneAPI ``icx-cl`` 打包标准 ``.spv`` 版 ``.pt2``，无需猴子补丁，
+   * XPU 构建一次约 10 min（调用 Intel oneAPI ``icx-cl`` 打包标准 ``.spv`` 版 ``.pt2``，无需猴子补丁，
      兼容驱动小版本升级），以 ``BELOW_NORMAL_PRIORITY_CLASS`` + Job Object（父死随灭）在独立子进程跑。
    * 先写入 ``<stem>.tmp_<pid>.pt2`` 并做结构化双目精度自检（vs eager，``mae < 0.5 px``），通过后再
      ``os.replace`` 原子替换目标 ``.pt2`` 与 ``.json`` 元数据，中途打断不会留下损坏包。
+
+3. **CUDA 与 XPU 的包互不通用**：包名和元数据都带设备类型，同一目录可以并存。
+   ⚠️ Windows + CUDA 的编包链（CUDA Toolkit + clang-cl + triton-windows）**尚未在真机验证**，按实验特性对待；
+   不编包也能用，运行时会走 ``torch.compile`` 或 eager。
 
 ⚠️ 模块隔离约束（见 ``tests/test_stereo_backend.py::ImportIsolationTest``）：
 主后端（``.venv``，Py3.12）没有 ``torch`` / ``timm``，所以本模块**顶层严禁 import torch / timm /
@@ -28,6 +32,7 @@ import datetime
 import hashlib
 import json
 import os
+import signal
 import shutil
 import subprocess as _subprocess
 import sys
@@ -37,9 +42,15 @@ from typing import Any
 
 import numpy as np
 
+from .torch_accel import (
+    AccelDevice, cuda_device_arch, device_arch, device_name, installed_device_type, las2_python,
+    resolve_device, setup_device, site_packages_of, synchronize, torch_build_of, torch_version_of,
+)
+
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAS2_CKPT = os.path.join(PROJECT_DIR, "las_ckpt", "LAS2_M.pth")
-AOTI_FORMAT_TAG = "aoti_spv_v1"
+AOTI_FORMAT_TAG = "aoti_spv_v1"                 # XPU：标准 SPIR-V 包（旧包继续有效）
+_FORMAT_TAGS = {"xpu": AOTI_FORMAT_TAG, "cuda": "aoti_cuda_v1", "cpu": "aoti_cpu_v1"}
 
 # 策略进程专属 XPU 变量（不得漏进 LAS2 / AOTI 子进程，避免 Level-Zero V2 跨进程冲突）。
 _XPU_POLICY_ONLY_ENV = (
@@ -72,11 +83,28 @@ _BUILD_STATE: dict[str, Any] = {
     "size_mb": None,
     "mae": None,
     "log": [],
+    "python_exe": None,    # 这次构建用的解释器：只有问的是同一个解释器，才把上面这些报给它
 }
 _BUILD_PROC: Any = None
 _BUILD_JOB: Any = None
 _BUILD_THREAD: threading.Thread | None = None
 _BUILD_STOP = threading.Event()
+# 编包总时长的下限：调用方给得再短也至少等这么久。
+_BUILD_MIN_TIMEOUT_S = 60.0
+
+
+def format_tag(device_type: str) -> str:
+    return _FORMAT_TAGS[device_type]
+
+
+def compile_threads(python_exe: str | None = None) -> int:
+    """Inductor 编译池进程数。每个 ``spawn`` 进程约吃 430 MB 内存（16 个 ~6.9 GB，XPU 实测）。
+
+    XPU 维持原来的 16；CUDA 按核数取且不超过 8，给 VRChat 留内存。
+    """
+    if installed_device_type(python_exe) != "cuda":
+        return 16
+    return max(1, min(8, os.cpu_count() or 4))
 
 
 def padded_shape(shape_hw: tuple[int, int]) -> tuple[int, int]:
@@ -165,12 +193,18 @@ def aoti_package_path(
     shape_hw: tuple[int, int],
     *,
     ckpt_path: str | None = None,
+    device_type: str | None = None,
 ) -> tuple[str, str]:
-    """返回 ``(pt2_path, meta_json_path)``，按补齐尺寸与权重前 8 位哈希命名。"""
+    """返回 ``(pt2_path, meta_json_path)``，按设备类型、补齐尺寸与权重前 8 位哈希命名。
+
+    XPU 的包名保持原样（不带设备段），升级后不必重编。
+    """
+    kind = device_type or installed_device_type()
+    prefix = "las2_m_" if kind == "xpu" else f"las2_m_{kind}_"
     hp, wp = padded_shape(shape_hw)
     fp = ckpt_fingerprint(ckpt_path)
     tag = fp[1] if fp is not None else "nockpt"
-    stem = os.path.join(aoti_dir(), f"las2_m_{hp}x{wp}_{tag}")
+    stem = os.path.join(aoti_dir(), f"{prefix}{hp}x{wp}_{tag}")
     return stem + ".pt2", stem + ".json"
 
 
@@ -179,15 +213,21 @@ def inspect_aoti_package(
     *,
     ckpt_path: str | None = None,
     expected_torch_version: str | None = None,
+    device_type: str | None = None,
+    expected_device_arch: str | None = None,
 ) -> dict[str, Any]:
     """纯标准库检查指定尺寸的 .pt2 加速包是否存在且元数据自洽（主后端无 torch 亦可调用）。"""
     hp, wp = padded_shape(shape_hw)
     fp = ckpt_fingerprint(ckpt_path)
-    pt2_path, meta_path = aoti_package_path(shape_hw, ckpt_path=ckpt_path)
+    kind = device_type or installed_device_type()
+    want_format = format_tag(kind)
+    pt2_path, meta_path = aoti_package_path(shape_hw, ckpt_path=ckpt_path, device_type=kind)
     out: dict[str, Any] = {
         "exists": False,
         "valid": False,
         "stale_reason": None,
+        "device_type": kind,
+        "device_arch": None,
         "path": pt2_path,
         "meta_path": meta_path,
         "shape": [int(shape_hw[0]), int(shape_hw[1])],
@@ -226,6 +266,7 @@ def inspect_aoti_package(
     out["torch_version"] = meta.get("torch_version")
     out["format"] = meta.get("format")
     out["mae"] = meta.get("mae")
+    out["device_arch"] = meta.get("device_arch")
 
     if meta:
         meta_ps = meta.get("padded_shape")
@@ -235,11 +276,14 @@ def inspect_aoti_package(
         if fp is not None and meta.get("ckpt_sha256") and meta.get("ckpt_sha256") != fp[0]:
             out["stale_reason"] = "ckpt_changed"
             return out
-        if meta.get("format") and meta.get("format") != AOTI_FORMAT_TAG:
-            out["stale_reason"] = f"format_mismatch({meta.get('format')}!={AOTI_FORMAT_TAG})"
+        if meta.get("format") and meta.get("format") != want_format:
+            out["stale_reason"] = f"format_mismatch({meta.get('format')}!={want_format})"
             return out
         if expected_torch_version and meta.get("torch_version") and meta.get("torch_version") != expected_torch_version:
             out["stale_reason"] = f"torch_version_mismatch({meta.get('torch_version')}!={expected_torch_version})"
+            return out
+        if expected_device_arch and meta.get("device_arch") and meta.get("device_arch") != expected_device_arch:
+            out["stale_reason"] = f"device_arch_mismatch({meta.get('device_arch')}!={expected_device_arch})"
             return out
     out["valid"] = True
     return out
@@ -323,15 +367,98 @@ def find_oneapi_setvars() -> str | None:
     return next((p for p in candidates if os.path.isfile(p)), None)
 
 
-def aoti_toolchain_available() -> bool:
-    """当前环境是否具备一次性编译 AOTInductor XPU `.pt2` 的工具链。"""
+def _cuda_toolkit_candidates() -> list[str]:
+    out = [os.environ.get(k) or "" for k in ("NEKO_CUDA_HOME", "CUDA_HOME", "CUDA_PATH")]
+    if os.name == "nt":
+        root = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                            "NVIDIA GPU Computing Toolkit", "CUDA")
+        with contextlib.suppress(OSError):
+            out.extend(os.path.join(root, n) for n in sorted(os.listdir(root), reverse=True))
+    else:
+        out.append("/usr/local/cuda")
+    return [p for p in dict.fromkeys(out) if p and os.path.isdir(p)]
+
+
+def _cuda_toolkit_major(home: str) -> str | None:
+    """Toolkit 大版本：先读 ``version.json``，再看目录名（Windows 上是 ``v13.0``）。"""
+    try:
+        with open(os.path.join(home, "version.json"), "r", encoding="utf-8") as f:
+            ver = str(json.load(f)["cuda"]["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        ver = os.path.basename(os.path.realpath(home)).lower().lstrip("v").replace("cuda-", "")
+    major = ver.split(".", 1)[0]
+    return major if major.isdigit() else None
+
+
+def find_cuda_toolkit(torch_cuda: str | None = None) -> str | None:
+    """找大版本与 torch 一致、且带头文件和导入库的 CUDA Toolkit。
+
+    大版本必须一致：包会链接 ``cudart64_<major>.dll``，而进程里只有 torch 自带的那一份。
+    """
+    want = (torch_cuda or "").split(".", 1)[0] or None
+    for home in _cuda_toolkit_candidates():
+        header = os.path.join(home, "include", "crt", "host_defines.h")
+        lib = os.path.join(home, "lib", "x64", "cudart.lib") if os.name == "nt" else header
+        if not (os.path.isfile(header) and os.path.isfile(lib)):
+            continue
+        if want is None or _cuda_toolkit_major(home) == want:
+            return home
+    return None
+
+
+def find_clang_cl() -> str | None:
+    """定位 ``clang-cl``（MSVC ``cl`` 不认 Inductor 生成的 ``__attribute__((noinline))``）。"""
     if os.name != "nt":
-        return shutil.which("icpx") is not None or shutil.which("g++") is not None
-    if os.environ.get("NEKO_LAS_SKIP_ONEAPI") == "1":
-        return False
-    if shutil.which("icx-cl") and os.environ.get("LEVEL_ZERO_V1_SDK_PATH"):
-        return True
-    return find_oneapi_setvars() is not None
+        return None
+    found = shutil.which("clang-cl")
+    if found:
+        return found
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    cands = [os.path.join(pf, "LLVM", "bin", "clang-cl.exe")]
+    for base in (pf, pf86):
+        for year in ("18", "2022"):
+            for ed in ("Community", "Professional", "Enterprise", "BuildTools"):
+                cands.append(os.path.join(base, "Microsoft Visual Studio", year, ed,
+                                          "VC", "Tools", "Llvm", "x64", "bin", "clang-cl.exe"))
+    return next((p for p in cands if os.path.isfile(p)), None)
+
+
+def aoti_toolchain_missing(device_type: str | None = None, python_exe: str | None = None) -> list[str]:
+    """编包还缺什么（给人看的清单）；空列表 = 可以编。``python_exe`` 为空 = 默认 LAS2 解释器。"""
+    kind = device_type or installed_device_type(python_exe)
+    if kind == "cuda":
+        if os.environ.get("NEKO_LAS_SKIP_CUDA_TOOLKIT") == "1":
+            return ["CUDA Toolkit（被 NEKO_LAS_SKIP_CUDA_TOOLKIT=1 屏蔽）"]
+        py = python_exe or las2_python()
+        _kind, cuda_ver = torch_build_of(py)
+        missing = []
+        if find_cuda_toolkit(cuda_ver) is None:
+            major = (cuda_ver or "").split(".", 1)[0]
+            missing.append(f"CUDA Toolkit {major + '.x' if major else ''}（须与 torch 的 CUDA 大版本一致）")
+        if not any(os.path.isdir(os.path.join(sp, "triton")) for sp in site_packages_of(py)):
+            missing.append("triton-windows" if os.name == "nt" else "triton")
+        if os.name == "nt":
+            if find_clang_cl() is None:
+                missing.append("clang-cl（VS 安装器里的「适用于 Windows 的 C++ Clang 编译器」）")
+        elif shutil.which("g++") is None:
+            missing.append("g++")
+        return missing
+    if kind == "cpu":
+        return [] if shutil.which("g++") or os.name == "nt" else ["g++"]
+    if os.environ.get("NEKO_LAS_SKIP_ONEAPI") != "1":
+        if os.name != "nt":
+            return [] if shutil.which("icpx") or shutil.which("g++") else ["icpx / g++"]
+        if shutil.which("icx-cl") and os.environ.get("LEVEL_ZERO_V1_SDK_PATH"):
+            return []
+        if find_oneapi_setvars() is not None:
+            return []
+    return ["Intel oneAPI（setvars.bat / icx-cl + LevelZeroSDK）"]
+
+
+def aoti_toolchain_available(device_type: str | None = None) -> bool:
+    """当前环境是否具备一次性编译 AOTInductor `.pt2` 的工具链。"""
+    return not aoti_toolchain_missing(device_type)
 
 
 def _capture_oneapi_env() -> dict[str, str]:
@@ -357,14 +484,38 @@ def _capture_oneapi_env() -> dict[str, str]:
     return dict(captured)
 
 
-def aoti_build_env() -> dict[str, str]:
-    """组装 AOTInductor XPU 打包子进程环境：oneAPI setvars + `CXX=icx-cl` + 独立临时目录。"""
+def aoti_build_env(python_exe: str | None = None) -> dict[str, str]:
+    """组装 AOTInductor 打包子进程环境：该后端的编译器 + 独立临时目录。
+
+    * XPU：oneAPI setvars + ``CXX=icx-cl``；
+    * CUDA：MSVC vcvars（头文件/链接器）+ ``CXX=clang-cl`` + ``CUDA_HOME``。
+    """
     env = dict(os.environ)
     for key in _XPU_POLICY_ONLY_ENV:
         env.pop(key, None)
-    oneapi = _capture_oneapi_env()
-    if oneapi:
-        merge_env_case_insensitive(env, oneapi)
+    kind = installed_device_type(python_exe)
+    cxx = os.environ.get("NEKO_LAS_AOTI_CXX")
+    if kind == "xpu":
+        oneapi = _capture_oneapi_env()
+        if oneapi:
+            merge_env_case_insensitive(env, oneapi)
+        cxx = cxx or "icx-cl"
+    elif os.name == "nt":
+        from .stereo_backend import _msvc_env
+        merge_env_case_insensitive(env, _msvc_env())
+        clang = find_clang_cl()
+        if clang and not cxx:
+            # 目录加进 PATH、CXX 只给文件名：Inductor 按空格拆命令行，带空格的绝对路径会被拆坏。
+            path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+            merge_env_case_insensitive(
+                env, {"PATH": os.path.dirname(clang) + os.pathsep + env.get(path_key, "")})
+            cxx = "clang-cl"
+    if kind == "cuda":
+        home = find_cuda_toolkit(torch_build_of(python_exe or las2_python())[1])
+        if home:
+            merge_env_case_insensitive(env, {"CUDA_HOME": home, "CUDA_PATH": home})
+        # 与运行时子进程（stereo_backend._las2_env）同一编号口径，否则多卡机器上 cuda:N 会指到另一块卡。
+        env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     tmp_dir = aoti_tmp_dir()
     os.makedirs(tmp_dir, exist_ok=True)
     os.makedirs(aoti_dir(), exist_ok=True)
@@ -372,18 +523,25 @@ def aoti_build_env() -> dict[str, str]:
     cache_tri = os.environ.get("TRITON_CACHE_DIR") or os.path.join(PROJECT_DIR, "_tc_triton_314")
     merge_env_case_insensitive(env, {
         "PYTHONUTF8": "1",
-        "CXX": os.environ.get("NEKO_LAS_AOTI_CXX") or "icx-cl",
-        "TORCHINDUCTOR_COMPILE_THREADS": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS") or "16",
+        "TORCHINDUCTOR_COMPILE_THREADS": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS")
+        or str(compile_threads(python_exe)),
         "TORCHINDUCTOR_WORKER_START": "spawn",
         "TORCHINDUCTOR_CACHE_DIR": cache_ind,
         "TRITON_CACHE_DIR": cache_tri,
         "TMP": tmp_dir,
         "TEMP": tmp_dir,
     })
+    if cxx:
+        merge_env_case_insensitive(env, {"CXX": cxx})
     parent = os.path.dirname(PROJECT_DIR)
     old_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = parent if not old_pp else parent + os.pathsep + old_pp
     return env
+
+
+def _loader_index(dev: AccelDevice) -> int:
+    """AOTI loader 的 device_index：-1 = 当前设备（XPU 已验证的老路径）；CUDA 多卡要点名。"""
+    return dev.index if dev.type == "cuda" else -1
 
 
 # ---- 运行时加载（仅在 .venv_las worker 内部调用，惰性 import torch）---------------------
@@ -391,6 +549,7 @@ def try_load_aoti_model(
     shape_hw: tuple[int, int],
     *,
     ckpt_path: str | None = None,
+    accel: AccelDevice | None = None,
 ) -> tuple[Any, dict[str, Any]] | tuple[None, str]:
     """尝试直接加载匹配尺寸的 .pt2 加速包。失败不抛异常，返回 ``(None, reason)`` 供回退。"""
     if os.environ.get("NEKO_LAS_AOTI", "1").strip().lower() in ("0", "false", "off", "no"):
@@ -398,10 +557,13 @@ def try_load_aoti_model(
     import torch
     from torch.export.pt2_archive._package import AOTICompiledModel
 
+    dev = accel or resolve_device(torch)
     info = inspect_aoti_package(
         shape_hw,
         ckpt_path=ckpt_path,
         expected_torch_version=str(torch.__version__),
+        device_type=dev.type,
+        expected_device_arch=device_arch(torch, dev),
     )
     if not info["exists"]:
         return None, "pt2_missing"
@@ -427,7 +589,7 @@ def try_load_aoti_model(
         #    与 VRChat/ARDY 同卡并发时 68–622 帧内必随机触发 UR_RESULT_ERROR_DEVICE_LOST / UNKNOWN。
         #    改为 True 直接走 model->run_impl()（与 torch.compile 同路径，省掉每帧 barrier 事件），
         #    而 _LAS2Adapter.compute() 已有 self._lock 串行化、stereo_worker 也是单线程，完全线程安全。
-        loader = torch._C._aoti.AOTIModelPackageLoader(pt2_path, "model", True, 1, -1)
+        loader = torch._C._aoti.AOTIModelPackageLoader(pt2_path, "model", True, 1, _loader_index(dev))
         compiled = AOTICompiledModel(loader)
     except Exception as exc:  # noqa: BLE001 - 加载失败必须无痛回退 torch.compile
         return None, f"load_failed:{type(exc).__name__}:{exc}"[:240]
@@ -435,10 +597,35 @@ def try_load_aoti_model(
 
 
 # ---- 后台按需构建管理器（供 UI 按钮调用，跑在独立 .venv_las 低优先级子进程）---------------
-def _build_view_locked(shape_hw: tuple[int, int] | None, *, ckpt_path: str | None) -> dict[str, Any]:
+def _inspect_for(shape_hw: tuple[int, int], *, ckpt_path: str | None, python_exe: str, device_type: str) -> dict[str, Any]:
+    """按该解释器的 torch 版本与目标 GPU 架构检查包：与 worker 加载时同一口径，别把它会拒绝的包报成「已就绪」。"""
+    return inspect_aoti_package(
+        shape_hw,
+        ckpt_path=ckpt_path,
+        device_type=device_type,
+        expected_torch_version=torch_version_of(python_exe),
+        expected_device_arch=cuda_device_arch() if device_type == "cuda" else None,
+    )
+
+
+def _same_python(a: str, b: str) -> bool:
+    """同一个解释器可能有不同写法（大小写、分隔符、相对路径）；只用于比较，不改实际执行的路径。"""
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _build_view_locked(
+    shape_hw: tuple[int, int] | None, *, ckpt_path: str | None, python_exe: str | None = None,
+) -> dict[str, Any]:
+    """一份视图只描述**一个**解释器（默认 = 运行时 worker 用的那个）：它能加载的包、它缺的工具链。
+
+    最近一次构建若是用别的解释器做的，进度、报错和日志都不混进来；要看那次构建，就点名那个解释器。
+    """
     target = shape_hw or tuple(_BUILD_STATE["shape"] or (606, 1080))
-    info = inspect_aoti_package(target, ckpt_path=ckpt_path)
-    st = str(_BUILD_STATE["state"] or "idle")
+    py = python_exe or las2_python()
+    built_by = _BUILD_STATE.get("python_exe")
+    st = str(_BUILD_STATE["state"] or "idle") if built_by is None or _same_python(built_by, py) else "idle"
+    kind = installed_device_type(py)
+    info = _inspect_for(target, ckpt_path=ckpt_path, python_exe=py, device_type=kind)
     t0 = _BUILD_STATE.get("started")
     t1 = _BUILD_STATE.get("done")
     elapsed = None if t0 is None else round((t1 if t1 is not None else time.perf_counter()) - t0, 1)
@@ -446,7 +633,8 @@ def _build_view_locked(shape_hw: tuple[int, int] | None, *, ckpt_path: str | Non
     if st == "building" and not building:
         st = "ready" if info["valid"] else "failed"
     effective_state = "building" if building else ("ready" if info["valid"] else (st if st == "failed" else "idle"))
-    tc_ok = aoti_toolchain_available()
+    tc_missing = aoti_toolchain_missing(kind, py)
+    tc_ok = not tc_missing
     disabled = os.environ.get("NEKO_LAS_DISABLE") == "1"
     return {
         "ready": bool(info["valid"]),
@@ -465,9 +653,11 @@ def _build_view_locked(shape_hw: tuple[int, int] | None, *, ckpt_path: str | Non
         "elapsed_s": elapsed if (building or st in ("ready", "failed")) else None,
         "pid": _BUILD_STATE.get("pid") if building else None,
         "error": _BUILD_STATE.get("error") if effective_state == "failed" else None,
+        "device_type": info["device_type"],
         "toolchain_available": tc_ok,
+        "toolchain_missing": tc_missing,
         "can_build": bool(tc_ok and not disabled and os.path.isfile(ckpt_path or LAS2_CKPT)),
-        "log": list(_BUILD_STATE.get("log") or [])[-8:],
+        "log": [] if st == "idle" else list(_BUILD_STATE.get("log") or [])[-8:],
     }
 
 
@@ -475,10 +665,11 @@ def las2_aoti_status(
     shape_hw: tuple[int, int] | None = None,
     *,
     ckpt_path: str | None = None,
+    python_exe: str | None = None,
 ) -> dict[str, Any]:
     """查询 LAS2 AOTInductor 加速包当前状态（是否已就绪 / 是否正在后台编译 / 工具链是否可用）。"""
     with _BUILD_LOCK:
-        return _build_view_locked(shape_hw, ckpt_path=ckpt_path)
+        return _build_view_locked(shape_hw, ckpt_path=ckpt_path, python_exe=python_exe)
 
 
 def las2_aoti_build_start(
@@ -494,30 +685,34 @@ def las2_aoti_build_start(
     h, w = int(shape_hw[0]), int(shape_hw[1])
     hp, wp = padded_shape((h, w))
     ckpt = os.path.abspath(ckpt_path or LAS2_CKPT)
+    # 设备类型、工具链与返回的状态都按**真正执行编包的解释器**判断：调用方可以显式指定另一个 venv。
+    py = python_exe or las2_python()
 
     if os.environ.get("NEKO_LAS_DISABLE") == "1":
-        st = las2_aoti_status((h, w), ckpt_path=ckpt)
+        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=py)
         return {"ok": False, "reason": "las2_disabled", "aoti": st}
     if not os.path.isfile(ckpt):
-        st = las2_aoti_status((h, w), ckpt_path=ckpt)
+        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=py)
         return {"ok": False, "reason": "ckpt_missing", "error": f"找不到权重文件：{ckpt}", "aoti": st}
-    if not aoti_toolchain_available():
-        st = las2_aoti_status((h, w), ckpt_path=ckpt)
+    kind = installed_device_type(py)
+    missing = aoti_toolchain_missing(kind, py)
+    if missing:
+        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=py)
         return {
             "ok": False,
-            "reason": "oneapi_toolchain_missing",
-            "error": "未找到 Intel oneAPI (setvars.bat / icx-cl + LevelZeroSDK)，无法编译 .pt2 加速包",
+            "reason": "oneapi_toolchain_missing" if kind == "xpu" else f"{kind}_toolchain_missing",
+            "error": "无法编译 .pt2 加速包，缺少：" + "、".join(missing),
             "aoti": st,
         }
 
     with _BUILD_LOCK:
         if _BUILD_STATE["state"] == "building" and _BUILD_THREAD is not None and _BUILD_THREAD.is_alive():
-            st = _build_view_locked((h, w), ckpt_path=ckpt)
+            st = _build_view_locked((h, w), ckpt_path=ckpt, python_exe=_BUILD_STATE.get("python_exe"))
             return {"ok": True, "already_building": True, "aoti": st}
         if not force:
-            info = inspect_aoti_package((h, w), ckpt_path=ckpt)
+            info = _inspect_for((h, w), ckpt_path=ckpt, python_exe=py, device_type=kind)
             if info["valid"]:
-                st = _build_view_locked((h, w), ckpt_path=ckpt)
+                st = _build_view_locked((h, w), ckpt_path=ckpt, python_exe=py)
                 return {"ok": True, "already_ready": True, "already_building": False, "aoti": st}
 
         _BUILD_STOP.clear()
@@ -534,8 +729,8 @@ def las2_aoti_build_start(
             size_mb=None,
             mae=None,
             log=[],
+            python_exe=py,
         )
-        py = python_exe or _default_las2_python()
         th = threading.Thread(
             target=_run_aoti_build_worker,
             name="las2-aoti-build",
@@ -544,22 +739,44 @@ def las2_aoti_build_start(
         )
         _BUILD_THREAD = th
         th.start()
-        st = _build_view_locked((h, w), ckpt_path=ckpt)
+        st = _build_view_locked((h, w), ckpt_path=ckpt, python_exe=py)
         return {"ok": True, "already_building": False, "already_ready": False, "aoti": st}
 
 
-def _default_las2_python() -> str:
-    explicit = os.environ.get("NEKO_LAS_PYTHON")
-    if explicit:
-        return explicit
-    for rel in (
-        os.path.join(".venv_las", "Scripts", "python.exe"),
-        os.path.join(".venv_las", "bin", "python"),
-    ):
-        cand = os.path.join(PROJECT_DIR, rel)
-        if os.path.isfile(cand):
-            return cand
-    return sys.executable
+def _terminate_build_job_locked() -> None:
+    """在持有 ``_BUILD_LOCK`` 时强制终止 Job Object 内整棵进程树（不关闭句柄，句柄仍由构建线程单一释放）。
+
+    Windows 上孙进程会继承未重定向的 ``stderr`` 管道写端；若组长已退出而编译池孙进程仍活着，
+    ``taskkill /PID <组长> /T /F`` 找不到组长会失效，唯有 ``TerminateJobObject`` 能按 Job 成员
+    表把残留孙进程一次清光，让构建线程立刻在 ``readline()`` 收到 EOF 并走完 ``finally``。
+    """
+    if os.name != "nt" or _BUILD_JOB is None:
+        return
+    with contextlib.suppress(Exception):
+        import ctypes
+        from .stereo_backend import _kernel32
+        _kernel32(ctypes).TerminateJobObject(_BUILD_JOB, 1)
+
+
+def _kill_build_tree(proc: Any, *, wait_s: float = 5.0) -> None:
+    """结束编包进程整棵树。只负责杀；等待、关管道、关 Job 都由构建线程自己收尾。
+
+    要杀整棵：Windows 上 ``proc`` 只是 venv 启动器，真正干活的是它的子进程，且孙进程也会继承
+    ``stderr`` 写端；POSIX 上编译池子进程同样握着 stderr 写端，只杀组长的话构建线程读不到 EOF。
+
+    ⚠️ 先终止 Job / 进程组、后 ``proc.kill()``：后者会顺手回收组长。组长回收前 pid 不会被系统
+    挪作他用，所以 ``returncode is None`` 时按 pid（= pgid，见 ``start_new_session``）杀组是安全的。
+    """
+    if proc.returncode is not None:
+        return
+    if os.name == "nt":
+        from .stereo_backend import _kill_tree
+        _kill_tree(int(proc.pid), wait_s=wait_s)
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(int(proc.pid), signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        proc.kill()
 
 
 def _run_aoti_build_worker(
@@ -570,7 +787,8 @@ def _run_aoti_build_worker(
 ) -> None:
     global _BUILD_PROC, _BUILD_JOB
     h, w = shape_hw
-    pt2_path, meta_path = aoti_package_path((h, w), ckpt_path=ckpt_path)
+    kind = installed_device_type(python_exe)
+    pt2_path, meta_path = aoti_package_path((h, w), ckpt_path=ckpt_path, device_type=kind)
     spec = {
         "h": h,
         "w": w,
@@ -581,9 +799,11 @@ def _run_aoti_build_worker(
     }
     proc = None
     job = None
+    watchdog: threading.Timer | None = None
+    timed_out = threading.Event()
     log_ring: collections.deque[str] = collections.deque(maxlen=40)
     try:
-        env = aoti_build_env()
+        env = aoti_build_env(python_exe)
         if _BUILD_STOP.is_set():
             raise RuntimeError("构建已取消")
         creationflags = 0
@@ -599,8 +819,9 @@ def _run_aoti_build_worker(
             stdout=_subprocess.DEVNULL,
             stderr=_subprocess.PIPE,
             creationflags=creationflags,
+            start_new_session=os.name != "nt",
         )
-        # 用 Job Object (KILL_ON_JOB_CLOSE) 兜底：后端退出或取消构建时连带 16 个编译池子进程一起清光。
+        # 用 Job Object (KILL_ON_JOB_CLOSE) 兜底：后端退出或取消构建时连带编译池子进程一起清光。
         from .stereo_backend import _job_for_pid
         job = _job_for_pid(int(proc.pid))
         with _BUILD_LOCK:
@@ -608,8 +829,24 @@ def _run_aoti_build_worker(
             _BUILD_JOB = job
             _BUILD_STATE["pid"] = int(proc.pid)
             _BUILD_STATE["stage"] = "loading"
+        # 取消请求可能刚好落在 Popen 与登记之间，那一刻它还看不到 proc，只能由这里补查。
+        if _BUILD_STOP.is_set():
+            raise RuntimeError("构建已取消")
 
-        deadline = time.monotonic() + max(60.0, timeout_s)
+        limit_s = max(_BUILD_MIN_TIMEOUT_S, timeout_s)
+        deadline = time.monotonic() + limit_s
+
+        # 子进程可能卡住且一行不写：下面的 readline 会一直阻塞，只在读到行时查 deadline 是不够的。
+        def on_timeout(p: Any = proc) -> None:
+            timed_out.set()
+            with _BUILD_LOCK:
+                if _BUILD_PROC is p:
+                    _terminate_build_job_locked()
+            _kill_build_tree(p)
+
+        watchdog = threading.Timer(limit_s, on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
         stream = proc.stderr
         if stream is not None:
             for raw in iter(stream.readline, b""):
@@ -627,16 +864,19 @@ def _run_aoti_build_worker(
                     with _BUILD_LOCK:
                         _BUILD_STATE["log"] = list(log_ring)[-12:]
                 if time.monotonic() > deadline:
-                    raise TimeoutError(f"AOTI 编译超过上限 {timeout_s:.0f}s")
-
-        remaining = max(1.0, deadline - time.monotonic())
-        if _BUILD_STOP.is_set():
-            raise RuntimeError("构建已取消")
-        rc = proc.wait(timeout=remaining)
+                    break
+        # 走到这里 = 管道 EOF、收到取消或超时。中途跳出循环的，进程由 finally 结束。
+        rc = None
+        if not (_BUILD_STOP.is_set() or timed_out.is_set() or time.monotonic() > deadline):
+            rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()) + 10.0)
         if rc != 0:
+            if _BUILD_STOP.is_set():
+                raise RuntimeError("构建已取消")
+            if rc is None or timed_out.is_set():
+                raise TimeoutError(f"AOTI 编译超过上限 {limit_s:.0f}s")
             tail = " | ".join(list(log_ring)[-3:]) if log_ring else f"rc={rc}"
             raise RuntimeError(f"AOTI 编译子进程失败（rc={rc}）：{tail}")
-        info = inspect_aoti_package((h, w), ckpt_path=ckpt_path)
+        info = inspect_aoti_package((h, w), ckpt_path=ckpt_path, device_type=kind)
         if not info["valid"]:
             raise RuntimeError(f"AOTI 打包产物校验未通过：{info.get('stale_reason') or 'missing'}")
         with _BUILD_LOCK:
@@ -657,47 +897,45 @@ def _run_aoti_build_worker(
                 error=f"{type(exc).__name__}: {exc}"[:300],
             )
     finally:
-        _cleanup_build_handles(proc, job)
-
-
-def _cleanup_build_handles(proc: Any, job: Any) -> None:
-    global _BUILD_PROC, _BUILD_JOB
-    with _BUILD_LOCK:
-        if _BUILD_PROC is proc:
-            _BUILD_PROC = None
-        if _BUILD_JOB is job:
-            _BUILD_JOB = None
-    if proc is not None:
-        if proc.stderr is not None:
+        if watchdog is not None:
+            watchdog.cancel()
+        with _BUILD_LOCK:
+            if _BUILD_PROC is proc:
+                _BUILD_PROC = None
+            if _BUILD_JOB is job:
+                if proc is not None and proc.returncode is None:
+                    _terminate_build_job_locked()
+                _BUILD_JOB = None
+        if proc is not None:
+            _kill_build_tree(proc, wait_s=2.0)          # 正常结束的已经回收过，这里什么都不做
             with contextlib.suppress(Exception):
-                proc.stderr.close()
-        if proc.poll() is None:
-            if job is not None:
+                proc.wait(timeout=5.0)
+            if proc.stderr is not None:
                 with contextlib.suppress(Exception):
-                    import ctypes
-                    from .stereo_backend import _kernel32
-                    _kernel32(ctypes).CloseHandle(job)
-                job = None
+                    proc.stderr.close()
+        if job is not None:
             with contextlib.suppress(Exception):
-                from .stereo_backend import _kill_tree
-                _kill_tree(int(proc.pid), wait_s=2.0)
-            with contextlib.suppress(Exception):
-                proc.kill()
-                proc.wait(timeout=1.0)
-    if job is not None:
-        with contextlib.suppress(Exception):
-            import ctypes
-            from .stereo_backend import _kernel32
-            _kernel32(ctypes).CloseHandle(job)
+                import ctypes
+                from .stereo_backend import _kernel32
+                _kernel32(ctypes).CloseHandle(job)
 
 
 def stop_las2_aoti_build() -> None:
-    """取消并回收后台 AOTI 编译子进程树（后端退出路径 / atexit 调用）。"""
+    """取消后台编包并回收整棵进程树（后端退出路径 / atexit 调用，可重复调，约 3 s 内返回）。
+
+    这里只杀进程、不碰管道也不关 Job 句柄：构建线程正阻塞在 ``readline`` 里，从别的线程关
+    同一个管道会互相等死；在 ``_BUILD_LOCK`` 内调 ``TerminateJobObject`` 后整棵进程树立即退出，
+    构建线程读到 EOF 由它自己收尾并关闭 Job 句柄。
+    """
     _BUILD_STOP.set()
     with _BUILD_LOCK:
         proc = _BUILD_PROC
-        job = _BUILD_JOB
-    _cleanup_build_handles(proc, job)
+        thread = _BUILD_THREAD
+        _terminate_build_job_locked()
+    if proc is not None:
+        _kill_build_tree(proc, wait_s=2.0)
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=1.0)
 
 
 atexit.register(stop_las2_aoti_build)
@@ -722,7 +960,7 @@ def _make_verify_stereo(h: int, w: int, shift: int = 12) -> tuple[np.ndarray, np
 
 
 def build_aoti_package(spec: dict[str, Any]) -> int:
-    """在 `.venv_las` 子进程内把 LAS2-M 编译打包成标准 `.spv` 版 `.pt2` 并原子落盘。"""
+    """在 `.venv_las` 子进程内把 LAS2-M 编译打包成当前设备的 `.pt2` 并原子落盘。"""
     t0 = time.perf_counter()
     h, w = int(spec["h"]), int(spec["w"])
     hp, wp = padded_shape((h, w))
@@ -737,15 +975,8 @@ def build_aoti_package(spec: dict[str, Any]) -> int:
     from torch.export.pt2_archive._package import AOTICompiledModel
     from .las2_model import LiteAnyStereoV2M
 
-    if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
-        raise RuntimeError("torch.xpu.is_available() is False")
-    if hasattr(torch.xpu, "set_per_process_memory_fraction"):
-        try:
-            mem_frac = float(os.environ.get("NEKO_LAS_XPU_MEM_FRACTION", "0.25"))
-            if 0.0 < mem_frac <= 1.0:
-                torch.xpu.set_per_process_memory_fraction(mem_frac)
-        except Exception:  # noqa: BLE001
-            pass
+    accel = resolve_device(torch)
+    dev = setup_device(torch, accel)
 
     fp = ckpt_fingerprint(ckpt_path)
     if fp is None:
@@ -755,9 +986,8 @@ def build_aoti_package(spec: dict[str, Any]) -> int:
     sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
     model = LiteAnyStereoV2M()
     model.load_state_dict(sd, strict=True)
-    dev = torch.device("xpu")
     model = model.to(dev).eval().half()
-    torch.xpu.synchronize()
+    synchronize(torch, accel)
 
     ph, pw = (-h) % 32, (-w) % 32
     pad = [pw // 2, pw - pw // 2, ph // 2, ph - ph // 2]
@@ -776,7 +1006,7 @@ def build_aoti_package(spec: dict[str, Any]) -> int:
     wrap = _LAS2ExportWrapper(model).eval()
     with torch.no_grad():
         ref = wrap(a, b)[0, 0, pad[2]:pad[2] + h, pad[0]:pad[0] + w].float().cpu()
-        torch.xpu.synchronize()
+        synchronize(torch, accel)
 
     print("STAGE:exporting", file=sys.stderr, flush=True)
     ep = torch.export.export(wrap, (a, b))
@@ -788,21 +1018,23 @@ def build_aoti_package(spec: dict[str, Any]) -> int:
         print("STAGE:compiling", file=sys.stderr, flush=True)
         # Windows + torch-xpu 的 AOTI 链接器默认漏了 c10_xpu.lib（三个 c10::xpu::* 符号），
         # 通过官方配置项 aot_inductor.custom_op_libs 显式补齐即可，不修改 site-packages。
+        # Windows + CUDA 同类问题：链接参数只有 cuda.lib，生成的代码却直接调 cudaEvent* ⇒ 补 cudart.lib。
+        extra_libs = {"xpu": ["c10_xpu"], "cuda": ["cudart"] if os.name == "nt" else []}.get(accel.type, [])
+        inductor_configs: dict[str, Any] = {"max_autotune": False}
+        if extra_libs:
+            inductor_configs["aot_inductor.custom_op_libs"] = extra_libs
         torch._inductor.aoti_compile_and_package(
             ep,
             package_path=tmp_pt2,
-            inductor_configs={
-                "max_autotune": False,
-                "aot_inductor.custom_op_libs": ["c10_xpu"],
-            },
+            inductor_configs=inductor_configs,
         )
 
         print("STAGE:verifying", file=sys.stderr, flush=True)
-        loader = torch._C._aoti.AOTIModelPackageLoader(tmp_pt2, "model", True, 1, -1)
+        loader = torch._C._aoti.AOTIModelPackageLoader(tmp_pt2, "model", True, 1, _loader_index(accel))
         loaded = AOTICompiledModel(loader)
         with torch.no_grad():
             got = loaded(a, b)[0, 0, pad[2]:pad[2] + h, pad[0]:pad[0] + w].float().cpu()
-            torch.xpu.synchronize()
+            synchronize(torch, accel)
         diff = (got - ref).abs()
         mae = float(diff.mean())
         max_diff = float(diff.max())
@@ -812,16 +1044,15 @@ def build_aoti_package(spec: dict[str, Any]) -> int:
 
         build_s = round(time.perf_counter() - t0, 1)
         size_mb = round(os.path.getsize(tmp_pt2) / (1024 * 1024), 2)
-        dev_name = ""
-        with contextlib.suppress(Exception):
-            dev_name = str(torch.xpu.get_device_name(0))
         meta = {
-            "format": AOTI_FORMAT_TAG,
+            "format": format_tag(accel.type),
+            "device_type": accel.type,
+            "device_arch": device_arch(torch, accel),
             "padded_shape": [hp, wp],
             "source_shape": [h, w],
             "ckpt_sha256": fp[0],
             "torch_version": str(torch.__version__),
-            "device_name": dev_name,
+            "device_name": device_name(torch, accel),
             "built_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "build_s": build_s,
             "size_mb": size_mb,

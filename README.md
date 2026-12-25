@@ -3,6 +3,7 @@
 - [N.E.K.O 宿主一键安装包说明](INSTALL.md)：导入 `.neko-plugin` 即可安装模型和包内运行依赖，不需要手动解压或运行 pip；ONNX Runtime 由宿主提供，见下文「安装与验证」。
 - 🔴 **[读文档前先读这个：Docs 索引与权威性](Docs/README.md)** —— `Docs/` 下**多数是日期化实验记录**，描述的是**当时**的代码，彼此存在互相冲突的陈述。该索引给出权威矩阵、冲突登记表与三层检索协议；**任何文档与代码不符时以代码为准**。
 - 🧭 **2026-12-22 现行专题**：[ARDY 接入与 VMC 回退（现行）](Docs/ARDY接入与VMC回退（现行）.md) · [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md) · [在线 3D 语义 OBB 与云端 VLM 运维（现行）](Docs/在线3D语义OBB与云端VLM运维（现行）.md) · [VLA 当前路线与 G5 运行时（2026-12-22）](Docs/VLA当前路线与G5运行时（2026-12-22）.md) · [LAS2 XPU AOTI 加速包与 Level-Zero 崩溃根治（2026-12-22）](Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md)
+- 🟢 **NVIDIA 显卡**：运行 `setup_nvidia.ps1` 一键装环境并自检，说明与验证边界见 [NVIDIA CUDA 移植（2026-12-24）](Docs/NVIDIA-CUDA移植（2026-12-24）.md)。
 - [开发进度](ROADMAP.md)：方向、能力阶梯与下一步（含 **2026-12-22 状态补丁**；更早正文是历史快照）。
 - [独立后端](backend/README.md)：后端进程、控制台页面、采集与在线建图接口。插件侧与后端侧的**职责分工**见正文同名小节。
 - [发行包重建](packaging/README.md)：vendor 同步、profile-safe 打包与装后验证。
@@ -195,7 +196,7 @@ API key 只从环境变量读取。完整说明见 [独立后端](backend/README
 > 2026-12-22 的现行能力、Agent 工具入口与安全门见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)；在线 3D 语义 OBB 与云端 VLM 见 [在线 3D 语义 OBB 与云端 VLM 运维（现行）](Docs/在线3D语义OBB与云端VLM运维（现行）.md)。
 
 - **位姿**：OSC `VelocityX/Z` 零阶保持积分 × HMD 朝向（航位推算 20 Hz），再由 `nav_loop.LoopCloser` 做回环（ORB + 双目 PnP，**只修平移**；朝向始终来自 HMD）。两次回环之间是纯航位推算，实测漂移约 2.8% 路程。
-- **双目/深度**：开发与独立后端的在线视差后端默认优先 **LAS2**（Intel XPU，独立 `.venv_las` 子进程；有匹配的 AOTInductor `.pt2` 缓存时优先加载）。没有 XPU/torch 或 LAS2 失败时会自动回退 SGBM；启动时间、缓存与排障见 [LAS2 XPU AOTI 加速包与 Level-Zero 崩溃根治（2026-12-22）](Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md)。
+- **双目/深度**：开发与独立后端的在线视差后端默认优先 **LAS2**（NVIDIA CUDA 或 Intel XPU，独立 `.venv_las` 子进程；有匹配的 AOTInductor `.pt2` 缓存时优先加载）。没有可用 GPU/torch 或 LAS2 失败时会自动回退 SGBM；启动时间、缓存与排障见 [LAS2 XPU AOTI 加速包与 Level-Zero 崩溃根治（2026-12-22）](Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md)。
 - **地图**：`nav_mapping.KeyframeGridMapper` 按关键帧融合双目点云，成 free / occupied / unknown 三态。**unknown 永远不当可通行**；free 只来自看见的地面，不做自由空间射线追踪。障碍判定按观测距离分层——视差深度误差随距离平方增长，1.5 m 以外的抖动会把真地面推进障碍带。
 - **控制**：后端控制台 / API 仍支持 `goto`（地图系 `x/y`）、`explore`、`cancel`；LLM 工具面已注册 `vrc_nav_brief`（全局简报、地标/历史记忆、可选 3D SoM 或俯视标号图）与 `vrc_nav_act`（`goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`，目标可用 3D SoM 标号、地标词、区域、前沿、方向或玩家）。授权、双目/位姿新鲜度、近距急停和其它自主目标的安全门沿用；双目断了就停，没有近距急停不能盲走。
 - **坐标**：地图系是**会话自建**的（原点 = 会话起点，追踪米），**不是 VRChat 世界坐标**；对外 `goto`/`status` 一律是世界米 = 追踪米 × `world_scale`。写长度时必须标明是**追踪米**还是**世界米**，这是登记在案的口径规矩。

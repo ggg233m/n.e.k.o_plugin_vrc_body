@@ -1006,6 +1006,169 @@ class LocalPerceptionTests(unittest.TestCase):
             self.assertEqual(core.calls, ["GPU.0", "GPU.1"])
             self.assertIn("GPU.0: RuntimeError", status["device_fallbacks"][0])
 
+    @unittest.skipIf(np is None, "numpy is optional")
+    def test_auto_prefers_discrete_and_cuda_over_integrated_gpu_without_false_fallback(self) -> None:
+        """AUTO 下独显/CUDA 优先于 Intel 核显；纯核显无 GPU 版 ORT 时不污染降级链。"""
+        class _Input:
+            any_name = "images"
+            partial_shape = (1, 3, 8, 8)
+            name = "images"
+            shape = [1, 3, 8, 8]
+
+        class _Model:
+            inputs = [_Input()]
+
+        class _Compiled:
+            def __call__(self, _inputs):
+                return np.asarray([[0.5, 0.5, 0.5, 0.5, 0.9, 0.9]])
+
+        class _Core:
+            def __init__(self, devices: list[str], types_map: dict[str, str]) -> None:
+                self.available_devices = list(devices)
+                self._types_map = dict(types_map)
+                self.compile_calls: list[str] = []
+
+            def get_property(self, device: str, key: str):
+                if key == "DEVICE_TYPE" and device in self._types_map:
+                    return self._types_map[device]
+                raise RuntimeError("unsupported")
+
+            def read_model(self, **_kwargs):
+                return _Model()
+
+            def compile_model(self, _model, device, config=None):
+                self.compile_calls.append(device)
+                return _Compiled()
+
+        def run_case(
+            *,
+            openvino_devices: list[str],
+            device_types: dict[str, str],
+            ort_providers: list[str],
+            device: str = "AUTO",
+            cuda_error: str | None = None,
+        ):
+            class _Session:
+                def __init__(self, _path, providers=None):
+                    names = [item[0] if isinstance(item, tuple) else item for item in (providers or [])]
+                    if names and names[0] == "CUDAExecutionProvider" and cuda_error:
+                        raise OSError(cuda_error)
+                    self._providers = names
+
+                def get_providers(self):
+                    return list(self._providers)
+
+                def get_inputs(self):
+                    return [_Input()]
+
+                def run(self, _outputs, _feed):
+                    return [np.asarray([[0.5, 0.5, 0.5, 0.5, 0.9, 0.9]])]
+
+            fake_ort = types.SimpleNamespace(
+                get_available_providers=lambda: list(ort_providers),
+                InferenceSession=_Session,
+            )
+            core = _Core(openvino_devices, device_types)
+            with tempfile.TemporaryDirectory() as directory:
+                model = Path(directory) / "model.onnx"
+                model.write_bytes(b"fake")
+                with patch.dict(sys.modules, {"onnxruntime": fake_ort}), \
+                        patch.dict(_lp._ORT_IMPORT, clear=True):
+                    det = OpenVinoLocalDetector(
+                        model_path=str(model),
+                        openvino_core=core,
+                        device=device,
+                        onnxruntime_cuda="auto",
+                        intra_op_threads=0,
+                    )
+            return det.status(), core
+
+        # 1) Intel 核显 + NVIDIA 独显（onnxruntime-gpu）：CUDA 赢过核显，不会迁去核显。
+        st, core = run_case(
+            openvino_devices=["CPU", "GPU"],
+            device_types={"GPU": "Type.INTEGRATED"},
+            ort_providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
+        self.assertEqual(st["runtime"], "onnxruntime_cuda")
+        self.assertEqual(st["resolved_device"], "CUDA.0")
+        self.assertEqual(core.compile_calls, [])
+
+        # 2) Intel 核显(GPU.0) + Arc 独显(GPU.1)：先选 Arc 独显，不落核显也不碰 CUDA。
+        st, core = run_case(
+            openvino_devices=["CPU", "GPU.0", "GPU.1"],
+            device_types={"GPU.0": "Type.INTEGRATED", "GPU.1": "Type.DISCRETE"},
+            ort_providers=["CPUExecutionProvider"],
+        )
+        self.assertEqual(st["runtime"], "openvino")
+        self.assertEqual(st["resolved_device"], "GPU.1")
+        self.assertEqual(core.compile_calls, ["GPU.1"])
+        self.assertEqual(st["device_fallbacks"], [])
+        self.assertFalse(st["onnxruntime"]["cuda_probed"])
+
+        # 3) Intel 纯核显 + 宿主 CPU 版 ORT：正常走核显，面板不弹 CUDA 降级告警，但保留 cuda_error 诊断。
+        st, core = run_case(
+            openvino_devices=["CPU", "GPU"],
+            device_types={"GPU": "Type.INTEGRATED"},
+            ort_providers=["CPUExecutionProvider"],
+        )
+        self.assertEqual(st["runtime"], "openvino")
+        self.assertEqual(st["resolved_device"], "GPU")
+        self.assertEqual(st["device_fallbacks"], [])
+        self.assertIn("unavailable", st["onnxruntime"]["cuda_error"])
+
+        # 4) 装了 GPU 版 ORT 但缺 cuDNN：真故障要进降级链，并优雅回退到核显。
+        st, core = run_case(
+            openvino_devices=["CPU", "GPU"],
+            device_types={"GPU": "Type.INTEGRATED"},
+            ort_providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            cuda_error="cudnn64_9.dll is missing",
+        )
+        self.assertEqual(st["runtime"], "openvino")
+        self.assertEqual(st["resolved_device"], "GPU")
+        self.assertTrue(any("cudnn64_9.dll" in item for item in st["device_fallbacks"]))
+
+        # 5) 用户显式指定 device="CPU"（比如把 N 卡留给 VRChat）：auto 必须尊重它。
+        st, core = run_case(
+            openvino_devices=["CPU", "GPU"],
+            device_types={"GPU": "Type.INTEGRATED"},
+            ort_providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            device="CPU",
+        )
+        self.assertEqual(st["runtime"], "openvino")
+        self.assertEqual(st["resolved_device"], "CPU")
+        self.assertEqual(core.compile_calls, ["CPU"])
+
+        # 6) Intel 纯核显 + 未安装 onnxruntime（含缓存后的二次构造）：核显成功时不污染降级链，但保留 cuda_error。
+        import builtins
+        real_import = builtins.__import__
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "model.onnx"
+            model.write_bytes(b"fake")
+            missing_exc = ModuleNotFoundError("No module named 'onnxruntime'", name="onnxruntime")
+
+            def _missing_ort(name, *args, **kwargs):
+                if name == "onnxruntime":
+                    raise missing_exc
+                return real_import(name, *args, **kwargs)
+
+            with patch.dict(_lp._ORT_IMPORT, clear=True), \
+                    patch.dict(sys.modules, {"onnxruntime": None}), \
+                    patch.object(builtins, "__import__", side_effect=_missing_ort):
+                for _ in range(2):
+                    core = _Core(["CPU", "GPU"], {"GPU": "Type.INTEGRATED"})
+                    det = OpenVinoLocalDetector(
+                        model_path=str(model),
+                        openvino_core=core,
+                        device="AUTO",
+                        onnxruntime_cuda="auto",
+                        intra_op_threads=0,
+                    )
+                    st = det.status()
+                    self.assertEqual(st["runtime"], "openvino")
+                    self.assertEqual(st["resolved_device"], "GPU")
+                    self.assertEqual(st["device_fallbacks"], [])
+                    self.assertIn("No module named 'onnxruntime'", st["onnxruntime"]["cuda_error"])
+
     def test_config_exposes_explicit_model_and_degraded_fallback_options(self) -> None:
         config = PluginConfig.from_mapping({
             "vision": {

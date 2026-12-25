@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""可插拔的双目视差后端：SGBM（默认，无外部依赖）与 LAS2-M（可选，需 torch-xpu + timm）。
+"""可插拔的双目视差后端：SGBM（默认，无外部依赖）与 LAS2-M（可选，需 torch + timm，NVIDIA CUDA 或 Intel XPU）。
 
 两种后端同一接口：`matcher.compute(left_gray, right_gray) -> float32 视差（px，<=0 无效）`，
 `matcher.describe() -> dict`（进 `status.stereo_backend`）。
@@ -43,12 +43,16 @@ from .las2_aoti import (
     capture_bat_env,
     las2_aoti_build_start,
     las2_aoti_status,
+    compile_threads,
     merge_env_case_insensitive,
     padded_shape as las2_padded_shape,
     stop_las2_aoti_build,
     try_load_aoti_model,
 )
 from .nav_mapping import disparity_range_px, make_sgbm, stereo_disparity
+from .torch_accel import (
+    AccelDevice, compile_blocker, device_name, device_scope, is_fatal_error, las2_python, resolve_device, setup_device,
+)
 from .stereo_worker import (
     BACKEND_MODE, CTRL, CTRL_BYTES, H_IX, LAUNCH_MS, LAST_MS, MAIN_HEARTBEAT, MODE_AOTI, MODE_EAGER,
     PHASE, PHASE_COMPILING, PHASE_EAGER, PHASE_EXITED, PHASE_FAILED, PHASE_LOADING, PHASE_READY,
@@ -75,7 +79,7 @@ COMPILE_DWELL_TIMEOUT_S = HANDSHAKE_HARD_TIMEOUT_S
 # READY/EAGER 态连续超时/在途阻塞上限：超此关闭 worker 并抛 StereoWorkerError 降级 SGBM。
 MAX_CONSEC_TIMEOUTS = 10
 # READY/EAGER 态主线程进度停滞上限（MAIN_HEARTBEAT / SEQ_DONE 均未推进）：防止后台心跳线程
-# 存活掩盖主线程在 XPU 推理中的死锁。
+# 存活掩盖主线程在 GPU 推理中的死锁。
 MAIN_STALL_S = 10.0
 # 命名信号量 open 的重试上限：子进程创建后到父进程 open 之间的空窗（实测 < 1 s）。
 SPAWN_TIMEOUT_S = 60.0
@@ -106,7 +110,7 @@ class NamedSemaphore:
     句柄由创建它的进程持有；`close()` 关本进程的句柄，对象本身在最后一个句柄关闭时消失。
     """
 
-    __slots__ = ("_handle", "_closed", "_name")
+    __slots__ = ("_handle", "_closed", "_name", "_owner")
 
     SEMAPHORE_MODIFY_STATE = 0x0002
     SYNCHRONIZE = 0x00100000
@@ -116,6 +120,7 @@ class NamedSemaphore:
         self._handle = handle
         self._closed = False
         self._name = name
+        self._owner = False          # 仅 POSIX：创建者负责 unlink
 
     # -- 构造 --
     @classmethod
@@ -150,9 +155,13 @@ class NamedSemaphore:
     def _posix(cls, name: str, initial: int, maximum: int, create: bool = True) -> "NamedSemaphore":
         import _multiprocessing
         import multiprocessing.synchronize as sync
-        sem = _multiprocessing.SemLock(sync.SEMAPHORE, int(initial), int(maximum),
-                                       name if name.startswith("/") else "/" + name, create)
-        return cls(sem, name)
+        full = name if name.startswith("/") else "/" + name
+        if create:
+            # 末位参数是 unlink：必须 False，否则对象建完立刻从命名空间消失，子进程永远打不开。
+            sem = cls(_multiprocessing.SemLock(sync.SEMAPHORE, int(initial), int(maximum), full, False), full)
+            sem._owner = True
+            return sem
+        return cls(_multiprocessing.SemLock._rebuild(0, sync.SEMAPHORE, int(maximum), full), full)
 
     # -- 用法 --
     def release(self, count: int = 1) -> bool:
@@ -160,8 +169,11 @@ class NamedSemaphore:
         if self._closed or handle is None:
             return False
         if os.name != "nt":
-            for _ in range(int(count)):
-                handle.release()
+            try:
+                for _ in range(int(count)):
+                    handle.release()
+            except ValueError:           # 已到上限：与 Win32 ReleaseSemaphore 返回 FALSE 同义
+                return False
             return True
         import ctypes
         return bool(_kernel32(ctypes).ReleaseSemaphore(handle, int(count), None))
@@ -189,7 +201,17 @@ class NamedSemaphore:
                 _kernel32(ctypes).CloseHandle(self._handle)
             except Exception:  # noqa: BLE001 - 关闭失败不能挡住退出
                 pass
+        self.unlink()
         self._handle = None
+
+    def unlink(self) -> None:
+        """仅 POSIX：把名字从系统里摘掉，已打开的两端照常能用（Windows 上名字随最后一个句柄消失）。"""
+        if os.name == "nt" or not self._owner:
+            return
+        self._owner = False
+        with contextlib.suppress(OSError):
+            import _multiprocessing
+            _multiprocessing.sem_unlink(self._name)
 
 
 _K32: Any = None
@@ -215,6 +237,8 @@ def _kernel32(ctypes: Any) -> Any:
     k32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
     k32.GetExitCodeProcess.restype = ctypes.c_int
     k32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
+    k32.TerminateJobObject.restype = ctypes.c_int
+    k32.TerminateJobObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
     _K32 = k32
     return k32
 
@@ -255,7 +279,7 @@ def make_stereo_backend(kind: str = "sgbm", *, fx: float = 202.5, subprocess: bo
                         shape: tuple[int, int] | None = None, engine: str | None = None,
                         timeout_s: float = DEFAULT_TIMEOUT_S,
                         spec_extra: dict[str, Any] | None = None) -> Any:
-    """工厂：`kind = "sgbm"` CPU SGBM；`kind = "las2"` LAS2-M（XPU，half + 两眼合批 + torch.compile）。
+    """工厂：`kind = "sgbm"` CPU SGBM；`kind = "las2"` LAS2-M（CUDA / XPU，half + 两眼合批 + torch.compile）。
 
     `fx` 只给 SGBM 用：视差范围随 fx 缩放（720 / 1080 / 1440 档 nd = 64 / 96 / 128，
     `disparity_range_px`），不缩放会把近场裁掉。LAS2 的视差上限是网络固定的 192 px
@@ -285,21 +309,12 @@ def make_stereo_backend(kind: str = "sgbm", *, fx: float = 202.5, subprocess: bo
 
 
 def _las2_python() -> str:
-    """LAS2 子进程用哪个解释器。
+    """LAS2 子进程用哪个解释器（见 ``torch_accel.las2_python``）。
 
-    优先 `NEKO_LAS_PYTHON`（测试/换机时钉死），其次仓库里的 `.venv_las`（Py3.14 + torch-xpu），
-    最后回落到当前解释器 —— 那时子进程 import torch 会失败，父进程收到 StereoWorkerError
+    都没有时回落到当前解释器 —— 那时子进程 import torch 会失败，父进程收到 StereoWorkerError
     并退回 SGBM，行为与「没有 LAS2」一致。
     """
-    explicit = os.environ.get("NEKO_LAS_PYTHON")
-    if explicit:
-        return explicit
-    for rel in (os.path.join(".venv_las", "Scripts", "python.exe"),
-                os.path.join(".venv_las", "bin", "python")):
-        candidate = os.path.join(PROJECT_DIR, rel)
-        if os.path.isfile(candidate):
-            return candidate
-    return sys.executable
+    return las2_python()
 
 
 # 只该作用在**策略进程**的 XPU 运行时变量，绝不能漏进 LAS2 子进程。
@@ -332,8 +347,10 @@ def _las2_env() -> dict[str, str]:
     env = dict(os.environ)
     for key in _XPU_POLICY_ONLY_ENV:
         env.pop(key, None)
+    # 让 cuda:N 的编号与 nvidia-smi 一致（CUDA 默认按「最快的排前」，双卡机器上会对不上）。
+    env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     env["PYTHONUTF8"] = "1"                      # inductor 用 gbk 解 cl 输出会 UnicodeDecodeError
-    env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "16")
+    env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", str(compile_threads()))
     # 🔴 Windows 上只有 spawn 走得通（2026-10-26 实测两条死路）：
     #   * "subprocess"：torch 的 SubprocPool 用 subprocess.Popen(pass_fds=...) 传结果管道，
     #     而 Windows **不支持 pass_fds** ⇒ 编译直接 BackendCompilerFailed 退回 eager
@@ -384,12 +401,13 @@ def _msvc_env() -> dict[str, str]:
             return _MSVC_CACHE                 # 已经在 PATH 上，不用抓
     except Exception:  # noqa: BLE001 - 环境探测失败不该挡住起进程
         return _MSVC_CACHE
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     candidates = [
-        r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
-        r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
-        r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
-        r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
-        r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+        os.path.join(base, "Microsoft Visual Studio", year, ed, "VC", "Auxiliary", "Build", "vcvars64.bat")
+        for year in ("18", "2022")
+        for base in (pf, pf86)
+        for ed in ("Community", "Professional", "Enterprise", "BuildTools")
     ]
     bat = next((p for p in candidates if os.path.isfile(p)), None)
     if bat is None:
@@ -458,7 +476,7 @@ def _prewarm_run(h: int, w: int, subprocess: bool, fx: float, engine: str | None
             raise StereoWorkerError(d.get("compile_error") or "worker exited")
         _prewarm_set(gen=gen, state="ready" if d.get("compiled") else "eager", error=d.get("compile_error"),
                      pid=d.get("pid"), accel_mode=d.get("accel_mode"))
-    except Exception as exc:  # noqa: BLE001 - 缺 torch / XPU / 权重：如实报，会话照常退回 SGBM
+    except Exception as exc:  # noqa: BLE001 - 缺 torch / GPU / 权重：如实报，会话照常退回 SGBM
         _prewarm_set(gen=gen, state="failed", error=f"{type(exc).__name__}: {exc}"[:300])
     finally:
         _prewarm_set(gen=gen, done=time.perf_counter())
@@ -657,32 +675,22 @@ def _las2_load_pytorch_model(dev: Any) -> Any:
 def _las2_adapter(*, shape_hw: tuple[int, int] | None = None) -> Any:
     """载入 LAS2：优先直载匹配尺寸的 AOTInductor .pt2，缺包/失配时无缝回退 PyTorch + torch.compile。"""
     import torch
-    if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
-        raise RuntimeError("LAS2 backend needs an XPU device (torch.xpu.is_available() is False)")
+    accel = resolve_device(torch)
     if not os.path.isfile(LAS2_CKPT):
         raise FileNotFoundError(f"LAS2 checkpoint missing: {LAS2_CKPT}")
 
-    # 限制单进程 XPU 缓存分配器上限（默认 0.25 ≈ A770 16GB 上的 4.18 GB，约为 LAS2 实际 2.3 GB 占用的 1.8×）：
-    # 见 Docs/XPU训练崩溃与16档编码（2026-11-23）.md，不限额时 XPU caching allocator 在同卡多模型并发
-    # （VRChat + ARDY + LAS2，尤其退回 eager 后）可能将 reserved 膨胀溢出到共享内存，
-    # 诱发延迟随机的 UR_RESULT_ERROR_UNKNOWN (2147483646)。设为 0 可关闭限额。
-    if hasattr(torch.xpu, "set_per_process_memory_fraction"):
-        try:
-            mem_frac = float(os.environ.get("NEKO_LAS_XPU_MEM_FRACTION", "0.25"))
-        except ValueError:
-            mem_frac = 0.25
-        if 0.0 < mem_frac <= 1.0:
-            try:
-                torch.xpu.set_per_process_memory_fraction(mem_frac)
-            except Exception:  # noqa: BLE001 - 旧版 torch-xpu / 无效设备索引时忽略
-                pass
-
-    dev = torch.device("xpu")
+    # 选卡 + 限制单进程缓存分配器上限（默认 4.2 GB，约为 LAS2 实际 2.3 GB 占用的 1.8×）：
+    # 见 Docs/XPU训练崩溃与16档编码（2026-11-23）.md，不限额时 caching allocator 在同卡多模型并发
+    # （VRChat + ARDY + LAS2，尤其退回 eager 后）可能将 reserved 膨胀溢出到共享内存；XPU 上会诱发
+    # 随机的 UR_RESULT_ERROR_UNKNOWN，CUDA 上表现为整机掉帧。NEKO_LAS_MEM_GB=0 可关闭限额。
+    dev = setup_device(torch, accel)
+    print(f"stereo_worker: LAS2 device = {accel} ({device_name(torch, accel)}), torch {torch.__version__}",
+          file=sys.stderr, flush=True)
     aoti_model = None
     aoti_padded: tuple[int, int] | None = None
     aoti_fallback: str | None = None
     if shape_hw is not None:
-        loaded, info_or_reason = try_load_aoti_model(shape_hw, ckpt_path=LAS2_CKPT)
+        loaded, info_or_reason = try_load_aoti_model(shape_hw, ckpt_path=LAS2_CKPT, accel=accel)
         if loaded is not None and isinstance(info_or_reason, dict):
             aoti_model = loaded
             aoti_padded = las2_padded_shape(shape_hw)
@@ -698,6 +706,7 @@ def _las2_adapter(*, shape_hw: tuple[int, int] | None = None) -> Any:
         aoti_model=aoti_model,
         aoti_padded_shape=aoti_padded,
         aoti_fallback_reason=aoti_fallback,
+        accel=accel,
     )
 
 
@@ -718,7 +727,7 @@ class _LAS2Adapter:
     """
 
     __slots__ = ("_model", "_dev", "_compiled", "_aoti", "_aoti_padded", "_aoti_ok", "aoti_fallback_reason",
-                 "_ok_shapes", "compile_error", "_shape", "_pad", "_lock", "last_timing")
+                 "_ok_shapes", "compile_error", "_shape", "_pad", "_lock", "last_timing", "_accel")
 
     def __init__(
         self,
@@ -728,35 +737,43 @@ class _LAS2Adapter:
         aoti_model: Any = None,
         aoti_padded_shape: tuple[int, int] | None = None,
         aoti_fallback_reason: str | None = None,
+        accel: AccelDevice | None = None,
     ) -> None:
-        import torch
         self._model = model
         self._dev = device
-        self._compiled = (
-            torch.compile(lambda a, b: model(a.half(), b.half()), dynamic=False)
-            if model is not None
-            else None
-        )
+        self._accel = accel or AccelDevice(str(getattr(device, "type", device)).split(":", 1)[0])
         self._aoti = aoti_model
         self._aoti_padded = aoti_padded_shape
         self._aoti_ok = False
         self.aoti_fallback_reason = aoti_fallback_reason
         self._ok_shapes: set[tuple[int, int]] = set()
         self.compile_error: str | None = None
+        self._compiled: Any = None
+        if model is not None:
+            self._prepare_compiled()
         self._shape: tuple[int, int] | None = None
         self._pad: list[int] = [0, 0, 0, 0]
         self._lock = threading.Lock()
-        # 上一帧分段墙钟（ms）：upload = numpy→XPU+pad；launch = 前向调用返回（XPU 异步，
+        # 上一帧分段墙钟（ms）：upload = numpy→GPU+pad；launch = 前向调用返回（GPU 异步，
         # 这段是 Python 派发，GIL 等待会落在这里）；sync = .cpu() 等 GPU 跑完 + 回传。
-        # 只用 perf_counter，不加任何 XPU 同步/算子。
+        # 只用 perf_counter，不加任何 GPU 同步/算子。
         self.last_timing: dict[str, float] | None = None
+
+    def _prepare_compiled(self) -> None:
+        """包一层 torch.compile；已知这台机器编不了（如 Windows CUDA 没装 Triton）就直接走 eager。"""
+        import torch
+        model = self._model
+        blocker = compile_blocker(self._accel)
+        if blocker is not None:
+            self.compile_error = f"compile skipped: {blocker}"[:300]
+            return
+        self._compiled = torch.compile(lambda a, b: model(a.half(), b.half()), dynamic=False)
 
     def _ensure_pytorch_model(self) -> None:
         if self._model is not None:
             return
-        import torch
         self._model = _las2_load_pytorch_model(self._dev)
-        self._compiled = torch.compile(lambda a, b: self._model(a.half(), b.half()), dynamic=False)
+        self._prepare_compiled()
 
     def _eager(self, a: Any, b: Any) -> Any:
         self._ensure_pytorch_model()
@@ -784,7 +801,7 @@ class _LAS2Adapter:
             return F.pad(t, pad, mode="replicate")
 
         t0 = time.perf_counter()
-        with torch.no_grad():
+        with device_scope(torch, self._accel), torch.no_grad():
             a, b = to_dev(left_rgb), to_dev(right_rgb)
             t1 = time.perf_counter()
             d = None
@@ -823,7 +840,8 @@ class _LAS2Adapter:
     def describe(self) -> dict[str, Any]:
         """``compiled``：None = 还没跑过首帧（正在编译或没帧），True = 编译/AOTI 版，False = 退回 eager。"""
         if self._aoti is not None and self._aoti_ok:
-            return {"kind": "las2", "compiled": True, "accel_mode": "aoti", "compile_error": None}
+            return {"kind": "las2", "compiled": True, "accel_mode": "aoti", "compile_error": None,
+                    "device": str(self._accel)}
         compiled = False if self.compile_error else (True if self._ok_shapes else None)
         accel_mode = "eager" if compiled is False else ("compile" if compiled is True else None)
         return {
@@ -831,6 +849,7 @@ class _LAS2Adapter:
             "compiled": compiled,
             "accel_mode": accel_mode,
             "compile_error": self.compile_error,
+            "device": str(self._accel),
         }
 
 class _LAS2SubprocessAdapter:
@@ -1181,11 +1200,10 @@ class _LAS2SubprocessAdapter:
         # cam_h 被标歪 0.3m、整个地面变成"假障碍"。宁可丢帧，不可喂垃圾。
         err = read_error(self.shm_disp.buf)
         if err:
-            # 命中 Level-Zero / XPU 驱动或显存致命错误（如 UR_RESULT_ERROR_UNKNOWN / DEVICE_LOST）时，
-            # worker 的 XPU 上下文已损坏且上层会话会立刻永久降级到 SGBM；必须立刻关闭并回收子进程，
+            # 命中驱动 / 显存致命错误（CUDA error、cuDNN error、UR_RESULT_ERROR_UNKNOWN / DEVICE_LOST…）时，
+            # worker 的 GPU 上下文已损坏且上层会话会立刻永久降级到 SGBM；必须立刻关闭并回收子进程，
             # 否则残留的 stereo_worker 会一直霸占 ~2.3 GB 显存直到整个后端退出。
-            err_l = err.lower()
-            if any(tok in err_l for tok in ("ur_result_error_", "level_zero", "device_lost", "out of memory")):
+            if is_fatal_error(err):
                 self._fail_and_close(f"LAS2 frame failed: {err}")
             raise StereoWorkerError(f"LAS2 frame failed: {err}")
         return self._disp.copy()
@@ -1307,7 +1325,7 @@ def _kill_tree(pid: int, *, wait_s: float = 5.0) -> None:
     """杀掉 pid 及其所有子孙进程。Windows 上没有进程组，靠 taskkill /T /F。
 
     为什么需要：``.venv_las/Scripts/python.exe`` 是 venv 启动器包装层，它再起真实解释器。
-    ``Popen.terminate()`` 只杀包装层，真正在算的那个（= WORKER_PID）会变孤儿并继续占着 XPU。
+    ``Popen.terminate()`` 只杀包装层，真正在算的那个（= WORKER_PID）会变孤儿并继续占着显存。
     """
     if pid <= 0:
         return
@@ -1551,6 +1569,9 @@ def _spawn_las2(*, shape_hw: tuple[int, int], fx: float, engine: str, timeout_s:
         st = adapter.prewarm_state()
         if st["state"] in ("failed", "exited"):
             raise StereoWorkerError(f"LAS2 worker 载入失败：{st['error']}")
+        # 两端都已打开，名字没用了：现在就摘掉，父进程之后即使被强杀也不会在系统里留下信号量。
+        for sem in (sem_ready, sem_done):
+            sem.unlink()
         return adapter
     except BaseException:
         # 起不来就把已经建的对象全部收掉，别留孤儿进程/Job 句柄/命名对象。
