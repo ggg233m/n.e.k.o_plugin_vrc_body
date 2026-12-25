@@ -436,6 +436,9 @@ class _FakeSem:
     def close(self) -> None:
         self.closed = True
 
+    def unlink(self) -> None:
+        pass
+
 
 class _FakeStderr:
     def __init__(self) -> None:

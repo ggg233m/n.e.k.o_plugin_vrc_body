@@ -38,7 +38,16 @@ def random_stereo(h: int, w: int, shift: int, seed: int = 0) -> tuple[np.ndarray
     return np.ascontiguousarray(wide[:, :w]), np.ascontiguousarray(wide[:, shift:])
 
 
+def _apply_las2_runtime_env() -> None:
+    """对齐后端拉起 LAS2 子进程时的编译与缓存环境（spawn / 缓存目录 / MSVC vcvars64）。"""
+    from .stereo_backend import _las2_env
+
+    for key, value in _las2_env().items():
+        os.environ[key] = value
+
+
 def check_stereo(h: int, w: int, frames: int) -> bool:
+    _apply_las2_runtime_env()
     import torch
     from .stereo_backend import _las2_adapter, _las2_load_pytorch_model
     from .torch_accel import device_name, resolve_device
@@ -66,10 +75,19 @@ def check_stereo(h: int, w: int, frames: int) -> bool:
     ok = bool(np.isfinite(disp).all())
     _say(ok, "视差全部是有限值" if ok else "视差里有 NaN / Inf：这块卡的半精度不可用")
 
-    # 半精度 + 加速 vs 同卡单精度 eager：排除 fp16 / 编译引入的数值错误。
+    las2_peak_gb = (
+        torch.cuda.max_memory_reserved(accel.index) / 1e9 if accel.type == "cuda" else None
+    )
+
+    # 先释放编译态模型再载单精度对照，避免小显存卡在 4.2 GB 限额内同时占两份模型 OOM。
     dev = m._dev
+    pad = list(m._pad)
+    del m
+    if accel.type == "cuda":
+        torch.cuda.empty_cache()
+
+    # 半精度 + 加速 vs 同卡单精度 eager：排除 fp16 / 编译引入的数值错误。
     ref_model = _las2_load_pytorch_model(dev).float()
-    pad = m._pad
     with torch.no_grad():
         def prep(img: np.ndarray) -> Any:
             t = torch.from_numpy(img).to(dev).permute(2, 0, 1)[None].float()
@@ -89,8 +107,8 @@ def check_stereo(h: int, w: int, frames: int) -> bool:
          + ("" if p90 < 100 else "：偏慢，先确认显卡没有被别的程序占满"))
     if info.get("compile_error"):
         _say(None, f"没有用上编译加速：{info['compile_error']}")
-    if accel.type == "cuda":
-        print(f"显存峰值：{torch.cuda.max_memory_reserved(accel.index) / 1e9:.2f} GB（含本自检的单精度对照）")
+    if las2_peak_gb is not None:
+        print(f"LAS2 显存峰值：{las2_peak_gb:.2f} GB")
     return ok
 
 

@@ -279,6 +279,29 @@ class AotiPerDeviceTest(unittest.TestCase):
                     view = las2_aoti.las2_aoti_status((64, 64), ckpt_path=str(ckpt))
                     self.assertEqual(view["ready"], ready)
 
+    def test_cuda_package_from_another_gpu_arch_is_rejected(self) -> None:
+        # CUDA AOTI 含架构绑定内核：换卡或异构双卡上 SM 版本不一致时必须判为过期，回退 torch.compile。
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td):
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            pt2, meta = las2_aoti.aoti_package_path((64, 64), ckpt_path=str(ckpt))
+            Path(pt2).write_bytes(b"pt2")
+            Path(meta).write_text(
+                '{"format": "aoti_cuda_v1", "torch_version": "2.14.1+cu130", "device_arch": "sm_86"}',
+                encoding="utf-8",
+            )
+            ok = las2_aoti.inspect_aoti_package(
+                (64, 64), ckpt_path=str(ckpt), device_type="cuda",
+                expected_torch_version="2.14.1+cu130", expected_device_arch="sm_86",
+            )
+            bad = las2_aoti.inspect_aoti_package(
+                (64, 64), ckpt_path=str(ckpt), device_type="cuda",
+                expected_torch_version="2.14.1+cu130", expected_device_arch="sm_89",
+            )
+        self.assertTrue(ok["valid"])
+        self.assertFalse(bad["valid"])
+        self.assertIn("device_arch_mismatch", bad["stale_reason"] or "")
+
     def test_compile_threads_follow_the_requested_interpreter(self) -> None:
         with mock.patch.object(las2_aoti, "installed_device_type",
                                side_effect=lambda exe=None: "xpu" if exe == "xpu-python" else "cuda"):
@@ -369,8 +392,8 @@ class AotiPerDeviceTest(unittest.TestCase):
             self.assertIsNone(las2_aoti._BUILD_PROC)
             las2_aoti.stop_las2_aoti_build()             # 可重复调
 
-    @unittest.skipIf(os.name == "nt", "Windows 上孙进程不继承管道，组长退出就是 EOF")
     def test_stop_still_kills_the_pool_when_the_leader_died_first(self) -> None:
+        # Windows 上未重定向 stderr 的孙进程同样继承管道写端，组长退出后仍靠 Job Object 收掉。
         with self._stuck_build(limit_s=60.0, leader_exits=True) as thread:
             time.sleep(0.3)                              # 等组长退出；它此时未被回收
             self.assertTrue(thread.is_alive())

@@ -42,6 +42,13 @@ function Run([string]$Exe, [string[]]$Arguments) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { Fail "命令失败（退出码 $LASTEXITCODE）：$Exe $($Arguments -join ' ')" }
 }
+function Test-Package([string]$Py, [string]$Pkg) {
+    if (-not (Test-Path $Py)) { return $false }
+    $lines = @(& uv pip freeze --python $Py)
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $pat = "^$([regex]::Escape($Pkg))(?===| @)"
+    return [bool]($lines | Where-Object { $_ -imatch $pat } | Select-Object -First 1)
+}
 
 # 依赖是就地替换的，装坏了或自检不过都不会自动复原，所以改动前先把原来的清单存下来。
 $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -77,7 +84,13 @@ if (-not (Test-Path $MainPy)) { Run "uv" @("venv", "--python", $PythonVersion, "
 # 依赖以 pyproject.toml 为准，uv.lock 只用来约束版本：lock 里锁的还是旧的 opencv-python-headless，不能直接照装。
 $Lock = Join-Path $Root "build\nvidia-constraints.txt"
 Run "uv" @("export", "--quiet", "--frozen", "--no-dev", "--no-emit-project", "--no-hashes", "--format", "requirements-txt", "--output-file", $Lock)
-Run "uv" @("pip", "install", "--python", $MainPy, "-r", "pyproject.toml", "-c", $Lock)
+# 旧环境若装过 opencv-python-headless，卸掉并强制重装 contrib 版：两者共用 cv2 目录，卸任一会删掉 cv2 本体（见 pyproject.toml）。
+$MainInstallArgs = @("pip", "install", "--python", $MainPy, "-r", "pyproject.toml", "-c", $Lock)
+if (Test-Package $MainPy "opencv-python-headless") {
+    Run "uv" @("pip", "uninstall", "--python", $MainPy, "opencv-python-headless")
+    $MainInstallArgs += @("--reinstall-package", "opencv-contrib-python-headless")
+}
+Run "uv" $MainInstallArgs
 # CPU 版与 GPU 版共用同一个 onnxruntime 目录，并存会互相覆盖，必须先卸掉。没装时 uv 只给提示、仍返回 0；
 # 返回非 0 是真没卸干净（多半是后端还开着、文件被占用），不能接着往上装。
 Run "uv" @("pip", "uninstall", "--python", $MainPy, "onnxruntime")
@@ -87,12 +100,24 @@ Step "双目 .venv_las（PyTorch $TorchVersion + $Cuda）"
 $LasPy = Join-Path $Root ".venv_las\Scripts\python.exe"
 Backup-Env $LasPy "venv_las"
 if (-not (Test-Path $LasPy)) { Run "uv" @("venv", "--python", $PythonVersion, ".venv_las") }
+# 若是从 XPU / 旧依赖切过来的已有 .venv_las，先清掉会与 triton-windows / contrib cv2 撞目录的旧包，并重装对应替代包。
+$LasReinstall = @()
+if (Test-Package $LasPy "pytorch-triton-xpu") {
+    Run "uv" @("pip", "uninstall", "--python", $LasPy, "pytorch-triton-xpu")
+    $LasReinstall += @("--reinstall-package", "triton-windows")
+}
+if (Test-Package $LasPy "opencv-python-headless") {
+    Run "uv" @("pip", "uninstall", "--python", $LasPy, "opencv-python-headless")
+    $LasReinstall += @("--reinstall-package", "opencv-contrib-python-headless")
+}
 # 带上本地版本号（+cu130），否则已装的 CPU / XPU 版会被当成「版本已满足」而跳过。
 Run "uv" @("pip", "install", "--python", $LasPy, "torch==$TorchVersion+$Cuda", "torchvision==$VisionVersion+$Cuda",
     "--index-url", "https://download.pytorch.org/whl/$Cuda")
 # torch 2.14 配 Triton 3.8；torch.compile 靠它，缺了会自动退回 eager。
-Run "uv" @("pip", "install", "--python", $LasPy, "timm>=1.0,<2", "numpy>=1.26,<3",
-    "opencv-contrib-python-headless>=4.10,<5", "triton-windows>=3.8,<3.9")
+# 同时钉住 torch/torchvision 并带上 PyTorch 源，避免 timm 的依赖解析把 CUDA 版替换成 PyPI CPU 版。
+Run "uv" (@("pip", "install", "--python", $LasPy, "torch==$TorchVersion+$Cuda", "torchvision==$VisionVersion+$Cuda",
+    "timm>=1.0,<2", "numpy>=1.26,<3", "opencv-contrib-python-headless>=4.10,<5", "triton-windows>=3.8,<3.9",
+    "--index-strategy", "unsafe-best-match", "--extra-index-url", "https://download.pytorch.org/whl/$Cuda") + $LasReinstall)
 
 Step "LAS2-M 权重"
 $Weights = Join-Path $Root "las_ckpt\LAS2_M.pth"

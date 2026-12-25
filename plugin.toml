@@ -317,13 +317,12 @@ labels_path = "models/person_detect_v1.3_s/person_detect_v1.3_s_labels.json"
 # GPU 默认跑 FP16，但分数偏差只有 0.004（CPU 0.7846 vs GPU 0.7847），过 0.25
 # 阈值的框两边都是 9 个，所以下面的 confidence_threshold 不需要跟着改。
 device = "AUTO"
-# ONNX 模型的 NVIDIA 后端。prefer 让 CUDA 抢在 OpenVINO NPU/GPU 前（N 卡机器
-# 多半还带 Intel 核显，auto 会先选中核显）；auto 只在 OpenVINO 加速器不可用时
-# 才探测 CUDA；disabled 完全跳过。没有 onnxruntime-gpu、CUDA 或 cuDNN 时记录
-# 原因并继续回落，不影响启动，所以 Intel 机器用 prefer 也没有损失。
-# 注意 prefer 也抢在上面显式指定的 device 前：在 N 卡机器上想固定用 device 写的
-# 设备（比如把显卡让给 VRChat、检测留在 CPU），请改回 auto 或 disabled。
-onnxruntime_cuda = "prefer"
+# ONNX 模型的 NVIDIA 后端。auto（默认）在 device="AUTO" 时按「OpenVINO 独显/NPU →
+# ORT CUDA → OpenVINO 核显 → CPU」自动选择：Intel 核显+N 卡机器会优先命中 CUDA 而不会
+# 落到核显，纯 Intel/宿主环境也不会误报 CUDA 降级；显式指定 device（如 CPU/GPU）时尊重
+# 上面的 device。prefer 强制把 CUDA 抢在所有 OpenVINO 设备与显式 device 之前；disabled
+# 完全跳过。没有 onnxruntime-gpu、CUDA 或 cuDNN 时记录原因并继续回落，不影响启动。
+onnxruntime_cuda = "auto"
 onnxruntime_cuda_device_id = 0
 # none（默认），或显式启用降级的 OpenCV HOG 仅人形回退。
 fallback_backend = "none"

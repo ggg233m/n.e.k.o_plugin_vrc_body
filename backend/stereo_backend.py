@@ -237,6 +237,8 @@ def _kernel32(ctypes: Any) -> Any:
     k32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
     k32.GetExitCodeProcess.restype = ctypes.c_int
     k32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
+    k32.TerminateJobObject.restype = ctypes.c_int
+    k32.TerminateJobObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
     _K32 = k32
     return k32
 
@@ -399,12 +401,13 @@ def _msvc_env() -> dict[str, str]:
             return _MSVC_CACHE                 # 已经在 PATH 上，不用抓
     except Exception:  # noqa: BLE001 - 环境探测失败不该挡住起进程
         return _MSVC_CACHE
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     candidates = [
-        r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
-        r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
-        r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
-        r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
-        r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+        os.path.join(base, "Microsoft Visual Studio", year, ed, "VC", "Auxiliary", "Build", "vcvars64.bat")
+        for year in ("18", "2022")
+        for base in (pf, pf86)
+        for ed in ("Community", "Professional", "Enterprise", "BuildTools")
     ]
     bat = next((p for p in candidates if os.path.isfile(p)), None)
     if bat is None:

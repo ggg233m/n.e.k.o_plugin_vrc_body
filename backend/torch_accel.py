@@ -270,6 +270,17 @@ def device_name(torch: Any, dev: AccelDevice) -> str:
         return str(dev)
 
 
+def device_arch(torch: Any, dev: AccelDevice) -> str | None:
+    """返回与 AOTI 产物绑定的 GPU 架构标识（CUDA 为 ``sm_86`` 等；XPU SPIR-V 便携、CPU 无，返回 None）。"""
+    if dev.type != "cuda":
+        return None
+    try:
+        major, minor = _api(torch, "cuda").get_device_capability(dev.index)
+        return f"sm_{int(major)}{int(minor)}"
+    except Exception:  # noqa: BLE001 - 拿不到时不强行阻断
+        return None
+
+
 def compile_blocker(dev: AccelDevice) -> str | None:
     """``torch.compile`` 在这台机器上注定失败的原因；None = 可以试。
 
