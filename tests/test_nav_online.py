@@ -561,6 +561,23 @@ class Harness:
 
 
 class ControlTickTest(unittest.TestCase):
+    def test_wander_requires_fresh_unobscured_stereo(self) -> None:
+        nav = Harness().nav
+        self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+        with mock.patch.object(nav, "_has_alive_threads", return_value=True):
+            self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+            nav._stereo_at = nav._clock() - nav.cfg.stereo_stale_s - 1
+            self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+            nav._stereo_at = nav._clock()
+            self.assertIsNone(nav.wander_block_reason())
+            nav._near = True
+            self.assertEqual(nav.wander_block_reason(), "stereo_obstacle")
+            nav._dashboard_visible = True
+            self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+            nav._dashboard_visible = False
+            nav._stop.set()
+            self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+
     def prime(self, h: Harness, stereo_age: float = 0.0) -> None:
         now = time.monotonic()
         h.nav._pose, h.nav._pose_at = np.eye(4), now
@@ -626,7 +643,7 @@ class ControlTickTest(unittest.TestCase):
         self.assertFalse(step.called)
         self.assertEqual(h.moves, [])
         self.assertEqual(h.turns, [])
-        self.assertFalse(h.nav.policy_hold)
+        self.assertNotIn("policy_hold", h.nav.status())
         self.assertEqual(h.nav._last_step["state"], "external_policy")
 
     def test_drive_disabled_does_not_hold_policy_on_astar_turn(self) -> None:
@@ -641,7 +658,7 @@ class ControlTickTest(unittest.TestCase):
             h.nav._control_tick(time.monotonic())
         self.assertEqual(h.moves, [])
         self.assertEqual(h.turns, [])
-        self.assertFalse(h.nav.policy_hold)
+        self.assertNotIn("policy_hold", h.nav.status())
 
     def test_drive_disabled_zero_turn_sends_nothing(self) -> None:
         h = Harness()
@@ -653,7 +670,7 @@ class ControlTickTest(unittest.TestCase):
                                              "turn_rate": 0.0}):
             h.nav._control_tick(time.monotonic())
         self.assertEqual((h.moves, h.turns), ([], []))
-        self.assertFalse(h.nav.policy_hold)
+        self.assertNotIn("policy_hold", h.nav.status())
 
     def test_policy_waypoint_none_without_path(self) -> None:
         h = Harness()
@@ -3861,7 +3878,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
 
     def test_st5_openvr_sensors_errors_and_rebuild_eyes(self) -> None:
         from types import SimpleNamespace
-        from neko_anyadance_body.backend import openvr_mirror, wgc_capture
+        from neko_anyadance_body.backend import openvr_mirror, d3d11
 
         DevRemoved = openvr_mirror.D3D11DeviceRemovedError
         DescChanged = openvr_mirror.MirrorDescChangedError
@@ -3971,7 +3988,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
              mock.patch.object(openvr_mirror, "create_device", side_effect=_create_dev), \
              mock.patch.object(openvr_mirror, "projection_intrinsics",
                                side_effect=lambda *a: (state["fx"], state["fx"], 10.0, 20.0)), \
-             mock.patch.object(wgc_capture, "_release", side_effect=lambda p: events.append("release")):
+             mock.patch.object(d3d11, "_release", side_effect=lambda p: events.append("release")):
             # recreate_device=False
             self.assertTrue(sens.rebuild_eyes(recreate_device=False))
             self.assertTrue(old_l.closed and old_r.closed)
@@ -4198,7 +4215,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
     def test_st5_null_device_guard_and_device_recreate_retry(self) -> None:
         import ctypes
         from types import SimpleNamespace
-        from neko_anyadance_body.backend import openvr_mirror, wgc_capture
+        from neko_anyadance_body.backend import openvr_mirror, d3d11
 
         DevRemoved = openvr_mirror.D3D11DeviceRemovedError
         DescChanged = openvr_mirror.MirrorDescChangedError
@@ -4223,7 +4240,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
         released: list[object] = []
         with mock.patch.object(openvr_mirror, "MirrorEye", side_effect=_forbid_mirror), \
              mock.patch.object(openvr_mirror, "create_device", side_effect=RuntimeError("tdr busy")), \
-             mock.patch.object(wgc_capture, "_release", side_effect=lambda p: released.append(p)):
+             mock.patch.object(d3d11, "_release", side_effect=lambda p: released.append(p)):
             self.assertFalse(sens.rebuild_eyes(recreate_device=True))
             self.assertIsNone(sens._device)
             self.assertIsNone(sens._context)
@@ -4247,7 +4264,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
         half_dev = ctypes.c_void_p(0x300)
         with mock.patch.object(openvr_mirror, "MirrorEye", side_effect=_forbid_mirror), \
              mock.patch.object(openvr_mirror, "create_device", return_value=(half_dev, ctypes.c_void_p(0))), \
-             mock.patch.object(wgc_capture, "_release", side_effect=lambda p: released.append(p)):
+             mock.patch.object(d3d11, "_release", side_effect=lambda p: released.append(p)):
             self.assertFalse(sens.rebuild_eyes(recreate_device=True))
         self.assertIn(half_dev, released)
         self.assertIsNone(sens._device)
@@ -4343,7 +4360,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
                  mock.patch.object(openvr_mirror, "create_device", side_effect=_create_device), \
                  mock.patch.object(openvr_mirror, "projection_intrinsics",
                                    return_value=(210.0, 210.0, 2.0, 2.0)), \
-                 mock.patch.object(wgc_capture, "_release"), \
+                 mock.patch.object(d3d11, "_release"), \
                  mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer(ticks)), \
                  mock.patch.object(nav_online, "_STEREO_NONE_REBUILD_THRESHOLD", 2), \
                  mock.patch.object(nav_online, "_STEREO_MAX_DEVICE_REBUILDS", 2), \
@@ -5586,7 +5603,7 @@ class Batch5BOnlineFixesTest(unittest.TestCase):
     def test_st8_openvr_sensors_validates_eye_pair_in_open_and_rebuild(self) -> None:
         import ctypes
         from types import SimpleNamespace
-        from neko_anyadance_body.backend import openvr_mirror, wgc_capture
+        from neko_anyadance_body.backend import openvr_mirror, d3d11
 
         class _Sys:
             def getEyeToHeadTransform(self, eye: int):
@@ -5632,7 +5649,7 @@ class Batch5BOnlineFixesTest(unittest.TestCase):
                 with mock.patch.object(openvr_mirror, "MirrorEye", _eye_factory(specs, created)), \
                      mock.patch.object(openvr_mirror, "create_device", return_value=(ctypes.c_void_p(1), ctypes.c_void_p(2))), \
                      mock.patch.object(openvr_mirror, "projection_intrinsics", return_value=(300.0, 300.0, 160.0, 90.0)), \
-                     mock.patch.object(wgc_capture, "_release", side_effect=released.append):
+                     mock.patch.object(d3d11, "_release", side_effect=released.append):
                     # 若 openvr_mirror 尚未导出 validate_stereo_eyes，测 fallback；若已导出，测其契约。
                     with self.assertRaisesRegex(RuntimeError, pat, msg=label):
                         sens.open()

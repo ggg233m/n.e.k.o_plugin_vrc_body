@@ -555,9 +555,7 @@ class VisionConfig:
     # 主 LLM 看图会占用对话 token。未解决的 selector 至少间隔这么久才允许
     # 产生下一张候选图；请求本身不唤醒模型，普通用户回合可以顺便消费它。
     semantic_main_llm_min_interval_s: float = 12.0
-    # 给 agent 看的单槽内存帧缓存。这条路径与 world_state 完全无关：帧只喂理解，
-    # 不产生实体也不产生事件。检测完成后把 JPEG 与同帧实体原子配对，编码按间隔
-    # 做一次；不创建临时图片、不保留历史，也不增加世界持久化写入。
+    # 预览按间隔更新，检测另存最近一组同帧像素和实体。OpenVR 只在读图时编码。
     frame_cache_interval_s: float = 1.0
     frame_max_width: int = 960
     frame_jpeg_quality: int = 70
@@ -825,11 +823,16 @@ class PluginConfig:
             memory=_navmesh_memory(_section(navmesh, "memory")),
         )
         vision_source = str(vision.get("source", "none")).strip().lower() or "none"
-        if vision_source not in {"none", "mss", "dxcam", "desktop_mirror", "wgc", "external"}:
-            raise ValueError("vision.source must be none, mss, dxcam, desktop_mirror, wgc, or external")
+        # 兼容旧配置，迁移后不再创建窗口捕捉会话。
+        if vision_source == "wgc":
+            vision_source = "openvr"
+        if vision_source not in {"none", "mss", "dxcam", "desktop_mirror", "openvr", "external"}:
+            raise ValueError("vision.source must be none, mss, dxcam, desktop_mirror, openvr, or external")
         capture_backend = str(vision.get("capture", "desktop_mirror")).strip().lower() or "desktop_mirror"
-        if capture_backend not in {"desktop_mirror", "mss", "dxcam", "wgc", "external"}:
-            raise ValueError("vision.capture must be desktop_mirror, mss, dxcam, wgc, or external")
+        if capture_backend == "wgc":
+            capture_backend = "openvr"
+        if capture_backend not in {"desktop_mirror", "mss", "dxcam", "openvr", "external"}:
+            raise ValueError("vision.capture must be desktop_mirror, mss, dxcam, openvr, or external")
         local_backend = str(vision.get("local_backend", "openvino")).strip().lower() or "openvino"
         if local_backend not in {"openvino", "none", "external"}:
             raise ValueError("vision.local_backend must be openvino, none, or external")

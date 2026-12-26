@@ -22,7 +22,6 @@ from typing import Any, Callable, Iterable, Mapping, Protocol
 from urllib.request import Request, urlopen
 
 from .world_state import WorldEntity, WorldEvent, WorldStateStore
-from .traversability import GroundExtentEstimator, OpticalFlowTraversability
 from .stage_profile import StageProfiler
 
 
@@ -156,7 +155,7 @@ def encode_frame_jpeg(
         try:
             from PIL import Image  # type: ignore[import-not-found]
             import numpy as np  # type: ignore[import-not-found]
-            image = Image.fromarray(np.asarray(frame).astype(np.uint8))
+            image = Image.fromarray(np.asarray(frame).astype(np.uint8, copy=False))
         except Exception as exc:
             raise ValueError(f"frame cannot be encoded: {exc}") from exc
     try:
@@ -396,38 +395,6 @@ def find_window_region(title: str) -> dict[str, int] | None:
         return region
     except Exception:
         return None
-
-
-def _find_window_handle(title: str) -> int | None:
-    """按标题取顶层窗口句柄。非 Windows、找不到或调用失败时返回 ``None``。
-
-    与 ``find_window_region`` 分开：那个返回屏幕矩形给桌面复制用，这个返回 HWND
-    给按窗口捕获用。后者不需要坐标，也不该被虚拟桌面夹取逻辑影响。
-    """
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.WinDLL("user32")
-        user32.FindWindowW.restype = wintypes.HWND
-        hwnd = user32.FindWindowW(None, str(title)[:256])
-        return int(hwnd) if hwnd else None
-    except Exception:
-        return None
-
-
-def _window_minimized(hwnd: int) -> bool:
-    """窗口是否已最小化。非 Windows 或调用失败时按「没最小化」处理。
-
-    宁可错判成没最小化：真最小化时按窗口捕获自己会停在无新帧上，读到的是
-    ``None``；反过来错判成最小化会白白丢掉本可用的画面。
-    """
-    try:
-        import ctypes
-
-        return bool(ctypes.WinDLL("user32").IsIconic(int(hwnd)))
-    except Exception:
-        return False
 
 
 #: 可见比例低于此值就算「画面已经不是目标窗口了」。留一点余量：任务栏、输入法
@@ -1048,223 +1015,6 @@ class DxcamFrameSource:
             camera = self._camera
             self._camera = None
         self._release_camera(camera)
-
-
-#: 连续多少次空帧后重建捕获会话。@30Hz 约 1 秒。
-#: 不能太小：空帧是正常现象（帧池没新内容时就返回空），而重建实测 226 ms，
-#: 比 33 ms 的帧预算还贵，抖动一次就重建会得不偿失。
-_WGC_EMPTY_READS_BEFORE_REBUILD = 30
-
-#: 会话建不起来时，两次重试之间至少隔多久（秒）。
-#: 重建实测 226 ms，而 ``read()`` 按 ``interval_ms`` 每 33 ms 就来一次。不退避的话
-#: VRChat 没开着的整段时间里，采集线程会一直卡在建 D3D 设备上——那比没有画面更糟，
-#: 因为它会把本该用于别处的时间全吃掉。窗口不存在时 FindWindow 只要 0.2 ms，
-#: 所以退避只针对**建会话失败**，不针对找不到窗口。
-_WGC_REOPEN_BACKOFF_S = 1.0
-
-
-class WgcWindowFrameSource:
-    """按窗口捕获的采集源；遮挡与它无关。
-
-    其余采集器（DXcam/MSS）都走桌面复制：抓的是**合成后的桌面**，VRChat 被别的
-    窗口盖住时采集照样成功，内容却是压在上面那个窗口的像素。那正是
-    ``window_visibility`` 必须存在的原因——它在补救一个采集层的缺陷。
-
-    Windows.Graphics.Capture 按**窗口**交付 DWM 的合成内容，压在上面的窗口不参与，
-    因此遮挡这件事在这条路径上根本不成立。实测同一时刻：本采集源拿到 VRChat 画面，
-    DXGI 桌面复制拿到的是覆盖窗口的界面（两者相关系数 0.065）。
-
-    仍然抓不到的唯一情形是**最小化**：DWM 不再为最小化窗口合成。这种情况下
-    ``read()`` 返回 ``None``、``status()`` 报 ``minimized=True``，由上层照旧处理。
-
-    区域裁剪不在这里做。捕获项的原点就是窗口左上角，本来就不含桌面上的其它内容；
-    再套一层 ``region`` 只会让 FOV→``bearing_deg`` 的基准多一次无谓的偏移。
-    """
-
-    name = "wgc_window"
-
-    def __init__(
-        self,
-        *,
-        title: str,
-        capture_cursor: bool = False,
-        resolver: Callable[[str], int | None] | None = None,
-        minimized: Callable[[int], bool] | None = None,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._lock = threading.Lock()
-        self._title = str(title)[:256]
-        self._capture_cursor = bool(capture_cursor)
-        self._resolver = resolver or _find_window_handle
-        self._minimized_probe = minimized or _window_minimized
-        self._clock = clock
-        self._session: Any = None
-        self._hwnd: int | None = None
-        self._closed = False
-        self._last_error: str | None = None
-        self._frames = 0
-        self._empty_reads = 0
-        self._rebuilds = 0
-        self._minimized = False
-        self._blocked_until = 0.0
-        self._open()
-
-    def _open(self) -> None:
-        """建立捕获会话。失败只记录，不抛异常——采集不该让后端起不来。"""
-        hwnd: int | None = None
-        should_backoff = False
-        try:
-            from .wgc_capture import WgcSession, wgc_supported
-
-            if not wgc_supported():
-                should_backoff = True
-                raise RuntimeError(
-                    "Windows.Graphics.Capture is unavailable (needs Win10 1903+ and the winrt wheel)"
-                )
-            hwnd = self._resolver(self._title)
-            if not hwnd:
-                raise RuntimeError(f"window not found: {self._title!r}")
-            should_backoff = True
-            session = WgcSession(hwnd, capture_cursor=self._capture_cursor)
-        except Exception as exc:
-            with self._lock:
-                self._session = None
-                # 窗口找到了但会话没建起来，和压根没找到窗口是两种故障。前者该继续
-                # 报 window_found=True，否则 status 会把人往「VRChat 没开」的方向带。
-                self._hwnd = int(hwnd) if hwnd else None
-                self._last_error = f"{type(exc).__name__}: {exc}"[:256]
-                # wgc_supported() 失败或真去建了会话才退避。窗口不存在时失败在
-                # FindWindow 上,那只要 0.2 ms,退避反而会拖慢游戏启动后的恢复。
-                if should_backoff:
-                    self._blocked_until = self._clock() + _WGC_REOPEN_BACKOFF_S
-            return
-        with self._lock:
-            if self._closed:
-                stale = session
-            else:
-                self._session = session
-                self._hwnd = hwnd
-                self._last_error = None
-                self._blocked_until = 0.0
-                stale = None
-        if stale is not None:
-            stale.close()
-
-    def _is_minimized(self) -> bool:
-        hwnd = self._hwnd
-        if not hwnd:
-            return False
-        try:
-            return bool(self._minimized_probe(hwnd))
-        except Exception:
-            return False
-
-    def read(self) -> Any:
-        with self._lock:
-            session = None if self._closed else self._session
-            blocked = self._blocked_until > 0.0 and self._clock() < self._blocked_until
-        if session is None:
-            # 会话没建起来（VRChat 还没启动、或上一次窗口关掉了）就每次读都重试。
-            # 窗口不存在时这只花 0.2 ms 的 FindWindow；但**建会话**失败要 5.9 ms、
-            # 成功要 226 ms，都够得上 100 ms 的帧预算，所以那条路径由 _open() 打
-            # 退避标记，这里据此跳过。
-            if not self._closed and not blocked:
-                self._open()
-                with self._lock:
-                    session = None if self._closed else self._session
-            if session is None:
-                return None
-        minimized = self._is_minimized()
-        with self._lock:
-            self._minimized = minimized
-        if minimized:
-            # 最小化时 DWM 不再合成该窗口，帧池只会一直交还旧帧或空帧。不读比
-            # 读到冻结画面安全：冻帧会被下游当成「现在」。
-            return None
-        try:
-            frame = session.read()
-        except Exception as exc:
-            with self._lock:
-                self._last_error = f"{type(exc).__name__}: {exc}"[:256]
-            self._reopen()
-            return None
-        with self._lock:
-            if frame is None:
-                self._empty_reads += 1
-                # 连续空帧到达上限就重建会话。这不是保守起见——窗口改分辨率后
-                # ``WgcSession._frame_to_array`` 会因尺寸不符**一直**返回 None 且
-                # 不抛异常，光靠异常路径永远等不到重建，画面会永久卡死而 status
-                # 还显示 available=True。空帧本身是正常的（帧池没新内容），所以
-                # 门槛取得比一次抖动高：@10Hz 约 3 秒。
-                stale = self._empty_reads >= _WGC_EMPTY_READS_BEFORE_REBUILD
-            else:
-                self._frames += 1
-                # 拿到真帧后才重置空帧计数。重建失败时 _empty_reads 会继续累积，
-                # 避免反复触发重建循环；只有会话真的恢复了才清零。
-                self._empty_reads = 0
-                self._last_error = None
-                stale = False
-        if stale:
-            with self._lock:
-                self._last_error = (
-                    f"no frame for {self._empty_reads} reads; rebuilding session"
-                )
-                # 重建后重置计数,让下次 read() 重新累积。退避机制在 _open 里会阻止
-                # 重建失败时的无限循环。不重置的话,一旦 _empty_reads >= 30,之后
-                # 每次 read() 都会重建——比「每 30 帧重建一次」更糟。
-                self._empty_reads = 0
-            self._reopen()
-            return None
-        return frame
-
-    def _reopen(self) -> None:
-        """丢弃当前会话并重建。窗口被关掉或分辨率改变后会话就作废了。"""
-        with self._lock:
-            session = self._session
-            self._session = None
-            self._rebuilds += 1
-        if session is not None:
-            try:
-                session.close()
-            except Exception:
-                pass
-        if not self._closed:
-            self._open()
-
-    def status(self) -> Mapping[str, Any]:
-        with self._lock:
-            session = self._session
-            result: dict[str, Any] = {
-                "available": session is not None and not self._closed,
-                "name": self.name,
-                "window_title": self._title,
-                "window_found": self._hwnd is not None,
-                "window_minimized": self._minimized,
-                # 这条路径不经桌面合成，所以「被别的窗口盖住」不再是失效条件。
-                # 键保留是为了让读 status 的消费者不必分情况写。
-                "window_obscured": self._minimized,
-                "frames": self._frames,
-                "empty_reads": self._empty_reads,
-                "rebuilds": self._rebuilds,
-                "reopen_backoff": self._blocked_until > 0.0
-                and self._clock() < self._blocked_until,
-                "last_error": self._last_error,
-            }
-            if session is not None:
-                width, height = session.size
-                result["capture_size"] = {"width": width, "height": height}
-        return result
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            session = self._session
-            self._session = None
-        if session is not None:
-            try:
-                session.close()
-            except Exception:
-                pass
 
 
 class DesktopMirrorFrameSource:
@@ -2372,14 +2122,6 @@ class VisionWorker:
         interval_s: float = 0.1,
         queue_size: int = 1,
         capture_only: bool = False,
-        traversability: OpticalFlowTraversability | None = None,
-        ground_extent: "GroundExtentEstimator | None" = None,
-        motion_provider: Callable[..., Mapping[str, Any]] | None = None,
-        turning_provider: Callable[[], Mapping[str, Any]] | None = None,
-        # perf_counter：captured_at 要和 osc.py 的接收时间戳相减（time_alignment.sample_motion）。
-        # 2026-10-24 osc/nav 两侧已统一到 perf_counter；这里若留 monotonic，两域相差 23-37 ms，
-        # 每个 captured_at 都会落在样本窗口中间 ⇒ 从 held 变成 interp，且 CLOCK_DOMAIN 会撒谎。
-        # 该默认值同时喂给 OpticalFlowTraversability / GroundExtentEstimator（下面两行）。
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         self.runtime = runtime
@@ -2387,14 +2129,6 @@ class VisionWorker:
         self.interval_s = min(2.0, max(0.01, float(interval_s)))
         self.queue: Queue[CapturedFrame] = Queue(maxsize=max(1, min(4, int(queue_size))))
         self.capture_only = bool(capture_only)
-        # 几何预测与 YOLO/VLM 解耦：worker 每次消费最新帧时只保留一份小灰度图，
-        # 不把原始帧放入另一个队列，也不进入身体 120 Hz 调度线程。
-        self._traversability = traversability or OpticalFlowTraversability(clock=clock)
-        # 地面范围与光流并列但独立：它没有 moving 门控，站着不动也有输出。
-        self._ground_extent = ground_extent or GroundExtentEstimator(clock=clock)
-        self._motion_provider = motion_provider
-        self._turning_provider = turning_provider
-        # 只读视觉定位回调；它只接收当前帧和采集时间，不拥有动作发送能力。
         self._clock = clock
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -2486,7 +2220,6 @@ class VisionWorker:
             if not alive:
                 self._producer = None
                 self._consumer = None
-        self._traversability.reset()
 
     def _record_error(self, exc: Exception) -> None:
         with self._lock:
@@ -2498,7 +2231,16 @@ class VisionWorker:
             captured_at = self._clock()
             try:
                 frame = self.source.read()
+                if frame is None and activated:
+                    reason = getattr(self.source, "unavailable_reason", None)
+                    if isinstance(reason, str) and reason:
+                        self.runtime.set_capture_state(False, reason)
+                        activated = False
                 if frame is not None:
+                    # 共享左眼可能比轮询时刻早，帧龄和检测配对均以原始采集时刻为准。
+                    source_at = getattr(self.source, "captured_at", None)
+                    if isinstance(source_at, (float, int)) and math.isfinite(source_at):
+                        captured_at = float(source_at)
                     # read() 可能在 close() 后才返回；停止后的帧必须丢弃，
                     # 否则会把生命周期门重新打开并把旧画面送入推理队列。
                     with self._lock:
@@ -2514,12 +2256,7 @@ class VisionWorker:
                         sequence = self._sequence
                         self._captured += 1
                         self._last_capture_at = captured_at
-                    # 预览画面与检测/SLAM 解耦：消费者可能被 OpenVINO 或深度
-                    # 推理拖慢，但单槽缓存仍按采集节拍更新（循环末尾
-                    # ``_stop.wait(self.interval_s)``，默认 0.1 秒 => 采集上限
-                    # 10 Hz；要更高必须先确认采集线程（WGC + JPEG 编码）有余量，
-                    # 这里是帧率上限的单一来源）。
-                    # 这里只保存最新 JPEG，不保存历史帧，也不改变世界状态。
+                    # 预览不等检测；只读左眼帧由消费者首次取图时编码。
                     self.runtime.cache_frame_only(frame, observed_at=captured_at)
                     packet = CapturedFrame(frame, captured_at, sequence)
                     try:
@@ -2569,32 +2306,11 @@ class VisionWorker:
             self._last_dequeued_at = dequeued_at
             try:
                 source_obscured = self._obscured()
-                with self.profiler.measure("traversability"):
-                    prediction = self._estimate_traversability(
-                        packet.frame,
-                        captured_at=packet.captured_at,
-                        source_obscured=source_obscured,
-                    )
-                # 地面范围挂在同一份预测里，而不是另开一条通道：这样它自动
-                # 继承既有的 TTL、过期屏蔽和采集停止语义，不必再复制一套。
-                with self.profiler.measure("ground_extent"):
-                    prediction["ground_extent"] = self._estimate_ground_extent(
-                        packet.frame,
-                        captured_at=packet.captured_at,
-                        source_obscured=source_obscured,
-                    )
-                # 即使窗口被遮挡，也要把本次 unknown 写入易失摘要，避免上一帧
-                # 的几何结论在遮挡期间继续被导航器使用。
-                self.runtime.set_traversability_prediction(
-                    prediction,
-                    observed_at=packet.captured_at,
-                )
                 with self.profiler.measure("runtime_process"):
                     self.runtime.process_frame(
                         packet.frame,
                         observed_at=packet.captured_at,
                         source_obscured=source_obscured,
-                        traversability=prediction,
                     )
                 with self._lock:
                     self._processed += 1
@@ -2603,117 +2319,6 @@ class VisionWorker:
                 self._record_error(exc)
             finally:
                 _release_frame(packet.frame)
-
-    def _estimate_ground_extent(
-        self,
-        frame: Any,
-        *,
-        captured_at: float,
-        source_obscured: bool,
-    ) -> Mapping[str, Any]:
-        """单帧地面可见范围。刻意不接 motion/turning 门控。
-
-        光流需要 ``moving=True``，而主 LLM 选方向的那一刻恰好站着不动；这条
-        单帧判据填的就是那个空档，所以转向中和静止时都要照常输出。遮挡仍然
-        必须是 unknown——那时画面根本不是 VRChat。
-        """
-        if source_obscured:
-            return self._ground_extent.estimate(
-                None,
-                captured_at=captured_at,
-                now=self._clock(),
-            ) | {"reason": "window_obscured"}
-        try:
-            return self._ground_extent.estimate(
-                frame,
-                captured_at=captured_at,
-                now=self._clock(),
-            )
-        except Exception:
-            # 地面范围只是参考信号，不该让它的失败打断整帧处理。
-            return self._ground_extent.estimate(
-                None,
-                captured_at=captured_at,
-                now=self._clock(),
-            ) | {"reason": "ground_extent_error"}
-
-    def _estimate_traversability(
-        self,
-        frame: Any,
-        *,
-        captured_at: float,
-        source_obscured: bool,
-    ) -> Mapping[str, Any]:
-        """在释放原始帧前生成一份有界几何摘要。"""
-        if source_obscured:
-            self._traversability.reset()
-            prediction = self._traversability.estimate(
-                None,
-                captured_at=captured_at,
-                moving=None,
-                now=self._clock(),
-            )
-            # 窗口被遮挡是可辨识的 unknown 原因，避免被误读成普通预热。
-            prediction["reason"] = "window_obscured"
-            return prediction
-        motion: Mapping[str, Any] = {}
-        if self._motion_provider is not None:
-            try:
-                try:
-                    value = self._motion_provider(captured_at)
-                except TypeError:
-                    value = self._motion_provider()
-                if isinstance(value, Mapping):
-                    motion = value
-            except Exception:
-                motion = {}
-        turning_state: Mapping[str, Any] = {}
-        if self._turning_provider is not None:
-            try:
-                value = self._turning_provider()
-                if isinstance(value, Mapping):
-                    turning_state = value
-            except Exception:
-                turning_state = {}
-        speed = motion.get("horizontal_speed_mps")
-        try:
-            sample_age_ms = float(motion.get("value_age_ms"))
-            # 判据看**速度值**，不看包年龄。VRChat OSC 是变化驱动的：匀速直行时
-            # VelocityZ 不变就不再发包，于是 value_age_ms 会一路爬升，而缓存里的
-            # 速度值始终有效。2026-08-26 实测一段 3s 直行：hspeed 从 0.3s 到 5.6s
-            # 恒为 1.5556 一次未变，age_ms 却从 15 爬到 2016——按年龄判会把
-            # 26 拍里的 17 拍误判成「没在动」，也就是**走得越稳光流越用不了**。
-            #
-            # 年龄门槛保留但放宽到秒级，只兜「人早已停下而缓存还留着」这一种情形；
-            # 缓存真正过期由 osc.py 的 velocity_feedback_quiet 覆盖（那时
-            # available=false，速度值本就取不到）。
-            #
-            # 阈值仍用 0.15 m/s（与 navigator 的 stall_speed_mps 同值），不用
-            # osc.py 的 _RESTING_SPEED_MPS=0.05：实测顶墙推摇杆时速度是 0.08 m/s，
-            # 0.05 会把顶墙判成在动，而贴脸的墙面发散率近零恰好会被读成 clear。
-            moving = (
-                bool(motion.get("available"))
-                and sample_age_ms <= 3000.0
-                and float(speed) > 0.15
-            )
-        except (TypeError, ValueError, OverflowError):
-            moving = None
-        turning = bool(turning_state.get("turning"))
-        try:
-            angular = float(motion.get("angular_speed"))
-            angular_age = float(motion.get("angular_age_ms"))
-            # 这两个门控值与 navigator 的实测约定一致，但仅在这里用于丢弃
-            # 转向光流，绝不把 AngularY 当作角度积分来源。
-            turning = turning or (abs(angular) > 1.0 and angular_age <= 400.0)
-        except (TypeError, ValueError, OverflowError):
-            pass
-        return self._traversability.estimate(
-            frame,
-            captured_at=captured_at,
-            moving=moving,
-            turning=turning,
-            now=self._clock(),
-        )
 
     def status(self) -> dict[str, Any]:
         now = self._clock()
@@ -2763,14 +2368,11 @@ class VisionRuntime:
         main_llm_semantic: bool = False,
         main_llm_min_interval_s: float = 12.0,
         detect_interval_s: float = 0.0,
-        # perf_counter：VisionRuntime 是 captured_at 的**最终生产者**（VisionWorker 的 clock
-        # 默认也取自它）。2026-10-24 全链路统一到 perf_counter —— 它要和 osc.py 的 OSC
-        # 接收时间戳相减（time_alignment.sample_motion）。留 monotonic 会让两域差 23-37 ms，
-        # 每个 captured_at 落在样本窗口中间 ⇒ 从 held 静默变成 interp，且 CLOCK_DOMAIN 撒谎。
-        # 注意它同时喂给 WorldStateStore（见下 store= 一行），必须一起改。
+        # 与采集线程和世界状态共用同一时钟，避免帧龄偏差。
         clock: Any = time.perf_counter,
         observation_callback: Callable[[VisionObservation, Mapping[str, Any]], None] | None = None,
         frame_cache_interval_s: float = 1.0,
+        cpu_detect_interval_s: float | None = None,
         frame_cache_max_width: int = 960,
         frame_cache_quality: int = 70,
     ) -> None:
@@ -2804,6 +2406,7 @@ class VisionRuntime:
         # 推几次」——两者相乘才是实际 CPU 占用，少任何一个都收不住。0 表示每帧
         # 都检测（保持既有行为，也是所有现存测试的假设）。
         self._detect_interval_s = max(0.0, float(detect_interval_s))
+        self._cpu_detect_interval_s = cpu_detect_interval_s
         self._last_detect_at: float | None = None
         self._detect_skipped = 0
         self._obscured_frames = 0
@@ -2812,20 +2415,14 @@ class VisionRuntime:
         # 分开报——两者都表现为帧龄超限，但只有后者是故障。
         self._last_obscured_at: float | None = None
         self._last_error: str | None = None
-        # 单槽最新帧缓存。给 agent 看的图不走世界状态，也不进 120 Hz 调度线程：
-        # 它只在采集 worker 自己的消费线程里按间隔编码一次，之后所有拉取都命中
-        # 缓存。存最新一帧而不是队列，是因为过期的画面比没有画面更危险。
+        # 预览与检测各保留最近一帧；同一帧复用像素，绝不把旧框画到新图上。
+        self._paired_cache: dict[str, Any] | None = None
         self._frame_cache_interval_s = max(0.0, float(frame_cache_interval_s))
         self._frame_cache_max_width = max(0, int(frame_cache_max_width))
         self._frame_cache_quality = min(95, max(30, int(frame_cache_quality)))
         self._frame_cache: dict[str, Any] | None = None
         self._frame_cache_at: float | None = None
         self._frame_cache_error: str | None = None
-        # 局部几何预测是独立的易失传感器，不写入 WorldStateStore。保存的是
-        # 最新一份标量摘要，超过短 TTL 后自动变成 unknown。
-        self._traversability_prediction: dict[str, Any] | None = None
-        self._traversability_at: float | None = None
-        self._traversability_ttl_s = 0.75
         # 采集生命周期与检测器可用性分离。将门控放在运行时中，可让所有消费者
         # （HTTP、世界桥、自主控制和导航器）统一认定已停止的来源为未知，即使
         # 有界世界存储中仍保留最近一帧。
@@ -2866,9 +2463,8 @@ class VisionRuntime:
                 # 停止采集时丢掉缓存帧。留着它会让停止后的拉取返回停止前的画面，
                 # 而 agent 无法区分「刚才」和「现在」。
                 self._frame_cache = None
+                self._paired_cache = None
                 self._frame_cache_at = None
-                self._traversability_prediction = None
-                self._traversability_at = None
                 self._cancel_main_llm_request_locked(self._capture_reason)
         if not active:
             # 尚未开始的旧语义任务必须丢掉；已经在推理的任务返回后也会经过
@@ -2883,59 +2479,6 @@ class VisionRuntime:
                 "reason": self._capture_reason,
             }
 
-    def set_traversability_prediction(
-        self,
-        prediction: Mapping[str, Any] | None,
-        *,
-        observed_at: float | None = None,
-    ) -> None:
-        """更新独立的局部几何摘要，不触碰实体世界存储。"""
-        if not isinstance(prediction, Mapping):
-            return
-        captured_at = observed_at
-        try:
-            if captured_at is None:
-                captured_at = float(prediction.get("captured_at_monotonic"))
-        except (TypeError, ValueError, OverflowError):
-            captured_at = None
-        with self._lock:
-            self._traversability_prediction = dict(prediction)
-            self._traversability_at = captured_at
-
-    def traversability_prediction(self) -> dict[str, Any]:
-        """返回未过期的光流预测；过期或未采到时只返回 unknown。"""
-        now = self._clock()
-        with self._lock:
-            prediction = dict(self._traversability_prediction or {})
-            captured_at = self._traversability_at
-            active = self._capture_active
-        age_ms = (
-            None
-            if captured_at is None
-            else round(max(0.0, now - captured_at) * 1000.0, 1)
-        )
-        if not active or not prediction or captured_at is None or now - captured_at > self._traversability_ttl_s:
-            reason = "capture_stopped" if not active else "prediction_stale"
-            return {
-                "available": False,
-                "source": "optical_flow",
-                "state": "unknown",
-                "reason": reason,
-                "age_ms": age_ms,
-                "sectors": [],
-                # 地面范围与光流共用这份 TTL，过期时必须一起失效：否则一条
-                # 早已过期的地面读数会在光流被屏蔽之后继续留在快照里。
-                "ground_extent": {
-                    "available": False,
-                    "source": "ground_extent",
-                    "state": "unknown",
-                    "reason": reason,
-                    "age_ms": age_ms,
-                    "sectors": [],
-                },
-            }
-        prediction["age_ms"] = age_ms
-        return prediction
 
     def close(self) -> None:
         """停止仅属于运行时的异步语义线程。"""
@@ -2953,9 +2496,8 @@ class VisionRuntime:
                 isinstance(cached, Mapping)
                 and cached_at is not None
                 and abs(float(cached_at) - float(captured_at)) <= 1e-6
-                and isinstance(cached.get("data"), bytes)
             ):
-                data = cached["data"]
+                data = self._read_pixels(cached)["data"]
                 pair = cached.get("detection_pair")
                 if isinstance(pair, Mapping):
                     frame_id = str(pair.get("frame_id") or "") or None
@@ -3036,9 +2578,8 @@ class VisionRuntime:
                     "reason": "main_llm_semantic_rate_limited",
                     "retry_after_ms": round(max(0.0, retry_s) * 1000.0),
                 }
-            cached = self._frame_cache
-            cached_at = self._frame_cache_at
-            if not isinstance(cached, Mapping) or cached_at is None or not isinstance(cached.get("data"), bytes):
+            cached, cached_at = self._select_frame_locked(True, 3000)
+            if not isinstance(cached, Mapping) or cached_at is None:
                 return {"accepted": False, "reason": "no_frame_cached"}
             frame_age_s = max(0.0, now - float(cached_at))
             if frame_age_s > 3.0:
@@ -3047,6 +2588,10 @@ class VisionRuntime:
                     "reason": "frame_stale",
                     "age_ms": round(frame_age_s * 1000.0, 1),
                 }
+            try:
+                pixels = self._read_pixels(cached)
+            except Exception as exc:
+                return {"accepted": False, "reason": "jpeg_encode_failed", "error": str(exc)[:200]}
             pair = cached.get("detection_pair")
             if not isinstance(pair, Mapping):
                 # 没有本地 detector 时仍允许主 LLM 做第一阶段开放类别检测；它
@@ -3081,10 +2626,7 @@ class VisionRuntime:
                 "selector": normalized_selector,
                 "frame_id": str(pair.get("frame_id") or "")[:128] or None,
                 "revision": revision,
-                "data": cached["data"],
-                "mime": str(cached.get("mime") or "image/jpeg"),
-                "width": int(cached.get("width", 0) or 0),
-                "height": int(cached.get("height", 0) or 0),
+                **pixels,
                 "detection_pair": dict(pair),
             }
             self._main_llm_last_requested_at = now
@@ -3439,28 +2981,33 @@ class VisionRuntime:
         observation: VisionObservation | None = None,
         world: Mapping[str, Any] | None = None,
     ) -> bool:
-        """按间隔把最新帧编码进单槽内存缓存。
+        """按间隔更新预览，检测完成后单独发布同帧配对结果。
 
         必须在帧被 ``_release_frame`` 释放之前调用。编码失败只记录原因，绝不
         让采集或检测因此中断——看不到图是降级，掉帧是故障。
 
         ``observation`` 与 ``world`` 同时提供时，把该检测批次中实际出现的实体
-        和 JPEG 放进同一个内存对象。它不创建文件、不保留历史，也不额外调用
-        ``store.ingest``；下一次成功缓存会直接覆盖整组数据。
+        和像素放进同一个内存对象。新预览不会覆盖最近的检测结果。
         """
-        if self._frame_cache_interval_s < 0:
-            return False
+        pairing = observation is not None and isinstance(world, Mapping)
         with self._lock:
             last = self._frame_cache_at
             interval = self._frame_cache_interval_s
-        if last is not None and (captured_at - last) < interval:
+            same = self._frame_cache if last == captured_at and pairing else None
+            if same is not None and same["source_id"] != id(frame):
+                same = None
+        if not pairing and last is not None and (captured_at <= last or captured_at - last < interval):
             return False
         try:
-            data, width, height = encode_frame_jpeg(
-                frame,
-                max_width=self._frame_cache_max_width,
-                quality=self._frame_cache_quality,
-            )
+            if same is not None:
+                pixels = same["pixels"]
+            else:
+                # 共享的只读 RGB 有独立存储，可安全保留到消费者真正请求 JPEG 时。
+                # 其它来源可能复用缓冲或在处理后 close，仍需立即取得独立快照。
+                if getattr(frame, "stable_rgb", False) is True and not frame.flags.writeable:
+                    pixels = {"rgb": frame, "lock": threading.Lock()}
+                else:
+                    pixels = {"encoded": self._cache_pixels(frame)}
         except Exception as exc:
             with self._lock:
                 self._frame_cache_error = f"{type(exc).__name__}: {exc}"[:256]
@@ -3521,17 +3068,48 @@ class VisionRuntime:
                 "entities": paired_entities,
             }
         with self._lock:
-            self._frame_cache = {
-                "data": data,
-                "mime": "image/jpeg",
-                "width": width,
-                "height": height,
-                "bytes": len(data),
-                "detection_pair": detection_pair,
-            }
+            if not self._capture_active:
+                return False
+            entry = {"pixels": pixels, "captured_at": captured_at, "detection_pair": detection_pair,
+                     "source_id": id(frame)}
+            if pairing:
+                if self._paired_cache is not None and self._paired_cache["captured_at"] > captured_at:
+                    return False
+                self._paired_cache = entry
+            # 推理结束时可能已采到更新的预览，禁止倒退时间戳。
+            if self._frame_cache_at is not None and (
+                captured_at < self._frame_cache_at or (captured_at == self._frame_cache_at and not pairing)
+            ):
+                return pairing
+            self._frame_cache = entry
             self._frame_cache_at = captured_at
             self._frame_cache_error = None
         return True
+
+    def _cache_pixels(self, frame: Any) -> dict[str, Any]:
+        data, width, height = encode_frame_jpeg(
+            frame, max_width=self._frame_cache_max_width, quality=self._frame_cache_quality,
+        )
+        return {"data": data, "width": width, "height": height, "bytes": len(data), "mime": "image/jpeg"}
+
+    def _read_pixels(self, entry: Mapping[str, Any]) -> dict[str, Any]:
+        pixels = entry["pixels"]
+        if "encoded" not in pixels:
+            with pixels["lock"]:
+                if "encoded" not in pixels:
+                    pixels["encoded"] = self._cache_pixels(pixels["rgb"])
+                    del pixels["rgb"]
+        return pixels["encoded"]
+
+    def _select_frame_locked(self, paired: bool, max_age_ms: float) -> tuple[Any, float | None]:
+        entry = self._paired_cache if paired else None
+        if entry is not None:
+            at = entry["captured_at"]
+            if (not max_age_ms or (self._clock() - at) * 1000 <= max_age_ms) and (
+                self._last_obscured_at is None or at > self._last_obscured_at
+            ):
+                return entry, at
+        return self._frame_cache, self._frame_cache_at
 
     def latest_frame(self, *, max_age_ms: int = 3000, overlay: bool = False) -> dict[str, Any]:
         """返回最近一次缓存的画面，超龄或采集停止时明确拒绝。
@@ -3549,9 +3127,12 @@ class VisionRuntime:
         """
         now = self._clock()
         capture = self.capture_state()
+        try:
+            limit_ms = max(0.0, float(max_age_ms))
+        except (TypeError, ValueError, OverflowError):
+            limit_ms = 3000.0
         with self._lock:
-            cached = self._frame_cache
-            cached_at = self._frame_cache_at
+            cached, cached_at = self._select_frame_locked(overlay, limit_ms)
             error = self._frame_cache_error
             obscured_at = self._last_obscured_at
         if not capture["active"]:
@@ -3577,10 +3158,6 @@ class VisionRuntime:
                 "capture_active": True,
             }
         age_ms = max(0.0, (now - cached_at) * 1000.0)
-        try:
-            limit_ms = max(0.0, float(max_age_ms))
-        except (TypeError, ValueError, OverflowError):
-            limit_ms = 3000.0
         if limit_ms and age_ms > limit_ms:
             # 过期的画面比没有画面更危险：agent 会拿它当现在。
             #
@@ -3588,7 +3165,7 @@ class VisionRuntime:
             # 这一段时间里 ``_observe_obscured`` 一直在拒绝推理——缓存冻住是设计
             # 意图，不是链路故障。
             #
-            # WGC 路径下窗口被遮挡时 window_obscured 与 window_minimized 同真，
+            # 桌面采集时优先报告窗口最小化，
             # 这里按后者更精确的那个报；桌面镜像路径下只有 window_obscured。
             # reason 字符串应反映真实故障，否则 UI 提示会误导。
             if obscured_at is not None and obscured_at >= cached_at:
@@ -3610,15 +3187,17 @@ class VisionRuntime:
                 "age_ms": round(age_ms, 1),
                 "capture_active": True,
             }
+        try:
+            pixels = self._read_pixels(cached)
+        except Exception as exc:
+            with self._lock:
+                self._frame_cache_error = str(exc)[:256]
+            return {"available": False, "reason": "jpeg_encode_failed", "capture_active": True}
         result = {
             "available": True,
             "capture_active": True,
             "age_ms": round(age_ms, 1),
-            "mime": cached["mime"],
-            "width": cached["width"],
-            "height": cached["height"],
-            "bytes": cached["bytes"],
-            "data": cached["data"],
+            **pixels,
         }
         detection_pair = cached.get("detection_pair")
         if isinstance(detection_pair, Mapping):
@@ -3795,6 +3374,7 @@ class VisionRuntime:
             frame_cache_at = self._frame_cache_at
             frame_cache_error = self._frame_cache_error
             frame_cache_interval_s = self._frame_cache_interval_s
+            paired_at = self._paired_cache["captured_at"] if self._paired_cache else None
             frame_pair = (
                 self._frame_cache.get("detection_pair")
                 if isinstance(self._frame_cache, Mapping)
@@ -3872,9 +3452,6 @@ class VisionRuntime:
             "semantic_worker": self._semantic_worker.status(),
             "semantic_candidates": self._semantic_candidates.snapshot(),
             "optional_dependencies": optional_dependency_status(),
-            # 几何预测是易失的、独立于实体的第二条感知通道；状态接口也要暴露
-            # unknown/过期原因，避免调用方把没有预测误读成空旷。
-            "traversability": self.traversability_prediction(),
             # 画面缓存独立于世界状态；这里只报告它是否可用，不把画面内容
             # 混进感知结论。
             "frame_cache": {
@@ -3882,6 +3459,7 @@ class VisionRuntime:
                 "storage": "memory_single_slot",
                 "persistent": False,
                 "paired": isinstance(frame_pair, Mapping),
+                "latest_pair_age_ms": None if paired_at is None else round(max(0, self._clock() - paired_at) * 1000, 1),
                 "frame_id": (
                     str(frame_pair.get("frame_id") or "") or None
                     if isinstance(frame_pair, Mapping)
@@ -4021,10 +3599,6 @@ class VisionRuntime:
         却是上层窗口的像素。对它推理会把浏览器或聊天窗里的人形当成世界里的玩家
         写进世界状态——那比没有观测危险得多，因为下游分不出真假。
 
-        WGC 路径下不存在遮挡问题（DWM 只给窗口自己的合成内容），但最小化时帧池
-        会冻结，因此 ``WgcWindowFrameSource`` 把 ``window_obscured`` 设为与
-        ``window_minimized`` 相同，统一走这条拒绝推理的路径。
-
         因此这里既不写实体也不删实体：已有实体按各自 TTL 自然老化，
         ``visual_capture_occluded`` 则明确告诉消费者「观测缺失是有原因的」。它不在
         ``INFORMATIONAL_UNCERTAINTIES`` 白名单里，所以会照常阻断移动——看不见就
@@ -4056,7 +3630,6 @@ class VisionRuntime:
         self.store.set_backend_status("vision_runtime", self.status())
         result = self._mask_stopped_snapshot(self.store.snapshot(now=processing_now))
         result["vision"] = self.status()
-        result["traversability_prediction"] = self.traversability_prediction()
         return result
 
     def cache_frame_only(self, frame: Any, *, observed_at: float | None = None) -> bool:
@@ -4077,7 +3650,6 @@ class VisionRuntime:
         force_semantic: bool = False,
         observed_at: float | None = None,
         source_obscured: bool = False,
-        traversability: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """处理一帧画面而不阻塞身体调度器。
 
@@ -4091,18 +3663,11 @@ class VisionRuntime:
         if not self.capture_state()["active"]:
             result = self._mask_stopped_snapshot(self.store.snapshot(now=processing_now))
             result["vision"] = self.status()
-            result["traversability_prediction"] = self.traversability_prediction()
             return result
         try:
             observation_now = min(processing_now, float(observed_at)) if observed_at is not None else processing_now
         except (TypeError, ValueError, OverflowError):
             observation_now = processing_now
-        if traversability is not None:
-            # 允许非 worker 调用方同步提交预测，避免快照漏掉这次结果。
-            self.set_traversability_prediction(
-                traversability,
-                observed_at=observation_now,
-            )
         if source_obscured:
             return self._observe_obscured(processing_now, observation_now)
         # attach_vision/set_backends 可能与采集线程并行；在锁内取得稳定引用，
@@ -4116,6 +3681,9 @@ class VisionRuntime:
             if detector is not None:
                 try:
                     detector_status = detector.status()
+                    if (self._cpu_detect_interval_s is not None and isinstance(detector_status, Mapping)
+                            and detector_status.get("resolved_device") == "CPU" and detector_status.get("gpu_rebuilds")):
+                        self._detect_interval_s = self._cpu_detect_interval_s
                     detector_available = not (
                         isinstance(detector_status, Mapping)
                         and detector_status.get("available") is False
@@ -4191,7 +3759,6 @@ class VisionRuntime:
     def snapshot(self) -> dict[str, Any]:
         result = self._mask_stopped_snapshot(self.store.snapshot())
         result["vision"] = self.status()
-        result["traversability_prediction"] = self.traversability_prediction()
         return result
 
     def delta(
@@ -4234,10 +3801,7 @@ __all__ = [
     "VisionObservation",
     "VisionRuntime",
     "VisionWorker",
-    "WgcWindowFrameSource",
     "WindowTrackedFrameSource",
     "window_visibility",
     "optional_dependency_status",
-    "GroundExtentEstimator",
-    "OpticalFlowTraversability",
 ]

@@ -280,6 +280,7 @@ VRC_WANDER_STEP = {
         "当前会话的待决路线请求，不接受 target_id、target_ref 或人物选择器，因此不会"
         "把方向误绑定为某个角色。没有待决任务、任务已替换/过期或请求不匹配时会拒绝，"
         "不能用它接近或跟随人物。只有 accepted=true 才代表路段已经开始。"
+        "前进时双目数据缺失、过期或检测到近障会停车。"
     ),
     "parameters": {
         "type": "object",
@@ -429,10 +430,7 @@ WORLD_OBSERVE = {
         "decision_context 会把重复位置更新压成每个实体的 first/latest 轨迹，并保留离散事件；"
         "生成自主目标时把 through_revision 写入 based_on_revision，只有目标被接受后才会确认消费。"
         "结果来自可选的 VRChat 画面检测器/VLM；没有新观测时必须按 unknown 处理，不能把空结果当成世界为空。"
-        "其中 traversability_prediction 是独立的连续帧光流几何预测，不是实体或地图；"
-        "只有 predicted_blocked 才可能触发当前路线的安全停车，unknown 不能当作畅通。"
-        "traversability_prediction.ground_extent 是单帧地面可见范围，advisory_only；"
-        "它只给方向之间的相对开阔度排序，不触发停车，extent_ratio 是画面跨度比例而非米制。"
+        "漫游前进依赖新鲜的双目近障数据，遇到障碍或双目不可用时停车。"
     ),
     "parameters": {"type": "object", "properties": {}, "required": []},
 }

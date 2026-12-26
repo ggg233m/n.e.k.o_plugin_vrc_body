@@ -15,7 +15,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .wgc_capture import (
+from .d3d11 import (
     _D3D11_MAPPED_SUBRESOURCE,
     _D3D11_TEXTURE2D_DESC,
     _D3D_DRIVER_TYPE_HARDWARE,
@@ -43,7 +43,7 @@ _VTBL_TEXTURE2D_GET_DESC = 10
 _RGBA_FORMATS = {27, 28, 29}   # R8G8B8A8 TYPELESS / UNORM / UNORM_SRGB
 _BGRA_FORMATS = {87, 90, 91}   # B8G8R8A8 UNORM / TYPELESS / UNORM_SRGB
 
-# GPU 端缩小用。ID3D11DeviceContext 的槽位顺序已由 wgc_capture 里的
+# GPU 端缩小用。ID3D11DeviceContext 的槽位顺序已由 d3d11 里的
 # Map=14 / Unmap=15 / CopyResource=47 对齐验证过，所以同一张表里
 # CopySubresourceRegion=46、GenerateMips=54 可以直接用。
 _VTBL_CREATE_SRV = 7                       # ID3D11Device::CreateShaderResourceView
@@ -105,6 +105,13 @@ def _mip_for(width: int, height: int, target: tuple[int, int]) -> int:
     while width // 2 >= target[0] and height // 2 >= target[1]:
         width, height, level = width // 2, height // 2, level + 1
     return level
+
+
+class LeftEyeRGB(np.ndarray):
+    """共享原帧的只读视图，内参按画面宽度归一化，随帧传入人物检测。"""
+
+    projection: tuple[float, float] | None = None
+    stable_rgb = True
 
 
 class MirrorEye:

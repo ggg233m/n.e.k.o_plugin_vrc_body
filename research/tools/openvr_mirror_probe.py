@@ -49,7 +49,7 @@ import numpy as np
 
 # 取帧实现已移入 backend（在线建图要用，backend 不能依赖 tools/）；这里只留探针。
 from backend.openvr_mirror import MirrorEye, create_device, read_stereo  # noqa: F401
-from backend.wgc_capture import _release
+from backend.d3d11 import _release
 from research.tools.stereo_baseline_probe import match_disparity, verdict
 
 

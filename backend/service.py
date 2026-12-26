@@ -30,6 +30,7 @@ from .adapters import (
 from .cognition import CognitionRuntime
 from .autonomy import AutonomyRuntime
 from .navigator import LocalNavigator
+from .openvr_source import OpenVRFrameSource
 from .vision import (
     cap_openmp_threads,
     preload_inference_runtime,
@@ -44,7 +45,6 @@ from .vision import (
     VisionObservation,
     VisionRuntime,
     VisionWorker,
-    WgcWindowFrameSource,
     WindowTrackedFrameSource,
 )
 from .world_state import WorldStateStore
@@ -57,7 +57,6 @@ from .ardy_bridge import (
     MotionContext,
     sanitize_inline_motion_prompt,
 )
-from .time_alignment import TimeAlignmentBuffer
 from .nav_memory import NavMemoryStore, config_from_plugin as nav_memory_config, world_dir_name
 from .nav_online import OnlineNavConfig, OnlineNavigator
 from .nav_prior import prior_meta
@@ -415,6 +414,7 @@ class BackendService:
         # 为已配置的来源保留工厂，使视觉停止/启动接口可以销毁并重新创建句柄。
         # 注入的来源只保证一个生命周期；测试或旁路进程可显式提供工厂来重复创建。
         self._vision_source_factory = vision_source_factory
+        self._mirror_lock = threading.RLock()
         self._vision_source_external = vision_source is not None and vision_source_factory is None
         self._vision_stop_reason = "not_configured"
         if vision_source is None:
@@ -509,6 +509,7 @@ class BackendService:
             main_llm_min_interval_s=self.config.vision.semantic_main_llm_min_interval_s,
             observation_callback=self._on_vision_observation,
             detect_interval_s=effective_detector_interval_ms / 1000.0,
+            cpu_detect_interval_s=self.config.vision.detector_interval_ms / 1000.0,
             frame_cache_interval_s=self.config.vision.frame_cache_interval_s,
             frame_cache_max_width=self.config.vision.frame_max_width,
             frame_cache_quality=self.config.vision.frame_jpeg_quality,
@@ -609,6 +610,7 @@ class BackendService:
         # 导航器是本地有界控制环，刻意与 LLM 和视觉 worker 分离；只有观察到
         # 新鲜且可见的目标后，才发送短时 AnyaDance 轴更新。
         self.navigator = LocalNavigator(
+            wander_guard=lambda: self.navmesh.wander_block_reason(),
             world_provider=lambda: self.vision.snapshot(),
             goal_provider=lambda: self.autonomy.snapshot(),
             send_axes=self._navigator_send_axes,
@@ -619,9 +621,6 @@ class BackendService:
             complete_goal=self._navigator_complete_goal,
             turn_retarget_supported=True,
         )
-        # 光流按 WGC 帧时刻取对齐后的 OSC 速度；只保留有界样本。
-        self.time_alignment = TimeAlignmentBuffer()
-        self._last_osc_alignment_timestamp: float | None = None
         # navmesh 持久记忆：按世界分区；上次没正常结束的会话在这里标成 interrupted。
         self.navmesh_memory = NavMemoryStore(
             Path(os.getenv("VRC_NAVMESH_MEMORY_DIR") or (self.state_dir / "navmesh_memory")),
@@ -651,6 +650,8 @@ class BackendService:
         # 供语义建图剔除视野内动态玩家，以及社交跟随 10 Hz 读取实时玩家 3D 方位
         self.navmesh._person_bboxes_fn = self._visible_person_bboxes_norm
         self.navmesh._players_provider = self._collect_players_context
+        self.navmesh.share_vision = isinstance(vision_source, OpenVRFrameSource)
+        self.navmesh.before_sensors_open = self._release_left_eye
         # 串行化 navmesh_start 与 world_model_set_world（锁序：_navmesh_world_lock →
         # navmesh.life_lock → world_model._lock），避免判完未运行就并发启动的竞态。
         self._navmesh_world_lock = threading.Lock()
@@ -677,52 +678,6 @@ class BackendService:
             settings=ExecutiveSettings(),
             logger=self.logger,
         )
-
-    def _sync_osc_alignment_samples(self) -> None:
-        """把 OSC 接收线程产生的新速度样本复制到视觉对齐缓冲。"""
-        if self.osc is None:
-            return
-        try:
-            samples = self.osc.motion_history()
-        except Exception:
-            return
-        for sample in samples:
-            try:
-                timestamp = float(sample.get("timestamp"))
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if (self._last_osc_alignment_timestamp is not None
-                    and timestamp <= self._last_osc_alignment_timestamp):
-                continue
-            # VelocityX/Z 是变化驱动参数，不能用相隔很久的两条轴拼成一个“当前”
-            # 速度。两轴没有在同一小窗口内到达时，宁可让当前 WGC 帧得到 unknown。
-            try:
-                x_at = float(sample.get("velocity_x_timestamp", timestamp))
-                z_at = float(sample.get("velocity_z_timestamp", timestamp))
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if abs(x_at - z_at) > self.time_alignment.max_gap_s:
-                continue
-            if self.time_alignment.add_motion(
-                timestamp, sample.get("velocity_x"), sample.get("velocity_z")
-            ):
-                self._last_osc_alignment_timestamp = timestamp
-
-    def _vision_motion_feedback(self, captured_at: float | None = None) -> Mapping[str, Any]:
-        """给光流使用与当前 WGC 帧配对的 OSC 速度；不给时刻时读最新值。"""
-        self._sync_osc_alignment_samples()
-        if captured_at is None:
-            if self.osc is None:
-                return {"available": False, "reason": "osc_unavailable"}
-            try:
-                return self.osc.motion_feedback()
-            except Exception:
-                return {"available": False, "reason": "osc_feedback_error"}
-        result = self.time_alignment.sample_motion(captured_at)
-        # 保留可读的 OSC 缺失原因，同时明确这不是静止速度。
-        if not result.get("available") and self.osc is None:
-            result["reason"] = "osc_unavailable"
-        return result
 
     # ---- 在线增量 navmesh（航位推算 + 镜像双目）----
     def _navmesh_motion_history(self) -> list[dict[str, Any]]:
@@ -772,6 +727,12 @@ class BackendService:
         """覆盖俯视快照：伴生覆盖网格（观测计数/近看质量）+ 洞分类 + 诚实进度指标。只读。"""
         view = self.navmesh.coverage_view()
         return view if view is not None else {"available": False, "reason": "no_map_yet"}
+
+    def _release_left_eye(self) -> None:
+        # 也覆盖导航内部的故障恢复、身高变化等自动重启。
+        with self._mirror_lock:
+            if isinstance(self._vision_source, OpenVRFrameSource):
+                self._vision_source.release_solo()
 
     def navmesh_start(self, record: bool = False, record_images: bool = False,
                       semantic: bool | None = None) -> dict[str, Any]:
@@ -1272,14 +1233,10 @@ class BackendService:
             except Exception:  # noqa: BLE001
                 bgr = None
         if bgr is None:
-            hist = getattr(self.navmesh, "_policy_hist", None)
-            if hist:
-                try:
-                    _ts, rgb = hist[-1]
-                    if isinstance(rgb, np.ndarray) and rgb.ndim == 3:
-                        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                except Exception:  # noqa: BLE001
-                    bgr = None
+            # 不能用未经场景校验的历史帧绕过遮挡或过期检查。
+            sample = self.navmesh.vision_sample() if self.navmesh.running else None
+            if sample is not None and 0 <= time.perf_counter() - sample[0] <= limit_ms / 1000:
+                bgr = cv2.cvtColor(sample[1], cv2.COLOR_RGB2BGR)
         if bgr is None:
             return {"ok": False, "available": False, "reason": "no_recent_frame"}
         players = self._collect_players_context(include_bbox=True).get("visible") or []
@@ -1904,11 +1861,7 @@ class BackendService:
             interval_s=self.config.vision.interval_ms / 1000.0,
             queue_size=self.config.vision.queue_size,
             capture_only=not backend_available,
-            # 光流只需要读取现有 OSC/scheduler 状态，不向控制线程反向发送命令。
-            # provider 在 worker 真正启动后才调用，此时 scheduler/OSC 已完成初始化。
-            motion_provider=self._vision_motion_feedback,
-            turning_provider=self._navigator_turn_state,
-            # 显式传，不依赖默认值：captured_at 要与 OSC 样本时间戳相减，必须同域。
+            # 保持采集时刻与视觉缓存的时钟一致。
             clock=self.vision._clock,
         )
 
@@ -1927,13 +1880,8 @@ class BackendService:
         if not vision.enabled or vision.source == "external" or vision.capture == "external":
             return None
 
-        if vision.capture == "wgc" or vision.source == "wgc":
-            # 按窗口捕获：不经桌面合成，因此既不需要窗口矩形，也不需要
-            # WindowTrackedFrameSource 那层 TTL 重解析——窗口被拖动或改分辨率时
-            # 捕获项自己跟着走。没有 window_title 就无从捕获，直接放弃。
-            if not vision.window_title:
-                return None
-            return WgcWindowFrameSource(title=vision.window_title)
+        if vision.capture == "openvr" or vision.source == "openvr":
+            return OpenVRFrameSource(lambda: self.navmesh, self._mirror_lock)
 
         if vision.capture == "mss" or vision.source == "mss":
             def build(region: Mapping[str, int] | None) -> FrameSource:

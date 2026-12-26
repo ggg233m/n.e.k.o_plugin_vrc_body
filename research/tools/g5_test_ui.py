@@ -91,8 +91,8 @@ MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 # 各采集源 route -> 需要的 import；缺哪个就只关掉哪一路
 _SOURCE_IMPORTS = {
     "openvr": ("openvr", "backend.openvr_mirror"),
-    "wgc": ("backend.wgc_capture",),
-    "obs": ("backend.obs_capture",),
+    "wgc": ("research.tools.wgc_capture",),
+    "obs": ("research.tools.obs_capture",),
 }
 
 # ---------------------------------------------------------------- 小工具
@@ -451,7 +451,7 @@ class WgcSource(FrameSource):
     label = "Windows 图形捕获"
 
     def __init__(self, target=""):
-        from backend.wgc_capture import WgcSession, wgc_supported
+        from research.tools.wgc_capture import WgcSession, wgc_supported
         if not wgc_supported():
             raise RuntimeError("Windows.Graphics.Capture 在本机不受支持")
         hwnd = _resolve_hwnd(target)
@@ -484,7 +484,7 @@ class ObsSource(FrameSource):
     label = "OBS 虚拟摄像头"
 
     def __init__(self, target=""):
-        from backend.obs_capture import ObsVirtualCameraFrameSource
+        from research.tools.obs_capture import ObsVirtualCameraFrameSource
         text = str(target or "").strip()
         index = int(text) if text.lstrip("-").isdigit() else -1
         self._source = ObsVirtualCameraFrameSource(camera_index=index)

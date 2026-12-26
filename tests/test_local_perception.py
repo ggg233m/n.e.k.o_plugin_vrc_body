@@ -25,6 +25,33 @@ from neko_anyadance_body.config import PluginConfig
 
 
 class LocalPerceptionTests(unittest.TestCase):
+    def test_openvino_resource_recovery(self):
+        for mode, devices, expected in (("GPU", ["GPU"], "GPU"), ("AUTO", ["GPU", "CPU"], "CPU")):
+            detector = OpenVinoLocalDetector(infer=lambda _: (), device=mode)
+            detector._resolved_device = "GPU"
+            error = RuntimeError("clFlush -5 CL_OUT_OF_RESOURCES")
+            core = types.SimpleNamespace(read_model=lambda **kw: object())
+            with patch.dict(sys.modules, {"openvino": types.SimpleNamespace(Core=lambda: core)}), \
+                 patch.object(detector, "_compile_on_device", return_value=object()) as compile_model, \
+                 patch.object(detector, "_infer_openvino", side_effect=[error] * len(devices) + ["ok"]):
+                self.assertEqual(detector._run_openvino(None), "ok")
+                self.assertEqual([c.args[2] for c in compile_model.call_args_list], devices)
+                self.assertEqual(detector.status()["resolved_device"], expected)
+
+    def test_explicit_gpu_failure_backs_off(self):
+        detector = OpenVinoLocalDetector(infer=lambda _: (), device="GPU", clock=lambda: 10.0)
+        detector._resolved_device = "GPU"
+        error = RuntimeError("CL_OUT_OF_RESOURCES")
+        def fail_core():
+            raise RuntimeError("无法创建推理环境")
+        with patch.dict(sys.modules, {"openvino": types.SimpleNamespace(Core=fail_core)}), \
+             patch.object(detector, "_infer_openvino", side_effect=error) as run:
+            with self.assertRaisesRegex(RuntimeError, "无法创建推理环境"):
+                detector._run_openvino(None)
+            with self.assertRaisesRegex(RuntimeError, "冷却"):
+                detector._run_openvino(None)
+            self.assertEqual(run.call_count, 1)
+
     def setUp(self) -> None:
         # import_onnxruntime 在进程内缓存导入结果；用例往 sys.modules 塞假 ORT，
         # 不清缓存的话后面的用例拿到的是前一个用例的假模块。

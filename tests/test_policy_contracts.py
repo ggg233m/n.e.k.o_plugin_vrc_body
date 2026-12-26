@@ -274,7 +274,7 @@ class ModeMappingTests(unittest.TestCase):
         src = (ROOT / "backend" / "nav_online.py").read_text(encoding="utf-8")
         self.assertIn("from_session_mode(session_mode)", src)
         self.assertNotIn("self._policy_mode =", src)
-        self.assertIn("_follower_motion_mode", src)
+        self.assertNotIn("self._follower_motion_mode =", src)
 
 
 class MetricContractTests(unittest.TestCase):

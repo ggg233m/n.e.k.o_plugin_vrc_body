@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 import time
+from functools import lru_cache
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -469,6 +470,15 @@ def stereo_disparity(left_gray: np.ndarray, right_gray: np.ndarray, matcher: Any
     return m.compute(left_gray, right_gray).astype(np.float32) / 16.0
 
 
+@lru_cache(maxsize=8)
+def _stereo_grid(height: int, width: int, step: int) -> tuple[np.ndarray, np.ndarray]:
+    """只保存两条坐标轴，广播出的只读视图无需分配整幅网格。"""
+    rows = np.arange(0, height, step)
+    cols = np.arange(0, width, step)
+    shape = (rows.size, cols.size)
+    return np.broadcast_to(rows[:, None], shape), np.broadcast_to(cols, shape)
+
+
 def stereo_points(left_gray: np.ndarray, right_gray: np.ndarray, *, fx: float, cx: float,
                   cy: float, baseline_m: float, max_range_m: float = 3.5,
                   min_range_m: float = 0.0, step: int = 2, matcher: Any = None,
@@ -482,7 +492,7 @@ def stereo_points(left_gray: np.ndarray, right_gray: np.ndarray, *, fx: float, c
     if disp is None:
         disp = stereo_disparity(left_gray, right_gray, matcher)
     d = disp[::step, ::step]
-    v, u = np.mgrid[0:disp.shape[0]:step, 0:disp.shape[1]:step]
+    v, u = _stereo_grid(disp.shape[0], disp.shape[1], step)
     ok = np.isfinite(d) & (d > 1.0)
     z = fx * baseline_m / d[ok]
     keep = np.isfinite(z) & (z > 0.0) & (z > min_range_m) & (z <= max_range_m)

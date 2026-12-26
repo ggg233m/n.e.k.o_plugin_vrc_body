@@ -61,7 +61,7 @@ from .nav_grid import FREE, OCC, UNK
 # 直接 import 而不是重复字面量：训练侧改 0.2 → 这里自动跟随，避免两边漂移。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "research" / "tools"))
 from policy_histframe import HISTORY_FRAME_S  # noqa: E402
-from policy_modes import (decide_localization, from_follower_axes,  # noqa: E402
+from policy_modes import (decide_localization,  # noqa: E402
                           from_session_mode)
 from .nav_loop import LoopCloser, LoopConfig, extract_features
 from .nav_memory import NavMemoryStore, SessionWriter, make_thumbnail
@@ -1190,6 +1190,13 @@ def stereo_frame_fingerprint(left: Any, right: Any) -> tuple[tuple[int, int], in
     return ((h, w), zlib.crc32(sl) & 0xFFFFFFFF, zlib.crc32(sr) & 0xFFFFFFFF)
 
 
+def _gray_pair(left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """SGBM、关键帧校验和特征提取需要灰度，LAS2 普通帧直接保留 RGB。"""
+    if left.ndim == 2:
+        return left, right
+    return cv2.cvtColor(left, cv2.COLOR_RGB2GRAY), cv2.cvtColor(right, cv2.COLOR_RGB2GRAY)
+
+
 class OpenVRSensors:
     """同一个 OpenVR Background 会话里取 HMD 姿态和镜像双目。
 
@@ -1455,7 +1462,7 @@ class OpenVRSensors:
         self._eyes = []
 
     def _release_device(self) -> None:
-        from .wgc_capture import _release
+        from .d3d11 import _release
 
         if self._context is not None:
             _release(self._context)
@@ -2034,20 +2041,11 @@ class OnlineNavigator:
         # 外部控制头（VLA）要不要每拍左目 RGB：置 True 后感知循环多采一路彩色
         # （与 read_stereo 同一次采集，只差一次 cvtColor）。必须在会话 start 之前设置。
         self.policy_frames = False
+        self.share_vision = False
+        self.before_sensors_open: Callable[[], None] | None = None
         # False = 外部 VLA 独立接管执行：本线程只继续提供感知/近距安全数据，
         # 不运行 PathFollower，也不发送移动或转向。
         self.drive_enabled = True
-        # 保留字段用于状态兼容；独立 VLA 不再使用 policy_hold。
-        self.policy_hold = False
-        # 兼容旧状态字段；独立 VLA 不读取跟随器速度下限。
-        self._follower_forward = 0.0
-        # 跟随器本拍的运动学提示："hold" / "turn" / "drive"。
-        # ⚠️ 2026-11-06：这个值**曾经**叫 `_policy_mode`（写成 0/3），与记忆卡
-        # [mode] 的数字撞车但语义完全不同（「跟随器没输出」≠「导航状态=stop」）。
-        # 现已改名并降级为诊断字段；记忆卡 [mode] 只由 policy_mode() 从 NavSession.mode
-        # 单向映射（policy_modes.from_session_mode），两条链路不再共用 `mode` 字段。
-        self._follower_motion_mode = "hold"
-        # 保留字段用于状态兼容；独立 VLA 不再使用 policy_hold。
         self._motion_history = motion_history
         # VelocityY / Grounded：目前只录不用（多层/竖直漂移的离线评估数据）。
         self._vertical_history = vertical_history or (lambda: ())
@@ -2119,6 +2117,7 @@ class OnlineNavigator:
         # 1 Hz 的 runner 自己采不到 0.2 s 的历史（相邻采样差 1 s），必须从这里取。
         # maxlen=12 在 7.9–10 Hz 采集下约 1.2–1.5 s，远大于 0.2 s 需求，无需改。
         self._policy_hist: deque[tuple[float, np.ndarray]] = deque(maxlen=12)
+        self._vision_sample: tuple[float, np.ndarray, tuple[float, float]] | None = None
         self._near = False
         self._near_pts = 0
         self._clearance: tuple[float, float, float] = (9.9, 9.9, 9.9)
@@ -2364,6 +2363,21 @@ class OnlineNavigator:
     @property
     def running(self) -> bool:
         return self._has_alive_threads()
+
+    def vision_sample(self) -> tuple[float, np.ndarray, tuple[float, float]] | None:
+        """只交付本次会话中已校验的可见左眼帧。"""
+        with self._state_lock:
+            return None if self._dashboard_visible or self._stop.is_set() else self._vision_sample
+
+    def wander_block_reason(self) -> str | None:
+        """本地漫游只读取近障结果，不调用会与自主目标互斥的驾驶入口。"""
+        if self._stop.is_set() or not self.running:
+            return "stereo_unavailable"
+        with self._state_lock:
+            at, near = self._stereo_at, self._near
+            if self._dashboard_visible or at is None or not 0 <= self._clock() - at <= self.cfg.stereo_stale_s:
+                return "stereo_unavailable"
+            return "stereo_obstacle" if near else None
 
     def start(self, record: bool = False, record_images: bool = False,
               semantic: bool | None = None) -> dict[str, Any]:
@@ -4242,6 +4256,8 @@ class OnlineNavigator:
         s = c.world_scale
         try:
             sensors = self._sensors_factory()
+            if self.before_sensors_open is not None:
+                self.before_sensors_open()
             info = sensors.open()
         except Exception as exc:  # noqa: BLE001 - SteamVR 没开 / openvr 没装：如实报，不崩 backend
             self._fail_if_current("sensors_open", exc, gen, stop_ev)
@@ -4285,7 +4301,7 @@ class OnlineNavigator:
         with self._state_lock:
             sem_active = self._semantic is not None
         need_rgb = (mem is not None or (self.recorder is not None and self.recorder.images)
-                    or c.stereo_backend == "las2" or self.policy_frames
+                    or c.stereo_backend == "las2" or self.policy_frames or self.share_vision
                     or sem_active)
         read_rgb = raw_read_rgb if (need_rgb and has_rgb) else None
         if bl["ok"] is False:
@@ -4570,8 +4586,7 @@ class OnlineNavigator:
                         try:
                             if read_rgb is not None:
                                 rgb = read_rgb()
-                                pair = None if rgb is None else (cv2.cvtColor(rgb[0], cv2.COLOR_RGB2GRAY),
-                                                                 cv2.cvtColor(rgb[1], cv2.COLOR_RGB2GRAY))
+                                pair = rgb
                                 left_rgb = None if rgb is None else rgb[0]
                             else:
                                 pair = sensors.read_stereo()
@@ -4664,6 +4679,17 @@ class OnlineNavigator:
                                 except Exception:  # noqa: BLE001
                                     dash_vis = False
                             self._dashboard_visible = dash_vis
+                            if self.share_vision:
+                                from .openvr_source import vrchat_scene
+                                visible = (not dash_vis and left_rgb is not None
+                                           and vrchat_scene(getattr(sensors, "_compositor", None)))
+                                with self._state_lock:
+                                    if self._is_stale(gen, stop_ev):
+                                        break
+                                    self._vision_sample = None
+                                    if visible:
+                                        width = left_rgb.shape[1]
+                                        self._vision_sample = (tick, left_rgb, (sensors.fx / width, sensors.cx / width))
                             if dash_vis:
                                 # SteamVR Dashboard 悬浮窗会直接覆盖在镜像眼画面上（实测 20261219_001359
                                 # 打出 1.5–3.4 万个近带假障碍点）：跳过 LAS2、近距避障与关键帧入图，
@@ -4751,7 +4777,7 @@ class OnlineNavigator:
                                         kf_kind = None
                                         self._kf_extreme_pose_skipped += 1
                                 self._stereo_seq += 1
-                                # pair[0] 已是左目灰度，job[4] 留 None 避免重复 RGB2GRAY；
+                                # 交给实际使用灰度的后端按需转换，丢弃的帧不做转换。
                                 # 末尾附带采集时刻的 yaw_rate_dps，避免异步消费时读到 ~80 ms 后的新值。
                                 job = (self._stereo_seq, tick, pair[0], pair[1],
                                        None,
@@ -4781,6 +4807,7 @@ class OnlineNavigator:
                             if rgb is not None and matcher.describe()["kind"] == "las2":
                                 disp = matcher.compute(rgb[0], rgb[1])
                             else:
+                                pair = _gray_pair(*pair)
                                 disp = matcher.compute(pair[0], pair[1])
                             if self._is_stale(gen, stop_ev):
                                 break
@@ -4831,6 +4858,8 @@ class OnlineNavigator:
                                     policy.undo()
                                     kf_kind = None
                                     self._kf_extreme_pose_skipped += 1
+                            if kf_kind is not None:
+                                pair = _gray_pair(*pair)
                             if kf_kind is not None and not stereo_lr_consistent(pair[0], pair[1])[0]:
                                 policy.undo()
                                 kf_kind = None
@@ -4901,6 +4930,7 @@ class OnlineNavigator:
                 with self._state_lock:
                     if not self._is_stale(gen, stop_ev):
                         self._dashboard_visible = False
+                        self._vision_sample = None
                         self._pacer_telemetry["pose"] = pacer.telemetry()
                         self._pacer_telemetry["stereo_gate"] = gate.telemetry()
                         self._pacer_telemetry["trail_gate"] = trail_gate.telemetry()
@@ -5343,6 +5373,7 @@ class OnlineNavigator:
                 if rgb is not None and matcher.describe()["kind"] == "las2":
                     disp = matcher.compute(rgb[0], rgb[1])
                 else:
+                    left, right = _gray_pair(left, right)
                     disp = matcher.compute(left, right)
                 t1, c1 = time.perf_counter(), time.thread_time()
                 if self._is_stale(gen, stop_ev):
@@ -5400,6 +5431,7 @@ class OnlineNavigator:
                     return
                 # 仅在更新完 _near/_clearance/_stereo_at 之后拦截关键帧，避免单眼全遮挡触发
                 # stereo_stale 冻停或阻断 avoid_pivot；通过 kf_failed 复用 OR-15 撤销本次策略。
+                left, right = _gray_pair(left, right)
                 if not stereo_lr_consistent(left, right)[0]:
                     with self._state_lock:
                         if self._is_stale(gen, stop_ev):
@@ -6282,8 +6314,6 @@ class OnlineNavigator:
 
     def _control_tick(self, tick: float) -> None:
         c = self.cfg
-        # 每拍先清：hold 只能由下面的 VLA 分支置位，状态切换（idle/恢复 A*）不能残留。
-        self.policy_hold = False
         with self._nav_lock:
             mode = self.session.mode
             avoid_gen = self._avoid_reset_gen
@@ -6292,7 +6322,7 @@ class OnlineNavigator:
             self._reset_avoid()
             self._avoid_seen_gen = avoid_gen
         # VLA 是独立控制器时，navmesh 只保留感知/近距安全数据，不执行 A*、
-        # PathFollower、turn_rate 或 policy_hold。否则 A* 会从另一条线程继续发转向，
+        # PathFollower 或 turn_rate。否则 A* 会从另一条线程继续发转向，
         # 形成两个控制源互相覆盖。
         if not self.drive_enabled:
             self._drive_block = None
@@ -6303,9 +6333,6 @@ class OnlineNavigator:
                 "forward": 0.0,
                 "turn_rate": 0.0,
             }
-            self._follower_forward = 0.0
-            self._follower_motion_mode = "hold"
-            self.policy_hold = False
             return
         if self._fall_active:
             self._drive_block = "falling"
@@ -6619,15 +6646,6 @@ class OnlineNavigator:
                     self._avoid_clear_xy = cur_xy
                 self._avoid_pivot_used = False
         step_base_len = len(step_info)
-        # 跟随器**本拍本可以**给出的前进轴（0..1）。VLA 接管时它不发，但值是真的 ——
-        # 策略的「不许比跟随器差」下限（policy_executor.SafetyGate.floor_frac）要用它。
-        # 注意单位：这是 OSC 轴值，不是 m/s；换算在 policy_executor.mps_to_axes 里。
-        self._follower_forward = float(out.get("forward") or 0.0)
-        # 跟随器本拍的**运动学提示**（诊断用，不是记忆卡 [mode]）。
-        # 记忆卡 [mode] 只由 policy_mode() 从 NavSession.mode 映射，两者不再混用。
-        fwd_ax = float(out.get("forward") or 0.0)
-        turn_ax = float(out.get("turn_rate") or 0.0)
-        self._follower_motion_mode = from_follower_axes(fwd_ax, turn_ax)
         forward = float(out.get("forward") or 0.0)
         turn_rate = float(out.get("turn_rate") or 0.0)
         if steep_drop:
@@ -9681,8 +9699,7 @@ class OnlineNavigator:
     def policy_mode(self) -> int:
         """记忆卡 [mode]：NavSession.mode → 0=follow 1=replan 2=explore 3=stop。
 
-        唯一映射在 `policy_modes.from_session_mode`（单向、单一定义）。这里不再
-        按跟随器轴推导 —— 那个值已改名 `_follower_motion_mode`，只是诊断字段。
+        唯一映射在 policy_modes.from_session_mode，不依赖跟随器的轴值。
 
         刻意**不拿** ``_nav_lock``：2 Hz 策略循环每拍都会读它，而 ``_nav_lock``
         在建图重建时可能被占住几百毫秒。``session`` 是对象引用、``mode`` 是字符串，
@@ -9971,7 +9988,6 @@ class OnlineNavigator:
             "respawn": dict(self._last_respawn) if self._last_respawn is not None else None,
             "fall_hazards": int(self._fall_hazards_count),
             "last_step": last_step,
-            "policy_hold": bool(self.policy_hold),
             "last_plan": last,
             "sensors": info,
             "baseline_check": baseline_check,
