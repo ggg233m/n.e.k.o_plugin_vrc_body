@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ctypes
+from functools import lru_cache
 import json
 import math
 import os
@@ -179,6 +180,14 @@ def cap_openmp_threads(threads: int) -> dict[str, Any]:
     return result
 
 
+@lru_cache(maxsize=4)
+def _openmp_thread_reader(name: str) -> Callable[[], int]:
+    """只复用成功加载的函数，线程上限仍在调用线程实时读取，加载失败可重试。"""
+    reader = ctypes.CDLL(name).omp_get_max_threads
+    reader.restype = ctypes.c_int
+    return reader
+
+
 def openmp_thread_count() -> int | None:
     """返回 OpenMP 当前的最大线程数，取不到就返回 ``None``。
 
@@ -187,9 +196,7 @@ def openmp_thread_count() -> int | None:
     """
     for name in _OPENMP_RUNTIME_DLLS:
         try:
-            dll = ctypes.CDLL(name)
-            dll.omp_get_max_threads.restype = ctypes.c_int
-            return int(dll.omp_get_max_threads())
+            return int(_openmp_thread_reader(name)())
         except Exception:
             continue
     return None
@@ -1186,6 +1193,15 @@ class OpenVinoLocalDetector:
                 "bbox": [x / width, y / height, (x + w) / width, (y + h) / height],
             })
         return {"detections": rows}
+
+    def inference_status(self) -> Mapping[str, Any]:
+        """逐帧调度只需可用性和设备回退信息，避免为此遍历身份库和探测线程池。"""
+        with self._lock:
+            return {
+                "available": self._available,
+                "resolved_device": self._resolved_device,
+                "gpu_rebuilds": self._gpu_rebuilds,
+            }
 
     def status(self) -> Mapping[str, Any]:
         with self._lock:

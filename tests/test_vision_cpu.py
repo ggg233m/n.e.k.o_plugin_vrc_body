@@ -81,7 +81,84 @@ class VisionCpuTests(unittest.TestCase):
         worker.queue.put_nowait(vision.CapturedFrame(frame, 0.9, 1))
         with mock.patch.object(worker, "_record_error", side_effect=AssertionError):
             worker._process_loop()
-        runtime.process_frame.assert_called_once_with(frame, observed_at=0.9, source_obscured=False)
+        runtime.process_frame.assert_called_once_with(
+            frame, observed_at=0.9, source_obscured=False, return_snapshot=False,
+        )
+
+    def test_worker_keeps_pair_and_callback_without_extra_snapshot(self):
+        now = [10.0]
+        detector = mock.Mock()
+        detector.status.return_value = {"available": True}
+        detector.observe.return_value = vision.VisionObservation(
+            source="local", observed_at=10.0, frame_id="local-1",
+            entities=({"id": "p1", "label": "person", "confidence": 0.9, "bbox": [0.1, 0.2, 0.5, 0.8]},),
+        )
+        callback = mock.Mock()
+        runtime = vision.VisionRuntime(
+            detector=detector, clock=lambda: now[0], detect_interval_s=0.5, observation_callback=callback,
+        )
+        frame = np.zeros((40, 60, 3), np.uint8)
+        with mock.patch.object(runtime.store, "snapshot", wraps=runtime.store.snapshot) as snapshot, \
+                mock.patch.object(runtime, "status", wraps=runtime.status) as status:
+            self.assertEqual(runtime.process_frame(frame, return_snapshot=False), {})
+            # 入库时取一次快照，供同帧配对及回调共用。限流跳过时完全无需快照。
+            self.assertEqual(snapshot.call_count, 1)
+            self.assertEqual(status.call_count, 1)
+            now[0] += 0.1
+            runtime.process_frame(frame, return_snapshot=False)
+            self.assertEqual(snapshot.call_count, 1)
+            self.assertEqual(status.call_count, 2)
+        callback.assert_called_once()
+        detector.observe.assert_called_once()
+        world = runtime.snapshot()
+        paired = world["vision"]["frame_cache"]
+        self.assertTrue(paired["paired"])
+        self.assertEqual(paired["frame_id"], "local-1")
+        self.assertEqual(paired["revision"], callback.call_args.args[1]["status"]["revision"])
+        self.assertEqual(world["backends"]["vision_runtime"]["detect_throttle"]["skipped_frames"], 1)
+        # 对外调用保持完整返回值，遮挡仍须通知自主控制。
+        now[0] += 1
+        runtime.process_frame(frame, source_obscured=True, return_snapshot=False)
+        self.assertIn("visual_capture_occluded", callback.call_args.args[1]["uncertainties"])
+        result = runtime.process_frame(frame, source_obscured=True)
+        self.assertEqual(result["vision"]["obscured_frames"], 2)
+        self.assertIn("visual_capture_occluded", result["uncertainties"])
+        detector.observe.assert_called_once()
+
+    def test_control_snapshot_checks_age_and_stopped_capture_without_diagnostics(self):
+        now = [10.0]
+        runtime = vision.VisionRuntime(clock=lambda: now[0])
+        runtime.ingest({"entities": [{"id": "p1", "label": "person", "confidence": 0.9, "ttl_s": 1.0}]})
+        with mock.patch.object(runtime, "status", side_effect=AssertionError):
+            self.assertTrue(runtime.autonomy_snapshot()["available"])
+            now[0] += 5.0
+            self.assertFalse(runtime.autonomy_snapshot()["available"])
+        runtime.set_capture_state(False, "test")
+        stopped = runtime.autonomy_snapshot()
+        self.assertFalse(stopped["capture_active"])
+        self.assertIn("visual_capture_stopped", stopped["uncertainties"])
+        self.assertEqual(runtime.process_frame(None, return_snapshot=False), {})
+
+    def test_local_detector_uses_current_device_for_throttling_without_extra_diagnostics(self):
+        now = [5.0]
+        detector = vision.OpenVinoLocalDetector(infer=lambda _: ())
+        detector._resolved_device = "GPU"
+        runtime = vision.VisionRuntime(
+            clock=lambda: now[0], detector=detector, detect_interval_s=0.05, cpu_detect_interval_s=0.4,
+        )
+        frame = np.zeros((32, 32, 3), np.uint8)
+        with mock.patch.object(detector, "status", wraps=detector.status) as status, \
+                mock.patch.object(detector, "observe", wraps=detector.observe) as observe:
+            runtime.process_frame(frame, return_snapshot=False)
+            detector._resolved_device = "CPU"
+            detector._gpu_rebuilds = 1
+            now[0] += 0.1
+            result = runtime.process_frame(frame)
+            self.assertEqual(observe.call_count, 1)
+            self.assertEqual(status.call_count, 2)
+            self.assertEqual(result["vision"]["detect_throttle"]["interval_s"], 0.4)
+            self.assertEqual(result["vision"]["detect_throttle"]["skipped_frames"], 1)
+            self.assertIsNone(result["vision"]["last_error"])
 
     def test_padded_bgra_is_detached(self):
         try:

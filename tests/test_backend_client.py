@@ -15,6 +15,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from tests import _bootstrap  # noqa: F401
+from neko_anyadance_body.backend.autonomy import AutonomyRuntime
 from neko_anyadance_body.backend.client import (
     BackendClient,
     BackendRejected,
@@ -30,6 +31,36 @@ from neko_anyadance_body.backend.vision import VisionObservation
 
 
 class BackendClientTests(unittest.TestCase):
+    def test_awareness_skips_full_snapshot_but_checks_other_udp_senders(self) -> None:
+        service = BackendService.__new__(BackendService)
+        body = {"udp": {"local_port": 9010}, "awareness": {"walking": True}}
+        senders = ["127.0.0.1:9010"]
+        now = [0.0]
+        releases = []
+        service.scheduler = SimpleNamespace(snapshot=lambda: body)
+        service.driver_log = SimpleNamespace(snapshot=lambda: {"senders": senders})
+        service.autonomy = AutonomyRuntime(
+            world_provider=dict, clock=lambda: now[0], release_inputs=lambda: releases.append(now[0]),
+        )
+        service.autonomy.arm(ttl_s=60)
+        service.osc = SimpleNamespace(awareness=lambda: {"enabled": True})
+        with patch.object(service, "snapshot", side_effect=AssertionError):
+            self.assertEqual(service.awareness(), {"walking": True, "vrchat_osc": {"enabled": True}})
+            self.assertEqual(releases, [])
+            now[0] = 61.0
+            service.awareness()
+            self.assertEqual(releases, [61.0])
+            self.assertEqual(service.autonomy.snapshot()["reason"], "session_ttl_expired")
+            service.autonomy.arm()
+            senders.append("127.0.0.1:9011")
+            service.awareness()
+            self.assertEqual(releases, [61.0, 61.0])
+            self.assertEqual(service.autonomy.snapshot()["reason"], "another AnyaDance UDP sender detected")
+            self.assertEqual(body["udp"]["other_senders"], ["127.0.0.1:9011"])
+            self.assertEqual(body["awareness"], {"walking": True})
+            service.scheduler = service.driver_log = service.osc = None
+            self.assertEqual(service.awareness(), {"vrchat_osc": {"enabled": False}})
+
     def test_semantic_backend_can_be_configured_without_neko_host(self) -> None:
         with patch.dict(
             "os.environ",

@@ -45,12 +45,37 @@ class _FakeSession:
     def run(self, _outputs, feeds):
         self.calls += 1
         tensor = feeds["input"]
+        self.last_input = tensor
         mean_rgb = tensor.mean(axis=(0, 2, 3))
         return [np.concatenate([mean_rgb, np.ones(1, dtype=np.float32)])[None, :]]
 
 
 @unittest.skipIf(np is None, "numpy 是本地视觉的可选依赖")
 class OsnetReidEmbedderTests(unittest.TestCase):
+    def test_crop_paths_keep_model_input_exact_and_frame_unchanged(self) -> None:
+        session = _FakeSession()
+        embedder = OsnetReidEmbedder(model_path="injected", session=session, input_height=32, input_width=16)
+        rgb = np.random.default_rng(12).integers(0, 256, (64, 32, 3), dtype=np.uint8)
+        floating = rgb.astype(np.float32) / 255.0
+        floating[20, 10] = [np.nan, -np.inf, np.inf]
+        rgba = np.dstack((rgb, rgb[..., 0]))
+        for frame in (rgb[:, ::-1], rgba, rgb[..., 0], rgb // 128, rgb.astype(np.float32) / 255.0, floating):
+            with self.subTest(shape=frame.shape, dtype=frame.dtype, max=np.nanmax(frame)):
+                original = frame.copy()
+                # 裁出与输入尺寸相同的区域，仅对照量程、通道和归一化。
+                crop = frame[16:48, 8:24]
+                crop = np.repeat(crop[..., None], 3, axis=2) if crop.ndim == 2 else crop[..., :3]
+                crop = np.nan_to_num(crop.astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+                if crop.max() <= 1.5:
+                    crop *= 255.0
+                expected = np.clip(crop, 0, 255).astype(np.uint8).astype(np.float32) / 255.0
+                expected -= np.array([0.485, 0.456, 0.406], np.float32)
+                expected /= np.array([0.229, 0.224, 0.225], np.float32)
+                self.assertIsNotNone(embedder.embed(frame, (0.25, 0.25, 0.75, 0.75)))
+                self.assertTrue(session.last_input.flags.c_contiguous)
+                np.testing.assert_array_equal(session.last_input, expected.transpose(2, 0, 1)[None])
+                np.testing.assert_array_equal(frame, original)
+
     def test_missing_model_is_unavailable_without_raising(self) -> None:
         embedder = OsnetReidEmbedder(model_path="does/not/exist.onnx")
         self.assertFalse(embedder.available)

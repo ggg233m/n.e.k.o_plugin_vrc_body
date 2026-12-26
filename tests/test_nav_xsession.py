@@ -256,6 +256,11 @@ class TestTracker(XSessionTestBase):
         idx, info = load_index(self.cfg, self.wdir, exclude_sid=None)
         self.assertIn("C", idx.sessions())
         self.assertEqual(info.get("source"), "cache")
+        # 追加后首查必须按新文档全集重算权重，后续查询与从磁盘重建逐项一致。
+        self.assertEqual(tr._index._bow._C.shape[0], idx.n_docs)
+        self.assertTrue(tr._index._bow._C.flags.f_contiguous)
+        for words in tr._words.values():
+            self.assertEqual(tr._index.query(words, idx.n_docs), idx.query(words, idx.n_docs))
         # 双重写回防护
         self.assertEqual(tr.write_back(table).get("reason"), "already_written")
 
@@ -1862,6 +1867,8 @@ class TestLx15CacheWriteBackAndElastic(XSessionTestBase):
         # 重建后的 _bow 查询仅返回合法下标且可命中 C
         q_words = idx.vocab.transform(views_c[0][2])
         hits = idx.query(q_words, top_n=4)
+        self.assertEqual(hits, idx_l.query(q_words, top_n=4))
+        self.assertTrue(idx._bow._C.flags.f_contiguous)
         self.assertTrue(all(0 <= di < 4 for di, _ in hits))
         self.assertEqual(idx.sids[hits[0][0]], "C")
 

@@ -3672,7 +3672,8 @@ class BackendService:
             result["precondition_check"] = precondition_check
         return finish(result)
 
-    def snapshot(self) -> dict[str, Any]:
+    def _body_and_driver_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """完整状态和身体自知都要检查驱动冲突，避免轻量查询漏掉撤销授权。"""
         scheduler = self.scheduler
         body = scheduler.snapshot() if scheduler else {
             "state": "shutdown",
@@ -3683,6 +3684,10 @@ class BackendService:
         }
         driver_log = self.driver_log.snapshot() if self.driver_log else {"enabled": False}
         self._apply_driver_sender_conflict(body, driver_log)
+        return body, driver_log
+
+    def snapshot(self) -> dict[str, Any]:
+        body, driver_log = self._body_and_driver_snapshot()
         return {
             "body": body,
             "vrchat_osc": self.osc.snapshot() if self.osc else {"enabled": False},
@@ -3737,7 +3742,9 @@ class BackendService:
             return result
 
     def awareness(self) -> dict[str, Any]:
-        body = self.snapshot()["body"]
+        body, _ = self._body_and_driver_snapshot()
+        # 原来的完整快照会在授权到期时释放输入，即使没有其他 UDP 发送者也要检查。
+        self.autonomy.snapshot()
         awareness = dict(body.get("awareness") or {})
         awareness["vrchat_osc"] = self.osc.awareness() if self.osc else {"enabled": False}
         return awareness
@@ -5930,7 +5937,7 @@ class BackendService:
             observed_at=observation.observed_at,
             frame_id=observation.frame_id,
         )
-        self.autonomy.update_world(self.vision.snapshot())
+        self.autonomy.update_world(self.vision.autonomy_snapshot())
         if self.config.vision.semantic_backend == "main_llm":
             autonomy = self.autonomy.snapshot()
             goal = autonomy.get("goal") if isinstance(autonomy.get("goal"), Mapping) else {}

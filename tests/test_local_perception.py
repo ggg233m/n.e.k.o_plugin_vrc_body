@@ -6,7 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 try:
     import numpy as np
@@ -25,6 +25,17 @@ from neko_anyadance_body.config import PluginConfig
 
 
 class LocalPerceptionTests(unittest.TestCase):
+    def test_openmp_reader_retries_load_but_reads_live_thread_limit(self) -> None:
+        reader = Mock(side_effect=[2, 4])
+        dll = types.SimpleNamespace(omp_get_max_threads=reader)
+        self.addCleanup(_lp._openmp_thread_reader.cache_clear)
+        with patch.object(_lp, "_OPENMP_RUNTIME_DLLS", ("test-runtime",)), \
+                patch.object(_lp.ctypes, "CDLL", side_effect=[OSError, dll]) as load:
+            self.assertIsNone(_lp.openmp_thread_count())
+            self.assertEqual(_lp.openmp_thread_count(), 2)
+            self.assertEqual(_lp.openmp_thread_count(), 4)
+            self.assertEqual(load.call_count, 2)
+
     def test_openvino_resource_recovery(self):
         for mode, devices, expected in (("GPU", ["GPU"], "GPU"), ("AUTO", ["GPU", "CPU"], "CPU")):
             detector = OpenVinoLocalDetector(infer=lambda _: (), device=mode)
@@ -37,6 +48,10 @@ class LocalPerceptionTests(unittest.TestCase):
                 self.assertEqual(detector._run_openvino(None), "ok")
                 self.assertEqual([c.args[2] for c in compile_model.call_args_list], devices)
                 self.assertEqual(detector.status()["resolved_device"], expected)
+                status = detector.status()
+                self.assertEqual(detector.inference_status(), {
+                    key: status[key] for key in ("available", "resolved_device", "gpu_rebuilds")
+                })
 
     def test_explicit_gpu_failure_backs_off(self):
         detector = OpenVinoLocalDetector(infer=lambda _: (), device="GPU", clock=lambda: 10.0)

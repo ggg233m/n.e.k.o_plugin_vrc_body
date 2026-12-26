@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import math
+import threading
 import tracemalloc
 import unittest
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -154,6 +156,121 @@ class TestBowQueryWordsLx13(unittest.TestCase):
         q_des = des[:150]
         self.assertEqual(idx.query(q_des, top_n=3, min_score=0.1),
                          idx.query_words(v.transform(q_des), top_n=3, min_score=0.1, norm="min"))
+
+
+class TestPackedBowIndex(unittest.TestCase):
+    def test_session_index_keeps_original_first_block(self) -> None:
+        idx = BowIndex(BowVocabulary(branching=4, depth=2), cap_docs=32)
+        for i in range(257):
+            idx.add_words(i, np.array([1, 2]))
+        self.assertEqual(len(idx), 256)
+        self.assertEqual(idx._C.dtype, np.float32)
+
+    def test_empty_batch_growth_and_capacity_limit(self) -> None:
+        vocab = BowVocabulary(branching=4, depth=2)
+        empty = np.array([], np.int16)
+        idx = BowIndex.from_word_rows(vocab, empty, np.array([0]))
+        q = np.array([2, 2, 1])
+        self.assertEqual(idx.query_words(q), [])
+        self.assertEqual(idx._C.nbytes, 0)
+        idx.add_words(0, q)
+        self.assertEqual(idx.query_words(q, norm="l1"), [(0, 1.0)])
+        idx.reserve(idx._cap + 1)
+        self.assertEqual(idx._C.shape[0], idx._cap)
+        for i in range(1, idx._cap):
+            idx.add_words(i, empty)
+        result = idx.query_words(q)
+        idx.add_words(idx._cap, q)
+        self.assertEqual(len(idx), idx._cap)
+        self.assertEqual(idx.query_words(q), result)
+        self.assertTrue(idx._C.flags.f_contiguous)
+
+    def test_document_norms_match_full_matrix_at_row_boundaries(self) -> None:
+        # 分块矩阵乘遇到单行尾块或触发多线程切分时，浮点求和顺序可能与原版不同。
+        vocab = BowVocabulary()
+        rng = np.random.default_rng(4)
+        docs = rng.integers(0, vocab.n_words, size=(258, 522), dtype=np.int16)
+        for n in (33, 129, 257):
+            with self.subTest(n=n):
+                ref = BowIndex(vocab)
+                for i, row in enumerate(docs[:n]):
+                    ref.add_words(i, row)
+                idx = BowIndex.from_word_rows(vocab, docs[:n].ravel(), np.arange(n + 1) * docs.shape[1])
+                idf, dn = idx._weights
+                np.testing.assert_array_equal(dn, ref._C[:n] @ idf)
+                idx.add_words(n, docs[n])
+                ref.add_words(n, docs[n])
+                self.assertEqual(idx.query_words(docs[n], n + 1), ref.query_words(docs[n], n + 1))
+
+    def test_concurrent_query_and_append_use_the_same_document_prefix(self) -> None:
+        # 每轮并发追加一帧，单次查询可以读到追加前或追加后的整套结果，不能混用。
+        vocab = BowVocabulary(branching=8, depth=2)
+        rng = np.random.default_rng(30)
+        docs = rng.integers(0, vocab.n_words, size=(20, 350), dtype=np.int16)
+        docs[3] = 7  # 查询期间发生一次词频升位。
+        idx = BowIndex.from_word_rows(vocab, docs[0], np.array([0, docs.shape[1]]))
+        ref = BowIndex(vocab)
+        expected = []
+        for i, row in enumerate(docs):
+            ref.add_words(i, row)
+            expected.append(ref.query_words(docs[-1], len(docs), norm="l1"))
+        sync = threading.Barrier(4, timeout=10)
+
+        def run(writer: bool):
+            results = []
+            for i, row in enumerate(docs[1:], 1):
+                sync.wait()
+                if writer:
+                    idx.add_words(i, row)
+                else:
+                    results.append(idx.query_words(docs[-1], len(docs), norm="l1"))
+            return results
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            _, *readers = pool.map(run, (True, False, False, False))
+        for results in readers:
+            for i, hits in enumerate(results):
+                self.assertIn(hits, expected[i:i + 2])
+        self.assertEqual(idx.query_words(docs[-1], len(docs), norm="l1"), expected[-1])
+
+    def test_compact_columns_preserve_scores_ranking_and_threshold(self) -> None:
+        # 多个分块、重复帧和短文档同时出现时，前八名的顺序和阈值边界仍须一致。
+        vocab = BowVocabulary(branching=16, depth=3)
+        rng = np.random.default_rng(1227)
+        docs = [rng.integers(0, vocab.n_words, size=420, dtype=np.int16) for _ in range(410)]
+        docs += [docs[3], docs[3][:1], docs[3][:0]]
+        ptr = np.cumsum([0] + [len(doc) for doc in docs])
+        packed = BowIndex.from_word_rows(vocab, np.concatenate(docs), ptr)
+        reference = BowIndex(vocab)
+        for i, doc in enumerate(docs):
+            reference.add_words(i, doc)
+        self.assertTrue(packed._C.flags.f_contiguous)
+        self.assertEqual(packed._C.nbytes, len(docs) * vocab.n_words)
+        np.testing.assert_array_equal(packed._C, reference._C[:len(docs)])
+        for norm in ("l1", "min"):
+            for q in (docs[3], docs[-2], np.arange(vocab.n_words)):
+                expected = reference.query_words(q, top_n=len(docs), norm=norm)
+                self.assertEqual(packed.query_words(q, top_n=len(docs), norm=norm), expected)
+                threshold = expected[7][1]
+                self.assertEqual(packed.query_words(q, 8, threshold, norm), expected[:8])
+
+    def test_count_width_growth_and_weight_invalidation(self) -> None:
+        vocab = BowVocabulary(branching=4, depth=2)
+        q = np.array([3, 3, 0, 5])
+        for repeats, dtype in ((255, np.uint8), (256, np.uint16), (65536, np.float32)):
+            with self.subTest(repeats=repeats):
+                first = np.full(repeats, 3, dtype=np.int16)
+                packed = BowIndex.from_word_rows(vocab, first, np.array([0, repeats]))
+                self.assertEqual(packed._C.dtype, dtype)
+                reference = BowIndex(vocab)
+                reference.add_words(0, first)
+                self.assertEqual(packed.query_words(q, norm="l1"), reference.query_words(q, norm="l1"))
+                packed.reserve(3)
+                for i, doc in enumerate((np.full(65537, 5), q, q[:1]), 1):
+                    packed.add_words(i, doc)
+                    reference.add_words(i, doc)
+                    self.assertEqual(packed.query_words(q, norm="l1"), reference.query_words(q, norm="l1"))
+                np.testing.assert_array_equal(packed._C[:4], reference._C[:4])
 
 
 if __name__ == "__main__":

@@ -31,6 +31,25 @@ from neko_anyadance_body.backend.world_state import (
 
 
 class WorldStateStoreTests(unittest.TestCase):
+    def test_autonomy_view_shares_expiration_and_events_without_serializing_entities(self) -> None:
+        store = WorldStateStore(clock=lambda: 10.0, default_ttl_s=1.0)
+        store.ingest(
+            entities=[{"id": "p1", "label": "person", "confidence": 0.9}],
+            events=[{"type": "world_changed", "data": {"world": "test"}}, {"kind": "enter"}],
+            uncertainties=["visual_capture_occluded"],
+        )
+        # 实体恰好过期、事件仍生效，以及事件过期的临界时刻都必须一致。
+        for now in (10.0, 11.0, 11.001, 15.0, 15.001):
+            with self.subTest(now=now):
+                full = store.snapshot(now=now)
+                with unittest.mock.patch.object(WorldEntity, "to_dict", side_effect=AssertionError), \
+                        unittest.mock.patch.object(WorldEvent, "to_dict", side_effect=AssertionError):
+                    control = store.snapshot(now=now, for_autonomy=True)
+                for key in ("available", "uncertainties", "status"):
+                    self.assertEqual(control[key], full[key])
+                self.assertEqual(control["events"], [{"type": event["type"]} for event in full["events"]])
+                self.assertNotIn("entities", control)
+
     def test_transient_visual_entities_are_not_persisted_or_rewritten_per_frame(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "world.json"

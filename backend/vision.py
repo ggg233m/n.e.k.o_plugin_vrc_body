@@ -2311,6 +2311,7 @@ class VisionWorker:
                         packet.frame,
                         observed_at=packet.captured_at,
                         source_obscured=source_obscured,
+                        return_snapshot=False,
                     )
                 with self._lock:
                     self._processed += 1
@@ -3512,6 +3513,7 @@ class VisionRuntime:
         observation: VisionObservation | Mapping[str, Any],
         *,
         _reactivate: bool = True,
+        _publish_status: bool = True,
     ) -> dict[str, Any]:
         def array_field(mapping: Mapping[str, Any], name: str) -> tuple[Any, ...]:
             raw = mapping.get(name)
@@ -3589,10 +3591,12 @@ class VisionRuntime:
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"observation callback: {type(exc).__name__}: {exc}"[:500]
-        self.store.set_backend_status("vision_runtime", self.status())
+        # 无语义后端的逐帧处理延至画面配对后统一发布，独立观测仍立即发布。
+        if _publish_status:
+            self.store.set_backend_status("vision_runtime", self.status())
         return result
 
-    def _observe_obscured(self, processing_now: float, observation_now: float) -> dict[str, Any]:
+    def _observe_obscured(self, processing_now: float, observation_now: float) -> None:
         """窗口被盖住或最小化时只声明看不见，不对这一帧做任何推理。
 
         DXGI 抓的是合成后的桌面，VRChat 被别的窗口压住时采集依旧"成功"，拿到的
@@ -3626,10 +3630,17 @@ class VisionRuntime:
                     uncertainties=("visual_capture_occluded",),
                 ),
                 _reactivate=False,
+                _publish_status=False,
             )
-        self.store.set_backend_status("vision_runtime", self.status())
+
+    def _finish_frame(self, processing_now: float, return_snapshot: bool) -> dict[str, Any]:
+        """发布本帧的最终状态。采集线程不消费返回值，省去第二次世界快照。"""
+        status = self.status()
+        self.store.set_backend_status("vision_runtime", status)
+        if not return_snapshot:
+            return {}
         result = self._mask_stopped_snapshot(self.store.snapshot(now=processing_now))
-        result["vision"] = self.status()
+        result["vision"] = status
         return result
 
     def cache_frame_only(self, frame: Any, *, observed_at: float | None = None) -> bool:
@@ -3650,17 +3661,22 @@ class VisionRuntime:
         force_semantic: bool = False,
         observed_at: float | None = None,
         source_obscured: bool = False,
+        return_snapshot: bool = True,
     ) -> dict[str, Any]:
         """处理一帧画面而不阻塞身体调度器。
 
         采集循环由调用方负责。语义推理受到频率限制，只在明确请求或冷却时间
         到期时运行。
 
+        采集线程传入 return_snapshot=False 时返回空字典，观测、回调与画面配对照常执行。
+
         ``source_obscured`` 为真表示采集拿到的不是目标窗口的画面（被别的窗口
         压住、或已最小化）。这种帧一律不推理：见 ``_observe_obscured``。
         """
         processing_now = self._clock()
         if not self.capture_state()["active"]:
+            if not return_snapshot:
+                return {}
             result = self._mask_stopped_snapshot(self.store.snapshot(now=processing_now))
             result["vision"] = self.status()
             return result
@@ -3669,7 +3685,8 @@ class VisionRuntime:
         except (TypeError, ValueError, OverflowError):
             observation_now = processing_now
         if source_obscured:
-            return self._observe_obscured(processing_now, observation_now)
+            self._observe_obscured(processing_now, observation_now)
+            return self._finish_frame(processing_now, return_snapshot)
         # attach_vision/set_backends 可能与采集线程并行；在锁内取得稳定引用，
         # 后续推理不持有运行时锁，避免阻塞生命周期控制。
         with self._lock:
@@ -3680,7 +3697,11 @@ class VisionRuntime:
             detector_available = detector is not None
             if detector is not None:
                 try:
-                    detector_status = detector.status()
+                    # 本地检测器只读调度字段，外部适配器仍走原有状态协议。
+                    inference_status = getattr(detector, "inference_status", None)
+                    detector_status = inference_status() if callable(inference_status) else None
+                    if not isinstance(detector_status, Mapping):
+                        detector_status = detector.status()
                     if (self._cpu_detect_interval_s is not None and isinstance(detector_status, Mapping)
                             and detector_status.get("resolved_device") == "CPU" and detector_status.get("gpu_rebuilds")):
                         self._detect_interval_s = self._cpu_detect_interval_s
@@ -3711,7 +3732,10 @@ class VisionRuntime:
                         frame=frame,
                         now=processing_now,
                     )
-                    detector_world = self.ingest(detector_observation, _reactivate=False)
+                    # 语义后端会在本帧结束前读取世界快照，保留它看到的本次检测状态。
+                    detector_world = self.ingest(
+                        detector_observation, _reactivate=False, _publish_status=semantic is not None,
+                    )
                     # worker 只会在 process_frame 返回后释放 frame，所以检测完成后
                     # 仍可安全编码。此时像素、实体、revision 一次写入同一个单槽
                     # 内存对象，不需要磁盘临时文件。
@@ -3751,10 +3775,11 @@ class VisionRuntime:
             if not cache_written:
                 # 推理失败时保留看原图的能力；没有配对元数据，因此绝不会误画框。
                 self._cache_frame(frame, observation_now)
-        self.store.set_backend_status("vision_runtime", self.status())
-        result = self._mask_stopped_snapshot(self.store.snapshot(now=processing_now))
-        result["vision"] = self.status()
-        return result
+        return self._finish_frame(processing_now, return_snapshot)
+
+    def autonomy_snapshot(self) -> dict[str, Any]:
+        """回调期间也可能发生停采、过期或新观测，按当前时刻重新检查自主控制所需状态。"""
+        return self._mask_stopped_snapshot(self.store.snapshot(for_autonomy=True))
 
     def snapshot(self) -> dict[str, Any]:
         result = self._mask_stopped_snapshot(self.store.snapshot())

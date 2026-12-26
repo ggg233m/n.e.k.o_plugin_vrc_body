@@ -433,6 +433,50 @@ class KeyframePolicyTest(unittest.TestCase):
 
 
 class NearObstacleTest(unittest.TestCase):
+    def test_safety_reuses_projection_without_changing_sampling(self) -> None:
+        cfg = nav_online.OnlineNavConfig()
+        rng = np.random.default_rng(17)
+        r = cv2.Rodrigues(np.array([0.12, -0.21, 0.15]))[0]
+        common = dict(cam_h=CAM_H, scale=S, ground_tol_m=cfg.mapper.ground_tol_m)
+        for n in (0, 11, 4000, 4001, 8711):
+            points = rng.uniform((-1, -1.5, -3), (4, 1.5, 0), (n, 3))
+            for dtype in (np.float32, np.float64):
+                with self.subTest(n=n, dtype=dtype):
+                    pts = points.astype(dtype)
+                    near, count = near_obstacle(
+                        pts, r, **common, ahead_m=cfg.stop_ahead_m, half_width_m=0.26,
+                        top_m=cfg.mapper.obst_top_m, min_pts=cfg.stop_min_pts)
+                    clr = nav_online.local_clearance(
+                        pts, r, **common, top_m=cfg.mapper.obst_top_m, center_half_w_m=0.26)
+                    floor = nav_online.forward_floor_safe(pts, r, **common)
+                    with mock.patch.object(nav_online, "_corridor_coords",
+                                           wraps=nav_online._corridor_coords) as project:
+                        actual = nav_online._stereo_safety(
+                            pts, r, cfg, cam_h=CAM_H, scale=S, stop_hw=0.26, mirror_clearance=None)
+                    self.assertEqual(actual, (near, count, clr, floor))
+                    if dtype == np.float32 and n:
+                        self.assertEqual(project.call_count, 1)
+
+    def test_safety_keeps_full_resolution_stop_and_mirror_override(self) -> None:
+        cfg = nav_online.OnlineNavConfig()
+        pts = np.tile(np.array([1.1, 0, -2.7], np.float32), (4001, 1))
+        # 只有抽稀会跳过的点是近障，抽中的点全是陡降。
+        pts[1::4] = [0.2, 0, -0.7]
+        kw = dict(cam_h=1.6, scale=1.0, stop_hw=0.26)
+        near, count, clr, floor = nav_online._stereo_safety(
+            pts, np.eye(3), cfg, **kw, mirror_clearance=None)
+        self.assertTrue(near)
+        self.assertEqual(count, 1000)
+        self.assertEqual(clr, (2.8, 2.8, 2.8))
+        self.assertEqual(floor, (False, 0, 1001, True))
+        mirror = (0.1, 1.1, 1.2)
+        near, count, clr, floor = nav_online._stereo_safety(
+            pts[:0], np.eye(3), cfg, **kw, mirror_clearance=mirror)
+        self.assertTrue(near)
+        self.assertEqual(count, cfg.stop_min_pts)
+        self.assertEqual(clr, mirror)
+        self.assertEqual(floor, (False, 0, 0, False))
+
     def kw(self) -> dict:
         return dict(cam_h=CAM_H, scale=S, ahead_m=0.7, half_width_m=0.25, ground_tol_m=0.3,
                     top_m=2.0, min_pts=40)

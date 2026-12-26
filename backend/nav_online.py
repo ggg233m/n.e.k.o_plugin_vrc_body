@@ -1620,23 +1620,47 @@ class OpenVRSensors:
         self._system = None
 
 
-def near_obstacle(points_base: np.ndarray, r_ob: np.ndarray, *, cam_h: float, scale: float,
-                  ahead_m: float, half_width_m: float, ground_tol_m: float, top_m: float,
-                  min_pts: int) -> tuple[bool, int]:
-    """当前双目帧里，正前方 ahead_m × 2·half_width_m（世界米）内的障碍点数。"""
+_CorridorCoords = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+def _corridor_coords(points_base: np.ndarray, r_ob: np.ndarray, cam_h: float,
+                     scale: float) -> _CorridorCoords | None:
+    """同一帧的前向距离、横向距离（左正，世界米）和离地高度（追踪米）。"""
     if not len(points_base):
-        return False, 0
-    q = points_base @ np.asarray(r_ob, np.float32).T
+        return None
     fwd = np.array([r_ob[0, 0], r_ob[1, 0]], np.float32)
     n = float(np.hypot(*fwd))
     if n < 1e-6:
-        return False, 0
+        return None
     fwd /= n
+    q = points_base @ np.asarray(r_ob, np.float32).T
     along = (q[:, 0] * fwd[0] + q[:, 1] * fwd[1]) * scale
     across = (-q[:, 0] * fwd[1] + q[:, 1] * fwd[0]) * scale
-    h = q[:, 2] + cam_h
+    return along, across, q[:, 2] + cam_h
+
+
+def _sampled_corridor(points_base: np.ndarray, r_ob: np.ndarray, cam_h: float, scale: float,
+                       coords: _CorridorCoords | None = None) -> _CorridorCoords | None:
+    """净空和地面检测共用原来的抽稀规则。独立调用或非 float32 输入保留旧精度。"""
+    step = 4 if len(points_base) > 4000 else 1
+    if coords is not None and all(axis.dtype == np.float32 for axis in coords):
+        along, across, h = coords
+        return along[::step], across[::step], h[::step]
+    return _corridor_coords(np.asarray(points_base[::step], np.float32), r_ob, float(cam_h), float(scale))
+
+
+def near_obstacle(points_base: np.ndarray, r_ob: np.ndarray, *, cam_h: float, scale: float,
+                  ahead_m: float, half_width_m: float, ground_tol_m: float, top_m: float,
+                  min_pts: int, _coords: _CorridorCoords | None = None) -> tuple[bool, int]:
+    """当前双目帧里，正前方 ahead_m × 2·half_width_m（世界米）内的障碍点数。"""
+    if not len(points_base):
+        return False, 0
+    coords = _coords or _corridor_coords(points_base, r_ob, cam_h, scale)
+    if coords is None:
+        return False, 0
+    along, across, h = coords
     hit = (along > 0.0) & (along < ahead_m) & (np.abs(across) < half_width_m) & (h > ground_tol_m) & (h < top_m)
-    count = int(hit.sum())
+    count = int(np.count_nonzero(hit))
     return count >= min_pts, count
 
 
@@ -1652,6 +1676,7 @@ def local_clearance(
     center_half_w_m: float = 0.35,
     side_outer_w_m: float = 1.05,
     min_pts: int = 12,
+    _coords: _CorridorCoords | None = None,
 ) -> tuple[float, float, float]:
     """从单帧双目点云（1/4 抽稀，~0.4 ms）计算中/左/右三条前向走廊的最近障碍距离（世界米）。
 
@@ -1660,18 +1685,12 @@ def local_clearance(
     hi = float(max_range_m)
     if len(points_base) < min_pts:
         return hi, hi, hi
-    sub = points_base[::4] if len(points_base) > 4000 else points_base
-    q = np.asarray(sub, np.float32) @ np.asarray(r_ob, np.float32).T
-    fwd = np.array([r_ob[0, 0], r_ob[1, 0]], np.float32)
-    n = float(np.hypot(*fwd))
-    if n < 1e-6:
+    coords = _coords or _sampled_corridor(points_base, r_ob, cam_h, scale)
+    if coords is None:
         return hi, hi, hi
-    fwd /= n
-    along = (q[:, 0] * fwd[0] + q[:, 1] * fwd[1]) * float(scale)
-    across = (-q[:, 0] * fwd[1] + q[:, 1] * fwd[0]) * float(scale)  # + = 左 (CCW), - = 右
-    h = q[:, 2] + float(cam_h)
+    along, across, h = coords
     valid = (along > 0.02) & (along < hi) & (np.abs(across) < side_outer_w_m) & (h > ground_tol_m) & (h < top_m)
-    if int(valid.sum()) < min_pts:
+    if np.count_nonzero(valid) < min_pts:
         return hi, hi, hi
     av = along[valid]
     cv_a = across[valid]
@@ -1700,6 +1719,7 @@ def forward_floor_safe(
     min_floor_pts: int = 80,
     drop_tol_m: float = 0.65,
     steep_drop_tol_m: float = 0.85,
+    _coords: _CorridorCoords | None = None,
 ) -> tuple[bool, int, int, bool]:
     """检测正前方走廊是否有连续平地以及是否存在明显陡降/悬崖。
 
@@ -1711,29 +1731,47 @@ def forward_floor_safe(
     """
     if len(points_base) < 12 or not (math.isfinite(cam_h) and math.isfinite(scale) and scale > 0.0):
         return False, 0, 0, False
-    sub = points_base[::4] if len(points_base) > 4000 else points_base
-    q = np.asarray(sub, np.float32) @ np.asarray(r_ob, np.float32).T
-    fwd = np.array([r_ob[0, 0], r_ob[1, 0]], np.float32)
-    n = float(np.hypot(*fwd))
-    if n < 1e-6:
+    coords = _coords or _sampled_corridor(points_base, r_ob, cam_h, scale)
+    if coords is None:
         return False, 0, 0, False
-    fwd /= n
-    along = (q[:, 0] * fwd[0] + q[:, 1] * fwd[1]) * float(scale)
-    across = (-q[:, 0] * fwd[1] + q[:, 1] * fwd[0]) * float(scale)
-    h = q[:, 2] + float(cam_h)
+    along, across, h = coords
     corridor = (along >= min_ahead_m) & (along <= max_ahead_m) & (np.abs(across) <= half_width_m) & np.isfinite(h)
     if not bool(corridor.any()):
         return False, 0, 0, False
     hm = h[corridor]
     am = along[corridor]
-    floor_n = int((np.abs(hm) <= ground_tol_m).sum())
-    drop_n = int((hm < -drop_tol_m).sum())
+    floor_n = int(np.count_nonzero(np.abs(hm) <= ground_tol_m))
+    drop_n = int(np.count_nonzero(hm < -drop_tol_m))
     floor_ok = (floor_n >= min_floor_pts) and (drop_n <= max(15, int(0.08 * (floor_n + drop_n))))
     near_hm = hm[am <= min(max_ahead_m, 2.0)]
-    steep_n = int((near_hm < -steep_drop_tol_m).sum()) if len(near_hm) else 0
-    near_floor_n = int((np.abs(near_hm) <= ground_tol_m).sum()) if len(near_hm) else 0
+    steep_n = int(np.count_nonzero(near_hm < -steep_drop_tol_m))
+    near_floor_n = int(np.count_nonzero(np.abs(near_hm) <= ground_tol_m))
     steep_drop = (steep_n >= min_floor_pts) and (steep_n > near_floor_n)
     return bool(floor_ok), floor_n, drop_n, bool(steep_drop)
+
+
+def _stereo_safety(
+    pts: np.ndarray, r_ob: np.ndarray, cfg: OnlineNavConfig, *, cam_h: float, scale: float,
+    stop_hw: float, mirror_clearance: tuple[float, float, float] | None,
+) -> tuple[bool, int, tuple[float, float, float], tuple[bool, int, int, bool]]:
+    """镜面裁剪后只投影一次，急停用全量点，净空与悬崖判断共用本帧的抽稀视图。"""
+    full = _corridor_coords(pts, r_ob, cam_h, scale)
+    sampled = _sampled_corridor(pts, r_ob, cam_h, scale, full) if full is not None else None
+    near, n = near_obstacle(
+        pts, r_ob, cam_h=cam_h, scale=scale, ahead_m=cfg.stop_ahead_m,
+        half_width_m=stop_hw, ground_tol_m=cfg.mapper.ground_tol_m,
+        top_m=cfg.mapper.obst_top_m, min_pts=cfg.stop_min_pts, _coords=full)
+    clr = local_clearance(
+        pts, r_ob, cam_h=cam_h, scale=scale, ground_tol_m=cfg.mapper.ground_tol_m,
+        top_m=cfg.mapper.obst_top_m, center_half_w_m=stop_hw, _coords=sampled)
+    if mirror_clearance is not None:
+        clr = (min(clr[0], mirror_clearance[0]), min(clr[1], mirror_clearance[1]), min(clr[2], mirror_clearance[2]))
+        if mirror_clearance[0] < cfg.stop_ahead_m:
+            near = True
+            n = max(n, cfg.stop_min_pts)
+    fsafe = forward_floor_safe(
+        pts, r_ob, cam_h=cam_h, scale=scale, ground_tol_m=cfg.mapper.ground_tol_m, _coords=sampled)
+    return near, n, clr, fsafe
 
 
 def clip_points_behind_mirrors(
@@ -4819,22 +4857,9 @@ class OnlineNavigator:
                             pts_eff, m_clr, mirror_suppress_orb = self._apply_live_mirror_guard(
                                 pts, T_img, r_img, stop_hw=stop_hw, scale=s,
                             )
-                            near, n = near_obstacle(
-                                pts_eff, r_img, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
-                                half_width_m=stop_hw, ground_tol_m=c.mapper.ground_tol_m,
-                                top_m=c.mapper.obst_top_m, min_pts=c.stop_min_pts)
-                            clr = local_clearance(
-                                pts_eff, r_img, cam_h=self._cam_h, scale=s,
-                                ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
-                                center_half_w_m=stop_hw)
-                            if m_clr is not None:
-                                clr = (min(clr[0], m_clr[0]), min(clr[1], m_clr[1]), min(clr[2], m_clr[2]))
-                                if m_clr[0] < c.stop_ahead_m:
-                                    near = True
-                                    n = max(n, c.stop_min_pts)
-                            fsafe = forward_floor_safe(
-                                pts_eff, r_img, cam_h=self._cam_h, scale=s,
-                                ground_tol_m=c.mapper.ground_tol_m)
+                            near, n, clr, fsafe = _stereo_safety(
+                                pts_eff, r_img, c, cam_h=self._cam_h, scale=s, stop_hw=stop_hw,
+                                mirror_clearance=m_clr)
                             yaw = math.atan2(r_img[1, 0], r_img[0, 0])
                             (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
                             rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
@@ -5385,22 +5410,9 @@ class OnlineNavigator:
                 pts_eff, m_clr, mirror_suppress_orb = self._apply_live_mirror_guard(
                     pts, T, r_ob, stop_hw=stop_hw, scale=s,
                 )
-                near, n = near_obstacle(
-                    pts_eff, r_ob, cam_h=self._cam_h, scale=s, ahead_m=c.stop_ahead_m,
-                    half_width_m=stop_hw, ground_tol_m=c.mapper.ground_tol_m,
-                    top_m=c.mapper.obst_top_m, min_pts=c.stop_min_pts)
-                clr = local_clearance(
-                    pts_eff, r_ob, cam_h=self._cam_h, scale=s,
-                    ground_tol_m=c.mapper.ground_tol_m, top_m=c.mapper.obst_top_m,
-                    center_half_w_m=stop_hw)
-                if m_clr is not None:
-                    clr = (min(clr[0], m_clr[0]), min(clr[1], m_clr[1]), min(clr[2], m_clr[2]))
-                    if m_clr[0] < c.stop_ahead_m:
-                        near = True
-                        n = max(n, c.stop_min_pts)
-                fsafe = forward_floor_safe(
-                    pts_eff, r_ob, cam_h=self._cam_h, scale=s,
-                    ground_tol_m=c.mapper.ground_tol_m)
+                near, n, clr, fsafe = _stereo_safety(
+                    pts_eff, r_ob, c, cam_h=self._cam_h, scale=s, stop_hw=stop_hw,
+                    mirror_clearance=m_clr)
                 t3, c3 = time.perf_counter(), time.thread_time()
                 stage = {"disp": t1 - t0, "points": t2 - t1, "near": t3 - t2, "total": t3 - t0,
                          "disp_cpu": c1 - c0, "points_cpu": c2 - c1, "near_cpu": c3 - c2,
