@@ -2636,6 +2636,35 @@ class Batch0OnlineFixesTest(unittest.TestCase):
         nav._control_tick(1.2)
         self.assertFalse(nav._avoid_stopped)
 
+    def test_bump_barrier_pauses_while_ardy_awaiting_walk_start(self) -> None:
+        nav = self._make_nav()
+        awaiting = [True]
+        bumps = []
+        nav._awaiting_walk_start_fn = lambda: awaiting[0]
+        nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+        nav._clearance = (3.0, 3.0, 3.0)
+        nav.session.mode = "goto"
+        nav.session.ng = object()  # type: ignore[assignment]
+        nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 0.36, "turn_rate": 0.0}  # type: ignore[method-assign]
+        nav.session.note_physical_bump = lambda x, y, **kw: bumps.append((x, y))  # type: ignore[method-assign]
+
+        # 等待 ARDY 生成首段 walking 期间（3.0 s 未推杆）：绝不误打假 bump_barrier
+        t = 10.0
+        for _ in range(15):
+            nav._stereo_at = t
+            nav._control_tick(t)
+            t += 0.2
+        self.assertEqual(bumps, [])
+        self.assertEqual(nav._push_stall_s, 0.0)
+
+        # 开始真实推杆（awaiting=False）后若仍持续零位移 >= 1.8 s：照常触发空气墙碰壁检测
+        awaiting[0] = False
+        for _ in range(12):
+            nav._stereo_at = t
+            nav._control_tick(t)
+            t += 0.2
+        self.assertGreaterEqual(len(bumps), 1)
+
     def test_or16_semantic_reproj_busy_and_accum(self) -> None:
         now = [100.0]
         nav = self._make_nav(clock=lambda: now[0])

@@ -138,6 +138,7 @@ class FollowConfig:
     max_speed: float = 1.0          # OSC 前进量上限（0..1）
     slow_speed: float = 0.4
     speed_scale: float = 1.0        # 全局速度倍率（explore 慢逛可设 < 1.0，goto 默认 1.0）
+    min_forward: float = 0.28       # 抵近目标/降速时的最低前进轴下限（~0.80 m/s → ARDY ~0.96 m/s，避开 0.10 死区与 <0.25 m/s 提前刹车）
     max_turn_rate: float = math.radians(65.0)   # rad/s（自然迈步转身速率，避免 90°/s 甩脚外八）
     turn_in_place_rad: float = math.radians(50.0)
     turn_exit_rad: float = math.radians(22.0)   # 原地转向滞回退出角：转正到 <=22° 再起走，杜绝 50° 边界抖动切段
@@ -275,12 +276,17 @@ class PathFollower:
         if self._turning_in_place:
             return {"state": "turning", "forward": 0.0, "turn_rate": math.copysign(cfg.max_turn_rate, err),
                     "reason": "heading_error", "sigma_m": sigma}
-        speed = cfg.slow_speed if sigma > cfg.slow_sigma_m else cfg.max_speed
+        scale = float(np.clip(cfg.speed_scale, 0.1, 1.5)) if math.isfinite(cfg.speed_scale) else 1.0
+        cruise = min(1.0, cfg.max_speed * scale)
+        approach_floor = min(cruise, max(0.0, float(cfg.min_forward)))
+        if sigma > cfg.slow_sigma_m:
+            speed = min(cruise, max(approach_floor, cfg.slow_speed * scale))
+        else:
+            speed = cruise
         speed *= max(0.3, math.cos(err))
         remain = self.length_m - self._progress
-        speed = min(speed, max(0.25, remain / 1.0))
-        scale = float(np.clip(cfg.speed_scale, 0.1, 1.5)) if math.isfinite(cfg.speed_scale) else 1.0
-        speed = min(1.0, speed * scale)
+        speed = min(speed, max(approach_floor, remain / 1.0))
+        speed = max(approach_floor, speed)
         return {"state": "following", "forward": float(speed), "turn_rate": turn,
                 "reason": "ok", "sigma_m": sigma, "lateral_m": lateral,
                 "progress_m": self._progress}

@@ -1052,6 +1052,7 @@ class ArdyRetargeter:
 
         entry_origin_offset = np.zeros(3, dtype=np.float64)
         origin_glide_return = np.zeros(3, dtype=np.float64)
+        glide_progress: np.ndarray | None = None
         if not allow_roomscale_xz and anchor_origin_xz is not None:
             anc_o_vec = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
             raw_off = frame0_xz - anc_o_vec
@@ -1061,8 +1062,42 @@ class ArdyRetargeter:
                 entry_origin_offset = raw_off
                 # 导航刹停本身就要保留落脚点，不能在制动期间把入段偏移强行回中成额外滑步。
                 if not (is_braking and navigation_settle):
-                    return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
-                    origin_glide_return = entry_origin_offset * return_frac
+                    walk_delta = locked_xz[-1] - locked_xz[0]
+                    walk_dist = float(math.hypot(float(walk_delta[0]), float(walk_delta[1])))
+                    walk_angle = (
+                        math.atan2(float(walk_delta[0]), float(walk_delta[1]))
+                        if walk_dist > 1e-6
+                        else frame0_theta
+                    )
+                    forward_walk_glide = (
+                        stabilize_mode == "walking"
+                        and not is_braking
+                        and walk_dist >= 0.30
+                        and math.cos(frame0_theta - walk_angle) >= math.cos(math.radians(25.0))
+                    )
+                    if forward_walk_glide:
+                        # 直走回中按真实步进进度调制，避免起步 0 速段反拉与 vel_drive 限幅截断，
+                        # 且限制直走无横向摇杆时的侧向回中速率（<= 4 cm/段，防大偏心横向冰滑）。
+                        h_walk = course if course is not None else walk_angle
+                        fwd_u = np.asarray((math.sin(h_walk), 0.0, math.cos(h_walk)), dtype=np.float64)
+                        right_u = np.asarray((-math.cos(h_walk), 0.0, math.sin(h_walk)), dtype=np.float64)
+                        d_fwd = float(np.dot(entry_origin_offset, fwd_u))
+                        d_right = float(np.dot(entry_origin_offset, right_u))
+                        max_fwd_g = min(_GLIDE_RETURN_MAX_OFFSET_M, 0.14 * walk_dist)
+                        g_fwd = max(-max_fwd_g, min(max_fwd_g, d_fwd))
+                        max_right_g = 0.04 if abs(d_right) <= 0.45 else min(0.15, abs(d_right) - 0.41)
+                        g_right = max(-max_right_g, min(max_right_g, d_right))
+                        origin_glide_return = fwd_u * g_fwd + right_u * g_right
+                        proj = (locked_xz - locked_xz[0]) @ np.asarray(
+                            (math.sin(h_walk), math.cos(h_walk)), dtype=np.float64
+                        )
+                        mono_proj = np.maximum.accumulate(np.maximum(0.0, proj))
+                        end_proj = float(mono_proj[-1])
+                        if end_proj > 1e-6:
+                            glide_progress = np.clip(mono_proj / end_proj, 0.0, 1.0)
+                    else:
+                        return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
+                        origin_glide_return = entry_origin_offset * return_frac
 
         # 导航收脚要等双脚落稳再冻结地板，普通走位沿用原骨盆速度判据。
         brake_plant_idx: int | None = None
@@ -1107,10 +1142,12 @@ class ArdyRetargeter:
         if out_anchors is not None:
             out_anchors.clear()
 
+        braking_fixed_yaw = bool(is_braking and not preserve_relative_yaw and not allow_roomscale_xz)
         frames: list[FrameState] = []
         denom = float(max(1, t_len - 1))
         for t in range(t_len):
             u = smoothstep(t / denom)
+            u_glide = float(glide_progress[t]) if glide_progress is not None else u
             frame_theta = float(headings[t])
             if free_yaw_mode:
                 base_theta = start_theta + yaw_recenter * u
@@ -1121,12 +1158,24 @@ class ArdyRetargeter:
                 else:
                     align_theta = base_theta
             elif navigation_settle and brake_plant_idx is not None and t >= brake_plant_idx:
-                # 导航刹车双脚落稳冻地后同步冻结地板参考偏航，防止 free 刹车尾段自然微转髋时
+                # 导航刹车双脚落稳冻地后同步冻结地板参考偏航，防止刹车尾段自然微转髋时
                 # 绕偏移原点旋转 playspace 把已落稳的双脚扫出弧线滑步。
                 if brake_plant_theta is None:
                     rem_yaw_t = entry_yaw_err - yaw_glide_return * u
-                    brake_plant_theta = (course if course is not None else frame_theta) - rem_yaw_t
+                    if braking_fixed_yaw:
+                        intra_yaw = ((frame_theta - frame0_theta + math.pi) % (2.0 * math.pi)) - math.pi
+                        excess_yaw = intra_yaw - _soft_clamp(intra_yaw, math.radians(_IDLE_MAX_REL_YAW_DEG))
+                        brake_plant_theta = (start_theta - rem_yaw_t) + excess_yaw
+                    else:
+                        brake_plant_theta = (course if course is not None else frame_theta) - rem_yaw_t
                 align_theta = brake_plant_theta
+            elif braking_fixed_yaw:
+                # 刹停期间 BodyScheduler._yaw_rad 已静止；锁定固定参考航向 start_theta（仅对 >18° 异常大拧转
+                # 做 C1 软封顶），彻底消灭偏心杠杆臂（r × Δθ）横扫支撑脚，并让根速度与胶囊朝向 100% 同轴。
+                rem_yaw_t = entry_yaw_err - yaw_glide_return * u
+                intra_yaw = ((frame_theta - frame0_theta + math.pi) % (2.0 * math.pi)) - math.pi
+                excess_yaw = intra_yaw - _soft_clamp(intra_yaw, math.radians(_IDLE_MAX_REL_YAW_DEG))
+                align_theta = (start_theta - rem_yaw_t) + excess_yaw
             else:
                 rem_yaw_t = entry_yaw_err - yaw_glide_return * u
                 align_theta = (course if course is not None else frame_theta) - rem_yaw_t
@@ -1156,7 +1205,7 @@ class ArdyRetargeter:
                 else:
                     root_xz_origin = base_origin_t
             else:
-                rem_off_t = entry_origin_offset - origin_glide_return * u
+                rem_off_t = entry_origin_offset - origin_glide_return * u_glide
                 raw_locked_origin = np.asarray(
                     (
                         float(locked_xz[t, 0]) - float(rem_off_t[0]),

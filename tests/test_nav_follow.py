@@ -161,6 +161,36 @@ class FollowerTests(unittest.TestCase):
         self.assertEqual(out_go["state"], "following")
         self.assertGreater(out_go["forward"], 0.0)
 
+    def test_speed_scale_keeps_approach_above_vrc_deadzone_and_walk_floor(self):
+        # 回归实机 verify_92 停步脚滑主因：goto_speed_scale=0.36 / explore_speed_scale=0.33 时，
+        # 靠终点前（remain=0.31..0.80 m）或高 sigma 降速绝不可把 forward 压成 0.08..0.14 掉进 VRChat 死区。
+        for scale in (0.36, 0.33):
+            fol = PathFollower([[0, 0], [3, 0]], FollowConfig(speed_scale=scale))
+            # 1) 巡航与离终点 0.50 m 均保持稳定步速，不提前压进死区触发 ARDY 假刹车
+            out_far = fol.step(self.est(1.0, 0.0, 0.0, sigma=0.2))
+            self.assertEqual(out_far["state"], "following")
+            self.assertAlmostEqual(out_far["forward"], scale, places=6)
+
+            out_mid = fol.step(self.est(2.50, 0.0, 0.0, sigma=0.2))
+            self.assertEqual(out_mid["state"], "following")
+            self.assertAlmostEqual(out_mid["forward"], scale, places=6)
+
+            # 2) 贴近 goal_tol_m=0.30 m 边缘（remain=0.31 m）仍保持 >= 0.28（~0.80 m/s）
+            out_near = fol.step(self.est(2.69, 0.0, 0.0, sigma=0.2))
+            self.assertEqual(out_near["state"], "following")
+            self.assertGreaterEqual(out_near["forward"], 0.28)
+            self.assertLessEqual(out_near["forward"], scale + 1e-6)
+
+            # 3) 高 sigma 降速也受 min_forward=0.28 保护，不掉成 0.4 * 0.36 = 0.144
+            out_sigma = fol.step(self.est(2.69, 0.0, 0.0, sigma=0.7))
+            self.assertEqual(out_sigma["state"], "following")
+            self.assertAlmostEqual(out_sigma["forward"], 0.28, places=6)
+
+        # 4) 极小 speed_scale 自身巡航封顶不被 min_forward 越界抬高
+        fol_tiny = PathFollower([[0, 0], [3, 0]], FollowConfig(speed_scale=0.20))
+        out_tiny = fol_tiny.step(self.est(1.0, 0.0, 0.0, sigma=0.2))
+        self.assertAlmostEqual(out_tiny["forward"], 0.20, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

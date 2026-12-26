@@ -1123,4 +1123,71 @@ def test_idle_roomscale_preserves_small_sway_and_caps_pathological_unwind():
     assert abs(expr_yaw_2 - (-115.0)) < 1.0
 
 
+def test_braking_fixed_yaw_eliminates_offcenter_lever_arm_foot_sweep():
+    """回归 offline_verify_87 clip3 Stop #4：偏心 0.56 m 刹停期间骨盆自然微摆 14° 时，
+    参考航向必须锁定 start_theta，绝不把偏心杠杆臂（r × Δθ ≈ 14 cm）横扫到地面支撑脚上。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=20)
+    # 帧 0..19 骨盆前移 0.40 m 且自然偏航微摆 14°，同时左脚与骨盆同步（模拟世界静止支撑，只检查侧向横扫）
+    for t in range(20):
+        u = t / 19.0
+        roots[t, 2] = 0.40 * u
+        yaw_deg = 14.0 * math.sin(u * math.pi)
+        rots[t, 0] = _ry(yaw_deg)
+        hdgs[t] = math.radians(yaw_deg)
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    frames = rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        stabilize_mode="idle",
+        is_braking=True,
+        navigation_settle=True,
+        anchor_origin_xz=(0.0, -0.56),
+        out_anchors=anchors,
+    )
+    # 全程参考航向恒定为 0.0 rad（0° 杠杆臂横扫）
+    assert all(abs(a[0]) < 1e-6 for a in anchors)
+    # 骨盆局部 X 只有 5 cm 安装偏置随 14° 旋转的 1.2 cm，绝不会因 0.56 m * sin(14°) 被甩出 ~11 cm 杠杆臂横扫
+    max_hip_x = max(abs(f.devices["hip"].position[0]) for f in frames)
+    assert max_hip_x < 0.02
+
+
+def test_forward_walk_glide_return_progress_weighted_and_caps_lateral_slip():
+    """回归 offline_verify_87 clip3 Leg 3/4：带大偏心起走时：
+    1) 纵向回中按真实行走进度调制，起步 0 速段绝不把 root_vels 拉成负值，巡航段落在 vel_drive 驱动包络内；
+    2) 直走无横向摇杆，大侧向偏心（0.30 m）单段回中严格限幅 <= 4 cm，避免横向冰滑。"""
+    from neko_anyadance_body.backend.ardy_retarget import compute_local_root_velocities
+
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=40)
+    # 模拟带起步加速斜坡的 2.4 m 直线行走：前 4 帧几乎静止，随后加速到 ~1.35 m/s
+    z = np.zeros(40, dtype=np.float64)
+    for t in range(1, 40):
+        u_r = min(1.0, t / 8.0)
+        ramp = u_r * u_r * (3.0 - 2.0 * u_r)
+        z[t] = z[t - 1] + 0.072 * ramp
+    roots[:, 2] = z
+    # 入段时角色在 playspace 后方 0.30 m、侧向 0.30 m（即 anchor_origin_xz = (-0.30, +0.30) -> entry_off = (+0.30, -0.30)）
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        stabilize_mode="walking",
+        anchor_origin_xz=(-0.30, 0.30),
+        out_anchors=anchors,
+    )
+    vels = compute_local_root_velocities(anchors, fps=20.0, scale=rt._scale)
+    # 1) 起步低速帧绝不能因为反向回中把前向速度拉负
+    assert min(v[0] for v in vels) >= -1e-4
+    # 2) 横向回中严格限幅在 0.04 m 内（原点 X 只从 -0.30 温和移到 -0.26，不强拖 30 cm 横滑）
+    dx_origin = abs(anchors[-1][1][0] - anchors[0][1][0])
+    assert dx_origin <= 0.041
+    # 3) 纵向偏心（-0.30 m <= 0.14 * 2.48 m）完整、平滑地融入步进速度中消化掉
+    end_z_err = abs((roots[-1, 2] - anchors[-1][1][1]))
+    assert end_z_err < 0.01
+
+
+
 

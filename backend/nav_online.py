@@ -2163,6 +2163,7 @@ class OnlineNavigator:
         self._stereo_pts_snap: tuple[float, np.ndarray, tuple[float, float, float, int, int]] | None = None
         self._person_bboxes_fn: Callable[[], list[tuple[float, float, float, float]]] | None = getattr(self, "_person_bboxes_fn", None)
         self._players_provider: Callable[[], dict[str, Any]] | None = getattr(self, "_players_provider", None)
+        self._awaiting_walk_start_fn: Callable[[], bool] | None = getattr(self, "_awaiting_walk_start_fn", None)
         self._push_stall_origin: tuple[float, float] | None = None
         self._push_stall_s: float = 0.0
         self._push_stall_prev_t: float = -math.inf
@@ -6966,11 +6967,23 @@ class OnlineNavigator:
         # 透明玻璃 / 空气墙 / 贴墙硬顶碰壁闭环：
         # 只要下发前推（>= 0.05）且未触发近距急停（含 avoid_slow 压低速度与 0.7~1.2 m 盲区及斜向贴墙抖动），
         # 持续 1.8 s（低速 <0.25 m/s）或 2.2 s（碰撞体滑移抖动）净位移 < 0.12 m -> 立刻停车、打物理障碍并重规划。
+        # 若底层 ARDY 仍处于 awaiting_walk_start（尚未真正向 VRChat 推摇杆），暂停累计碰壁时长避免误打假障碍。
+        awaiting_walk_start = False
+        aw_fn = self._awaiting_walk_start_fn
+        if callable(aw_fn):
+            try:
+                awaiting_walk_start = bool(aw_fn())
+            except Exception:
+                awaiting_walk_start = False
         if (c.bump_barrier_detect and not blind_active and forward >= 0.05
                 and not near_eff and (out.get("state") == "following" or step_info.get("avoid_clear"))
                 and cur_xy is not None and th_cur is not None and ng_cur is not None
                 and tick >= self._push_bump_cd_until):
-            if self._push_stall_origin is None:
+            if awaiting_walk_start:
+                if self._push_stall_origin is None:
+                    self._push_stall_origin = cur_xy
+                self._push_stall_prev_t = tick
+            elif self._push_stall_origin is None:
                 self._push_stall_origin = cur_xy
                 self._push_stall_s = 0.0
                 self._push_stall_prev_t = tick

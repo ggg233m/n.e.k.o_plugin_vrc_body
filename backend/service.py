@@ -273,10 +273,12 @@ _ARDY_VEL_DRIVE_BRAKE_LEAD_S = 0.14
 _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS = 0.20
 _ARDY_VEL_DRIVE_PERIOD_S = 0.02
 _ARDY_VEL_DRIVE_AXIS_TTL_S = 0.12
-_ARDY_VEL_DRIVE_START_GRACE_S = 1.10
+# 起步等待宽限 3.50 s：覆盖首次 waypoints 编译 / GPU 瞬时抖动 / runaway seed 重试（~0.8–2.8 s），
+# 确保 ARDY 真正迈步才推摇杆（消灭站立平推滑冰）；若 motion-service 离线仍 0 ms 切回开环 OSC 防死锁。
+_ARDY_VEL_DRIVE_START_GRACE_S = 3.50
 _ARDY_VEL_DRIVE_FALLBACK_MAX_MPS = 1.00
-# 正常停步减速尾迹上限 1.35 s：覆盖 ~0.30 s GPU 推理尾段 + ~0.85 s 自然收脚步（双脚停稳即提前退出；急停 stop_movement 与近障仍 0 ms 硬清零）。
-_ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S = 1.35
+# 正常停步减速尾迹上限 1.65 s：覆盖 ~0.30 s GPU 推理尾段 + ~1.1 s 自然收脚步（双脚停稳即提前退出；急停 stop_movement 与近障仍 0 ms 硬清零）。
+_ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S = 1.65
 
 
 def vrc_axis_to_speed_mps(
@@ -320,6 +322,8 @@ class _LocomotionIntent:
     awaiting_walk_start: bool = False
     entered_walking: bool = False
     navigation: bool = False
+    peak_fwd_mps: float = 0.0
+    peak_right_mps: float = 0.0
 
 
 @dataclass
@@ -652,6 +656,7 @@ class BackendService:
         # 供语义建图剔除视野内动态玩家，以及社交跟随 10 Hz 读取实时玩家 3D 方位
         self.navmesh._person_bboxes_fn = self._visible_person_bboxes_norm
         self.navmesh._players_provider = self._collect_players_context
+        self.navmesh._awaiting_walk_start_fn = self._ardy_awaiting_walk_start
         self.navmesh.share_vision = isinstance(vision_source, OpenVRFrameSource)
         self.navmesh.before_sensors_open = self._release_left_eye
         # 串行化 navmesh_start 与 world_model_set_world（锁序：_navmesh_world_lock →
@@ -701,6 +706,12 @@ class BackendService:
         fn = None if osc is None else getattr(osc, "avatar_scale_snapshot", None)
         # query=True：缓存没收到眼高时现问 VRChat OSCQuery —— world_scale 要按它换算。
         return {} if fn is None else fn(query=True)
+
+    def _ardy_awaiting_walk_start(self) -> bool:
+        """当前是否正等待 ARDY 生成首段 walking 动作（尚未向 VRChat 推杆），供导航碰壁检测暂停计次。"""
+        with self._vel_drive_lock:
+            intent = self._locomotion_intent
+            return bool(intent is not None and intent.awaiting_walk_start)
 
     def _navmesh_drive_block(self) -> str | None:
         """None = 可以驾驶；否则是不能动的原因。与自主目标互斥。"""
@@ -4075,7 +4086,8 @@ class BackendService:
                         self._nav_turn_wait_since = 0.0
                         # 1:1 ARDY 偏航速度闭环反驱（与行走 vel_drive 对称）：
                         # 用 ARDY 本拍 [t, t+105ms] 真实根偏航增量精确驱动 BodyScheduler，
-                        # 使支撑脚在世界系零滑动、双脚落稳换重心停顿期零地板空转；停顿超 0.85 s 自动温和兜底防死锁。
+                        # 使支撑脚在世界系零滑动、双脚落稳换重心或拍手后自然放手起转期零地板空转；
+                        # 停顿超 1.45 s 自动温和兜底防死锁。
                         yaw_delta_fn = getattr(ardy, "sample_root_yaw_delta", None)
                         if callable(yaw_delta_fn):
                             try:
@@ -4095,7 +4107,7 @@ class BackendService:
                                     if zero_since <= 0.0:
                                         zero_since = now_t
                                         self._nav_turn_zero_omega_since = zero_since
-                                    if (now_t - zero_since) < 0.85:
+                                    if (now_t - zero_since) < 1.45:
                                         return True
                                     turn_payload["speed_dps"] = min(55.0, smooth_dps)
                     elif ardy_ok:
@@ -4510,13 +4522,15 @@ class BackendService:
                 elif t >= intent.expires_at:
                     # 定时走位自然到期，切入有界减速尾迹跟 ARDY 收脚落地。
                     if intent.entered_walking and (abs(last_vel[0]) > 0.12 or abs(last_vel[1]) > 0.12):
+                        tgt_f_exp = abs(vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps))
+                        tgt_r_exp = abs(vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps))
                         decel = _DecelTail(
                             started_at=t,
                             navigation=intent.navigation,
                             sign_fwd=(1.0 if intent.vertical > 0.0 else (-1.0 if intent.vertical < 0.0 else 0.0)),
                             sign_right=(1.0 if intent.horizontal > 0.0 else (-1.0 if intent.horizontal < 0.0 else 0.0)),
-                            max_fwd_mps=abs(last_vel[0]),
-                            max_right_mps=abs(last_vel[1]),
+                            max_fwd_mps=max(abs(last_vel[0]), intent.peak_fwd_mps, tgt_f_exp * 1.28),
+                            max_right_mps=max(abs(last_vel[1]), intent.peak_right_mps, tgt_r_exp * 1.28),
                         )
                         self._locomotion_decel_tail = decel
                     self._locomotion_intent = None
@@ -4533,17 +4547,41 @@ class BackendService:
                     elif regime in ("turning", "expressive"):
                         out_v_fwd = 0.0
                         out_v_right = 0.0
+                    elif regime == "idle" and intent.entered_walking:
+                        # 若上层发了极小残余摇杆（<0.25 m/s）已把 ARDY 送入自然刹停段，不得用极小 tgt_fwd
+                        # 把正在收脚的 ARDY 根速度夹死在原地搓脚；按入刹前巡航上限 1:1 跟随，并在落脚阈值干脆归零。
+                        braking_check = getattr(bridge, "is_braking_or_walking", None)
+                        still_braking = True
+                        if callable(braking_check):
+                            try:
+                                still_braking = bool(braking_check())
+                            except Exception:
+                                still_braking = True
+                        sub_walk_cmd = math.hypot(tgt_fwd, tgt_right) < 0.25
+                        if still_braking or not sub_walk_cmd:
+                            cap_f = max(abs(tgt_fwd) * 1.28, intent.peak_fwd_mps) if still_braking else abs(tgt_fwd) * 1.28
+                            cap_r = max(abs(tgt_right) * 1.28, intent.peak_right_mps) if still_braking else abs(tgt_right) * 1.28
+                            if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
+                                out_v_fwd = math.copysign(min(abs(v_fwd), cap_f), intent.vertical)
+                            if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
+                                out_v_right = math.copysign(min(abs(v_right), cap_r), intent.horizontal)
+                            if sub_walk_cmd and math.hypot(out_v_fwd, out_v_right) < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
+                                out_v_fwd = 0.0
+                                out_v_right = 0.0
                     else:
                         if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
                             out_v_fwd = math.copysign(
-                                min(abs(v_fwd), abs(tgt_fwd) * 1.15),
+                                min(abs(v_fwd), abs(tgt_fwd) * 1.28),
                                 intent.vertical,
                             )
                         if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
                             out_v_right = math.copysign(
-                                min(abs(v_right), abs(tgt_right) * 1.15),
+                                min(abs(v_right), abs(tgt_right) * 1.28),
                                 intent.horizontal,
                             )
+                        if regime == "walking":
+                            intent.peak_fwd_mps = max(intent.peak_fwd_mps, abs(out_v_fwd), abs(tgt_fwd) * 1.28)
+                            intent.peak_right_mps = max(intent.peak_right_mps, abs(out_v_right), abs(tgt_right) * 1.28)
 
             if intent is None and decel is not None:
                 dt_decel = t - decel.started_at
@@ -4698,6 +4736,8 @@ class BackendService:
                     created_at = prev.created_at if prev is not None else now
                     started_at = prev.started_at if (prev is not None and same_dir) else now
                 self._expression_generation = None
+                prev_peak_f = prev.peak_fwd_mps if (prev is not None and same_dir) else 0.0
+                prev_peak_r = prev.peak_right_mps if (prev is not None and same_dir) else 0.0
                 self._locomotion_intent = _LocomotionIntent(
                     navigation=navigation,
                     vertical=normalized_vertical,
@@ -4709,6 +4749,8 @@ class BackendService:
                     expires_at=now + duration_s,
                     awaiting_walk_start=awaiting_start,
                     entered_walking=entered_walking,
+                    peak_fwd_mps=prev_peak_f,
+                    peak_right_mps=prev_peak_r,
                 )
                 self._locomotion_decel_tail = None
                 self._locomotion_prewarm = None
@@ -4955,10 +4997,12 @@ class BackendService:
                     sign_r = 1.0 if last_vel[1] > 0.0 else -1.0
                 init_f = abs(last_vel[0])
                 init_r = abs(last_vel[1])
-                if intent is not None and init_f < 0.15 and sign_f != 0.0:
-                    init_f = abs(vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps))
-                if intent is not None and init_r < 0.15 and sign_r != 0.0:
-                    init_r = abs(vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps))
+                if intent is not None and sign_f != 0.0:
+                    tgt_f = abs(vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps))
+                    init_f = max(init_f, intent.peak_fwd_mps, tgt_f * 1.28)
+                if intent is not None and sign_r != 0.0:
+                    tgt_r = abs(vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps))
+                    init_r = max(init_r, intent.peak_right_mps, tgt_r * 1.28)
                 if sign_f != 0.0 or sign_r != 0.0:
                     self._locomotion_decel_tail = _DecelTail(
                         started_at=now,

@@ -132,7 +132,7 @@ class ArdyMotionConfig:
     crossfade_ms: int = 300
     prefetch_lead_s: float = 0.90
     stale_after_s: float = 1.50
-    default_prompt: str = "A person stands calmly with relaxed arms."
+    default_prompt: str = "A person stands calmly."
     living_idle: bool = True
     living_idle_interval_s: float = 5.5
 
@@ -1187,7 +1187,7 @@ class PluginConfig:
         ardy_url = str(ardy.get("service_url", "http://127.0.0.1:2346")).strip()
         if not ardy_url.lower().startswith(("http://", "https://")) or "\x00" in ardy_url:
             raise ValueError("ardy.service_url must be an http(s) URL")
-        ardy_prompt = str(ardy.get("default_prompt", "A person stands calmly with relaxed arms.")).strip()
+        ardy_prompt = str(ardy.get("default_prompt", "A person stands calmly.")).strip()
         if not ardy_prompt or len(ardy_prompt) > 320 or "\x00" in ardy_prompt:
             raise ValueError("ardy.default_prompt must be a non-empty string up to 320 characters")
         ardy_config = ArdyMotionConfig(

@@ -1093,7 +1093,9 @@ def test_zero_freeze_prompt_switch_near_chunk_end_and_natural_braking_prompt():
     ctx[0] = MotionContext(nav_mode="idle")
     now[0] = 12.50
     assert bridge.step_once_for_test() is True
-    assert client.calls[-1]["constraint_mode"] == "free"
+    assert client.calls[-1]["constraint_mode"] == "waypoints"
+    assert client.calls[-1]["v_fwd_mps"] == 0.0
+    assert 0.90 <= float(client.calls[-1].get("ramp_s") or 0.0) <= 1.15
     assert client.calls[-1]["cfg_text"] == 2.0
     assert "slows down from jogging" in client.calls[-1]["prompt"]
     assert bridge._current_chunk is not None and bridge._current_chunk.is_braking is True
@@ -1606,13 +1608,13 @@ def test_navigator_turn_syncs_ardy_turning_and_vel_drive_fallback_is_gentle(tmp_
     assert svc._navigator_send_turn(-9.0) is True
     assert len(sched.calls) == 2
 
-    # 2) 起步宽限超时（>1.10 s）时 ARDY 仍未进入 walking -> 兜底摇杆限幅在 ~1.0 m/s（轴值 <= 0.35），绝不爆冲 1.0 满轴！
+    # 2) 起步宽限超时（>3.50 s）时 ARDY 仍未进入 walking -> 兜底摇杆限幅在 ~1.0 m/s（轴值 <= 0.35），绝不爆冲 1.0 满轴！
     ok, err = svc.set_locomotion(1.0, 0.0, 1000)
     assert ok is True and err is None
     t0 = time.monotonic()
-    assert svc._step_ardy_vel_drive(t0 + 0.60) is True
-    assert len(osc.axes_calls) == 0  # 0.60 s 仍在 1.10 s 宽限期内，0 滑步！
     assert svc._step_ardy_vel_drive(t0 + 1.20) is True
+    assert len(osc.axes_calls) == 0  # 1.20 s 仍在 3.50 s 宽限期内，0 滑步！
+    assert svc._step_ardy_vel_drive(t0 + 3.60) is True
     assert len(osc.axes_calls) == 1
     assert osc.axes_calls[-1][0]["move_vertical"] <= 0.35
 
@@ -2090,7 +2092,9 @@ def test_low_speed_walk_stop_enters_braking_and_stationary_expression_preserves_
         assert cur is not None
         assert cur.is_braking is expect_brake, (speed, cur.is_braking)
         if expect_brake:
-            assert client.calls[-1]["constraint_mode"] == "free"
+            assert client.calls[-1]["constraint_mode"] == "waypoints"
+            assert client.calls[-1]["v_fwd_mps"] == 0.0
+            assert 0.55 <= float(client.calls[-1].get("ramp_s") or 0.0) <= 1.15
             assert client.calls[-1]["cfg_text"] == 2.0
 
     # 2) 原地拍手（无论 allow_travel=False/True，偏移 <=1.00 m 含实测 0.61/0.85 m）结束回 idle 保持落脚点不拖滑；越界仍温和回中
@@ -2496,11 +2500,14 @@ def test_turning_onset_trim_and_closed_loop_yaw_drive(tmp_path):
     assert sched.calls[-1][1]["correction_deg"] == pytest.approx(11.0, abs=0.1)
     assert sched.calls[-1][1]["speed_dps"] == pytest.approx(110.0, abs=1.0)
 
-    # 双脚落稳停顿（dy=0.0°）-> 暂缓发送 turn，超时 0.85 s 后温和兜底
+    # 双脚落稳停顿/拍手后自然放手起转（dy=0.0°）-> 1.45 s 内暂缓发送 turn（0 地板空转），超时后温和兜底
     ardy.dy_deg = 0.0
     assert svc._navigator_send_turn(+6.5) is True
     assert len(sched.calls) == 1
     svc._nav_turn_zero_omega_since = time.monotonic() - 0.90
+    assert svc._navigator_send_turn(+6.5) is True
+    assert len(sched.calls) == 1
+    svc._nav_turn_zero_omega_since = time.monotonic() - 1.50
     assert svc._navigator_send_turn(+6.5) is True
     assert len(sched.calls) == 2
     assert sched.calls[-1][1]["speed_dps"] <= 55.0
@@ -2526,6 +2533,502 @@ def test_turning_onset_trim_and_closed_loop_yaw_drive(tmp_path):
     walk_ctx = svc._ardy_motion_context()
     assert walk_ctx.nav_mode == "walking"
     assert abs(walk_ctx.yaw_rate_rps) < 1e-6
+
+
+def test_walk_start_uses_natural_ramp_and_never_double_starts_on_mood_prompt_flip(monkeypatch):
+    """起步修复回归守护：
+    1) 静止/原地转首次切入 walking 必须带 ramp_s=0.36（对齐 0.40s 首路点），稳态 walking 续段不再带 ramp_s；
+    2) 随机行走风味句式（WALK_STYLE_PROMPTS）在同一方向切换时，排队中的 walking 预取段绝不被二次覆盖重启！"""
+    from neko_anyadance_body.backend import ardy_bridge
+
+    now = [200.0]
+    ctx = [MotionContext(yaw_rate_rps=+1.14, nav_mode="turning")]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, branch_lead_frames=8),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is not None and bridge._current_chunk.regime == "turning"
+
+    # 强制 random.choice 交替返回两条同向行走风味句式，模拟真实 mood="curious" 起步场景
+    prompts = list(ardy_bridge.WALK_STYLE_PROMPTS["curious"])
+    assert len(prompts) >= 2
+    idx = [0]
+    def alternating_choice(seq):
+        if tuple(seq) == ardy_bridge.WALK_STYLE_PROMPTS["curious"]:
+            val = prompts[idx[0] % len(prompts)]
+            idx[0] += 1
+            return val
+        return seq[0]
+
+    monkeypatch.setattr(ardy_bridge.random, "choice", alternating_choice)
+
+    # 模拟真实 ~100 ms GPU 推理耗时，使 cutover_elapsed - cur_elapsed_now = 0.10 s <= 0.15 s，
+    # 精准复现线上 walking 首段排入 _next_chunk 等待精确 branch_frame 切入的窗口！
+    orig_step = client.step
+    def timed_step(payload, **kwargs):
+        now[0] += 0.10
+        return orig_step(payload, **kwargs)
+    monkeypatch.setattr(client, "step", timed_step)
+
+    # 切入 walking -> 触发首段带 ramp_s=0.36 并排队到 _next_chunk 等待精确 branch_frame 切入
+    now[0] += 0.20
+    ctx[0] = MotionContext(v_fwd_mps=1.15, nav_mode="walking", mood="curious", navigation=True)
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-1].get("ramp_s") == pytest.approx(0.36)
+    first_walk_calls = len(client.calls)
+    assert bridge._next_chunk is not None and bridge._next_chunk.regime == "walking"
+
+    # 20 ms 后再次轮询：即使 random.choice 抽到另一条同向句式，nxt_already_matches 必须为 True，绝不发第二段！
+    now[0] += 0.02
+    assert bridge.step_once_for_test() is False
+    assert len(client.calls) == first_walk_calls
+
+    # 推进到 branch_frame 切入 walking 段，再播 1.0 s 进入预取窗 -> 稳态续段不再带 ramp_s
+    now[0] += 0.20
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is not None and bridge._current_chunk.regime == "walking"
+    now[0] += 1.00
+    assert bridge.step_once_for_test() is True
+    assert "ramp_s" not in client.calls[-1]
+
+
+def test_runaway_free_turn_and_idle_seeds_retry_cleanly():
+    """回归 offline_verify_87 clip1 Stop #2 (seq=15) & clip3 Turn #4 (seq=34)：
+    1) free 原地转身抽到画大圈坏种子（span=0.90 m > 0.45 m）时，自动从同一分支源重采样 1 次并采用紧凑转身；
+    2) free 平静待机抽到狂飘坏种子（span=1.60 m > 0.32 m）时，自动改用 waypoints(v=0) 重采样 1 次停稳。"""
+    now = [200.0]
+    ctx = [MotionContext(nav_mode="idle", navigation=True)]
+
+    class _RunawayClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self._seq = 0
+            self.turn_calls = 0
+            self.idle_drift_injected = False
+
+        def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+            self.calls.append(dict(payload))
+            self._seq += 1
+            pose = _make_fake_pose(frames=40)
+            mode = payload.get("constraint_mode")
+            prompt = str(payload.get("prompt") or "")
+            if "turns around" in prompt:
+                self.turn_calls += 1
+                if self.turn_calls == 1:
+                    # 第 1 次转身抽到画大圈坏种子（0.90 m 漂移 + 正常右转 -60°）
+                    for i in range(40):
+                        pose["root_positions"][i][2] = 0.90 * (i / 39.0)
+                        pose["root_heading"][i] = math.radians(-60.0 * (i / 39.0))
+                elif self.turn_calls == 2:
+                    # 重试抽到正常原地右转（0.12 m, -65°）
+                    for i in range(40):
+                        pose["root_positions"][i][2] = 0.12 * (i / 39.0)
+                        pose["root_heading"][i] = math.radians(-65.0 * (i / 39.0))
+                elif self.turn_calls == 3:
+                    # 下一次左转抽到反向/哑火坏种子（请求左转却右转 -35°）
+                    for i in range(40):
+                        pose["root_positions"][i][2] = 0.05 * (i / 39.0)
+                        pose["root_heading"][i] = math.radians(-35.0 * (i / 39.0))
+                else:
+                    # 重试抽到正常原地左转（0.10 m, +75°）
+                    for i in range(40):
+                        pose["root_positions"][i][2] = 0.10 * (i / 39.0)
+                        pose["root_heading"][i] = math.radians(75.0 * (i / 39.0))
+            elif mode == "free" and "stands calmly" in prompt and self._seq >= 4 and not self.idle_drift_injected:
+                # 首次切回平静待机时注入狂飘坏种子（1.60 m 漂移）
+                self.idle_drift_injected = True
+                for i in range(40):
+                    pose["root_positions"][i][2] = 1.60 * (i / 39.0)
+            return {
+                "ok": True,
+                "seq": self._seq,
+                "fps": 20.0,
+                "branch_frame": payload.get("branch_frame"),
+                "pose": pose,
+            }
+
+    client = _RunawayClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.90),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    # 1) 初始待机段 (seq=1)
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+
+    # 2) 原地右转 -> 第 1 次画大圈（0.90 m）被拦截，自动同分支重采样（0.12 m）并采用
+    now[0] += 0.25
+    ctx[0] = MotionContext(yaw_rate_rps=-1.14, nav_mode="turning", navigation=True)
+    assert bridge.step_once_for_test() is True
+    assert client.turn_calls == 2
+    assert client.calls[-1]["constraint_mode"] == "free"
+    assert client.calls[-1]["branch_seq"] == 1
+    assert bridge._current_chunk is not None and bridge._current_chunk.seq == 3
+
+    # 3) 转完回平静待机 -> 第 1 次 free 待机狂飘 1.60 m 被拦截，自动切 waypoints(v=0) 重采样停稳
+    now[0] += 0.30
+    ctx[0] = MotionContext(nav_mode="idle", navigation=True)
+    assert bridge.step_once_for_test() is True
+    assert client.calls[-2]["constraint_mode"] == "free"
+    assert client.calls[-1]["constraint_mode"] == "waypoints"
+    assert client.calls[-1]["v_fwd_mps"] == 0.0
+    assert client.calls[-1]["branch_seq"] == 3
+    active_idle = bridge._next_chunk or bridge._current_chunk
+    assert active_idle is not None and active_idle.seq == 5
+
+    # 4) 切入原地左转 -> 第 1 次反向转（-35°）被拦截，自动同分支重采样并采用正确左转（+75°）
+    now[0] += 0.35
+    assert bridge.latest_frame() is not None
+    ctx[0] = MotionContext(yaw_rate_rps=+1.14, nav_mode="turning", navigation=True)
+    assert bridge.step_once_for_test() is True
+    assert client.turn_calls == 4
+    assert bridge._current_chunk is not None and bridge._current_chunk.seq == 7
+
+
+def test_turning_onset_trim_and_fast_cutover_protect_lowering_hands():
+    """回归鼓掌转起转/起走手被拉下：
+    1) _turning_onset_offset_s 遇到前摇期间双手自然放下（>8 cm 位移）时不得跳帧裁掉放手过程；
+    2) fast_cutover 在手部存在明显高度差时自动放宽融合时长（260-420 ms），不走 100 ms 暴力拽手。"""
+    from neko_anyadance_body.backend.ardy_bridge import _MotionChunk, _turning_onset_offset_s
+    from neko_anyadance_body.model import neutral_frame
+
+    anchors = [(0.0, (0.0, 0.0))] * 24 + [(math.radians(5.0 * (i + 1)), (0.0, 0.0)) for i in range(16)]
+    # 垂手静态待机 -> 正常裁掉 21 帧前摇
+    static_frames = [neutral_frame() for _ in range(40)]
+    assert _turning_onset_offset_s(anchors, +1.14, 20.0, frames=static_frames) == pytest.approx(21 / 20.0)
+
+    # 双手从胸前 1.15 m 放回体侧 0.62 m -> 帧 3 时位移已 >8 cm，必须停在帧 2（绝不跳到帧 21！）
+    lowering_frames = []
+    for i in range(40):
+        f = neutral_frame()
+        frac = min(1.0, i / 12.0)
+        y = 1.15 - 0.53 * frac
+        for dev in ("left_controller", "right_controller"):
+            p = f.devices[dev].position
+            f.devices[dev].position = (p[0], y, p[2])
+        lowering_frames.append(f)
+    assert _turning_onset_offset_s(anchors, +1.14, 20.0, frames=lowering_frames) <= 0.15
+
+    # fast_cutover 手部大落差保护：50 cm 落差放宽到 400+ ms，垂手小落差保持 100 ms
+    now = [50.0]
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, crossfade_ms=300, locomotion_crossfade_ms=100),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        client=_FakeArdyClient(),
+        clock=lambda: now[0],
+    )
+    high = neutral_frame()
+    low = neutral_frame()
+    for dev in ("left_controller", "right_controller"):
+        p = high.devices[dev].position
+        high.devices[dev].position = (p[0], 1.15, p[2])
+        low.devices[dev].position = (p[0], 0.65, p[2])
+    bridge._last_sampled_frame = high
+    c_big = _MotionChunk(seq=2, prompt="walk", stabilize_mode="walking", fps=20.0, frames=[low] * 10, regime="walking", fast_cutover=True)
+    bridge._activate_chunk_locked(c_big, now[0])
+    assert bridge._blend_duration_s >= 0.38
+
+    bridge._last_sampled_frame = low
+    c_small = _MotionChunk(seq=3, prompt="walk", stabilize_mode="walking", fps=20.0, frames=[low] * 10, regime="walking", fast_cutover=True)
+    bridge._activate_chunk_locked(c_small, now[0] + 1.0)
+    assert bridge._blend_duration_s == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize(
+    "allow_travel,offset_m,expect_settle",
+    [(False, 0.40, True), (True, 0.70, True), (True, 1.08, False)],
+)
+def test_expressive_to_turning_inherits_navigation_settle_without_foot_slide(
+    allow_travel, offset_m, expect_settle, monkeypatch
+):
+    """回归实机 verify_92 clip2 (c=201 clap -> c=202 turning)：
+    偏心站位（如 0.40 m）鼓掌后直接触发导航原地转身时，必须在 <= 1.00 m 合法封顶半径内继承
+    navigation_settle=True，严禁触发 turning_roomscale 缩圈回中在双手垂落期间把静止双脚硬拖滑冰。"""
+    now = [600.0]
+    ctx = [MotionContext(navigation=False)]
+    client = _FakeArdyClient()
+    orig_step = client.step
+
+    def shifted_step(payload, *, timeout_s=None):
+        resp = orig_step(payload, timeout_s=timeout_s)
+        for row in resp["pose"]["root_positions"]:
+            row[2] = -offset_m
+        return resp
+
+    client.step = shifted_step
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    recorded = []
+    orig_retarget = bridge.retargeter.retarget_pose_dict
+
+    def observe(pose, **kwargs):
+        recorded.append(kwargs)
+        return orig_retarget(pose, **kwargs)
+
+    monkeypatch.setattr(bridge.retargeter, "retarget_pose_dict", observe)
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is not None and bridge._current_chunk.frame_anchors is not None
+    bridge._current_chunk.frame_anchors = [(h, (0.0, 0.0)) for h, _ in bridge._current_chunk.frame_anchors]
+
+    # 1) 触发原地鼓掌（explicit）
+    bridge.set_prompt(
+        "A person claps their hands happily in front of their chest.",
+        duration_s=1.5,
+        allow_travel=allow_travel,
+    )
+    now[0] += 0.20
+    assert bridge.step_once_for_test() is True
+    assert recorded[-1]["navigation_settle"] is False
+    now[0] += 0.50
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is not None and bridge._current_chunk.explicit is True
+
+    # 2) 鼓掌结束瞬间立刻触发原地转身（直接跳过中间 idle）
+    now[0] += 1.40
+    ctx[0] = MotionContext(yaw_rate_rps=+1.10, nav_mode="turning")
+    assert bridge.latest_frame() is not None
+    assert bridge.step_once_for_test() is True
+    assert recorded[-1]["stabilize_mode"] == "turning"
+    assert recorded[-1]["navigation_settle"] is expect_settle, offset_m
+    nxt = bridge._next_chunk or bridge._current_chunk
+    assert nxt is not None and nxt.regime == "turning"
+    assert nxt.navigation is expect_settle
+    foot_slide = math.dist(nxt.frames[0].devices["left_foot"].position, nxt.frames[-1].devices["left_foot"].position)
+    if expect_settle:
+        assert foot_slide < 1e-6, (offset_m, foot_slide)
+    else:
+        assert foot_slide > 0.10, (offset_m, foot_slide)
+
+
+def test_vel_drive_braking_under_low_intent_and_trough_soft_stop_never_clamps_stopping_step(tmp_path):
+    """回归实机 verify_92 停步脚滑：
+    1) 巡航波谷瞬时调用 soft_stop_locomotion() 时，decel_tail 上限继承巡航峰值而非锁死在低谷；
+    2) 若上层把残余 intent.vertical 压进 <0.25 m/s 区间而 ARDY 已切入自然刹停段，
+       vel_drive 必须继续按入刹前步速 1:1 跟随 ARDY 收脚步（绝不夹死在 0.05 m/s 原地搓脚），
+       并在收步低于落脚阈值或站稳后干脆归零。"""
+    import time
+    from neko_anyadance_body.backend.service import BackendService
+
+    svc = BackendService({}, config_dir=tmp_path, state_dir=tmp_path)
+
+    class _OscStub:
+        def __init__(self):
+            self.axes_calls = []
+            self.stop_calls = 0
+
+        def snapshot(self, include_parameters=False):
+            return {"active_axes": {}}
+
+        def motion_feedback(self, max_age_ms=350):
+            return {"available": False}
+
+        def set_axes(self, axes, duration_s):
+            self.axes_calls.append((dict(axes), float(duration_s)))
+            return True, None
+
+        def stop_axes(self, names):
+            self.stop_calls += 1
+            return True, None
+
+        def stop_all_axes(self):
+            self.stop_calls += 1
+            return True, None
+
+    class _ArdyStub:
+        def __init__(self):
+            self.vf = 1.15
+            self.regime = "walking"
+            self.braking = True
+
+        def is_active(self):
+            return True
+
+        def is_standing_idle(self):
+            return False
+
+        def is_braking_or_walking(self):
+            return self.braking
+
+        def snapshot(self):
+            return {"stabilize_mode": self.regime}
+
+        def notify_context_changed(self):
+            pass
+
+        def notify_locomotion_stopped(self):
+            pass
+
+        def sample_root_velocity(self, *, lead_s=0.06):
+            return (self.vf, 0.0, self.regime, True)
+
+    osc = _OscStub()
+    ardy = _ArdyStub()
+    svc.osc = osc
+    svc.ardy = ardy
+    svc._navmesh_near_obstacle_stop = lambda: False  # type: ignore[method-assign]
+
+    # 1) 巡航 0.36 (~1.16 m/s) -> 恰逢双支撑波谷 0.55 m/s 时触发 soft_stop_locomotion()
+    svc.set_locomotion(0.36, 0.0, 400, navigation=True)
+    t0 = time.monotonic()
+    assert svc._step_ardy_vel_drive(t0 + 0.02) is True
+    ardy.vf = 0.55
+    assert svc._step_ardy_vel_drive(t0 + 0.04) is True
+    ok_soft, _ = svc.soft_stop_locomotion()
+    assert ok_soft is True
+    assert svc._locomotion_decel_tail is not None
+    assert svc._locomotion_decel_tail.max_fwd_mps >= 1.40
+    # 刹车段尚未激活（仍在 walking 尾拍）时最后一步蹬地 1.18 m/s 完整跟出，不被 0.55 m/s 波谷截断
+    ardy.vf = 1.18
+    assert svc._step_ardy_vel_drive(t0 + 0.08) is True
+    assert abs(svc._vel_drive_last_ardy_vel[0] - 1.18) < 1e-3
+
+    # 2) 防御性纵深：巡航后若外部发 0.12（tgt_fwd=0.089 m/s < 0.25）且 ARDY 已进入 braking idle，
+    #    vel_drive 仍按 0.65 m/s 完整跟随收脚步，随后低于 0.20 m/s 或站定后干脆归零
+    svc._locomotion_decel_tail = None
+    ardy.regime = "walking"
+    ardy.vf = 1.15
+    ardy.braking = True
+    svc.set_locomotion(0.36, 0.0, 400, navigation=True)
+    t1 = time.monotonic()
+    assert svc._step_ardy_vel_drive(t1 + 0.02) is True
+    svc.set_locomotion(0.12, 0.0, 400, navigation=True)
+    ardy.regime = "idle"
+    ardy.vf = 0.65
+    ardy.braking = True
+    assert svc._step_ardy_vel_drive(t1 + 0.06) is True
+    assert abs(svc._vel_drive_last_ardy_vel[0] - 0.65) < 1e-3
+    # 落脚 <0.20 m/s -> 干脆归零，不再发 0.11 死区爬行
+    ardy.vf = 0.15
+    assert svc._step_ardy_vel_drive(t1 + 0.10) is True
+    assert svc._vel_drive_last_axes == (0.0, 0.0)
+    # 站定后（braking=False）即使残余 0.12 意图仍挂着也不再推杆
+    ardy.vf = 0.30
+    ardy.braking = False
+    assert svc._step_ardy_vel_drive(t1 + 0.14) is True
+    assert svc._vel_drive_last_axes == (0.0, 0.0)
+
+
+def test_walk_start_grace_waits_for_slow_gpu_without_skating_and_exposes_awaiting_flag(tmp_path):
+    """回归真机 verify_93 Leg 1 起步滑冰：
+    turning -> set_locomotion 后若首次 waypoints GPU 编译或抖动耗时 2.5 s，
+    vel_drive 在 3.50 s 起步宽限内保持 awaiting_walk_start=True 且零推杆（绝不在原地平推 1.0 m/s 滑冰），
+    待 ARDY 切入 walking 同帧立即 1:1 推杆；极端超时 (>3.50 s) 仍温和兜底防死锁。"""
+    import time
+    from neko_anyadance_body.backend.service import BackendService
+
+    svc = BackendService({}, config_dir=tmp_path, state_dir=tmp_path)
+
+    class _OscStub:
+        def __init__(self):
+            self.axes_calls = []
+
+        def snapshot(self, include_parameters=False):
+            return {"active_axes": {}}
+
+        def motion_feedback(self, max_age_ms=350):
+            return {"available": False}
+
+        def set_axes(self, axes, ttl):
+            self.axes_calls.append((dict(axes), ttl))
+            return True, None
+
+        def stop_axes(self, axes=None):
+            return True, None
+
+        def stop_all_axes(self):
+            return True, None
+
+    class _ArdyStub:
+        def __init__(self):
+            self.regime = "turning"
+            self.vf = 0.0
+
+        def is_active(self):
+            return True
+
+        def is_standing_idle(self):
+            return False
+
+        def snapshot(self):
+            return {"stabilize_mode": self.regime}
+
+        def notify_context_changed(self):
+            pass
+
+        def notify_locomotion_stopped(self):
+            pass
+
+        def sample_root_velocity(self, *, lead_s=0.06):
+            return (self.vf, 0.0, self.regime, True)
+
+    osc = _OscStub()
+    ardy = _ArdyStub()
+    svc.osc = osc  # type: ignore[assignment]
+    svc.ardy = ardy  # type: ignore[assignment]
+    svc._navmesh_near_obstacle_stop = lambda: False  # type: ignore[method-assign]
+
+    ok, _ = svc.set_locomotion(0.36, 0.0, 400, navigation=True)
+    assert ok is True
+    assert svc._ardy_awaiting_walk_start() is True
+    t0 = svc._locomotion_intent.created_at
+
+    # 1.5 s 与 2.6 s 时 GPU 仍在生成 walking 段：零推杆、不滑冰
+    assert svc._step_ardy_vel_drive(t0 + 1.50) is True
+    assert svc._ardy_awaiting_walk_start() is True
+    assert osc.axes_calls == []
+    assert svc._step_ardy_vel_drive(t0 + 2.60) is True
+    assert svc._ardy_awaiting_walk_start() is True
+    assert osc.axes_calls == []
+
+    # 2.75 s ARDY 切入 walking -> 当帧立刻 1:1 推杆
+    ardy.regime = "walking"
+    ardy.vf = 1.05
+    assert svc._step_ardy_vel_drive(t0 + 2.75) is True
+    assert svc._ardy_awaiting_walk_start() is False
+    assert len(osc.axes_calls) == 1
+    assert abs(svc._vel_drive_last_ardy_vel[0] - 1.05) < 1e-3
+
+    # 极端卡死场景 (>3.50 s 仍未进 walking) 依然安全兜底防死锁
+    svc._locomotion_intent = None
+    svc._vel_drive_last_axes = (0.0, 0.0)
+    osc.axes_calls.clear()
+    ardy.regime = "idle"
+    ardy.vf = 0.0
+    ardy.is_standing_idle = lambda: True  # type: ignore[method-assign]
+    svc.set_locomotion(0.36, 0.0, 400, navigation=True)
+    t1 = svc._locomotion_intent.created_at
+    assert svc._step_ardy_vel_drive(t1 + 3.55) is True
+    assert svc._ardy_awaiting_walk_start() is False
+    assert len(osc.axes_calls) == 1
+
+
+
+
+
+
+
 
 
 
