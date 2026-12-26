@@ -862,8 +862,10 @@ class BodyScheduler:
             if not math.isfinite(speed_val) or speed_val <= 0.0:
                 raise CommandRejected("turn speed_dps must be positive and finite")
             self._yaw_speed_dps = min(max_spd, max(30.0, speed_val))
-            # 仅对显式传入真人限速的原地转身启用 S 型平滑加减速，保持默认高速转向/既有测试 100% 不变。
-            self._yaw_smooth_profile = self._yaw_speed_dps < (max_spd - 1e-3)
+            # 仅对显式传入真人限速的单次原地转身（delta_deg / yaw_deg）启用 18° 末段 S 型加减速；
+            # 导航 10 Hz 流式下发的 correction_deg 每次仅 ~5-7°（上层已按误差比例减速），若套用 18° 末段
+            # 减速会把实际转速永久压半（65°/s -> 37°/s），与 ARDY 步频错配导致支撑脚倒转打滑。
+            self._yaw_smooth_profile = ("correction_deg" not in params) and (self._yaw_speed_dps < (max_spd - 1e-3))
             if was_at_rest:
                 self._yaw_ramp_elapsed = 0.0
         self._yaw_target_rad = target

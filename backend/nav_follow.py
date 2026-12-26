@@ -138,8 +138,9 @@ class FollowConfig:
     max_speed: float = 1.0          # OSC 前进量上限（0..1）
     slow_speed: float = 0.4
     speed_scale: float = 1.0        # 全局速度倍率（explore 慢逛可设 < 1.0，goto 默认 1.0）
-    max_turn_rate: float = math.radians(90.0)   # rad/s
+    max_turn_rate: float = math.radians(65.0)   # rad/s（自然迈步转身速率，避免 90°/s 甩脚外八）
     turn_in_place_rad: float = math.radians(50.0)
+    turn_exit_rad: float = math.radians(22.0)   # 原地转向滞回退出角：转正到 <=22° 再起走，杜绝 50° 边界抖动切段
     goal_tol_m: float = 0.3
     off_path_m: float = 0.6         # 估计位置离路径超过这个就要求重规划
     slow_sigma_m: float = 0.5
@@ -161,6 +162,7 @@ class PathFollower:
         self._seg_len = np.hypot(seg[:, 0], seg[:, 1]) if len(seg) else np.zeros(0)
         self._cum = np.concatenate([[0.0], np.cumsum(self._seg_len)])
         self._progress = 0.0        # 沿路径弧长，只增不减，防止回头
+        self._turning_in_place = False
 
     @property
     def length_m(self) -> float:
@@ -240,20 +242,25 @@ class PathFollower:
     def step(self, est: dict[str, Any], *, local_stop: bool = False) -> dict[str, Any]:
         cfg = self.cfg
         if local_stop:
+            self._turning_in_place = False
             return {"state": "stopped", "forward": 0.0, "turn_rate": 0.0, "reason": "local_obstacle"}
         if est.get("state") != "localized":
+            self._turning_in_place = False
             return {"state": "wait_localization", "forward": 0.0, "turn_rate": cfg.scan_turn_rate,
                     "reason": est.get("reason", "localization_unknown")}
         p = np.asarray(est["xy"], float)
         sigma = float(est.get("sigma_m", 0.0))
         if float(np.hypot(*(self.path[-1] - p))) <= cfg.goal_tol_m:
+            self._turning_in_place = False
             return {"state": "arrived", "forward": 0.0, "turn_rate": 0.0, "reason": "goal_reached"}
         if sigma > cfg.stop_sigma_m:
+            self._turning_in_place = False
             return {"state": "wait_localization", "forward": 0.0, "turn_rate": cfg.scan_turn_rate,
                     "reason": "localization_uncertain", "sigma_m": sigma}
         s, lateral = self._project(p, window_fwd=6.0 if self._progress == 0.0 else 3.0)
         self._progress = max(self._progress, s)
         if lateral > cfg.off_path_m:
+            self._turning_in_place = False
             return {"state": "replan", "forward": 0.0, "turn_rate": 0.0, "reason": "off_path",
                     "lateral_m": lateral}
         target = self._point_at(self._progress + cfg.lookahead_m)
@@ -262,6 +269,10 @@ class PathFollower:
         turn = float(np.clip(2.0 * math.sin(err) / cfg.lookahead_m * cfg.max_speed,
                              -cfg.max_turn_rate, cfg.max_turn_rate))
         if abs(err) > cfg.turn_in_place_rad:
+            self._turning_in_place = True
+        elif self._turning_in_place and abs(err) <= min(cfg.turn_exit_rad, cfg.turn_in_place_rad):
+            self._turning_in_place = False
+        if self._turning_in_place:
             return {"state": "turning", "forward": 0.0, "turn_rate": math.copysign(cfg.max_turn_rate, err),
                     "reason": "heading_error", "sigma_m": sigma}
         speed = cfg.slow_speed if sigma > cfg.slow_sigma_m else cfg.max_speed

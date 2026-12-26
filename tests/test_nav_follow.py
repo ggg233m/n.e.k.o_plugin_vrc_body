@@ -146,6 +146,21 @@ class FollowerTests(unittest.TestCase):
             y += out["forward"] * v * dt * math.sin(th)
         self.assertEqual(out["state"], "arrived")
 
+    def test_turn_in_place_hysteresis_prevents_50deg_chatter(self):
+        # 超过 50° 进入原地转向后，必须转正到 <=22° 才切回 following，避免 50° 边界反复起停切段。
+        fol = PathFollower([[0, 0], [5, 0]])
+        self.assertLessEqual(fol.cfg.max_turn_rate, math.radians(65.0) + 1e-6)
+        out_enter = fol.step(self.est(0, 0, math.radians(60.0)))
+        self.assertEqual((out_enter["state"], out_enter["forward"]), ("turning", 0.0))
+        # 仍在 45° / 30° 时保持原地转向（不立刻跳成带大转角的前进）
+        for deg in (45.0, 30.0):
+            out_mid = fol.step(self.est(0, 0, math.radians(deg)))
+            self.assertEqual((out_mid["state"], out_mid["forward"]), ("turning", 0.0))
+        # 转正到 20° <= 22° 后顺滑切入前进
+        out_go = fol.step(self.est(0, 0, math.radians(20.0)))
+        self.assertEqual(out_go["state"], "following")
+        self.assertGreater(out_go["forward"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

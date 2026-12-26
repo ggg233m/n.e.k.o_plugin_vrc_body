@@ -153,10 +153,22 @@ _RIGHT_PALM_OFFSET = 0.21 * _CORE27_REL_OFFSETS[_IDX_RIGHT_HAND]
 _DEFAULT_HAND_SHOULDER_DROP_M = 0.035
 _DEFAULT_HEAD_MOUNT_UP_M = 0.10
 _EXPRESSIVE_ROOMSCALE_RADIUS_M = 0.75
-# 原地转身与平静待机的小范围活动半径：保留轴转踩步圆弧与待机自然重心换脚/微晃（~13–15 cm），
+# 原地转身与平静待机的小范围活动半径：保留轴转踩步圆弧（0.22 m）与待机自然重心换脚/微晃（0.18 m），
 # 离开阈值后由跨模式缓归温和回中；刹停段（is_braking=True）保持 Root-Lock 让全部刹停位移进 vel_drive。
-_TURNING_ROOMSCALE_RADIUS_M = 0.16
+_TURNING_ROOMSCALE_RADIUS_M = 0.22
 _IDLE_ROOMSCALE_RADIUS_M = 0.18
+# 平静待机段内允许自然微转髋的 C1 软封顶（<=18° 严格线性 1:1，封顶 30°），
+# 防止前段偶发残余拧髋在 free 待机里反向回弹 100°+ 甩偏头显与 NavMesh 朝向；显式表演不受此限。
+_IDLE_MAX_REL_YAW_DEG = 30.0
+# 导航收步/站定落脚后保留的局部活动封顶半径：1.00 m（对应 playspace ~0.83 m，远低于 3.0 m 安全限幅），
+# 既覆盖常规直走停步，也留足高速转弯入目标（walking -> turning -> idle 实测 ~0.85 m）的最后收步余量，
+# 避免贴到 0.75 m 硬墙倒拖双脚，同时仍以固定上限封顶防止连续多段漂移无限外逃。
+_NAVIGATION_SETTLE_MAX_RADIUS_M = 1.00
+# 覆盖 service.py _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS (0.20 m/s) 及紧邻低速慢收脚（<= 0.30 m/s），
+# 远低于真实迈步速度（>= 0.45 m/s）：若刹车尾段不再有真迈步、剩余位移 <= 0.35 m 且装得进 0.75 m 封顶，
+# 则提前冻结地板，避免 vel_drive 跌破 0.20 m/s 永久松杆后本地 Root-Lock 继续倒拖支撑脚。
+_BRAKE_SUB_CUTOFF_SPEED_MPS = 0.30
+_BRAKE_SUB_CUTOFF_TAIL_SPAN_M = 0.35
 # 跨模式切回回中模式（idle / walking）时每 2 秒段最大平滑回中步幅与最大偏航回正角，
 # 保证任何状态切换（expressive/turning -> idle/walking）都无瞬移断崖，且温和可控。
 _GLIDE_RETURN_MAX_OFFSET_M = 0.35
@@ -1011,9 +1023,9 @@ class ArdyRetargeter:
             recenter_thresh_m = 0.10
             recenter_step_m = 0.10
 
-        # 合法的跨模式原点偏移不会超过最大房间活动半径（0.75 m + 容差 0.15 m）；
+        # 合法的跨模式原点偏移不会超过最大房间活动半径（max(0.75, 1.00) + 容差 0.15 m）；
         # 若因上游序列号错位出现数米级的伪跳变，直接熔断忽略，防止把角色甩出安全边界。
-        _max_sane_origin_err = _EXPRESSIVE_ROOMSCALE_RADIUS_M + 0.15
+        _max_sane_origin_err = max(_EXPRESSIVE_ROOMSCALE_RADIUS_M, _NAVIGATION_SETTLE_MAX_RADIUS_M) + 0.15
         if anchor_origin_xz is not None and allow_roomscale_xz:
             cand_origin = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
             if math.hypot(float(frame0_xz[0] - cand_origin[0]), float(frame0_xz[2] - cand_origin[2])) <= _max_sane_origin_err:
@@ -1025,11 +1037,10 @@ class ArdyRetargeter:
         origin_err = frame0_xz - start_origin_xz
         origin_err_dist = math.hypot(float(origin_err[0]), float(origin_err[2]))
         if navigation_settle and (idle_roomscale or turning_roomscale):
-            # 保留导航末帧已占用的局部空间。既不主动回中，也不让半径收缩把双脚拖走。
-            # 后续动作仍受活动半径约束，新的行走段会随迈步逐渐接走偏移。
+            # 保留导航末帧已占用的局部空间。既不主动回中，也不设中间子半径壁垒在收步/续段时撞墙拖滑双脚；
+            # 统一封顶在 _NAVIGATION_SETTLE_MAX_RADIUS_M（0.75 m），防止多段续播无限外漂。
             recenter_thresh_m = math.inf
-            # 落脚恰在原半径边缘时，站立微晃仍需要余量。额外范围不随续段累加。
-            roomscale_radius_m = max(origin_err_dist, roomscale_radius_m + .04)
+            roomscale_radius_m = max(origin_err_dist, _NAVIGATION_SETTLE_MAX_RADIUS_M)
         if expressive_travel:
             roomscale_radius_m = max(roomscale_radius_m, origin_err_dist)
         if allow_roomscale_xz and origin_err_dist > recenter_thresh_m:
@@ -1048,13 +1059,31 @@ class ArdyRetargeter:
             min_offset = 0.0 if course is not None else 0.005
             if min_offset < raw_off_dist <= _max_sane_origin_err:
                 entry_origin_offset = raw_off
-                return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
-                origin_glide_return = entry_origin_offset * return_frac
+                # 导航刹停本身就要保留落脚点，不能在制动期间把入段偏移强行回中成额外滑步。
+                if not (is_braking and navigation_settle):
+                    return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
+                    origin_glide_return = entry_origin_offset * return_frac
 
         # 导航收脚要等双脚落稳再冻结地板，普通走位沿用原骨盆速度判据。
         brake_plant_idx: int | None = None
         if is_braking and not allow_roomscale_xz and navigation_settle:
             brake_plant_idx = _navigation_plant_frame(posed_joints, root_positions, foot_contacts, self._scale, fps)
+            # 若骨盆速度已永久落到低速慢收脚阈值（0.30 m/s）以下、剩余行程 <= 0.35 m 且冻地后
+            # 不超 0.75 m 安全封顶，则提前冻结地板，避免 vel_drive 松杆归零后本地 Root-Lock 倒拖支撑脚。
+            if t_len >= 2:
+                hip_speeds = np.linalg.norm(np.diff(root_positions[:, (0, 2)], axis=0), axis=1) * self._scale * max(1.0, float(fps))
+                fast_steps = np.flatnonzero(hip_speeds > _BRAKE_SUB_CUTOFF_SPEED_MPS)
+                sub_idx = int(fast_steps[-1]) + 1 if fast_steps.size else 0
+                if sub_idx < t_len:
+                    tail_span_m = float(
+                        np.max(np.linalg.norm(root_positions[sub_idx:, (0, 2)] - root_positions[sub_idx, (0, 2)], axis=1))
+                    ) * self._scale
+                    plant_origin_sub = locked_xz[sub_idx] - entry_origin_offset[[0, 2]]
+                    max_radius_sub = float(
+                        np.max(np.linalg.norm(root_positions[sub_idx:, (0, 2)] - plant_origin_sub, axis=1))
+                    )
+                    if tail_span_m <= _BRAKE_SUB_CUTOFF_TAIL_SPAN_M and max_radius_sub <= _NAVIGATION_SETTLE_MAX_RADIUS_M:
+                        brake_plant_idx = sub_idx if brake_plant_idx is None else min(brake_plant_idx, sub_idx)
         elif is_braking and (not allow_roomscale_xz) and t_len >= 6:
             low_streak = 0
             # ARDY 固定 20 Hz（dt = 0.05 s），0.22 m/s 等价于 0.011 m/帧（按身高缩放前）
@@ -1072,6 +1101,8 @@ class ArdyRetargeter:
                 else:
                     low_streak = 0
         brake_plant_origin: np.ndarray | None = None
+        brake_plant_theta: float | None = None
+        brake_plant_radius: float = _IDLE_ROOMSCALE_RADIUS_M
 
         if out_anchors is not None:
             out_anchors.clear()
@@ -1082,7 +1113,20 @@ class ArdyRetargeter:
             u = smoothstep(t / denom)
             frame_theta = float(headings[t])
             if free_yaw_mode:
-                align_theta = start_theta + yaw_recenter * u
+                base_theta = start_theta + yaw_recenter * u
+                if idle_roomscale:
+                    intra_yaw = ((frame_theta - frame0_theta + math.pi) % (2.0 * math.pi)) - math.pi
+                    excess_yaw = intra_yaw - _soft_clamp(intra_yaw, math.radians(_IDLE_MAX_REL_YAW_DEG))
+                    align_theta = base_theta + excess_yaw
+                else:
+                    align_theta = base_theta
+            elif navigation_settle and brake_plant_idx is not None and t >= brake_plant_idx:
+                # 导航刹车双脚落稳冻地后同步冻结地板参考偏航，防止 free 刹车尾段自然微转髋时
+                # 绕偏移原点旋转 playspace 把已落稳的双脚扫出弧线滑步。
+                if brake_plant_theta is None:
+                    rem_yaw_t = entry_yaw_err - yaw_glide_return * u
+                    brake_plant_theta = (course if course is not None else frame_theta) - rem_yaw_t
+                align_theta = brake_plant_theta
             else:
                 rem_yaw_t = entry_yaw_err - yaw_glide_return * u
                 align_theta = (course if course is not None else frame_theta) - rem_yaw_t
@@ -1124,11 +1168,19 @@ class ArdyRetargeter:
                 if brake_plant_idx is not None and t >= brake_plant_idx:
                     if brake_plant_origin is None:
                         brake_plant_origin = raw_locked_origin.copy()
+                        plant_err = math.hypot(
+                            float(root_positions[t, 0] - brake_plant_origin[0]),
+                            float(root_positions[t, 2] - brake_plant_origin[2]),
+                        )
+                        if navigation_settle:
+                            brake_plant_radius = max(plant_err, _NAVIGATION_SETTLE_MAX_RADIUS_M)
+                        else:
+                            brake_plant_radius = max(_IDLE_ROOMSCALE_RADIUS_M, plant_err)
                     dx_p = float(root_positions[t, 0] - brake_plant_origin[0])
                     dz_p = float(root_positions[t, 2] - brake_plant_origin[2])
                     dist_p = math.hypot(dx_p, dz_p)
-                    if dist_p > _IDLE_ROOMSCALE_RADIUS_M and dist_p > 1e-9:
-                        excess_p = (dist_p - _IDLE_ROOMSCALE_RADIUS_M) / dist_p
+                    if dist_p > brake_plant_radius and dist_p > 1e-9:
+                        excess_p = (dist_p - brake_plant_radius) / dist_p
                         root_xz_origin = np.asarray(
                             (
                                 float(brake_plant_origin[0]) + dx_p * excess_p,

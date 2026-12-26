@@ -244,8 +244,8 @@ class OnlineNavConfig:
     cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
     obstacle_escape: bool = True     # goto/explore 遇到 start_obstacle/start_too_narrow 时，转向最近 center 并在双目+栅格确认安全后缓行脱困
     bump_barrier_detect: bool = True # 透明玻璃/空气墙检测：无双目障碍却持续前推零位移时，记录会话级物理碰壁障碍并触发重规划
-    explore_speed_scale: float = 0.44 # 探索闲逛时的速度倍率（~1.55 m/s 舒缓室内散步，显著减小瞬态脚滑幅度）
-    goto_speed_scale: float = 0.46    # 点到点 goto 的速度倍率（~1.65 m/s 稳健自然步行，避免 >2.2 m/s 准小跑急刹）
+    explore_speed_scale: float = 0.33 # 探索闲逛时的速度倍率（VRChat ~1.02 m/s → ARDY 源骨架 ~1.23 m/s，对齐自然散步分布）
+    goto_speed_scale: float = 0.36    # 点到点 goto 的速度倍率（VRChat ~1.16 m/s → ARDY 源骨架 ~1.39 m/s，避免 2.0 m/s 劈叉大跨步）
     explore_pause_s: float = 1.0     # 到达前沿后短暂停顿张望（秒；同时后台规划下一前沿并补帧）
     radius_m: float = 0.25
     yaw_jump_dps: float = 400.0      # 调度器转向上限 360°/s，留点余量
@@ -6896,9 +6896,9 @@ class OnlineNavigator:
                     turn_rate = 0.0
                 step_info["avoid_clear"] = True
             elif forward > 0.0 and not near_eff:
-                # 2.2 m 内提前线性减速；但保持步行下限 >= 0.38（~1.24 m/s），
-                # 防止 avoid_slow 把速度压成 0.22 m/s 极慢爬行导致 ARDY 行进中反复切刹车/瘸腿。
-                walk_floor = min(forward, 0.38)
+                # 2.2 m 内提前线性减速；保持步行下限 >= 0.28（~0.80 m/s → ARDY ~0.96 m/s），
+                # 既不把 0.33/0.36 巡航硬托高，也避免压成 <0.25 m/s 导致 ARDY 行进中反复切刹车。
+                walk_floor = min(forward, 0.28)
                 if dc < 2.2:
                     slow = float(np.clip((dc - dyn_stop) / max(0.45, 2.2 - dyn_stop), 0.25, 1.0))
                     forward = max(walk_floor, forward * slow)

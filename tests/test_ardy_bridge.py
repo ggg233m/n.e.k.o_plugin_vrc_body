@@ -107,10 +107,10 @@ def test_compile_motion_directive_regimes_and_slam_protection():
     assert r_jog == "walking" and s_jog == "walking" and "jogs" in p_jog
 
     p_turn, s_turn, r_turn = compile_motion_directive(MotionContext(yaw_rate_rps=0.8))
-    assert r_turn == "turning" and s_turn == "turning" and "turns smoothly to the left" in p_turn
+    assert r_turn == "turning" and s_turn == "turning" and "turns around to the left" in p_turn
 
     p_turn_r, s_turn_r, r_turn_r = compile_motion_directive(MotionContext(yaw_rate_rps=-0.8))
-    assert r_turn_r == "turning" and s_turn_r == "turning" and "turns smoothly to the right" in p_turn_r
+    assert r_turn_r == "turning" and s_turn_r == "turning" and "turns around to the right" in p_turn_r
 
     p_sr, s_sr, r_sr = compile_motion_directive(MotionContext(v_right_mps=1.0))
     assert r_sr == "walking" and s_sr == "walking" and "sidesteps to the right" in p_sr
@@ -473,12 +473,14 @@ def test_locomotion_regime_and_direction_preempts_stale_prefetch():
     assert bridge.snapshot()["stabilize_mode"] == "idle"
     assert bridge.is_standing_idle() is True
 
-    # Standing turn uses heading_only constraint with zero artificial lateral sidestep!
+    # Standing turn uses pure text-only free mode with cfg_text=2.0 (matching ARDY web demo, no root2d twist trap)!
     ctx[0] = MotionContext(yaw_rate_rps=1.65, nav_mode="turning")
     assert bridge.step_once_for_test() is True
-    assert client.calls[-1]["constraint_mode"] == "heading_only"
+    assert client.calls[-1]["constraint_mode"] == "free"
+    assert client.calls[-1]["cfg_text"] == 2.0
+    assert abs(client.calls[-1]["yaw_rate_rps"]) <= 1.30 + 1e-6
     assert client.calls[-1]["v_right_mps"] == 0.0
-    assert "turns smoothly to the left" in client.calls[-1]["prompt"]
+    assert client.calls[-1]["prompt"] == "A person turns around to the left."
 
 
 def test_option_b_standstill_locomotion_anticipation_and_cancel(tmp_path: Path):
@@ -1091,7 +1093,8 @@ def test_zero_freeze_prompt_switch_near_chunk_end_and_natural_braking_prompt():
     ctx[0] = MotionContext(nav_mode="idle")
     now[0] = 12.50
     assert bridge.step_once_for_test() is True
-    assert client.calls[-1]["constraint_mode"] == "waypoints"
+    assert client.calls[-1]["constraint_mode"] == "free"
+    assert client.calls[-1]["cfg_text"] == 2.0
     assert "slows down from jogging" in client.calls[-1]["prompt"]
     assert bridge._current_chunk is not None and bridge._current_chunk.is_braking is True
     # Next poll 100ms later must NOT treat braking prompt as active_mismatch!
@@ -1538,21 +1541,22 @@ def test_navigator_turn_syncs_ardy_turning_and_vel_drive_fallback_is_gentle(tmp_
     class _IdleArdy:
         def __init__(self) -> None:
             self.wakes = 0
+            self.regime = "idle"
 
         def is_active(self) -> bool:
             return True
 
         def is_standing_idle(self) -> bool:
-            return True
+            return self.regime == "idle"
 
         def snapshot(self) -> dict[str, Any]:
-            return {"stabilize_mode": "idle"}
+            return {"stabilize_mode": self.regime}
 
         def notify_context_changed(self) -> None:
             self.wakes += 1
 
         def sample_root_velocity(self, *, lead_s: float = 0.06):
-            return (0.0, 0.0, "idle", True)
+            return (0.0, 0.0, self.regime, True)
 
     class _FakeOsc:
         def __init__(self) -> None:
@@ -1581,14 +1585,26 @@ def test_navigator_turn_syncs_ardy_turning_and_vel_drive_fallback_is_gentle(tmp_
     svc.ardy = ardy  # type: ignore[assignment]
     svc.osc = osc  # type: ignore[assignment]
 
-    # 1) NavMesh 10 Hz 原地发 9.0° 转向 -> 调度器收到平滑 speed_dps（非默认 360°/s），且 ARDY 立即切入 turning
+    # 1) NavMesh 10 Hz 原地发 9.0° 转向：ARDY 仍在 idle 时先唤醒并暂缓旋转（零转盘僵转），
+    #    切入 turning 后立即以平滑 speed_dps（非默认 360°/s）提交给调度器；宽限超时亦自动放行防死锁。
+    assert svc._navigator_send_turn(9.0) is True
+    assert ardy.wakes >= 1
+    assert len(sched.calls) == 0  # awaiting_turn_start: 静止待机中不硬转雕塑！
+    ctx = svc._ardy_motion_context()
+    assert ctx.nav_mode == "turning" and ctx.yaw_rate_rps > 0.8
+    ardy.regime = "turning"
     assert svc._navigator_send_turn(9.0) is True
     assert sched.calls[-1][0] == "turn"
     assert "speed_dps" in sched.calls[-1][1]
-    assert 65.0 <= sched.calls[-1][1]["speed_dps"] <= 140.0
-    assert ardy.wakes >= 1
-    ctx = svc._ardy_motion_context()
-    assert ctx.nav_mode == "turning" and ctx.yaw_rate_rps > 0.8
+    assert 65.0 <= sched.calls[-1][1]["speed_dps"] <= 72.0
+    # 恢复 idle 状态后验证 0.85 s 宽限超时会自动放行
+    ardy.regime = "idle"
+    svc._nav_turn_last_mono = 0.0
+    assert svc._navigator_send_turn(-9.0) is True
+    assert len(sched.calls) == 1
+    svc._nav_turn_wait_since = time.monotonic() - 0.90
+    assert svc._navigator_send_turn(-9.0) is True
+    assert len(sched.calls) == 2
 
     # 2) 起步宽限超时（>1.10 s）时 ARDY 仍未进入 walking -> 兜底摇杆限幅在 ~1.0 m/s（轴值 <= 0.35），绝不爆冲 1.0 满轴！
     ok, err = svc.set_locomotion(1.0, 0.0, 1000)
@@ -2046,6 +2062,474 @@ def test_notify_hard_stop_time_brakes_walking_legs_and_clears_or_resumes_cleanly
     f_resumed = bridge.latest_frame()
     assert f_resumed is not None
     assert abs(f_resumed.devices["left_foot"].position[2] - z_mid) < 1e-3
+
+
+def test_low_speed_walk_stop_enters_braking_and_stationary_expression_preserves_floor(monkeypatch):
+    """回归 walk 低速末段跳过刹车 & clap 结束回 idle 拖滑双脚：
+    1) 0.25..0.349 m/s 慢走停步必须与 >=0.35 m/s 一样进 braking_from_walk；
+    2) 导航停稳后做原地拍手（<=0.75 m 封顶内，含实测 0.61 m）再回 idle，必须继承落脚点（0 cm 滑脚）；
+       若超出 0.75 m 封顶（如 0.82 m）则仍交普通 idle 温和回中。"""
+    for speed, expect_brake in ((0.24, False), (0.25, True), (0.30, True), (0.349, True), (0.35, True)):
+        now = [100.0]
+        ctx = [MotionContext(v_fwd_mps=speed, nav_mode="walking", navigation=True)]
+        client = _FakeArdyClient()
+        bridge = ArdyMotionBridge(
+            ArdyRuntimeSettings(enabled=True, living_idle=False),
+            BodyProfile(),
+            SafetyConfig(),
+            context_provider=lambda: ctx[0],
+            client=client,
+            clock=lambda: now[0],
+        )
+        assert bridge.step_once_for_test() is True
+        ctx[0] = MotionContext(navigation=True)
+        now[0] += 0.55
+        bridge.notify_locomotion_stopped()
+        assert bridge.step_once_for_test() is expect_brake
+        cur = bridge._next_chunk or bridge._current_chunk
+        assert cur is not None
+        assert cur.is_braking is expect_brake, (speed, cur.is_braking)
+        if expect_brake:
+            assert client.calls[-1]["constraint_mode"] == "free"
+            assert client.calls[-1]["cfg_text"] == 2.0
+
+    # 2) 原地拍手（无论 allow_travel=False/True，偏移 <=1.00 m 含实测 0.61/0.85 m）结束回 idle 保持落脚点不拖滑；越界仍温和回中
+    for allow_travel, offset_m, expect_settle in (
+        (False, 0.20, True),
+        (True, 0.20, True),
+        (True, 0.45, True),
+        (True, 0.61, True),
+        (True, 0.85, True),
+        (True, 1.08, False),
+    ):
+        now = [200.0]
+        ctx = [MotionContext(navigation=False)]
+        client = _FakeArdyClient()
+        orig_step = client.step
+
+        def shifted_step(payload, *, timeout_s=None):
+            resp = orig_step(payload, timeout_s=timeout_s)
+            for row in resp["pose"]["root_positions"]:
+                row[0] = offset_m
+            return resp
+
+        client.step = shifted_step
+        bridge = ArdyMotionBridge(
+            ArdyRuntimeSettings(enabled=True, living_idle=False),
+            BodyProfile(height_m=1.50),
+            SafetyConfig(),
+            context_provider=lambda: ctx[0],
+            client=client,
+            clock=lambda: now[0],
+        )
+        recorded = []
+        orig_retarget = bridge.retargeter.retarget_pose_dict
+
+        def observe(pose, **kwargs):
+            recorded.append(kwargs)
+            return orig_retarget(pose, **kwargs)
+
+        monkeypatch.setattr(bridge.retargeter, "retarget_pose_dict", observe)
+        assert bridge.step_once_for_test() is True
+        assert bridge.latest_frame() is not None
+        # 模拟停稳时已有 offset_m 偏移
+        assert bridge._current_chunk is not None and bridge._current_chunk.frame_anchors is not None
+        bridge._current_chunk.frame_anchors = [(h, (0.0, 0.0)) for h, _ in bridge._current_chunk.frame_anchors]
+        bridge.set_prompt("A person claps their hands.", duration_s=1.5, allow_travel=allow_travel)
+        now[0] += 0.20
+        assert bridge.step_once_for_test() is True
+        assert recorded[-1]["navigation_settle"] is False
+        now[0] += 0.50
+        assert bridge.latest_frame() is not None
+        assert bridge._current_chunk is not None and bridge._current_chunk.explicit is True
+        # 拍手过期回 idle
+        now[0] += 1.40
+        assert bridge.latest_frame() is not None
+        assert bridge.step_once_for_test() is True
+        assert recorded[-1]["navigation_settle"] is expect_settle, (allow_travel, offset_m)
+        nxt = bridge._next_chunk or bridge._current_chunk
+        assert nxt is not None
+        foot_slide = math.dist(nxt.frames[0].devices["left_foot"].position, nxt.frames[-1].devices["left_foot"].position)
+        if expect_settle:
+            assert foot_slide < 1e-6, (allow_travel, offset_m, foot_slide)
+        else:
+            assert foot_slide > 0.10, (allow_travel, offset_m, foot_slide)
+
+
+def test_notify_hard_stop_while_calm_idle_preserves_navigation_settle():
+    """回归实测 Round 3 clip1 Stop #1 (c=443)：已停稳进入平静待机（navigation_settle=True）后，
+    外围周期性取消/急停再调用 notify_hard_stop() 不得触发抢占切段或清掉 navigation_settle 导致双脚回中拖滑 25 cm。"""
+    now = [300.0]
+    ctx = [MotionContext(v_fwd_mps=1.2, nav_mode="walking", navigation=True)]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.9),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    # 1) 导航行走 -> 刹车 -> 稳态待机（navigation_settle=True）
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    ctx[0] = MotionContext(navigation=True)
+    now[0] += 0.50
+    bridge.notify_locomotion_stopped()
+    assert bridge.step_once_for_test() is True
+    now[0] += 0.40
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is not None and bridge._current_chunk.is_braking is True
+    # 推进至刹车段播完、进入平静待机段
+    now[0] += 1.00
+    assert bridge.step_once_for_test() is True
+    now[0] += 1.10
+    assert bridge.latest_frame() is not None
+    calm_cur = bridge._current_chunk
+    assert calm_cur is not None and calm_cur.regime == "idle" and not calm_cur.is_braking
+    assert bridge.snapshot()["navigation_settle"] is True
+
+    # 2) 此时外围调用 notify_hard_stop()：不得置位抢占切段，也不得让下一段丢失 navigation_settle
+    calls_before = len(client.calls)
+    bridge.notify_hard_stop()
+    assert bridge._urgent_cutover is False
+    assert bridge.step_once_for_test() is False
+    assert len(client.calls) == calls_before
+    # 等到正常预取窗口生成下一段平静待机，依然保持 navigation_settle=True
+    now[0] += 1.25
+    assert bridge.step_once_for_test() is True
+    nxt = bridge._next_chunk
+    assert nxt is not None and nxt.navigation is True
+
+
+def test_gait_speed_curve_turn_cap_pending_soft_stop_and_stale_turn_discard(tmp_path, monkeypatch):
+    """回归 Round 3 走路/转身步态修复：
+    1) 1.85 m/s 即切慢跑词（对应 ARDY 源速 ~2.22 m/s），不强撑 walks 劈叉步；
+    2) _navigator_send_turn 限制原地转身 <=85°/s、<=1.25 rad/s，边走小纠偏(<15°/s)忽略、大弯道 <=0.35 rad/s；
+    3) awaiting_walk_start 期间调用 soft_stop_locomotion 只清意图，不降级发 notify_hard_stop()；
+    4) 推理中的 turning 段若在返回前实时意图已切为 walking，直接丢弃不再卡住起步。"""
+    from neko_anyadance_body.backend.service import BackendService
+
+    p_walk, _, _ = compile_motion_directive(MotionContext(v_fwd_mps=1.2, nav_mode="walking"))
+    p_jog, _, _ = compile_motion_directive(MotionContext(v_fwd_mps=1.9, nav_mode="walking"))
+    assert "walks" in p_walk and "jogs" in p_jog
+
+    svc = BackendService({}, config_dir=tmp_path, state_dir=tmp_path)
+
+    class _Sched:
+        def __init__(self):
+            self.calls = []
+
+        def submit(self, cmd, payload):
+            self.calls.append((cmd, dict(payload)))
+            return {"accepted": True}
+
+        def snapshot(self):
+            return {"heading": {"turning": False}}
+
+    class _Osc:
+        def __init__(self):
+            self.stop_calls = 0
+
+        def snapshot(self, include_parameters=False):
+            return {"active_axes": {}}
+
+        def motion_feedback(self, max_age_ms=350):
+            return {"available": False}
+
+        def stop_all_axes(self):
+            self.stop_calls += 1
+            return True, None
+
+    class _Ardy:
+        def __init__(self):
+            self.hard_stops = 0
+            self.soft_stops = 0
+
+        def is_active(self):
+            return True
+
+        def is_standing_idle(self):
+            return False
+
+        def snapshot(self):
+            return {"stabilize_mode": "turning"}
+
+        def sample_root_velocity(self, *, lead_s=0.06):
+            return (0.0, 0.0, "turning", True)
+
+        def notify_context_changed(self):
+            pass
+
+        def notify_locomotion_stopped(self):
+            self.soft_stops += 1
+
+        def notify_hard_stop(self):
+            self.hard_stops += 1
+
+    sched, osc, ardy = _Sched(), _Osc(), _Ardy()
+    svc.scheduler = sched  # type: ignore[assignment]
+    svc.osc = osc  # type: ignore[assignment]
+    svc.ardy = ardy  # type: ignore[assignment]
+    svc._navmesh_near_obstacle_stop = lambda: False  # type: ignore[method-assign]
+
+    # 2) 原地转向 1:1 匹配限速（无 18° 压速，65°/s 导航直接对应 ~68°/s 与 <=1.15 rad/s）
+    assert svc._navigator_send_turn(6.5) is True
+    assert 65.0 <= sched.calls[-1][1]["speed_dps"] <= 72.0
+    assert abs(svc._nav_turn_rate_rps - math.radians(65.0)) < 0.03
+    assert svc._navigator_send_turn(9.0) is True
+    assert sched.calls[-1][1]["speed_dps"] <= 72.0
+    assert abs(svc._nav_turn_rate_rps) <= 1.15 + 1e-6
+
+    # 3) 从 turning 切入 set_locomotion（awaiting_walk_start=True，未推杆）
+    ok, _ = svc.set_locomotion(0.36, 0.0, 400, navigation=True)
+    assert ok is True and svc._locomotion_intent is not None
+    assert svc._locomotion_intent.awaiting_walk_start is True
+    # 边走小纠偏 1.2°（12°/s）不写弯道角速度；大弯道 6.0°（60°/s）限幅 <=0.35 rad/s
+    svc._nav_curve_yaw_rps = 0.0
+    assert svc._navigator_send_turn(1.2) is True
+    assert svc._nav_curve_yaw_rps == 0.0
+    assert svc._navigator_send_turn(6.0) is True
+    assert 0.0 < svc._nav_curve_yaw_rps <= 0.35 + 1e-6
+
+    # 未推杆时软停：清掉意图但绝不发 notify_hard_stop() 也不 halt 正在转身的 scheduler
+    ok_s, _ = svc.soft_stop_locomotion()
+    assert ok_s is True
+    assert svc._locomotion_intent is None
+    assert ardy.soft_stops >= 1
+    assert ardy.hard_stops == 0
+    assert osc.stop_calls == 0
+
+    # 4) 推理中的 turning 段返回时上下文已切 walking -> 丢弃旧 turning 段
+    now = [400.0]
+    ctx = [MotionContext(yaw_rate_rps=-1.1, nav_mode="turning")]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.9),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    cur_turn = bridge._current_chunk
+    assert cur_turn is not None and cur_turn.regime == "turning"
+    # 推进至预取窗，在推理 turning 续段期间外部切为 walking
+    now[0] += 1.25
+    real_step = client.step
+
+    def switch_mid_turn(*args, **kwargs):
+        res = real_step(*args, **kwargs)
+        ctx[0] = MotionContext(v_fwd_mps=1.15, nav_mode="walking", navigation=True)
+        return res
+
+    monkeypatch.setattr(client, "step", switch_mid_turn)
+    assert bridge.step_once_for_test() is True
+    assert bridge._next_chunk is None  # 过时 turning 续段已丢弃，不会卡住起步！
+
+    # 5) 推理中的右转 turning 段返回时上下文已反转左转 -> 同样丢弃，不能落地继续反向拧脚
+    ctx[0] = MotionContext(yaw_rate_rps=-1.1, nav_mode="turning")
+    monkeypatch.setattr(client, "step", real_step)
+    now[0] += 1.0
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    now[0] += 1.25
+
+    def flip_turn_dir(*args, **kwargs):
+        res = real_step(*args, **kwargs)
+        ctx[0] = MotionContext(yaw_rate_rps=+1.1, nav_mode="turning")
+        return res
+
+    monkeypatch.setattr(client, "step", flip_turn_dir)
+    assert bridge.step_once_for_test() is True
+    assert bridge._next_chunk is None  # 反转方向的过时 turning 续段已丢弃！
+
+
+def test_discarded_chunk_reanchors_server_head_and_drops_stale_idle_prefetch(monkeypatch):
+    """复现并守护第 6 轮 clip3 Stop#3 根因：
+    1) 客户端丢弃过时推理段后，服务端 head 已推进到废弃 seq；下一段普通末帧预取必须显式传
+       branch_seq=cur.seq, branch_frame=len(cur.frames)，避免从废弃段续接导致 30+ cm / 110° 跳变；
+    2) 普通 idle 预取在 GPU 推理期间外部已切入 turning/walking -> 立刻丢弃该过时 idle 段，
+       不再覆盖排队拖慢原地转身起步；
+    3) 导航站定 idle(navigation=True) 切入 turning 时保留 navigation_settle=True，消除横向回中拖脚。"""
+    now = [500.0]
+    ctx = [MotionContext(v_fwd_mps=0.0, nav_mode="idle", navigation=True)]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.9),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    # 1) 先生成一段导航站定 idle（seq=1）
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    cur_idle = bridge._current_chunk
+    assert cur_idle is not None and cur_idle.seq == 1
+    cur_idle.navigation = True  # 模拟导航停步后的站定态
+
+    # 2) 进入预取窗，触发普通 idle 预取（seq=2），推理途中外部切为 turning -> 必须丢弃 seq=2 并记录 _server_head_seq=2
+    now[0] += 1.25
+    real_step = client.step
+
+    def start_turn_during_idle_prefetch(*args, **kwargs):
+        res = real_step(*args, **kwargs)
+        ctx[0] = MotionContext(yaw_rate_rps=+1.13, nav_mode="turning")
+        return res
+
+    monkeypatch.setattr(client, "step", start_turn_during_idle_prefetch)
+    assert bridge.step_once_for_test() is True
+    assert bridge._next_chunk is None  # 过时 idle 预取被丢弃
+    assert bridge._server_head_seq == 2
+    assert bridge._current_chunk is cur_idle and cur_idle.seq == 1
+
+    # 3) 若此时又回到 idle 并做普通末帧预取（urgent=False, regime_changed=False）：
+    #    因为 _server_head_seq(2) != cur_idle.seq(1)，必须显式传 branch_seq=1, branch_frame=len(cur_idle.frames)！
+    ctx[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", navigation=True)
+    monkeypatch.setattr(client, "step", real_step)
+    assert bridge.step_once_for_test() is True
+    last_payload = client.calls[-1]
+    assert last_payload.get("branch_seq") == cur_idle.seq
+    assert last_payload.get("branch_frame") == len(cur_idle.frames)
+    assert bridge._next_chunk is not None and bridge._next_chunk.seq == 3
+    assert bridge._server_head_seq == 3
+
+    # 4) 从站定 idle(navigation=True) 切入 turning：保留 navigation_settle=True 且跳过静态准备前摇
+    now[0] += 0.1
+    ctx[0] = MotionContext(yaw_rate_rps=-1.13, nav_mode="turning")
+    assert bridge.step_once_for_test() is True
+    cur_turn = bridge._current_chunk
+    assert cur_turn is not None and cur_turn.regime == "turning"
+    assert cur_turn.navigation is True
+    assert cur_turn.start_offset_s == pytest.approx(2.0 / cur_turn.fps)
+
+
+def test_turning_onset_trim_and_closed_loop_yaw_drive(tmp_path):
+    """验证原地转身静态前摇自动裁剪 + 1:1 偏航闭环反驱 + 行走不串扰残余转向角速度。"""
+    import time
+    from neko_anyadance_body.backend.ardy_bridge import _turning_onset_offset_s
+    from neko_anyadance_body.backend.service import BackendService
+
+    # 1) 静态准备 24 帧（0..23 偏航 0°），第 24..39 帧左转至 +75° -> 裁剪到第 21 帧（1.05 s）
+    anchors = [(0.0, (0.0, 0.0))] * 24 + [
+        (math.radians((i - 23) * 5.0), (0.0, 0.0)) for i in range(24, 40)
+    ]
+    assert _turning_onset_offset_s(anchors, +1.14, 20.0) == pytest.approx(21 / 20.0)
+    # 方向相反（右转需求但段只在左转）或晚启段（仅转 2° < 4°）-> 裁至末 10 帧（1.50 s）立刻触发续段
+    assert _turning_onset_offset_s(anchors, -1.14, 20.0) == pytest.approx(30 / 20.0)
+    late_bloomer = [(math.radians(2.0 * i / 39.0), (0.0, 0.0)) for i in range(40)]
+    assert _turning_onset_offset_s(late_bloomer, +1.14, 20.0) == pytest.approx(30 / 20.0)
+    # 纯零噪声静态合成段（单测默认桩）-> 保留 2/fps
+    flat_stub = [(0.0, (0.0, 0.0)) for _ in range(40)]
+    assert _turning_onset_offset_s(flat_stub, +1.14, 20.0) == pytest.approx(2 / 20.0)
+
+    # 2) sample_root_yaw_delta 精确积分跨 pi 边界与跨段接力
+    now = [100.0]
+    ctx = [MotionContext(yaw_rate_rps=+1.14, nav_mode="turning")]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    cur = bridge._current_chunk
+    assert cur is not None
+    # 构造跨越 +pi/-pi 边界、每帧 +5°（100°/s）的锚点序列
+    base = math.radians(175.0)
+    cur.frame_anchors = [
+        (((base + math.radians(5.0 * i) + math.pi) % (2.0 * math.pi)) - math.pi, (0.0, 0.0))
+        for i in range(40)
+    ]
+    dy, reg, ok = bridge.sample_root_yaw_delta(window_s=0.10, lead_s=0.0)
+    assert ok is True and reg == "turning"
+    assert math.degrees(dy) == pytest.approx(10.0, abs=0.2)
+
+    # 3) _navigator_send_turn 1:1 偏航反驱：
+    #    - 同向 11°/105ms -> 精确按 11° 与 110°/s 驱动 scheduler；
+    #    - 换重心停顿（0°）-> 0.85 s 内暂停发 turn（0 地板空转），超时后温和兜底；
+    #    - 行走期间（has_cmd_move=True）即使 scheduler 仍有 >3° 残余转向，也不向 walking 泄漏大 yaw_rate！
+    svc = BackendService({}, config_dir=tmp_path, state_dir=tmp_path)
+
+    class _Sched:
+        def __init__(self):
+            self.calls = []
+
+        def submit(self, kind, params):
+            self.calls.append((kind, dict(params)))
+            return {"accepted": True}
+
+        def snapshot(self):
+            return {"heading": {"turning": True, "yaw_deg": 0.0, "target_yaw_deg": 20.0, "turn_speed_dps": 70.0}}
+
+    class _YawArdy:
+        def __init__(self):
+            self.dy_deg = 11.0
+
+        def is_active(self):
+            return True
+
+        def sample_root_velocity(self, *, lead_s=0.0):
+            return (0.0, 0.0, "turning", True)
+
+        def sample_root_yaw_delta(self, *, window_s=0.105, lead_s=0.0):
+            return (math.radians(self.dy_deg), "turning", True)
+
+        def notify_context_changed(self):
+            pass
+
+    sched = _Sched()
+    ardy = _YawArdy()
+    svc.scheduler = sched  # type: ignore[assignment]
+    svc.ardy = ardy  # type: ignore[assignment]
+
+    assert svc._navigator_send_turn(+6.5) is True
+    assert len(sched.calls) == 1
+    assert sched.calls[-1][1]["correction_deg"] == pytest.approx(11.0, abs=0.1)
+    assert sched.calls[-1][1]["speed_dps"] == pytest.approx(110.0, abs=1.0)
+
+    # 双脚落稳停顿（dy=0.0°）-> 暂缓发送 turn，超时 0.85 s 后温和兜底
+    ardy.dy_deg = 0.0
+    assert svc._navigator_send_turn(+6.5) is True
+    assert len(sched.calls) == 1
+    svc._nav_turn_zero_omega_since = time.monotonic() - 0.90
+    assert svc._navigator_send_turn(+6.5) is True
+    assert len(sched.calls) == 2
+    assert sched.calls[-1][1]["speed_dps"] <= 55.0
+
+    # 行走意图激活时，scheduler 残余 turning 不得向 walking 注入 yaw_rate
+    from neko_anyadance_body.backend.service import _LocomotionIntent
+    class _StubOsc:
+        def snapshot(self, *, include_parameters=False):
+            return {"active_axes": {}}
+
+        def motion_feedback(self, *, max_age_ms=350):
+            return {"available": False}
+
+    svc.osc = _StubOsc()  # type: ignore[assignment]
+    now_t = time.monotonic()
+    svc._locomotion_intent = _LocomotionIntent(
+        navigation=True, vertical=0.36, horizontal=0.0, duration_s=1.0, duration_ms=1000.0,
+        created_at=now_t, started_at=now_t, expires_at=now_t + 1.0,
+        awaiting_walk_start=False, entered_walking=True,
+    )
+    svc._nav_turn_last_mono = 0.0
+    svc._nav_curve_last_mono = 0.0
+    walk_ctx = svc._ardy_motion_context()
+    assert walk_ctx.nav_mode == "walking"
+    assert abs(walk_ctx.yaw_rate_rps) < 1e-6
+
+
+
+
 
 
 

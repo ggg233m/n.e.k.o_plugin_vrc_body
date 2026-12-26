@@ -588,6 +588,22 @@ class SchedulerTests(unittest.TestCase):
         self.assertLess(steps[0], mid * 0.65)
         self.assertLess(steps[-2], mid * 0.50)
 
+    def test_streaming_correction_deg_turn_not_throttled_by_ease_out(self) -> None:
+        """导航 10 Hz 流式 correction_deg（~6.5°/拍）不能被 18° 单次末段减速压成半速（37°/s）。"""
+        dt = 1.0 / 60.0
+        t = 0.0
+        self.scheduler._yaw_last_tick = t
+        # 模拟 10 Hz 下发 10 拍（1.0 s），每拍 -6.5° @ 68.3°/s -> 1.0 s 实际应转满 ~65°（而非 ~37°）
+        for tick in range(60):
+            if tick % 6 == 0:
+                self.scheduler._apply_turn_command({"correction_deg": -6.5, "speed_dps": 68.3})
+                self.assertFalse(self.scheduler._yaw_smooth_profile)
+            t += dt
+            self.scheduler._advance_yaw(t)
+        turned_deg = abs(math.degrees(self.scheduler._yaw_rad))
+        self.assertGreater(turned_deg, 60.0)
+        self.assertLess(turned_deg, 70.0)
+
     def test_disable_sends_six_neutral_frames_then_stops(self) -> None:
         self.enable()
         before = self.transport.count()

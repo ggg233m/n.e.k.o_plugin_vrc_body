@@ -129,12 +129,29 @@ def test_native_gesture_preserves_prompt_without_wrist_targets(prompt):
 
 def test_clap_and_forward_reach_need_visible_motion():
     frames = [neutral_frame() for _ in range(5)]
-    for f, gap in zip(frames, [.4, .08, .06, .18, .3]):
+    for f, gap in zip(frames, [.4, .08, .06, .11, .15]):
         for side, sign in [("left", -1), ("right", 1)]:
             f.devices[side + "_controller"].position = (sign * gap/2, 1.2, -.3)
     assert _gesture_hit("clap", frames, {}, .83)
+    # 停在 11 cm 处微颤（未明显张开）不算拍手，单帧经过也不算拍手
     assert not _gesture_hit("clap", frames[:-1], {}, .83)
     assert not _gesture_hit("clap", frames[::2], {}, .83)
+    # 贴近后直接垂臂回腰间（不在胸前张开）不算拍手
+    drop = [f.clone() for f in frames]
+    for side, sign in [("left", -1), ("right", 1)]:
+        drop[-1].devices[side + "_controller"].position = (sign * .20, .70, -.05)
+    assert not _gesture_hit("clap", drop, {}, .83)
+    # 胸前自然拍手（4.5 cm 拍合 -> 13.5 cm 张开）应命中；低位黏滞微动（6.6 cm -> 9.3 cm）应拒判
+    natural_clap = [neutral_frame() for _ in range(5)]
+    for f, gap in zip(natural_clap, [.42, .045, .052, .135, .054]):
+        for side, sign in [("left", -1), ("right", 1)]:
+            f.devices[side + "_controller"].position = (sign * gap/2, 1.18, -.28)
+    assert _gesture_hit("clap", natural_clap, {}, .83)
+    stuck_clap = [neutral_frame() for _ in range(5)]
+    for f, gap in zip(stuck_clap, [.44, .074, .066, .082, .093]):
+        for side, sign in [("left", -1), ("right", 1)]:
+            f.devices[side + "_controller"].position = (sign * gap/2, 1.03, -.26)
+    assert not _gesture_hit("clap", stuck_clap, {}, .83)
     for f in frames[:3]:
         f.devices["left_controller"].position = (-.2, 1.3, -.6)
     assert _gesture_hit("point_forward_left", frames, {}, .83)
