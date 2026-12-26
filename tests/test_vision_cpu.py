@@ -1,7 +1,9 @@
 """视觉 CPU 优化的等价性和缓存生命周期。"""
+import sys
 import unittest
 from unittest import mock
 
+import cv2
 import numpy as np
 
 from tests import _bootstrap  # noqa: F401
@@ -10,6 +12,67 @@ from research.tools import wgc_capture
 
 
 class VisionCpuTests(unittest.TestCase):
+    def test_detector_writes_contiguous_tensor_without_changing_pixels(self):
+        detector = vision.OpenVinoLocalDetector(infer=lambda _: (), input_width=41, input_height=33)
+        rng = np.random.default_rng(7)
+        frame = rng.integers(0, 256, (61, 83, 3), dtype=np.uint8)[:, ::-1]
+        frame.flags.writeable = False
+        for layout in ("NCHW", "NHWC"):
+            detector._input_layout = layout
+            previous = None
+            for rgb in (frame, frame.astype(np.float64) * 0.123, np.zeros_like(frame)):
+                with self.subTest(layout=layout, dtype=rgb.dtype):
+                    resized = cv2.resize(rgb, (41, 33), interpolation=cv2.INTER_LINEAR)
+                    expected = resized.astype(np.float32) / 255.0
+                    if layout == "NCHW":
+                        expected = expected.transpose(2, 0, 1)
+                    actual = detector._preprocess(rgb)
+                    self.assertTrue(actual.flags.c_contiguous)
+                    self.assertEqual(actual.dtype, np.float32)
+                    np.testing.assert_array_equal(actual, expected[None])
+                    if previous is not None:
+                        self.assertIs(previous, actual)
+                    previous = actual
+
+    def test_numpy_resize_and_detector_buffers_are_independent(self):
+        # 没有 OpenCV/Pillow 的后备路径会给出浮点缩放结果，仍须先转 float32 再除。
+        a, b = (vision.OpenVinoLocalDetector(infer=lambda _: (), input_width=41, input_height=33)
+                for _ in range(2))
+        frame = np.arange(53 * 77 * 3, dtype=np.uint8).reshape(53, 77, 3)
+        resized = a._resize_bilinear(np, frame, 41, 33)
+        expected = (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+        with mock.patch.dict(sys.modules, {"cv2": None, "PIL": None}):
+            first = a._preprocess(frame)
+            second = b._preprocess(np.zeros_like(frame))
+        self.assertFalse(np.shares_memory(first, second))
+        np.testing.assert_array_equal(first, expected)
+
+    def test_stereo_points_match_two_stage_filter_in_original_order(self):
+        rng = np.random.default_rng(11)
+        for dtype in (np.float32, np.float64, np.int16):
+            disp = rng.uniform(-5, 80, (43, 79)).astype(dtype)[:, ::-1]
+            disp[0, :6] = [0, 1, 2, 4, 10, 20]
+            if np.issubdtype(dtype, np.floating):
+                disp[3, :3] = [np.nan, np.inf, -np.inf]
+            for step in (1, 2, 3):
+                with self.subTest(dtype=dtype, step=step):
+                    # 旧版先去掉无效视差，再按深度筛选，边界为 (0.5, 5.0]。
+                    d = disp[::step, ::step]
+                    v, u = np.mgrid[:43:step, :79:step]
+                    ok = np.isfinite(d) & (d > 1.0)
+                    z = 10.0 / d[ok]
+                    keep = (z > 0.5) & (z <= 5.0)
+                    z = z[keep]
+                    x = (u[ok][keep] - 39.75) * z / 100.0
+                    y = (v[ok][keep] - 21.0) * z / 100.0
+                    expected = np.column_stack([z, -x, -y]).astype(np.float32)
+                    actual = nav_mapping.stereo_points(
+                        None, None, disp=disp, step=step, fx=100.0, cx=39.75, cy=21.0,
+                        baseline_m=0.1, min_range_m=0.5, max_range_m=5.0,
+                    )
+                    self.assertEqual(actual.shape, expected.shape)
+                    self.assertEqual(actual.tobytes(), expected.tobytes())
+
     def test_worker_passes_original_frame_without_geometry(self):
         runtime = mock.Mock()
         worker = vision.VisionWorker(runtime, object(), clock=lambda: 1.0)

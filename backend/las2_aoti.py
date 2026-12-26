@@ -59,6 +59,9 @@ _ONEAPI_ENV_CACHE: dict[str, dict[str, str]] = {}
 
 # 后台按需构建状态（串行：同一时间只允许一个构建子进程）
 _BUILD_LOCK = threading.Lock()
+# 只缓存工具链探测结果，受 _BUILD_LOCK 保护。包、权重和构建进度仍逐次检查。
+_TOOLCHAIN_TTL_S = 30.0
+_TOOLCHAIN_CACHE: tuple[tuple[str | None, ...], float, bool] | None = None
 _BUILD_STATE: dict[str, Any] = {
     "state": "idle",       # idle / building / ready / failed
     "stage": None,         # env / loading / exporting / compiling / verifying / done
@@ -334,6 +337,21 @@ def aoti_toolchain_available() -> bool:
     return find_oneapi_setvars() is not None
 
 
+def _toolchain_available_locked(*, refresh: bool = False) -> bool:
+    """面板轮询复用探测结果，环境切换或主动构建立即复查，原地安装/卸载靠超时刷新。"""
+    global _TOOLCHAIN_CACHE
+    key = (os.getcwd(), *(os.environ.get(name) for name in (
+        "PATH", "PATHEXT", "NoDefaultCurrentDirectoryInExePath",
+        "NEKO_LAS_SKIP_ONEAPI", "LEVEL_ZERO_V1_SDK_PATH", "NEKO_ONEAPI_SETVARS", "ONEAPI_ROOT",
+    )))
+    cached = _TOOLCHAIN_CACHE
+    if not refresh and cached is not None and cached[0] == key and time.monotonic() < cached[1]:
+        return cached[2]
+    available = aoti_toolchain_available()
+    _TOOLCHAIN_CACHE = (key, time.monotonic() + _TOOLCHAIN_TTL_S, available)
+    return available
+
+
 def _capture_oneapi_env() -> dict[str, str]:
     if os.name != "nt" or os.environ.get("NEKO_LAS_SKIP_ONEAPI") == "1":
         return {}
@@ -446,7 +464,7 @@ def _build_view_locked(shape_hw: tuple[int, int] | None, *, ckpt_path: str | Non
     if st == "building" and not building:
         st = "ready" if info["valid"] else "failed"
     effective_state = "building" if building else ("ready" if info["valid"] else (st if st == "failed" else "idle"))
-    tc_ok = aoti_toolchain_available()
+    tc_ok = _toolchain_available_locked()
     disabled = os.environ.get("NEKO_LAS_DISABLE") == "1"
     return {
         "ready": bool(info["valid"]),
@@ -501,16 +519,14 @@ def las2_aoti_build_start(
     if not os.path.isfile(ckpt):
         st = las2_aoti_status((h, w), ckpt_path=ckpt)
         return {"ok": False, "reason": "ckpt_missing", "error": f"找不到权重文件：{ckpt}", "aoti": st}
-    if not aoti_toolchain_available():
-        st = las2_aoti_status((h, w), ckpt_path=ckpt)
-        return {
-            "ok": False,
-            "reason": "oneapi_toolchain_missing",
-            "error": "未找到 Intel oneAPI (setvars.bat / icx-cl + LevelZeroSDK)，无法编译 .pt2 加速包",
-            "aoti": st,
-        }
-
     with _BUILD_LOCK:
+        if not _toolchain_available_locked(refresh=True):
+            return {
+                "ok": False,
+                "reason": "oneapi_toolchain_missing",
+                "error": "未找到 Intel oneAPI (setvars.bat / icx-cl + LevelZeroSDK)，无法编译 .pt2 加速包",
+                "aoti": _build_view_locked((h, w), ckpt_path=ckpt),
+            }
         if _BUILD_STATE["state"] == "building" and _BUILD_THREAD is not None and _BUILD_THREAD.is_alive():
             st = _build_view_locked((h, w), ckpt_path=ckpt)
             return {"ok": True, "already_building": True, "aoti": st}

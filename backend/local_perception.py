@@ -523,6 +523,7 @@ class OpenVinoLocalDetector:
         self._opencv_net: Any | None = None
         self._input_name: Any | None = None
         self._input_layout = "NCHW"
+        self._input_tensor: Any | None = None
         self._runtime = "injected" if infer is not None else "none"
         # 保持历史注入适配器的来源命名空间稳定，同时在 status() 中单独暴露
         # 实际运行时。
@@ -1084,11 +1085,15 @@ class OpenVinoLocalDetector:
             # 三个都没有时的最后兜底：纯 numpy 抗混叠缩放。比 Pillow 慢得多，
             # 但仍然远好过最近邻——宁可掉帧，也不能让检测器瞎掉。
             resized = self._resize_bilinear(np, array, self._input_width, self._input_height)
-        tensor = resized.astype(np.float32) / 255.0
+        # observe 在 _infer_lock 内同步完成推理。每个检测器只保留一块输入，
+        # 将归一化结果直接写成连续布局，避免运行时再复制转置后的浮点图。
         if self._input_layout == "NCHW":
-            tensor = np.transpose(tensor, (2, 0, 1))[None, ...]
-        else:
-            tensor = tensor[None, ...]
+            resized = resized.transpose(2, 0, 1)
+        shape = (1, *resized.shape)
+        tensor = self._input_tensor
+        if tensor is None or tensor.shape != shape:
+            tensor = self._input_tensor = np.empty(shape, dtype=np.float32)
+        np.divide(resized, np.float32(255.0), out=tensor[0], dtype=np.float32)
         return tensor
 
     def _run_openvino(self, frame: Any) -> Any:

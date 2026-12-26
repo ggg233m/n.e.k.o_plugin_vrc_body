@@ -494,13 +494,18 @@ def stereo_points(left_gray: np.ndarray, right_gray: np.ndarray, *, fx: float, c
     d = disp[::step, ::step]
     v, u = _stereo_grid(disp.shape[0], disp.shape[1], step)
     ok = np.isfinite(d) & (d > 1.0)
-    z = fx * baseline_m / d[ok]
-    keep = np.isfinite(z) & (z > 0.0) & (z > min_range_m) & (z <= max_range_m)
-    z = z[keep]
-    x = (u[ok][keep] - cx) * z / fx
-    y = (v[ok][keep] - cy) * z / fx
-    pts = np.column_stack([z, -x, -y]).astype(np.float32)
-    valid = np.all(np.isfinite(pts), axis=1) & (pts[:, 0] > 0.0)
+    # 无效视差用安全分母占位，仍由 ok 排除。合并距离筛选后只取一次坐标，
+    # 保持原来的行序和投影精度，直接写入最终 float32 点云。
+    z = fx * baseline_m / np.where(ok, d, 1)
+    ok &= np.isfinite(z) & (z > 0.0) & (z > min_range_m) & (z <= max_range_m)
+    z = z[ok]
+    pts = np.empty((len(z), 3), dtype=np.float32)
+    pts[:, 0] = z
+    pts[:, 1] = -((u[ok] - cx) * z / fx)
+    pts[:, 2] = -((v[ok] - cy) * z / fx)
+    # 转成 float32 后仍可能溢出或下溢为零。逐列检查，避免按短行归约。
+    valid = (np.isfinite(pts[:, 0]) & (pts[:, 0] > 0.0)
+             & np.isfinite(pts[:, 1]) & np.isfinite(pts[:, 2]))
     return pts if bool(np.all(valid)) else pts[valid]
 
 
