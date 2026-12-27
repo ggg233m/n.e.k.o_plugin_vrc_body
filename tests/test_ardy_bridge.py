@@ -3082,11 +3082,14 @@ def test_build_chase_waypoints_local_cruising_curve_and_goal_decel():
     assert abs(wps_g[-2]["heading_delta"] - wps_g[-1]["heading_delta"]) < 1e-4
 
 
-def test_path_chase_sends_waypoints_heading_none_and_telescopes_yaw_handoff():
-    """端到端追目标链路：
-    1) motion-service 宣告 pcvr_path_waypoints=True 时发送 waypoints_local + waypoint_heading=False；
-    2) 过弯播放及跨段切入 idle 全程，累计 yaw_handoff_rad 与 align_theta 严格伸缩抵消（0° 漂移/跳变）；
-    3) 旧版 motion-service 未宣告 pcvr_path_waypoints 时自动退回常规速度路点。"""
+def _run_path_chase_yaw_telescoping_check(
+    *,
+    relax_open_straight: bool,
+    path_target: dict[str, Any],
+    expected_waypoint_heading: bool,
+    curve_delta_deg: float,
+) -> tuple[list[dict[str, Any]], float]:
+    """共享辅助：验证指定 waypoint_heading 模式下追目标路点载荷与跨段 yaw_handoff 严格伸缩连续性。"""
     from neko_anyadance_body.backend.ardy_bridge import _sample_anchor_yaw
 
     def _ry_mat(deg: float) -> list[list[float]]:
@@ -3094,7 +3097,7 @@ def test_path_chase_sends_waypoints_heading_none_and_telescopes_yaw_handoff():
         c, s = math.cos(r), math.sin(r)
         return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
 
-    def _curved_pose(start_x: float, start_z: float, start_deg: float, delta_deg: float, step_m: float):
+    def _pose_chunk(start_x: float, start_z: float, start_deg: float, delta_deg: float, step_m: float):
         eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         rots, roots, hdgs = [], [], []
         x, z = start_x, start_z
@@ -3120,7 +3123,7 @@ def test_path_chase_sends_waypoints_heading_none_and_telescopes_yaw_handoff():
     class _PathClient:
         def __init__(self, support_wp: bool):
             self.support_wp = support_wp
-            self.payloads: list[dict] = []
+            self.payloads: list[dict[str, Any]] = []
             self.seq = 0
             self.end_pose = (0.0, 0.0, 0.0)
 
@@ -3137,9 +3140,9 @@ def test_path_chase_sends_waypoints_heading_none_and_telescopes_yaw_handoff():
             self.seq += 1
             x0, z0, d0 = self.end_pose
             if payload.get("waypoints_local"):
-                pose = _curved_pose(x0, z0, d0, 36.0, 0.055)
+                pose = _pose_chunk(x0, z0, d0, curve_delta_deg, 0.055)
             else:
-                pose = _curved_pose(x0, z0, d0, 0.0, 0.0)
+                pose = _pose_chunk(x0, z0, d0, 0.0, 0.0)
             lp = pose["root_positions"][-1]
             lh = math.degrees(pose["root_heading"][-1])
             self.end_pose = (lp[0], lp[2], lh)
@@ -3158,33 +3161,31 @@ def test_path_chase_sends_waypoints_heading_none_and_telescopes_yaw_handoff():
             v_fwd_mps=1.30,
             nav_mode="walking",
             navigation=True,
-            path_target={
-                "path_id": 11,
-                "points_local": ((0.0, 0.0), (0.8, -0.12), (1.6, -0.45), (2.4, -0.95)),
-                "remaining_m": 4.2,
-                "reaches_goal": False,
-                "cruise_speed_mps": 1.30,
-            },
+            path_target=dict(path_target),
         )
     ]
     client = _PathClient(support_wp=True)
     bridge = ArdyMotionBridge(
-        ArdyRuntimeSettings(enabled=True, service_url="http://127.0.0.1:2346", living_idle=False),
+        ArdyRuntimeSettings(
+            enabled=True,
+            service_url="http://127.0.0.1:2346",
+            living_idle=False,
+            relax_open_straight_heading=relax_open_straight,
+        ),
         BodyProfile(),
         SafetyConfig(),
         client=client,  # type: ignore[arg-type]
         context_provider=lambda: ctx_box[0],
         clock=lambda: now[0],
     )
+    # 第一段（起步）：无论是否开启直路放松，起步段均保留朝向引导
     assert bridge.step_once_for_test() is True
     assert len(client.payloads) == 1
     p0 = client.payloads[0]
     assert p0["constraint_mode"] == "waypoints"
     assert p0["waypoint_heading"] is True
     assert isinstance(p0.get("waypoints_local"), list) and len(p0["waypoints_local"]) == 5
-    assert all("heading_delta" in w for w in p0["waypoints_local"])
 
-    # 激活播放并逐拍采样：累计 scheduler_yaw 必须与当前 align_theta 严格一致（世界系 0° 误差）
     f_start = bridge.latest_frame()
     assert f_start is not None
     assert bridge.is_path_chase_active() is True
@@ -3194,7 +3195,8 @@ def test_path_chase_sends_waypoints_heading_none_and_telescopes_yaw_handoff():
     assert cur0 is not None and cur0.frame_anchors
     base_diff = sched_yaw - cur0.frame_anchors[0][0]
 
-    for step_i in range(1, 35):
+    # 推进至预取窗，生成稳态续段并验证目标朝向选项（True 或 False）
+    for step_i in range(1, 24):
         now[0] += 0.05
         fr = bridge.latest_frame()
         assert fr is not None
@@ -3202,23 +3204,92 @@ def test_path_chase_sends_waypoints_heading_none_and_telescopes_yaw_handoff():
         el = now[0] - cur0.started_at
         expected_align = _sample_anchor_yaw(cur0.frame_anchors, el, cur0.fps)
         err = ((sched_yaw - expected_align - base_diff + math.pi) % (2.0 * math.pi)) - math.pi
-        assert abs(err) < 1e-4, f"step {step_i} yaw drift {math.degrees(err):.4f} deg"
+        assert abs(err) < 1e-4, f"chunk0 step {step_i} yaw drift {math.degrees(err):.4f} deg"
 
-    # 切回 idle 并接续下一段：跨段边界余量自动补齐，总偏航严格等于 +36°（0° 掉角）
+    assert bridge.step_once_for_test() is True
+    assert len(client.payloads) == 2
+    p1 = client.payloads[1]
+    assert p1["waypoint_heading"] is expected_waypoint_heading
+    # 无论开启还是关闭 waypoint_heading，root_indices 与 root_xz 路点结构保持一致
+    assert [w["frame"] for w in p1["waypoints_local"]] == [w["frame"] for w in p0["waypoints_local"]]
+
+    # 跨段切入第 2 段并继续验证逐帧与跨段偏航伸缩连续性
+    for step_i in range(24, 52):
+        now[0] += 0.05
+        fr = bridge.latest_frame()
+        assert fr is not None
+        sched_yaw += float(getattr(fr, "yaw_handoff_rad", 0.0) or 0.0)
+        cur_now = bridge._current_chunk
+        assert cur_now is not None and cur_now.frame_anchors and cur_now.started_at is not None
+        el = min(cur_now.duration_s, now[0] - cur_now.started_at)
+        expected_align = _sample_anchor_yaw(cur_now.frame_anchors, el, cur_now.fps)
+        err = ((sched_yaw - expected_align - base_diff + math.pi) % (2.0 * math.pi)) - math.pi
+        assert abs(err) < 1e-4, f"chunk1 step {step_i} yaw drift {math.degrees(err):.4f} deg"
+
+    # 切回 idle 并接续下一段：跨段边界余量自动补齐（0° 掉角、0° 跳变）
     ctx_box[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", navigation=True)
     assert bridge.step_once_for_test() is True
     now[0] += 0.50
     f_idle = bridge.latest_frame()
     assert f_idle is not None
     sched_yaw += float(getattr(f_idle, "yaw_handoff_rad", 0.0) or 0.0)
-    cur1 = bridge._current_chunk
-    assert cur1 is not None and cur1.frame_anchors
-    err_end = ((sched_yaw - cur1.frame_anchors[0][0] - base_diff + math.pi) % (2.0 * math.pi)) - math.pi
+    cur_end = bridge._current_chunk
+    assert cur_end is not None and cur_end.frame_anchors
+    err_end = ((sched_yaw - cur_end.frame_anchors[0][0] - base_diff + math.pi) % (2.0 * math.pi)) - math.pi
     assert abs(err_end) < 1e-4
-    assert abs(math.degrees(sched_yaw) - 36.0) < 0.5
+    expected_total_deg = math.degrees(cur_end.frame_anchors[0][0] - cur0.frame_anchors[0][0])
+    assert abs(math.degrees(sched_yaw) - expected_total_deg) < 0.5
+    return client.payloads, math.degrees(sched_yaw)
+
+
+def test_path_chase_sends_waypoints_heading_enabled_and_telescopes_yaw_handoff():
+    """朝向引导开启模式（弯道/默认）：
+    1) 发送 waypoints_local + waypoint_heading=True；
+    2) 弯道播放及跨段切入 idle 全程，累计 yaw_handoff_rad 与 align_theta 严格伸缩抵消（0° 漂移/跳变）；
+    3) 旧版 motion-service 未宣告 pcvr_path_waypoints 时自动退回常规速度路点。"""
+    payloads, total_deg = _run_path_chase_yaw_telescoping_check(
+        relax_open_straight=False,
+        path_target={
+            "path_id": 11,
+            "points_local": ((0.0, 0.0), (0.8, -0.12), (1.6, -0.45), (2.4, -0.95)),
+            "remaining_m": 4.2,
+            "reaches_goal": False,
+            "cruise_speed_mps": 1.30,
+        },
+        expected_waypoint_heading=True,
+        curve_delta_deg=36.0,
+    )
+    assert payloads[0]["waypoint_heading"] is True
+    assert payloads[1]["waypoint_heading"] is True
+    assert all("heading_delta" in w for w in payloads[0]["waypoints_local"])
+    assert total_deg > 45.0
 
     # 旧版 motion-service（pcvr_path_waypoints=False）自动退回常规速度路点
-    client_old = _PathClient(support_wp=False)
+    class _OldClient:
+        def __init__(self):
+            self.payloads: list[dict[str, Any]] = []
+
+        def health(self, timeout_s=None):
+            return {"ready": True, "pcvr_supported": True, "pcvr_path_waypoints": False}
+
+        def step(self, payload, timeout_s=None):
+            self.payloads.append(dict(payload))
+            eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            return {
+                "ok": True,
+                "seq": 1,
+                "fps": 20.0,
+                "frames": 40,
+                "generation_ms": 100.0,
+                "pose": {
+                    "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+                    "root_positions": [[0.0, 0.96, 0.05 * t] for t in range(40)],
+                    "root_heading": [0.0 for _ in range(40)],
+                    "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+                },
+            }
+
+    client_old = _OldClient()
     bridge_old = ArdyMotionBridge(
         ArdyRuntimeSettings(enabled=True, service_url="http://127.0.0.1:2346", living_idle=False),
         BodyProfile(),
@@ -3236,6 +3307,51 @@ def test_path_chase_sends_waypoints_heading_none_and_telescopes_yaw_handoff():
     assert "waypoints_local" not in client_old.payloads[0]
     assert bridge_old.latest_frame() is not None
     assert bridge_old.is_path_chase_active() is False
+
+
+def test_path_chase_open_straight_heading_disabled_and_telescopes_yaw_handoff():
+    """P2 朝向放松对照模式（开阔、已对正、非起步直路）：
+    1) 开启 relax_open_straight_heading 时，开阔直路稳态续段整段发送 waypoint_heading=False，
+       保持相同 root_indices/root_xz，且跨段 yaw_handoff 依然 0° 漂移/跳变；
+    2) 遇到弯道、窄道或抵近终点时立即恢复 waypoint_heading=True，并保留 1 段稳定恢复迟滞。"""
+    payloads, total_deg = _run_path_chase_yaw_telescoping_check(
+        relax_open_straight=True,
+        path_target={
+            "goal_id": 7,
+            "path_id": 12,
+            "points_local": ((0.0, 0.0), (1.2, 0.0), (2.4, 0.0), (3.6, 0.0)),
+            "remaining_m": 4.5,
+            "reaches_goal": False,
+            "lookahead_err_rad": 0.03,
+            "clearance_m": (2.8, 2.2, 2.2),
+            "avoid_bias_ema": 0.02,
+            "cruise_speed_mps": 1.30,
+        },
+        expected_waypoint_heading=False,
+        curve_delta_deg=8.0,
+    )
+    assert payloads[0]["waypoint_heading"] is True
+    assert payloads[1]["waypoint_heading"] is False
+    assert total_deg > 8.0
+
+    # 窄道或弯道场景下即使开关开启，也必须保持 waypoint_heading=True
+    narrow_payloads, _ = _run_path_chase_yaw_telescoping_check(
+        relax_open_straight=True,
+        path_target={
+            "goal_id": 8,
+            "path_id": 13,
+            "points_local": ((0.0, 0.0), (1.2, 0.0), (2.4, 0.0), (3.6, 0.0)),
+            "remaining_m": 4.5,
+            "reaches_goal": False,
+            "lookahead_err_rad": 0.03,
+            "clearance_m": (2.2, 0.75, 2.2),  # 左侧窄道 < 1.2 m
+            "avoid_bias_ema": 0.02,
+            "cruise_speed_mps": 1.30,
+        },
+        expected_waypoint_heading=True,
+        curve_delta_deg=4.0,
+    )
+    assert narrow_payloads[1]["waypoint_heading"] is True
 
 
 def test_service_path_chase_defers_open_loop_turn_and_tracks_curved_lateral_vel_drive(tmp_path):

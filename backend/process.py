@@ -824,6 +824,13 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.service.navmesh_act(value)
             elif self.path == "/worldmodel/navmesh/cancel":
                 result = self.server.service.navmesh_cancel(soft=value.get("soft") is True)
+            elif self.path == "/worldmodel/navmesh/locomotion_mode":
+                if value.get("mode") is not None:
+                    result = self.server.service.set_navmesh_locomotion_mode(str(value.get("mode")))
+                else:
+                    result = {"ok": True, **self.server.service.navmesh_locomotion_status()}
+            elif self.path == "/worldmodel/navmesh/locomotion_rollback":
+                result = self.server.service.rollback_navmesh_locomotion()
             elif self.path == "/worldmodel/navmesh/recover":
                 result = self.server.service.navmesh_recover_tracking(
                     mode=str(value.get("mode") or "auto"),

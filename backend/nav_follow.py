@@ -141,7 +141,8 @@ class FollowConfig:
     max_speed: float = 1.0          # OSC 前进量上限（0..1）
     slow_speed: float = 0.4
     speed_scale: float = 1.0        # 全局速度倍率（explore 慢逛可设 < 1.0，goto 默认 1.0）
-    min_forward: float = 0.28       # 抵近目标/降速时的最低前进轴下限（~0.80 m/s → ARDY ~0.96 m/s，避开 0.10 死区与 <0.25 m/s 提前刹车）
+    min_forward: float = 0.28       # 巡航段最低前进轴下限（~0.80 m/s → ARDY ~0.96 m/s，避开 0.10 死区与 <0.25 m/s 提前刹车）
+    approach_floor_remain_m: float = 0.0  # >0 时仅在 remain > 该距离的巡航段施加 min_forward，抵近终点段放开以便制动
     max_turn_rate: float = math.radians(65.0)   # rad/s（自然迈步转身速率，避免 90°/s 甩脚外八）
     turn_in_place_rad: float = math.radians(50.0)
     turn_exit_rad: float = math.radians(22.0)   # 原地转向滞回退出角：转正到 <=22° 再起走，杜绝 50° 边界抖动切段
@@ -157,7 +158,13 @@ class PathFollower:
     ``turn_rate`` 是期望偏航角速度（rad/s，逆时针为正）。不发命令、不读栅格，
     只吃 ``NavGrid.plan`` 的路径合约——执行层自己决定怎么变成 OSC/HMD。"""
 
-    def __init__(self, waypoints: Sequence[Sequence[float]], cfg: FollowConfig | None = None) -> None:
+    def __init__(
+        self,
+        waypoints: Sequence[Sequence[float]],
+        cfg: FollowConfig | None = None,
+        *,
+        turning_in_place: bool = False,
+    ) -> None:
         self.cfg = cfg or FollowConfig()
         self.path = np.asarray(waypoints, float).reshape(-1, 2)
         if len(self.path) < 1:
@@ -166,7 +173,7 @@ class PathFollower:
         self._seg_len = np.hypot(seg[:, 0], seg[:, 1]) if len(seg) else np.zeros(0)
         self._cum = np.concatenate([[0.0], np.cumsum(self._seg_len)])
         self._progress = 0.0        # 沿路径弧长，只增不减，防止回头
-        self._turning_in_place = False
+        self._turning_in_place = bool(turning_in_place)
         self.path_id: int = next(_PATH_ID_COUNTER)
 
     @property
@@ -312,21 +319,24 @@ class PathFollower:
                     "reason": est.get("reason", "localization_unknown")}
         p = np.asarray(est["xy"], float)
         sigma = float(est.get("sigma_m", 0.0))
-        if float(np.hypot(*(self.path[-1] - p))) <= cfg.goal_tol_m:
+        dist_to_goal = float(np.hypot(*(self.path[-1] - p)))
+        if dist_to_goal <= cfg.goal_tol_m:
             self._turning_in_place = False
-            return {"state": "arrived", "forward": 0.0, "turn_rate": 0.0, "reason": "goal_reached"}
+            return {"state": "arrived", "forward": 0.0, "turn_rate": 0.0, "reason": "goal_reached",
+                    "dist_to_goal_m": dist_to_goal, "remaining_m": 0.0}
         if sigma > cfg.stop_sigma_m:
             self._turning_in_place = False
             return {"state": "wait_localization", "forward": 0.0, "turn_rate": cfg.scan_turn_rate,
-                    "reason": "localization_uncertain", "sigma_m": sigma}
+                    "reason": "localization_uncertain", "sigma_m": sigma, "dist_to_goal_m": dist_to_goal}
         s, lateral = self._project(p, window_fwd=6.0 if self._progress == 0.0 else 3.0)
         self._progress = max(self._progress, s)
         if lateral > cfg.off_path_m:
             self._turning_in_place = False
             return {"state": "replan", "forward": 0.0, "turn_rate": 0.0, "reason": "off_path",
-                    "lateral_m": lateral}
+                    "lateral_m": lateral, "dist_to_goal_m": dist_to_goal}
         target = self._point_at(self._progress + cfg.lookahead_m)
         err = wrap(math.atan2(target[1] - p[1], target[0] - p[0]) - float(est["theta"]))
+        remain = max(0.0, self.length_m - self._progress)
         # 角速度按 pure pursuit 曲率 2·sin(α)/L 换算，再限幅。
         turn = float(np.clip(2.0 * math.sin(err) / cfg.lookahead_m * cfg.max_speed,
                              -cfg.max_turn_rate, cfg.max_turn_rate))
@@ -336,18 +346,21 @@ class PathFollower:
             self._turning_in_place = False
         if self._turning_in_place:
             return {"state": "turning", "forward": 0.0, "turn_rate": math.copysign(cfg.max_turn_rate, err),
-                    "reason": "heading_error", "sigma_m": sigma}
+                    "reason": "heading_error", "sigma_m": sigma, "dist_to_goal_m": dist_to_goal,
+                    "remaining_m": remain, "lookahead_err_rad": float(err)}
         scale = float(np.clip(cfg.speed_scale, 0.1, 1.5)) if math.isfinite(cfg.speed_scale) else 1.0
         cruise = min(1.0, cfg.max_speed * scale)
-        approach_floor = min(cruise, max(0.0, float(cfg.min_forward)))
+        floor_min_remain = max(0.0, float(getattr(cfg, "approach_floor_remain_m", 0.0) or 0.0))
+        in_cruise_floor = (floor_min_remain <= 0.0) or (remain > floor_min_remain)
+        approach_floor = min(cruise, max(0.0, float(cfg.min_forward))) if in_cruise_floor else 0.0
         if sigma > cfg.slow_sigma_m:
             speed = min(cruise, max(approach_floor, cfg.slow_speed * scale))
         else:
             speed = cruise
         speed *= max(0.3, math.cos(err))
-        remain = self.length_m - self._progress
         speed = min(speed, max(approach_floor, remain / 1.0))
         speed = max(approach_floor, speed)
         return {"state": "following", "forward": float(speed), "turn_rate": turn,
                 "reason": "ok", "sigma_m": sigma, "lateral_m": lateral,
-                "progress_m": self._progress}
+                "progress_m": self._progress, "dist_to_goal_m": dist_to_goal,
+                "remaining_m": remain, "lookahead_err_rad": float(err)}

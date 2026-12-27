@@ -294,6 +294,11 @@ NAVMESH_ONLINE_KEYS: dict[str, tuple[type, float, float]] = {
     # 单帧双目近距渐变减速 + 轻柔侧向避障（防长距离 SLAM 漂移时 4 m/s 满速撞墙）。
     "local_avoid": (bool, 0, 1),
     "stop_min_pts": (int, 1, 100000),
+    # 自身手部/前臂/躯干点云剔除（复用同帧 OpenVR 手柄与髋/头显位姿，防止挥手/摆臂/低头胸口误触发近障与建图）。
+    "self_hand_cull": (bool, 0, 1),
+    "self_hand_radius_m": (float, 0.04, 0.35),
+    "self_forearm_radius_m": (float, 0.03, 0.25),
+    "self_torso_radius_m": (float, 0.0, 0.35),
     "radius_m": (float, 0.05, 2.0),
     "move_hold_ms": (int, 100, 5000),
     "record_max_mb": (float, 1.0, 100000.0),

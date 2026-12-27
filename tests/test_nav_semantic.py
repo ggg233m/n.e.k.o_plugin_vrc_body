@@ -5339,7 +5339,14 @@ def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, c
     f1_orig = ann_v["frontiers"][0]["goal_xy_m"]
     nav._kf_poses_snap = {k: (x + 1.5, y - 0.5, yaw) for k, (x, y, yaw) in nav._kf_poses_snap.items()}
     got_calls: list[tuple[float, float]] = []
-    nav.goto = lambda gx, gy: (got_calls.append((gx, gy)), {"ok": True, "goal_xy_m": [gx, gy]})[1]  # type: ignore[method-assign]
+
+    def record_frontier_goal(gx: float, gy: float, *, _goal_kind: str):
+        # 前沿导航必须保留来源，不能被普通定点移动的控制器接管。
+        assert _goal_kind == "frontier"
+        got_calls.append((gx, gy))
+        return {"ok": True, "goal_xy_m": [gx, gy]}
+
+    monkeypatch.setattr(nav, "goto", record_frontier_goal)
     r_bad = nav.goto_frontier("F99")
     assert r_bad["ok"] is False and r_bad["reason"] == "frontier_not_found"
     r_ok = nav.goto_frontier("1")

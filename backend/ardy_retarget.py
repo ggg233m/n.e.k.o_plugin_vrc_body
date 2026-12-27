@@ -799,6 +799,17 @@ class ArdyRetargeter:
             canonical_pos = _CANONICAL_FBT_POSITIONS[dev] * profile_scale
             self._fbt_mount_offsets[dev] = canonical_pos - rest_pos
 
+        # 在追踪器的局部系内保存脚跟、前掌及髋关节。脚跟用踝关节在静止地面上的投影估计。
+        self.sole_offsets: dict[str, tuple[Vec3, Vec3]] = {}
+        for name, toe in (("left_foot", _IDX_LEFT_TOE), ("right_foot", _IDX_RIGHT_TOE)):
+            ankle = _DEVICE_JOINT_INDEX[name]
+            heel_offset = -self._fbt_mount_offsets[name]
+            heel_offset[1] -= rest_joints[ankle, 1] * self._scale
+            toe_offset = (_R_180_Y @ (rest_joints[toe] - rest_joints[ankle])) * self._scale
+            toe_offset -= self._fbt_mount_offsets[name]
+            self.sole_offsets[name] = (tuple(heel_offset.tolist()), tuple(toe_offset.tolist()))
+        self.hip_joint_offset: Vec3 = tuple((-self._fbt_mount_offsets["hip"]).tolist())
+
     def _extract_device_anchors_single(
         self, joints_27: np.ndarray, global_rots: np.ndarray,
     ) -> dict[str, np.ndarray]:

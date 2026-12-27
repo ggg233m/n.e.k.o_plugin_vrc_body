@@ -2332,6 +2332,81 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     return out[:limit]
 
 
+def _point_to_polyline_dist_m(pt: np.ndarray, poly: np.ndarray) -> float:
+    """点到 2D 折线的最短欧氏距离（米）。"""
+    if len(poly) == 0:
+        return math.inf
+    if len(poly) == 1:
+        return float(math.hypot(float(pt[0] - poly[0, 0]), float(pt[1] - poly[0, 1])))
+    a = poly[:-1]
+    b = poly[1:]
+    ab = b - a
+    ab_len2 = np.einsum("ij,ij->i", ab, ab)
+    ap = pt - a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(ab_len2 > 1e-12, np.einsum("ij,ij->i", ap, ab) / ab_len2, 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    proj = a + t[:, None] * ab
+    d2 = np.einsum("ij,ij->i", pt - proj, pt - proj)
+    return float(math.sqrt(max(0.0, float(np.min(d2)))))
+
+
+def _sample_follower_ahead(follower: Any, start_s: float, horizon_m: float, step_m: float = 0.25) -> list[np.ndarray]:
+    """沿 PathFollower 从 start_s 起向前采样 horizon_m 内的 2D 点列。"""
+    length = float(getattr(follower, "length_m", 0.0) or 0.0)
+    point_at = getattr(follower, "_point_at", None)
+    if not callable(point_at):
+        return []
+    s0 = max(0.0, min(length, float(start_s)))
+    s1 = max(s0, min(length, s0 + max(0.25, float(horizon_m))))
+    pts: list[np.ndarray] = [np.asarray(point_at(s0), dtype=float)]
+    s = s0 + step_m
+    while s < s1 - 1e-6:
+        pts.append(np.asarray(point_at(s), dtype=float))
+        s += step_m
+    if s1 > s0 + 1e-6:
+        pts.append(np.asarray(point_at(s1), dtype=float))
+    return pts
+
+
+def _paths_equivalent_ahead(
+    prev_follower: Any,
+    new_follower: Any,
+    *,
+    horizon_m: float = 3.6,
+    tol_m: float = 0.28,
+) -> bool:
+    """判断常规地图刷新产生的新路径在未来 horizon_m 内是否仍与旧路径几何重合（<= tol_m）。
+
+    仅比较终点与前方视距内的对称折线距离：真正绕新障碍（侧移 > 0.28 m）或终点改道时返回 False，
+    让 ARDY 立刻换道；常规关键帧栅格微抖（0–15 cm）时返回 True 以保持 path_id 稳定不断步。
+    """
+    prev_path = getattr(prev_follower, "path", None)
+    new_path = getattr(new_follower, "path", None)
+    if prev_path is None or new_path is None or len(prev_path) < 1 or len(new_path) < 1:
+        return False
+    prev_arr = np.asarray(prev_path, dtype=float).reshape(-1, 2)
+    new_arr = np.asarray(new_path, dtype=float).reshape(-1, 2)
+    if float(math.hypot(float(prev_arr[-1, 0] - new_arr[-1, 0]), float(prev_arr[-1, 1] - new_arr[-1, 1]))) > tol_m:
+        return False
+    prev_prog = float(getattr(prev_follower, "_progress", 0.0) or 0.0)
+    prev_start_s = max(0.0, prev_prog - 0.5)
+    prev_rem_pts = _sample_follower_ahead(prev_follower, prev_start_s, max(horizon_m + 1.0, float(getattr(prev_follower, "length_m", 0.0) or 0.0) - prev_start_s))
+    prev_rem_poly = np.asarray(prev_rem_pts, dtype=float).reshape(-1, 2) if prev_rem_pts else prev_arr
+    new_pts = _sample_follower_ahead(new_follower, 0.0, horizon_m)
+    if not new_pts:
+        return False
+    for pt in new_pts:
+        if _point_to_polyline_dist_m(pt, prev_rem_poly) > tol_m:
+            return False
+    # 反向抽查旧路径前方是否被新路径绕开（防止新路径拐大弯而首尾恰好相近）
+    prev_ahead_pts = _sample_follower_ahead(prev_follower, prev_prog, horizon_m)
+    for pt in prev_ahead_pts:
+        if _point_to_polyline_dist_m(pt, new_arr) > tol_m:
+            return False
+    return True
+
+
 class NavSession:
     """增量地图上的"去某处 / 探索"会话：每次地图更新（新关键帧或回环）都重新栅格化、
     重新规划、换一个新的跟随器。
@@ -2457,7 +2532,11 @@ class NavSession:
         self._route_anchors: list[Any] = []                 # 多航点路线的有序锚点链（含终点）
         self._route_req: list[tuple[float, float]] | None = None
         self._gen = 0               # 意图（goto/explore/cancel/到达）每变一次 +1；过期的规划结果丢弃
+        self._applied_gen = -1      # 最近一次 apply 成功提交的意图代数，用于识别同目标常规刷新
         self._awaiting = False      # 已请求异步重规划、结果还没回来
+        self._arriving = False      # 两阶段到达：已进入容差，等待停稳确认后再清目标
+        self._turning_in_place = False  # 跨异步重规划保留原地转向滞回（即使 follower 暂置为 None）
+        self.defer_goto_arrival = False  # 由在线层按需置位，保持 step(est, local_stop=...) 两参签名兼容测试桩
         self.follower: Any = None
         self.contract: Any = None
         self.last: dict[str, Any] = {}
@@ -2509,6 +2588,8 @@ class NavSession:
         self._route_req = None
         self._gen += 1
         self._awaiting = mode in ("goto", "explore")
+        self._arriving = False
+        self._turning_in_place = False
         self._reset_stall(reset_budget=True)
         self._set_blocks([])
         self._exp_target_since = None
@@ -3253,8 +3334,15 @@ class NavSession:
             fcfg = self.follow_cfg
             if mode == "explore" and abs(self.explore_speed_scale - 1.0) > 1e-6:
                 fcfg = _dc_replace(fcfg or FollowConfig(), speed_scale=self.explore_speed_scale)
-            elif mode == "goto" and abs(self.goto_speed_scale - 1.0) > 1e-6:
-                fcfg = _dc_replace(fcfg or FollowConfig(), speed_scale=self.goto_speed_scale)
+            elif mode == "goto":
+                base_cfg = fcfg or FollowConfig()
+                # P0: 将 0.28 最低前进轴限制在巡航段（remain > 0.80 m），抵近终点段允许提前平稳制动。
+                repl: dict[str, Any] = {}
+                if abs(self.goto_speed_scale - 1.0) > 1e-6:
+                    repl["speed_scale"] = self.goto_speed_scale
+                if float(getattr(base_cfg, "approach_floor_remain_m", 0.0) or 0.0) <= 0.0:
+                    repl["approach_floor_remain_m"] = 0.80
+                fcfg = _dc_replace(base_cfg, **repl) if repl else base_cfg
             res["follower"] = PathFollower(c.waypoints_xy_m, fcfg)
         return res
 
@@ -3288,7 +3376,38 @@ class NavSession:
             now_bl = float(self._clock())
             for pt in bl_add:
                 self._blacklist_frontier(pt, now_bl)
-        self.mode, self._anchor, self.follower = res["mode"], res["anchor"], res["follower"]
+        prev_mode = self.mode
+        prev_follower = self.follower
+        new_follower = res["follower"]
+        # 同一 goto 目标在常规关键帧建图刷新时，若新旧 A* 路径在未来 3.6 m 视距内仍重合（<= 0.28 m），
+        # 沿用原 path_id（仍换上最新路点几何），避免每 0.4 s 误触发 ARDY path_replanned 步中强切导致一瘸一拐。
+        if (
+            prev_mode == "goto"
+            and res["mode"] == "goto"
+            and int(res["gen"]) == self._applied_gen
+            and prev_follower is not None
+            and new_follower is not None
+            and _paths_equivalent_ahead(prev_follower, new_follower)
+        ):
+            new_follower.path_id = prev_follower.path_id
+        self._applied_gen = int(res["gen"])
+        # 同一目标重规划（gen 未变，含异步重规划期间 follower 暂为 None）重建跟随器时保留原地转向滞回状态，
+        # 避免 53°→49°→45° 重规划瞬间清掉 _turning_in_place 导致未对正就误起步。
+        was_turning_in_place = bool(
+            self._turning_in_place
+            or (prev_follower is not None and bool(getattr(prev_follower, "_turning_in_place", False)))
+        )
+        if (
+            prev_mode == "goto"
+            and res["mode"] == "goto"
+            and new_follower is not None
+            and was_turning_in_place
+        ):
+            new_follower._turning_in_place = True
+            self._turning_in_place = True
+        elif res["mode"] != "goto":
+            self._turning_in_place = False
+        self.mode, self._anchor, self.follower = res["mode"], res["anchor"], new_follower
         if res["mode"] == "explore" and res["anchor"] is not None:
             if res.get("exp_target_reset"):
                 self._exp_target_since = max(float(self._clock()), self._pause_until)
@@ -3607,7 +3726,64 @@ class NavSession:
         rate = getattr(self.follow_cfg, "scan_turn_rate", None)
         return float(rate) if rate else math.radians(30.0)
 
-    def step(self, est: dict[str, Any], *, local_stop: bool = False) -> dict[str, Any]:
+    def confirm_arrival(self) -> None:
+        """两阶段到达确认停稳后清空目标并切回 idle。"""
+        self._arriving = False
+        if self.mode == "goto":
+            self._intent("idle")
+
+    def abort_unconfirmed_arrival(self) -> None:
+        """到达停稳确认超时后保持停止并清空当前目标（不发 arrived）。"""
+        self._arriving = False
+        if self.mode == "goto":
+            self._intent("idle")
+
+    def verify_short_path(
+        self,
+        here_xy: tuple[float, float],
+        goal_xy: tuple[float, float],
+        *,
+        max_dist_m: float = 0.75,
+        min_clearance_m: float = 0.22,
+    ) -> tuple[bool, str | None]:
+        """验证距终点极近（如 0.325 m 避障后短步）时是否存在已建图确认安全的短直达走廊。"""
+        ng = self.ng
+        if ng is None:
+            return False, "no_map_grid"
+        dx = float(goal_xy[0]) - float(here_xy[0])
+        dy = float(goal_xy[1]) - float(here_xy[1])
+        dist = math.hypot(dx, dy)
+        if not math.isfinite(dist) or dist > max_dist_m:
+            return False, "short_path_too_long"
+        if dist <= 1e-4:
+            return True, None
+        step = max(0.03, float(ng.meta.cell_world_m) * 0.45)
+        n_steps = max(2, int(math.ceil(dist / step)))
+        clr = getattr(ng, "clearance", None)
+        center = getattr(ng, "center", None)
+        for i in range(1, n_steps + 1):
+            u = i / n_steps
+            pt = (float(here_xy[0]) + dx * u, float(here_xy[1]) + dy * u)
+            rc = ng.to_cell(pt)
+            if not ng.inside(rc):
+                return False, "short_path_outside_grid"
+            cell_v = int(ng.grid[rc])
+            if cell_v == OCC:
+                return False, "short_path_obstacle"
+            if cell_v != FREE:
+                if center is None or not bool(center[rc]):
+                    return False, "short_path_unknown"
+            if clr is not None and float(clr[rc]) < min_clearance_m:
+                return False, "short_path_too_narrow"
+        return True, None
+
+    def step(
+        self,
+        est: dict[str, Any],
+        *,
+        local_stop: bool = False,
+        defer_arrival: bool = False,
+    ) -> dict[str, Any]:
         idle = {"forward": 0.0, "turn_rate": 0.0}
         # 记下这次的位置与朝向：卡住时 _mark_blocked 要把"过不去"落到具体格上。
         xy = est.get("xy")
@@ -3647,6 +3823,7 @@ class NavSession:
             return self._stall_scan(est, "blocked", why, idle) or {
                 "state": "blocked", "reason": why, **idle}
         out = self.follower.step(est, local_stop=local_stop)
+        self._turning_in_place = bool(getattr(self.follower, "_turning_in_place", False))
         if out["state"] == "replan":
             self._local_turn_since = None
             self._local_turn_sign = 0.0
@@ -3771,7 +3948,27 @@ class NavSession:
                     self._pause_until = now + float(self.explore_pause_s)
                 self._need_update(est)
                 return {**out, "state": "frontier_reached"}
+            if (defer_arrival or self.defer_goto_arrival) and self.mode == "goto":
+                # P0 两阶段到达：先保留目标并进入收步，等待停稳确认后再清目标并发 arrived。
+                self._arriving = True
+                return {
+                    **out,
+                    "state": "arriving",
+                    "forward": 0.0,
+                    "turn_rate": 0.0,
+                    "reason": "entering_goal_tol",
+                }
             self._intent("idle")
+        elif self._arriving and self.mode == "goto":
+            # 离开目标容差时先重新验证短路径，避免反复盲目补步。
+            self._arriving = False
+            self._need_update(est)
+            return {
+                "state": "wait_map",
+                "reason": "replan_after_leave_tol",
+                "forward": 0.0,
+                "turn_rate": 0.0,
+            }
         return out
 
 

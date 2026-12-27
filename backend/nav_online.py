@@ -33,6 +33,7 @@ import contextlib
 import copy
 import ctypes
 import inspect
+import itertools
 import json
 import math
 import os
@@ -56,6 +57,16 @@ import numpy as np
 # Pacer 用绝对截止点 + time.sleep（高精度 waitable timer，不受 tick 影响）+ 1.5 ms
 # 自旋收尾，实测 |err|p99 = 0.014 ms、spin_frac 2.32%。详见 backend/pacing.py。
 from .nav_grid import FREE, OCC, UNK
+from .locomotion import (
+    ArrivalConfirmationTracker,
+    CRUISE_FLOOR_MIN_REMAIN_M,
+    CRUISE_MIN_FORWARD_AXIS,
+    MotionFeedbackSample,
+    NAV_INTENT_TTL_S,
+    NavLocomotionSnapshot,
+    VRC_DEFAULT_FWD_MAX_MPS,
+    vrc_axis_to_speed_mps,
+)
 
 # 视觉历史帧间隔唯一真源（research/tools 是训练/推理共用目录）。
 # 直接 import 而不是重复字面量：训练侧改 0.2 → 这里自动跟随，避免两边漂移。
@@ -239,6 +250,12 @@ class OnlineNavConfig:
     move_hold_ms: int = 400
     stop_ahead_m: float = 0.7        # 世界米；近距急停检测区（低速下限）
     stop_min_pts: int = 40
+    # 自身手部/前臂/躯干胸口点云剔除（追踪米）：用同帧 OpenVR 手柄与髋/头显位姿构造紧凑胶囊体，
+    # 剔除摆臂、挥手、胸前手势及低头看到自身领口/胸口引发的假近障与幽灵障碍建图；不扩大 min_range_m，不影响贴墙急停。
+    self_hand_cull: bool = True
+    self_hand_radius_m: float = 0.18
+    self_forearm_radius_m: float = 0.15
+    self_torso_radius_m: float = 0.25
     # 基于单帧双目深度（1–4 cm 精度，无全局漂移）的动态速度衰减 + 轻柔侧向避障
     local_avoid: bool = True
     cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
@@ -1584,6 +1601,70 @@ class OpenVRSensors:
                         "T": [[round(float(m[a][b]), 4) for b in range(4)] for a in range(3)]})
         return out
 
+    def self_hand_capsules(
+        self,
+        *,
+        hand_radius_m: float = 0.18,
+        forearm_radius_m: float = 0.15,
+        torso_radius_m: float = 0.25,
+    ) -> tuple[_SelfCapsule, ...]:
+        """复用本拍 ``hmd_rotation()`` 刚填好的 ``_poses``，提取有效手柄与髋部构造左眼 base 系自身剔除胶囊体。
+
+        不重新调用 ``getDeviceToAbsoluteTrackingPose``，不查字符串属性，开销 < 35 µs。
+        """
+        vr, sys_ = self._vr, self._system
+        poses = self._poses
+        if vr is None or sys_ is None or poses is None:
+            return ()
+        hmd_idx = int(getattr(vr, "k_unTrackedDeviceIndex_Hmd", 0))
+        if not (0 <= hmd_idx < len(poses)):
+            return ()
+        hmd_pose = poses[hmd_idx]
+        if not hmd_pose.bPoseIsValid:
+            return ()
+        hm = hmd_pose.mDeviceToAbsoluteTracking
+        r_hmd = np.array([[float(hm[a][b]) for b in range(3)] for a in range(3)], dtype=np.float64)
+        p_hmd = np.array([float(hm[0][3]), float(hm[1][3]), float(hm[2][3])], dtype=np.float64)
+        ctrl_cls = int(getattr(vr, "TrackedDeviceClass_Controller", 2))
+        tracker_cls = int(getattr(vr, "TrackedDeviceClass_GenericTracker", 3))
+        ctrls: list[tuple[np.ndarray, int]] = []
+        hip_pos: np.ndarray | None = None
+        best_hip_err = math.inf
+        for i in range(len(poses)):
+            if i == hmd_idx or not sys_.isTrackedDeviceConnected(i):
+                continue
+            dev_cls = int(sys_.getTrackedDeviceClass(i))
+            if dev_cls not in (ctrl_cls, tracker_cls):
+                continue
+            pose = poses[i]
+            if not pose.bPoseIsValid:
+                continue
+            m = pose.mDeviceToAbsoluteTracking
+            p_dev = np.array([float(m[0][3]), float(m[1][3]), float(m[2][3])], dtype=np.float64)
+            if dev_cls == ctrl_cls:
+                role = int(sys_.getControllerRoleForTrackedDeviceIndex(i))
+                ctrls.append((p_dev, role))
+            elif torso_radius_m > 0.0:
+                dy = float(p_hmd[1] - p_dev[1])
+                dh = float(math.hypot(float(p_dev[0] - p_hmd[0]), float(p_dev[2] - p_hmd[2])))
+                if 0.20 <= dy <= 0.78 and dh <= 0.40:
+                    err = abs(dy - 0.45) + 0.5 * dh
+                    if err < best_hip_err:
+                        best_hip_err = err
+                        hip_pos = p_dev
+        if not ctrls and torso_radius_m <= 0.0:
+            return ()
+        return build_self_hand_capsules_from_poses(
+            r_hmd,
+            p_hmd,
+            ctrls,
+            baseline_m=float(self.baseline_m),
+            hand_radius_m=float(hand_radius_m),
+            forearm_radius_m=float(forearm_radius_m),
+            torso_radius_m=float(torso_radius_m),
+            hip_pos=hip_pos,
+        )
+
     def is_dashboard_visible(self) -> bool:
         """检测 SteamVR Dashboard 悬浮菜单是否正在显示（避免把悬浮窗当成眼前 1 m 实体墙建进地图）。"""
         ov = self._overlay
@@ -1621,6 +1702,217 @@ class OpenVRSensors:
 
 
 _CorridorCoords = tuple[np.ndarray, np.ndarray, np.ndarray]
+_SelfCapsule = (
+    tuple[tuple[float, float, float], tuple[float, float, float], float]
+    | tuple[tuple[float, float, float], tuple[float, float, float], float, str]
+)
+
+
+def build_self_hand_capsules_from_poses(
+    r_hmd: np.ndarray,
+    p_hmd: np.ndarray,
+    controllers: Sequence[tuple[np.ndarray, int]],
+    *,
+    baseline_m: float = 0.0,
+    hand_radius_m: float = 0.18,
+    forearm_radius_m: float = 0.15,
+    torso_radius_m: float = 0.0,
+    hip_pos: np.ndarray | None = None,
+    max_reach_m: float = 1.25,
+) -> tuple[_SelfCapsule, ...]:
+    """从 OpenVR 站立系（+X 右 +Y 上 -Z 前，追踪米）HMD、手柄与可选髋部位置构造左眼 base 系紧凑剔除胶囊体。
+
+    仅依赖 3D 位置（不受 Index/Quest/虚拟手柄握把倾角影响）；双目点云与 OpenVR 追踪位姿同属追踪米，
+    因此对任意 avatar 身高缩放（world_scale）自动 1:1 对齐。
+    """
+    r_arr = np.asarray(r_hmd, dtype=np.float64)
+    p_arr = np.asarray(p_hmd, dtype=np.float64)
+    if r_arr.shape != (3, 3) or p_arr.shape != (3,):
+        return ()
+    if not (np.all(np.isfinite(r_arr)) and np.all(np.isfinite(p_arr))):
+        return ()
+    hand_r = float(hand_radius_m)
+    forearm_r = float(forearm_radius_m)
+    torso_r = float(torso_radius_m)
+    reach_lim = float(max_reach_m)
+    if not (
+        math.isfinite(hand_r)
+        and hand_r > 0.0
+        and math.isfinite(forearm_r)
+        and forearm_r >= 0.0
+        and math.isfinite(torso_r)
+        and torso_r >= 0.0
+    ):
+        return ()
+    up_s = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    fwd_raw = np.array([-r_arr[0, 2], 0.0, -r_arr[2, 2]], dtype=np.float64)
+    fwd_n = float(np.linalg.norm(fwd_raw))
+    if fwd_n > 1e-4:
+        fwd_h = fwd_raw / fwd_n
+        right_h = np.cross(fwd_h, up_s)
+    else:
+        right_raw = np.array([r_arr[0, 0], 0.0, r_arr[2, 0]], dtype=np.float64)
+        rn = float(np.linalg.norm(right_raw))
+        right_h = (right_raw / rn) if rn > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        fwd_h = np.cross(up_s, right_h)
+    eye_y_off = 0.5 * float(baseline_m) if (math.isfinite(float(baseline_m)) and float(baseline_m) > 0.0) else 0.0
+    # C_BASE.T @ R_hmd.T 将 OpenVR 站立系偏移直接旋到 HMD base 系（+x 前 +y 左 +z 上）
+    rot_stand_to_base = C_BASE.T @ r_arr.T
+
+    def _to_base(pt_stand: np.ndarray) -> tuple[float, float, float]:
+        pb = rot_stand_to_base @ (pt_stand - p_arr)
+        return (float(pb[0]), float(pb[1] - eye_y_off), float(pb[2]))
+
+    out: list[_SelfCapsule] = []
+    for p_ctrl_raw, role in controllers:
+        p_ctrl = np.asarray(p_ctrl_raw, dtype=np.float64).reshape(-1)
+        if p_ctrl.size != 3 or not np.all(np.isfinite(p_ctrl)):
+            continue
+        rel = p_ctrl - p_arr
+        reach = float(np.linalg.norm(rel))
+        if not math.isfinite(reach) or reach > reach_lim:
+            continue
+        role_i = int(role)
+        if role_i == 1:
+            side = -1.0
+        elif role_i == 2:
+            side = 1.0
+        else:
+            side = -1.0 if float(np.dot(rel, right_h)) < 0.0 else 1.0
+        p_sh = p_arr + (side * 0.18) * right_h - 0.24 * up_s - 0.04 * fwd_h
+        # 手掌/指尖胶囊：从手腕中心向外（沿肩→手方向）延伸 8 cm，包覆掌心、手指与近距视差晕边
+        v_out = p_ctrl - p_sh
+        d_out = float(np.linalg.norm(v_out))
+        p_tip = (p_ctrl + 0.08 * (v_out / d_out)) if d_out > 0.05 else p_ctrl
+        a_hand = _to_base(p_ctrl)
+        b_hand = _to_base(p_tip)
+        if max(a_hand[0], b_hand[0]) + hand_r > 0.0:
+            out.append((a_hand, b_hand, hand_r))
+        # 前臂胶囊：仅从手腕向肩肘后下方回缩（<= 32 cm），绝不向房间前方外延
+        if forearm_r > 0.0:
+            p_el = p_sh - 0.08 * up_s
+            v_arm = p_el - p_ctrl
+            d_arm = float(np.linalg.norm(v_arm))
+            if d_arm > 0.05:
+                seg_len = min(0.32, 0.65 * d_arm)
+                p_fa = p_ctrl + seg_len * (v_arm / d_arm)
+                b_fa = _to_base(p_fa)
+                if max(a_hand[0], b_fa[0]) + forearm_r > 0.0:
+                    out.append((a_hand, b_fa, forearm_r))
+    # 自身躯干/胸口胶囊：上端对齐领口（眼下 14 cm），在 clip_self_hand_points 中沿脊柱上端平切于眼下 4 cm，
+    # 消除低头 -10°..-25° 时双目底沿扫到自身领结/胸口/上裙触发 0.16 m 假近障，绝不遮蔽眼平或 >= 0.28 m 真实障碍。
+    if torso_r > 0.0:
+        p_top = p_arr - 0.14 * up_s + 0.04 * fwd_h
+        p_bot: np.ndarray | None = None
+        if hip_pos is not None:
+            hp = np.asarray(hip_pos, dtype=np.float64).reshape(-1)
+            if hp.size == 3 and np.all(np.isfinite(hp)):
+                dy_h = float(p_arr[1] - hp[1])
+                dh_h = float(math.hypot(float(hp[0] - p_arr[0]), float(hp[2] - p_arr[2])))
+                if 0.15 <= dy_h <= 0.85 and dh_h <= 0.45:
+                    p_bot = hp - 0.14 * up_s + 0.04 * fwd_h
+        if p_bot is None:
+            p_bot = p_arr - 0.58 * up_s + 0.03 * fwd_h
+        if float(p_bot[1]) > float(p_top[1]) - 0.08:
+            p_bot = p_top - 0.08 * up_s
+        a_torso = _to_base(p_top)
+        b_torso = _to_base(p_bot)
+        if max(a_torso[0], b_torso[0]) + torso_r > 0.0:
+            out.append((a_torso, b_torso, torso_r, "torso"))
+    return tuple(out)
+
+
+def clip_self_hand_points(
+    points_base: np.ndarray,
+    capsules: Sequence[_SelfCapsule],
+) -> tuple[np.ndarray, int]:
+    """胶囊只用于找候选点：手部胶囊需腕部实测点佐证与深度连续；躯干胶囊严格限定在眼平线下并带贴墙护栏。"""
+    if not len(points_base) or not capsules:
+        return points_base, 0
+    min_x = min(min(cap[0][0], cap[1][0]) - cap[2] for cap in capsules)
+    max_x = max(max(cap[0][0], cap[1][0]) + cap[2] for cap in capsules)
+    min_y = min(min(cap[0][1], cap[1][1]) - cap[2] for cap in capsules)
+    max_y = max(max(cap[0][1], cap[1][1]) + cap[2] for cap in capsules)
+    min_z = min(min(cap[0][2], cap[1][2]) - cap[2] for cap in capsules)
+    max_z = max(max(cap[0][2], cap[1][2]) + cap[2] for cap in capsules)
+    in_box = (
+        (points_base[:, 0] >= min_x)
+        & (points_base[:, 0] <= max_x)
+        & (points_base[:, 1] >= min_y)
+        & (points_base[:, 1] <= max_y)
+        & (points_base[:, 2] >= min_z)
+        & (points_base[:, 2] <= max_z)
+    )
+    cand = np.flatnonzero(in_box)
+    if not len(cand):
+        return points_base, 0
+    sub = np.asarray(points_base[cand], dtype=np.float32)
+    drop = np.zeros(len(cand), dtype=bool)
+    for cap in capsules:
+        a, b, r = cap[0], cap[1], cap[2]
+        kind = cap[3] if len(cap) >= 4 else "hand"
+        a_v = np.array(a, dtype=np.float32)
+        b_v = np.array(b, dtype=np.float32)
+        ab = b_v - a_v
+        ab_len2 = float(np.dot(ab, ab))
+        ap = sub - a_v
+        if kind == "torso":
+            if ab_len2 > 1e-10:
+                t = np.clip((ap @ ab) / ab_len2, 0.0, 1.0)
+                diff = ap - t[:, None] * ab
+                # 上端沿脊柱方向平切于领口上方 +10 cm（即眼平线下 4 cm），绝不向上鼓入眼平视野
+                u_up = -ab / np.float32(math.sqrt(ab_len2))
+                below_eye = (ap @ u_up) <= np.float32(0.10)
+            else:
+                diff = ap
+                below_eye = np.ones(len(cand), dtype=bool)
+            d2 = np.einsum("ij,ij->i", diff, diff)
+            tight = (d2 <= r * r) & below_eye
+            if np.any(tight):
+                # 贴墙护栏：若躯干上方眼平视野在同一极近深度存在连续实体墙面（>=60 点），
+                # 说明角色正贴墙站立，放弃躯干剔除以保留完整墙面点云。
+                t_max_x = float(max(a[0], b[0]) + r)
+                t_eye_z = float(a[2] + 0.12)
+                wall_above = (
+                    (points_base[:, 0] > 0.0)
+                    & (points_base[:, 0] <= t_max_x + 0.04)
+                    & (points_base[:, 2] >= t_eye_z)
+                )
+                if np.count_nonzero(wall_above) >= 60:
+                    continue
+                drop |= tight
+            continue
+        # 手柄坐标只是先验。骨段穿过障碍物时，不能拿障碍物本身当作手腕的证据。
+        if np.count_nonzero(np.einsum("ij,ij->i", ap, ap) <= min(r, 0.05) ** 2) < 3:
+            continue
+        if ab_len2 > 1e-10:
+            t = np.clip((ap @ ab) / ab_len2, 0.0, 1.0)
+            diff = ap - t[:, None] * ab
+        else:
+            diff = ap
+        d2 = np.einsum("ij,ij->i", diff, diff)
+        # 大胶囊含控制器定位误差和视差晕边，不能直接把整片空间宣告为可通行。
+        # 手腕两侧各留至多 8 cm，向指尖/肘部延伸的部分只取贴近骨段的点。
+        wrist = np.max(np.abs(ap), axis=1) <= 0.08
+        core = d2 <= 0.087 ** 2
+        tight = (d2 <= r * r) & (wrist | core)
+        # 正对手掌的窄物面也可能落在胶囊内。只保留从腕部深度向两边连续的剔除区间。
+        # 以 0 标出腕部所在层，按相机前向深度分层，不依赖点云的输入顺序。
+        depth = np.sort(np.append(ap[tight, 0], np.float32(0.0)))
+        gaps = np.flatnonzero(np.diff(depth) > 0.035)
+        if len(gaps):
+            split = int(np.searchsorted(depth[gaps], 0.0))
+            if split:
+                tight &= ap[:, 0] >= depth[gaps[split - 1] + 1]
+            if split < len(gaps):
+                tight &= ap[:, 0] <= depth[gaps[split]]
+        drop |= tight
+    n_drop = int(np.count_nonzero(drop))
+    if n_drop == 0:
+        return points_base, 0
+    keep = np.ones(len(points_base), dtype=bool)
+    keep[cand[drop]] = False
+    return points_base[keep], n_drop
 
 
 def _corridor_coords(points_base: np.ndarray, r_ob: np.ndarray, cam_h: float,
@@ -2110,6 +2402,10 @@ class OnlineNavigator:
         # 会话代号：start 时 +1。stop 只等线程 2 s，LAS2 首次编译（70–330 s）会超时，
         # 旧双目线程编完那一帧时可能已经换了会话 ⇒ 它要据此丢掉结果，不能写进新会话的图。
         self._gen = 0
+        self._goal_id_seq = itertools.count(1)
+        self._unified_control_cb: Callable[[NavLocomotionSnapshot | None], bool] | None = None
+        self._motion_feedback_fn: Callable[[], tuple[MotionFeedbackSample, bool]] | None = None
+        self._vrc_fwd_max_mps_fn: Callable[[], float] | None = None
         self._threads: list[threading.Thread] = []
         # OR-9：跨会话保留存活的后台采纳线程列表，不在 _reset() 清空，供 shutdown() 有界 join。
         self._align_threads: list[threading.Thread] = []
@@ -2127,6 +2423,14 @@ class OnlineNavigator:
         self._rescaling = False
         self._recovering = False
         self._map_yaw_offset_rad = 0.0
+        self._map_yaw_rev = 0
+        self._map_shift_rev = 0
+        self._nav_goal_id = 0
+        self._nav_goal_kind = "idle"
+        self._goal_event_emitted_id = 0
+        self._locomotion_snapshot: NavLocomotionSnapshot | None = None
+        self._arrival_tracker = ArrivalConfirmationTracker()
+        self._airborne_events: deque[dict[str, Any]] = deque(maxlen=16)
         c = self.cfg
         self.mapper = KeyframeGridMapper(c.mapper)
         self.session = NavSession(
@@ -2159,6 +2463,16 @@ class OnlineNavigator:
         self._near = False
         self._near_pts = 0
         self._clearance: tuple[float, float, float] = (9.9, 9.9, 9.9)
+        self._near_clear_streak = 0
+        self._near_clear_since: float | None = None
+        self._near_held_clr: tuple[float, float, float] = (9.9, 9.9, 9.9)
+        self._near_obstacle_diag: deque[dict[str, Any]] = deque(maxlen=16)
+        self._near_diag_last_t: float = -math.inf
+        self._near_eye_since: float | None = None
+        self._near_defer_pivot = False
+        self._self_hand_culled_pts: int = 0
+        self._self_hand_culled_frames: int = 0
+        self._self_hand_capsules_n: int = 0
         self._floor_safe: tuple[bool, int, int, bool] = (False, 0, 0, False)
         self._stereo_pts_snap: tuple[float, np.ndarray, tuple[float, float, float, int, int]] | None = None
         self._person_bboxes_fn: Callable[[], list[tuple[float, float, float, float]]] | None = getattr(self, "_person_bboxes_fn", None)
@@ -2195,6 +2509,7 @@ class OnlineNavigator:
         self._obs_esc_done_updates = -1
         self._obs_esc_done_kf = -1
         self._avoid_stopped = False
+        self._avoid_waiting_near = False
         self._avoid_pivot_sign = 1.0
         self._avoid_pivot_locked = False
         self._avoid_pivot_since = -math.inf
@@ -4242,9 +4557,11 @@ class OnlineNavigator:
             stop_ev.set()
             map_ev.set()
 
-    def _halt(self, *, soft: bool = False) -> None:
+    def _halt(self, *, soft: bool = False, force: bool = False) -> None:
         self._last_sent_forward = False
-        if self._moving:
+        if not soft and self._arrival_tracker.active:
+            self._arrival_tracker.interrupt_settle()
+        if self._moving or force:
             self._moving = False
             try:
                 if soft:
@@ -4737,6 +5054,8 @@ class OnlineNavigator:
                                     if self._is_stale(gen, stop_ev):
                                         break
                                     self._near, self._near_pts = False, 0
+                                    self._near_eye_since = None
+                                    self._near_defer_pivot = False
                                 yaw_d = math.atan2(r_ob[1, 0], r_ob[0, 0])
                                 if policy.decide(tick, T[:2, 3], yaw_d, 0.0) is not None:
                                     policy.undo()
@@ -4777,6 +5096,7 @@ class OnlineNavigator:
                             T_img[:3, :3] = r_img
                             extreme_pose, extreme_reason = self._is_extreme_hmd_pose(r_img, sensors, tick)
                             self._extreme_pose_reason = extreme_reason
+                            hand_caps = self._capture_self_hand_capsules(sensors)
                             if c.decoupled:
                                 # 只交接，不在这里算视差（见 _stereo_worker_loop）。
                                 # 关键帧判定也在这里做：它按 tick 算位移/转角/时长，
@@ -4823,7 +5143,7 @@ class OnlineNavigator:
                                        rgb, r_img, sensors.fx, sensors.cx, sensors.cy,
                                        sensors.baseline_m, kf_kind, T_img, dist_snap,
                                        float(rate), rot_src, pose_trust_snap, jump_seq_snap,
-                                       img_age_snap, ft_ts_snap)
+                                       img_age_snap, ft_ts_snap, hand_caps)
                                 if self._is_stale(gen, stop_ev):
                                     break
                                 if self._offer_stereo(job, kf_kind is not None, stereo_q=stereo_q):
@@ -4854,6 +5174,10 @@ class OnlineNavigator:
                             pts = stereo_points(pair[0], pair[1], fx=sensors.fx, cx=sensors.cx, cy=sensors.cy,
                                                 baseline_m=sensors.baseline_m, disp=disp,
                                                 max_range_m=c.mapper.range_m)
+                            if c.self_hand_cull and hand_caps:
+                                pts, self_culled = clip_self_hand_points(pts, hand_caps)
+                            else:
+                                self_culled = 0
                             stop_hw = min(c.radius_m, 0.26) if c.local_avoid else c.radius_m
                             pts_eff, m_clr, mirror_suppress_orb = self._apply_live_mirror_guard(
                                 pts, T_img, r_img, stop_hw=stop_hw, scale=s,
@@ -4861,6 +5185,11 @@ class OnlineNavigator:
                             near, n, clr, fsafe = _stereo_safety(
                                 pts_eff, r_img, c, cam_h=self._cam_h, scale=s, stop_hw=stop_hw,
                                 mirror_clearance=m_clr)
+                            near, n, clr = self._filter_live_stereo_safety(
+                                raw_near=near, raw_pts=n, raw_clr=clr, tick=tick,
+                                pts_eff=pts_eff, r_ob=r_img, left_img=pair[0], right_img=pair[1],
+                                stop_hw=stop_hw, scale=s, self_culled=self_culled,
+                            )
                             yaw = math.atan2(r_img[1, 0], r_img[0, 0])
                             (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
                             rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
@@ -4917,11 +5246,12 @@ class OnlineNavigator:
                             with self._state_lock:
                                 if self._is_stale(gen, stop_ev):
                                     break
-                                self._near, self._near_pts = near, n
-                                self._clearance = clr
-                                self._floor_safe = fsafe
-                                self._stereo_at = tick
+                                self._publish_stereo_safety_locked(near, n, clr, fsafe, tick)
                                 self._stereo_ms = near_state[3]
+                                self._self_hand_culled_pts = int(self_culled)
+                                self._self_hand_capsules_n = len(hand_caps)
+                                if self_culled > 0:
+                                    self._self_hand_culled_frames += 1
                                 self._stereo_pts_snap = (
                                     tick,
                                     pts_eff[::4] if len(pts_eff) > 4000 else pts_eff,
@@ -5039,6 +5369,7 @@ class OnlineNavigator:
 
     def _reset_avoid(self) -> None:
         self._avoid_stopped = False
+        self._avoid_waiting_near = False
         self._avoid_pivot_locked = False
         self._avoid_pivot_since = -math.inf
         self._avoid_pivot_used = False
@@ -5103,6 +5434,18 @@ class OnlineNavigator:
         if self._ungrounded_since is None:
             self._ungrounded_since = tick
             self._fall_min_vy = vy
+            horiz_v = float(np.hypot(*self.dr._v))
+            with self._state_lock:
+                off_a = self._offset
+            self._airborne_events.append({
+                "t_s": round(max(0.0, tick - (self._started_at or tick)), 3),
+                "vy_mps": round(vy, 3),
+                "horiz_speed_mps": round(horiz_v, 3),
+                "xy_m": [
+                    round(float(T_dr[0, 3] + off_a[0]) * s, 3),
+                    round(float(T_dr[1, 3] + off_a[1]) * s, 3),
+                ],
+            })
         else:
             self._fall_min_vy = min(self._fall_min_vy, vy)
         air_s = tick - self._ungrounded_since
@@ -5144,7 +5487,11 @@ class OnlineNavigator:
             self._route_look_at = None
             self._landmark_fallback_tried = False
             self._avoid_reset_gen += 1
+            self._nav_goal_id = 0
+            self._nav_goal_kind = "idle"
+            self._arrival_tracker.reset()
             with self._state_lock:
+                self._locomotion_snapshot = None
                 self._fall_active = False
                 self._fall_hazards_count = hz_cnt
                 self._respawn_count += 1
@@ -5344,6 +5691,7 @@ class OnlineNavigator:
             job_jump_seq = int(job[17]) if len(job) > 17 else 0
             job_img_age = job[18] if len(job) > 18 else None
             job_ft_ts = job[19] if len(job) > 19 else None
+            job_hand_caps = job[20] if len(job) > 20 else ()
             t0 = time.perf_counter()
             c0 = time.thread_time()
             kf_failed = False
@@ -5406,6 +5754,10 @@ class OnlineNavigator:
                     return                        # 编译/计算期间会话已停或已换：这一帧不属于新会话
                 pts = stereo_points(left, right, fx=fx, cx=cx, cy=cy, baseline_m=baseline_m,
                                     disp=disp, max_range_m=c.mapper.range_m)
+                if c.self_hand_cull and job_hand_caps:
+                    pts, self_culled = clip_self_hand_points(pts, job_hand_caps)
+                else:
+                    self_culled = 0
                 t2, c2 = time.perf_counter(), time.thread_time()
                 stop_hw = min(c.radius_m, 0.26) if c.local_avoid else c.radius_m
                 pts_eff, m_clr, mirror_suppress_orb = self._apply_live_mirror_guard(
@@ -5414,6 +5766,11 @@ class OnlineNavigator:
                 near, n, clr, fsafe = _stereo_safety(
                     pts_eff, r_ob, c, cam_h=self._cam_h, scale=s, stop_hw=stop_hw,
                     mirror_clearance=m_clr)
+                near, n, clr = self._filter_live_stereo_safety(
+                    raw_near=near, raw_pts=n, raw_clr=clr, tick=tick,
+                    pts_eff=pts_eff, r_ob=r_ob, left_img=left, right_img=right,
+                    stop_hw=stop_hw, scale=s, self_culled=self_culled,
+                )
                 t3, c3 = time.perf_counter(), time.thread_time()
                 stage = {"disp": t1 - t0, "points": t2 - t1, "near": t3 - t2, "total": t3 - t0,
                          "disp_cpu": c1 - c0, "points_cpu": c2 - c1, "near_cpu": c3 - c2,
@@ -5427,11 +5784,12 @@ class OnlineNavigator:
                 with self._state_lock:
                     if self._is_stale(gen, stop_ev):
                         return
-                    self._near, self._near_pts = near, n
-                    self._clearance = clr
-                    self._floor_safe = fsafe
-                    self._stereo_at = tick
+                    self._publish_stereo_safety_locked(near, n, clr, fsafe, tick)
                     self._stereo_ms = (t3 - t0) * 1000.0
+                    self._self_hand_culled_pts = int(self_culled)
+                    self._self_hand_capsules_n = len(job_hand_caps)
+                    if self_culled > 0:
+                        self._self_hand_culled_frames += 1
                     self._stereo_stages.append(stage)
                     self._stereo_pts_snap = (
                         tick,
@@ -5677,6 +6035,7 @@ class OnlineNavigator:
                                                         self._map_yaw_offset_rad = _wrap(
                                                             float(self._map_yaw_offset_rad) + yaw_delta
                                                         )
+                                                        self._map_yaw_rev += 1
                                                     self._offset = new_off
                                                     self._respawn_reloc_pending = False
                                                     self._respawn_reloc_failed = False
@@ -5872,6 +6231,9 @@ class OnlineNavigator:
                             if ((now_lp - loop_sync_at) >= c.loop_mapper_min_interval_s
                                     or loop_sync_accum_m >= c.loop_mapper_immediate_shift_m):
                                 moved = self.mapper.update_poses(self.loops.poses())
+                                if moved > 1e-4:
+                                    with self._state_lock:
+                                        self._map_shift_rev += 1
                                 self._last_loop = {"keyframe": k, "loops": found,
                                                    "map_shift_m": round(moved * c.world_scale, 3)}
                                 if self._prior is not None:
@@ -6072,6 +6434,9 @@ class OnlineNavigator:
                     if ((now_ls - loop_sync_at) >= c.loop_mapper_min_interval_s
                             or loop_sync_accum_m >= c.loop_mapper_immediate_shift_m):
                         moved = self.mapper.update_poses(self.loops.poses())
+                        if moved > 1e-4:
+                            with self._state_lock:
+                                self._map_shift_rev += 1
                         if isinstance(self._last_loop, dict):
                             ll_new = dict(self._last_loop)
                             ll_new["map_shift_m"] = round(moved * c.world_scale, 3)
@@ -6325,6 +6690,19 @@ class OnlineNavigator:
         if self._stop is stop_ev:
             self._halt()
 
+    def _dispatch_unified_control(self, snap: NavLocomotionSnapshot | None) -> bool | None:
+        """传入空快照即交还控制权。返回 True 表示接管，False 表示走旧入口，None 表示本拍必须停。"""
+        callback = self._unified_control_cb
+        if callback is None:
+            return False
+        try:
+            return bool(callback(snap)) and snap is not None
+        except Exception as exc:  # noqa: BLE001
+            self._fail("unified_control", exc)
+            # 首次交接时回调可能已经写入摇杆，但还没来得及置位 _moving。
+            self._halt(force=True)
+            return None
+
     def _control_tick(self, tick: float) -> None:
         c = self.cfg
         with self._nav_lock:
@@ -6334,6 +6712,10 @@ class OnlineNavigator:
         if avoid_gen != self._avoid_seen_gen:
             self._reset_avoid()
             self._avoid_seen_gen = avoid_gen
+        # 这些分支能直接发转向或提前返回，必须抢在它们之前撤回上一目标的轴和转向。
+        early_handover = not self.drive_enabled or self._respawn_reloc_pending or self._follow_goal is not None
+        if early_handover and self._dispatch_unified_control(None) is None:
+            return
         # VLA 是独立控制器时，navmesh 只保留感知/近距安全数据，不执行 A*、
         # PathFollower 或 turn_rate。否则 A* 会从另一条线程继续发转向，
         # 形成两个控制源互相覆盖。
@@ -6540,6 +6922,7 @@ class OnlineNavigator:
         est = self._est()
         with self._state_lock:
             stereo_at, near, clr, fsafe = self._stereo_at, self._near, self._clearance, self._floor_safe
+            defer_pivot = self._near_defer_pivot
         if block is None and est.get("state") != "localized":
             block = est.get("reason", "pose_stale")
         # 同 _est()：max(0.0, ...) 只保证报告值为非负，**不**能让跨域错误触发出停车。
@@ -6576,7 +6959,13 @@ class OnlineNavigator:
                     self._avoid_osc_times.clear()
                     self._avoid_osc_xy = None
                     self._avoid_pivot_locked = False
-            if not prev_stopped and near_eff:
+            # 短暂遮挡同样立即停车。证据尚未持续时，不启动额外的绕行转向，也不计入卡死次数。
+            entering_near = near_eff and (not prev_stopped or self._avoid_waiting_near)
+            self._avoid_waiting_near = bool(entering_near and near and defer_pivot and not steep_drop)
+            if self._avoid_waiting_near:
+                self._avoid_clear_until = -math.inf
+                self._avoid_pivot_used = False
+            elif entering_near:
                 # 刹停上升沿：锁死本次转向方向（绝不在中途左右反悔），并检测 8 s 内是否原地反复拉锯
                 self._avoid_clear_until = -math.inf
                 if cur_xy is not None:
@@ -6607,8 +6996,26 @@ class OnlineNavigator:
             self._reset_avoid()
         released_near = bool(c.local_avoid and prev_stopped and not near_eff)
         with self._nav_lock:
+            is_plain_goto = bool(
+                mode == "goto"
+                and self._nav_goal_kind in ("goto", "goto_relative")
+                and act_snap is None
+                and self._route_look_at is None
+                and self._follow_goal is None
+                and self._nav_goal_id > 0
+            )
+            use_two_stage_arrival = bool(
+                is_plain_goto
+                and (self._motion_feedback_fn is not None or self._unified_control_cb is not None)
+            )
+            if hasattr(self.session, "defer_goto_arrival"):
+                self.session.defer_goto_arrival = use_two_stage_arrival
             out = self.session.step(est, local_stop=near_eff)
             ng_cur = self.session.ng
+            follower_cur = self.session.follower
+            goal_xy_cur = self.session.goal_xy()
+            goal_id_cur = int(self._nav_goal_id)
+            goal_kind_cur = str(self._nav_goal_kind)
             goal_err_rad: float | None = None
             if cur_xy is not None and th_cur is not None and out.get("state") in ("following", "turning"):
                 fn_ge = getattr(self.session, "_follower_goal_err", None)
@@ -6624,11 +7031,14 @@ class OnlineNavigator:
             self._last_step = dict(step_info)
         st_out = str(out.get("state") or "")
         if st_out == "arrived" and act_snap is None:
-            self._last_emitted_blocked = None
-            self._emit_nav_event("arrived", {
-                "reason": str(out.get("reason") or "goal_reached"),
-                "xy_m": None if cur_xy is None else [round(cur_xy[0], 2), round(cur_xy[1], 2)],
-            })
+            if not is_plain_goto or self._goal_event_emitted_id != goal_id_cur:
+                if is_plain_goto:
+                    self._goal_event_emitted_id = goal_id_cur
+                self._last_emitted_blocked = None
+                self._emit_nav_event("arrived", {
+                    "reason": str(out.get("reason") or "goal_reached"),
+                    "xy_m": None if cur_xy is None else [round(cur_xy[0], 2), round(cur_xy[1], 2)],
+                })
         elif st_out == "blocked":
             blk_r = str(out.get("reason") or "blocked")
             if blk_r != self._last_emitted_blocked:
@@ -6909,9 +7319,14 @@ class OnlineNavigator:
                     turn_rate = 0.0
                 step_info["avoid_clear"] = True
             elif forward > 0.0 and not near_eff:
-                # 2.2 m 内提前线性减速；保持步行下限 >= 0.28（~0.80 m/s → ARDY ~0.96 m/s），
-                # 既不把 0.33/0.36 巡航硬托高，也避免压成 <0.25 m/s 导致 ARDY 行进中反复切刹车。
-                walk_floor = min(forward, 0.28)
+                # P0: 将 0.28 最低前进轴限制在巡航段（remain > 0.80 m），抵近终点段放开以便按停距提前制动。
+                rem_out = out.get("remaining_m")
+                in_cruise_floor = (
+                    rem_out is None
+                    or not math.isfinite(float(rem_out))
+                    or float(rem_out) > CRUISE_FLOOR_MIN_REMAIN_M
+                )
+                walk_floor = min(forward, CRUISE_MIN_FORWARD_AXIS) if in_cruise_floor else 0.0
                 if dc < 2.2:
                     slow = float(np.clip((dc - dyn_stop) / max(0.45, 2.2 - dyn_stop), 0.25, 1.0))
                     forward = max(walk_floor, forward * slow)
@@ -6939,7 +7354,7 @@ class OnlineNavigator:
                     self._avoid_bias_ema *= 0.5
             elif near_eff and v_cur < 1.5 and (near or dc < dyn_stop + 0.05):
                 pivot_can_run = (
-                    tick >= self._avoid_osc_cooldown_until
+                    not self._avoid_waiting_near and tick >= self._avoid_osc_cooldown_until
                     and (tick - self._avoid_pivot_since) <= 2.2
                 )
                 is_local_turn = (out.get("state") == "turning" and out.get("reason") == "local_obstacle_turn")
@@ -7020,6 +7435,115 @@ class OnlineNavigator:
             self._push_stall_origin = None
             self._push_stall_s = 0.0
             self._push_stall_prev_t = -math.inf
+        # 发布同一时刻一致的 10 Hz 导航运动快照（供 P0/P1 50 Hz 控制器与影子对比共用）
+        nav_snap = self._build_locomotion_snapshot(
+            tick=tick,
+            mode=mode,
+            goal_id=goal_id_cur,
+            goal_kind=goal_kind_cur,
+            goal_xy_m=goal_xy_cur,
+            follower=follower_cur,
+            out=out,
+            step_info=step_info,
+            forward_axis=forward,
+            turn_rate_rps=turn_rate,
+            est=est,
+            near_eff=near_eff,
+            steep_drop=steep_drop,
+            clr=clr,
+            goal_err_rad=goal_err_rad,
+        )
+        with self._state_lock:
+            self._locomotion_snapshot = nav_snap
+
+        # P1 统一接管（仅限普通 NavMesh goto / goto_relative）：单回调原子交接，避免同一拍分别写转向和前进。
+        owner_snap = nav_snap if is_plain_goto and not blind_active else None
+        if owner_snap is not None or not early_handover:
+            taken_over = self._dispatch_unified_control(owner_snap)
+            if taken_over is None:
+                return
+            if taken_over:
+                self._moving = bool(
+                    nav_snap.state in ("following", "turning", "arriving")
+                    or forward > 0.0
+                    or abs(turn_rate) > 0.0
+                )
+                return
+
+        # P0 两阶段到达确认（旧版/影子模式同样生效）：进入容差后先保留目标停稳，确认后才清目标并发一次 arrived。
+        if is_plain_goto and st_out == "arriving":
+            self._halt(soft=bool(not near_eff and not steep_drop))
+            if self._motion_feedback_fn is not None:
+                try:
+                    fb_sample, axes_zero_now = self._motion_feedback_fn()
+                except Exception:
+                    fb_sample = MotionFeedbackSample(available=False, reason="feedback_read_error")
+                    axes_zero_now = False
+                arr_res = self._arrival_tracker.update(
+                    now_s=tick,
+                    goal_id=goal_id_cur,
+                    in_goal_tol=True,
+                    axes_zero=bool(axes_zero_now),
+                    feedback=fb_sample,
+                    pose_xy_m=nav_snap.pose_xy_m,
+                    pose_at_s=nav_snap.pose_at_s,
+                    pose_stale=nav_snap.pose_stale,
+                    grounded=nav_snap.grounded,
+                    falling=nav_snap.falling,
+                    airborne=nav_snap.airborne,
+                    odometry_m=nav_snap.odometry_m,
+                    map_shift_rev=nav_snap.map_shift_rev,
+                )
+                if arr_res.status == "arrived":
+                    self.confirm_goal_arrived(
+                        goal_id_cur,
+                        first_tol_to_settled_m=arr_res.first_tol_to_settled_m,
+                        first_tol_odometry_m=arr_res.first_tol_odometry_m,
+                        first_tol_map_correction_m=arr_res.first_tol_map_correction_m,
+                    )
+                elif arr_res.status == "unconfirmed":
+                    self.abort_goal_unconfirmed(goal_id_cur, arr_res.reason or "settle_timeout")
+            return
+        elif is_plain_goto and self._arrival_tracker.active:
+            # 曾进入容差后离开：通知确认器重置本轮停稳计时并触发短路径重验
+            self._arrival_tracker.update(
+                now_s=tick,
+                goal_id=goal_id_cur,
+                in_goal_tol=False,
+                axes_zero=True,
+                feedback=MotionFeedbackSample(available=False, reason="left_tolerance"),
+                pose_xy_m=nav_snap.pose_xy_m,
+                pose_at_s=nav_snap.pose_at_s,
+                pose_stale=nav_snap.pose_stale,
+                grounded=nav_snap.grounded,
+                falling=nav_snap.falling,
+                airborne=nav_snap.airborne,
+                odometry_m=nav_snap.odometry_m,
+                map_shift_rev=nav_snap.map_shift_rev,
+            )
+
+        # 旧版/影子模式短步门控：在 0.30..0.65 m 内若因高避障偏置关闭路点且短路径未通过校验，禁止退回无终点巡航推杆
+        if is_plain_goto and forward > 0.0 and ng_cur is not None:
+            dist_short = (
+                nav_snap.direct_goal_dist_m
+                if nav_snap.direct_goal_dist_m is not None
+                else nav_snap.effective_remaining_m()
+            )
+            if (
+                dist_short is not None
+                and nav_snap.goal_tol_m < dist_short <= 0.65
+                and not nav_snap.path_waypoints_usable
+                and nav_snap.path_waypoints_block_reason in ("avoid_bias_high", "local_avoid_override")
+                and not nav_snap.short_step_allowed
+            ):
+                forward = 0.0
+                step_info["short_step_block"] = (
+                    nav_snap.short_step_block_reason or nav_snap.path_waypoints_block_reason
+                )
+                with self._nav_lock:
+                    if self._avoid_reset_gen == step_avoid_gen:
+                        self._last_step = dict(step_info)
+
         if forward <= 0.0 and turn_rate == 0.0:
             _soft_wait_map = bool(
                 st_out == "wait_map"
@@ -7142,6 +7666,9 @@ class OnlineNavigator:
             self._blind_exit_used = False
             self._obs_esc_used = False
             self._avoid_reset_gen += 1
+            self._nav_goal_id = next(self._goal_id_seq)
+            self._nav_goal_kind = "route"
+            self._arrival_tracker.reset()
             if look_xy_clean is not None or look_yaw_clean is not None:
                 self._route_look_at = {
                     "xy_world": look_xy_clean,
@@ -7174,7 +7701,14 @@ class OnlineNavigator:
         }
 
     # ---- 对外 API（导航系世界米）----
-    def goto(self, x: float, y: float, *, clamp: bool = False) -> dict[str, Any]:
+    def goto(
+        self,
+        x: float,
+        y: float,
+        *,
+        clamp: bool = False,
+        _goal_kind: str = "goto",
+    ) -> dict[str, Any]:
         if not (math.isfinite(x) and math.isfinite(y)):
             return {"ok": False, "reason": "target_not_finite"}
         if not self.running:
@@ -7220,6 +7754,9 @@ class OnlineNavigator:
             self._blind_exit_used = False
             self._obs_esc_used = False
             self._avoid_reset_gen += 1
+            self._nav_goal_id = next(self._goal_id_seq)
+            self._nav_goal_kind = str(_goal_kind or "goto")
+            self._arrival_tracker.reset()
             self.session.goto((float(tx), float(ty)))
         self._request_map_update()
         eta = self._estimate_goal_eta(float(tx), float(ty))
@@ -7396,7 +7933,7 @@ class OnlineNavigator:
                 "direction": dir_label, "requested_dist_m": round(req_d, 2),
             }
         (gx, gy), act_d, clamped, clamp_reason = hit
-        res = self.goto(gx, gy)
+        res = self.goto(gx, gy, _goal_kind="goto_relative")
         return {
             **res,
             "mode": "goto_relative",
@@ -7423,6 +7960,9 @@ class OnlineNavigator:
             self._blind_exit_used = False
             self._obs_esc_used = False
             self._avoid_reset_gen += 1
+            self._nav_goal_id = next(self._goal_id_seq)
+            self._nav_goal_kind = "explore"
+            self._arrival_tracker.reset()
             self.session.explore()
         self._request_map_update()
         return {"ok": True, "mode": "explore", "event_seq": self.event_seq()}
@@ -7441,7 +7981,12 @@ class OnlineNavigator:
             self._blind_exit_used = False
             self._obs_esc_used = False
             self._avoid_reset_gen += 1
+            self._nav_goal_id = 0
+            self._nav_goal_kind = "idle"
+            self._arrival_tracker.reset()
             self.session.cancel()
+        with self._state_lock:
+            self._locomotion_snapshot = None
         self._halt(soft=bool(soft))
         self._emit_nav_event("cancelled")
         return {"ok": True, "mode": "idle", "event_seq": self.event_seq()}
@@ -7631,6 +8176,9 @@ class OnlineNavigator:
             self._obs_esc_used = False
             self._last_step = {}
             self._avoid_reset_gen += 1
+            self._nav_goal_id = next(self._goal_id_seq)
+            self._nav_goal_kind = "landmark"
+            self._arrival_tracker.reset()
             self.session.goto((gx, gy))
         self._request_map_update()
         eta = self._estimate_goal_eta(gx, gy)
@@ -7950,6 +8498,11 @@ class OnlineNavigator:
             self._blind_exit_used = False
             self._obs_esc_used = False
             self._avoid_reset_gen += 1
+            self._nav_goal_id = 0
+            self._nav_goal_kind = "follow"
+            self._arrival_tracker.reset()
+            with self._state_lock:
+                self._locomotion_snapshot = None
             self.session.cancel()
             fg: dict[str, Any] = {
                 "target": t_clean,
@@ -9095,7 +9648,7 @@ class OnlineNavigator:
         if entry is None:
             return {"ok": False, "reason": "zone_not_found", "id": zid, "available_ids": avail}
         gx, gy = self._resolve_kf_anchor(entry, kf_poses)
-        res = self.goto(gx, gy)
+        res = self.goto(gx, gy, _goal_kind="zone")
         summary = {k: v for k, v in entry.items() if k not in ("anchor_kf", "anchor_local")}
         return {**res, "mode": "goto_zone", "zone": summary}
 
@@ -9113,7 +9666,7 @@ class OnlineNavigator:
         if entry is None:
             return {"ok": False, "reason": "frontier_not_found", "id": fid, "available_ids": avail}
         gx, gy = self._resolve_kf_anchor(entry, kf_poses)
-        res = self.goto(gx, gy)
+        res = self.goto(gx, gy, _goal_kind="frontier")
         summary = {k: v for k, v in entry.items() if k not in ("anchor_kf", "anchor_local")}
         return {**res, "mode": "goto_frontier", "frontier": summary}
 
@@ -9894,8 +10447,659 @@ class OnlineNavigator:
         )
         if snap.get("turning_in_place") or float(snap.get("remaining_m") or 0.0) < 0.25:
             return None
+        with self._state_lock:
+            clr_snap = tuple(float(v) for v in self._clearance)
         snap["cruise_speed_mps"] = float(cruise_speed_mps)
+        snap["goal_id"] = int(self._nav_goal_id)
+        snap["clearance_m"] = clr_snap
+        snap["avoid_bias_ema"] = float(getattr(self, "_avoid_bias_ema", 0.0) or 0.0)
         return snap
+
+    def _capture_self_hand_capsules(self, sensors: Any) -> tuple[_SelfCapsule, ...]:
+        """在采集双目同拍读取 OpenVR 手柄胶囊体；传感器未实现或异常时静默退回空集合。"""
+        c = self.cfg
+        if not c.self_hand_cull:
+            return ()
+        fn = getattr(sensors, "self_hand_capsules", None)
+        if not callable(fn):
+            return ()
+        try:
+            return tuple(
+                fn(
+                    hand_radius_m=float(c.self_hand_radius_m),
+                    forearm_radius_m=float(c.self_forearm_radius_m),
+                    torso_radius_m=float(c.self_torso_radius_m),
+                )
+            )
+        except TypeError:
+            try:
+                return tuple(
+                    fn(
+                        hand_radius_m=float(c.self_hand_radius_m),
+                        forearm_radius_m=float(c.self_forearm_radius_m),
+                    )
+                )
+            except Exception:  # noqa: BLE001 - 手柄位姿采样失败绝不能阻断避障与建图
+                return ()
+        except Exception:  # noqa: BLE001 - 手柄位姿采样失败绝不能阻断避障与建图
+            return ()
+
+    def _publish_stereo_safety_locked(
+        self, near: bool, points: int, clearance: tuple[float, float, float],
+        floor: tuple[bool, int, int, bool], tick: float,
+    ) -> None:
+        """同步和异步路径在同一把状态锁内发布完整的一帧，避免误用上一帧的转向许可。"""
+        self._near, self._near_pts = near, points
+        self._clearance = clearance
+        self._floor_safe = floor
+        self._stereo_at = tick
+        if not near:
+            self._near_eye_since = None
+            self._near_defer_pivot = False
+        elif not self._near_clear_streak:
+            # 消抖期间保留上一次命中的决定，不能把等待连续清空的时间当作持续遮挡。
+            self._near_defer_pivot = self._near_eye_since is not None and tick - self._near_eye_since < 0.25
+
+    def _filter_live_stereo_safety(
+        self,
+        *,
+        raw_near: bool,
+        raw_pts: int,
+        raw_clr: tuple[float, float, float],
+        tick: float,
+        pts_eff: np.ndarray,
+        r_ob: np.ndarray,
+        left_img: Any,
+        right_img: Any,
+        stop_hw: float,
+        scale: float,
+        self_culled: int = 0,
+    ) -> tuple[bool, int, tuple[float, float, float]]:
+        """非对称防抖 + 近障触发诊断采样：
+        - 触发近障/极窄前方保持 0 ms 单帧即停（绝不延迟急停）；
+        - 解除近障/窄前需连续 3 帧或 >= 0.25 s 持续清空，防止 0.16 m <-> 2.80 m 瞬时跳变导致停走反复；
+        - 每次触发（节流 <= 5 Hz）记录左右目一致性与命中点深度/高度分布，供排查真障、遮挡或深度噪点。
+        """
+        c = self.cfg
+        dc_raw = float(raw_clr[0]) if len(raw_clr) > 0 else 9.9
+        # 仅把集中在相机附近的近距点标成待确认，绝不据此丢点、放行平移或屏蔽陡降。
+        # 新的一次遮挡立即采样，避免沿用前一次障碍的分类。
+        start_near = raw_near and self._near_eye_since is None and not self._near
+        if (raw_near or dc_raw < 0.35) and (start_near or tick - self._near_diag_last_t >= 0.18):
+            self._near_diag_last_t = tick
+            try:
+                lg, rg = _gray_pair(left_img, right_img)
+                lr_ok, lr_ncc = stereo_lr_consistent(lg, rg)
+            except Exception:
+                lr_ok, lr_ncc = True, -1.0
+            diag: dict[str, Any] = {
+                "t_s": round(tick - (self._started_at or tick), 3),
+                "raw_near": bool(raw_near),
+                "raw_pts": int(raw_pts),
+                "raw_clr": [round(float(v), 3) for v in raw_clr[:3]],
+                "lr_ok": bool(lr_ok),
+                "lr_ncc": round(float(lr_ncc), 3),
+                "head_pitch_deg": round(math.degrees(math.asin(max(-1.0, min(1.0, float(r_ob[2, 0]))))), 1),
+                "yaw_rate_dps": round(float(self._last_yaw_rate_dps), 1),
+                "self_hand_culled_pts": int(self_culled),
+            }
+            coords = _corridor_coords(pts_eff, r_ob, self._cam_h, scale)
+            eye_level = False
+            if coords is not None:
+                along, across, h = coords
+                hit = (
+                    (along > 0.0)
+                    & (along < float(c.stop_ahead_m))
+                    & (np.abs(across) < float(stop_hw))
+                    & (h > float(c.mapper.ground_tol_m))
+                    & (h < float(c.mapper.obst_top_m))
+                )
+                n_hit = int(np.count_nonzero(hit))
+                if n_hit > 0:
+                    za = along[hit]
+                    ha = h[hit]
+                    ca = across[hit]
+                    diag["z_p05_p50_p95"] = [round(float(v), 3) for v in np.percentile(za, (5, 50, 95))]
+                    diag["h_p05_p50_p95"] = [round(float(v), 3) for v in np.percentile(ha, (5, 50, 95))]
+                    diag["across_p50_m"] = round(float(np.median(ca)), 3)
+                    diag["sub_25cm_frac"] = round(float(np.mean(za < 0.25)), 3)
+                    eye_level = bool(
+                        raw_near and n_hit >= c.stop_min_pts
+                        and np.mean((za < .35) & (np.abs(ha - self._cam_h) < .42)) >= .85
+                    )
+                    diag["eye_level_cluster"] = eye_level
+                    # 记录两眼命中范围，便于把近障与画面里的遮挡对齐，不新增截屏或推理。
+                    info = self._sensor_info or {}
+                    fx, cx, cy, baseline = (info.get(k) for k in ("fx", "cx", "cy", "baseline_m"))
+                    if all(isinstance(a, (int, float)) and math.isfinite(a) for a in (fx, cx, cy, baseline)):
+                        xyz = pts_eff[hit]
+                        xyz = xyz[xyz[:, 0] > 1e-4]
+                        if len(xyz):
+                            k = fx / xyz[:, 0]
+                            v = cy - xyz[:, 2] * k
+                            for eye, off in (("left", 0.), ("right", baseline)):
+                                u = cx - (xyz[:, 1] + off) * k
+                                diag[eye + "_hit_xyxy_px"] = [
+                                    round(float(a)) for a in (u.min(), v.min(), u.max(), v.max())
+                                ]
+            with self._state_lock:
+                if eye_level:
+                    if self._near_eye_since is None:
+                        self._near_eye_since = tick
+                else:
+                    self._near_eye_since = None
+                self._near_obstacle_diag.append(diag)
+
+        raw_blocked = bool(raw_near or (math.isfinite(dc_raw) and dc_raw < 0.65))
+        if raw_blocked:
+            self._near_clear_streak = 0
+            self._near_clear_since = None
+            self._near_held_clr = (float(raw_clr[0]), float(raw_clr[1]), float(raw_clr[2]))
+            return bool(raw_near), int(raw_pts), self._near_held_clr
+
+        with self._state_lock:
+            prev_near = bool(self._near)
+            prev_pts = int(self._near_pts)
+            prev_dc = float(self._clearance[0]) if len(self._clearance) > 0 else 9.9
+        prev_blocked = bool(prev_near or (math.isfinite(prev_dc) and prev_dc < 0.65))
+        if prev_blocked:
+            self._near_clear_streak += 1
+            if self._near_clear_since is None:
+                self._near_clear_since = tick
+            if self._near_clear_streak < 3 and (tick - self._near_clear_since) < 0.25:
+                held_dc = min(dc_raw, float(self._near_held_clr[0]))
+                return prev_near, prev_pts, (held_dc, float(raw_clr[1]), float(raw_clr[2]))
+        self._near_clear_streak = 0
+        self._near_clear_since = None
+        self._near_eye_since = None
+        return False, 0, (float(raw_clr[0]), float(raw_clr[1]), float(raw_clr[2]))
+
+    def motion_safety_snapshot(self) -> dict[str, Any]:
+        """轻量安全快照（供 50 Hz 速度环高频读取，避免持锁调用完整 ``status()``）。"""
+        now = float(self._clock())
+        running = bool(self.running)
+        c = self.cfg
+        with self._state_lock:
+            pose_at = self._pose_at
+            stereo_at = self._stereo_at
+            near = bool(self._near)
+            near_pts = int(self._near_pts)
+            clr = tuple(float(v) for v in self._clearance)
+            fsafe = self._floor_safe
+            falling = bool(self._fall_active)
+            reloc_pending = bool(self._respawn_reloc_pending)
+            reloc_failed = bool(self._respawn_reloc_failed)
+            map_yaw_rev = int(self._map_yaw_rev)
+            map_shift_rev = int(self._map_shift_rev)
+            grounded = self._vert_grounded
+            grounded_at = self._vert_grounded_at
+            ungrounded_since = self._ungrounded_since
+        with self._nav_lock:
+            mode = str(self.session.mode)
+            goal_id = int(self._nav_goal_id)
+            goal_kind = str(self._nav_goal_kind)
+            avoid_stopped = bool(self._avoid_stopped)
+            drive_block = self._drive_block
+            drive_enabled = bool(self.drive_enabled)
+            dashboard_visible = bool(self._dashboard_visible)
+        pose_age = None if pose_at is None else max(0.0, now - float(pose_at))
+        stereo_age = None if stereo_at is None else max(0.0, now - float(stereo_at))
+        pose_stale = bool(pose_at is None or pose_age is None or pose_age > float(c.pose_stale_s))
+        stereo_stale = bool(stereo_at is None or stereo_age is None or stereo_age > float(c.stereo_stale_s))
+        floor_ok = bool(fsafe[0]) if len(fsafe) >= 1 else False
+        steep_drop = bool(fsafe[3]) if len(fsafe) >= 4 else False
+        dc = float(clr[0]) if len(clr) >= 1 else 9.9
+        narrow_front = bool(math.isfinite(dc) and dc < 0.65)
+        grounded_age = (
+            None
+            if (grounded is None or not math.isfinite(grounded_at))
+            else max(0.0, now - float(grounded_at))
+        )
+        airborne = bool(self._is_airborne(now) or (ungrounded_since is not None and grounded is False))
+
+        stop_reason: str | None = None
+        if not running:
+            stop_reason = "not_running"
+        elif not drive_enabled:
+            stop_reason = "drive_disabled"
+        elif drive_block:
+            stop_reason = f"drive_block:{drive_block}"
+        elif dashboard_visible:
+            stop_reason = "dashboard_visible"
+        elif falling:
+            stop_reason = "falling"
+        elif reloc_pending:
+            stop_reason = "respawn_relocalizing"
+        elif reloc_failed:
+            stop_reason = "respawn_reloc_failed"
+        elif pose_stale:
+            stop_reason = "pose_stale"
+        elif stereo_stale:
+            stop_reason = "stereo_stale"
+        elif near:
+            stop_reason = "near_obstacle"
+        elif steep_drop:
+            stop_reason = "steep_drop"
+        elif narrow_front:
+            stop_reason = "narrow_front"
+        elif avoid_stopped:
+            stop_reason = "avoid_stopped"
+
+        valid_ttl = min(float(c.pose_stale_s), float(c.stereo_stale_s), 0.35)
+        return {
+            "running": running,
+            "clock_s": now,
+            "valid_until_s": now + max(0.08, valid_ttl),
+            "pose_at_s": None if pose_at is None else float(pose_at),
+            "pose_age_s": pose_age,
+            "pose_stale": pose_stale,
+            "stereo_at_s": None if stereo_at is None else float(stereo_at),
+            "stereo_age_s": stereo_age,
+            "stereo_stale": stereo_stale,
+            "near_obstacle": near,
+            "near_points": near_pts,
+            "stop_ahead_m": float(c.stop_ahead_m),
+            "steep_drop": steep_drop,
+            "floor_ok": floor_ok,
+            "falling": falling,
+            "clearance_m": (
+                float(clr[0]) if len(clr) > 0 else 9.9,
+                float(clr[1]) if len(clr) > 1 else 9.9,
+                float(clr[2]) if len(clr) > 2 else 9.9,
+            ),
+            "narrow_front": narrow_front,
+            "drive_enabled": drive_enabled,
+            "drive_block": drive_block,
+            "dashboard_visible": dashboard_visible,
+            "avoid_stopped": avoid_stopped,
+            "grounded": grounded,
+            "grounded_age_s": grounded_age,
+            "airborne": airborne,
+            "translation_allowed": stop_reason is None,
+            "stop_reason": stop_reason,
+            "mode": mode,
+            "goal_id": goal_id,
+            "goal_kind": goal_kind,
+            "map_yaw_rev": map_yaw_rev,
+            "map_shift_rev": map_shift_rev,
+            "odometry_m": float(self.dr.dist_m),
+        }
+
+    def _build_locomotion_snapshot(
+        self,
+        *,
+        tick: float,
+        mode: str,
+        goal_id: int,
+        goal_kind: str,
+        goal_xy_m: tuple[float, float] | None,
+        follower: Any,
+        out: Mapping[str, Any],
+        step_info: Mapping[str, Any],
+        forward_axis: float,
+        turn_rate_rps: float,
+        est: Mapping[str, Any],
+        near_eff: bool,
+        steep_drop: bool,
+        clr: tuple[float, float, float],
+        goal_err_rad: float | None,
+    ) -> NavLocomotionSnapshot:
+        """构建单一时刻一致的 10 Hz 导航运动快照，分离“可用路点”和“停距约束”。"""
+        c = self.cfg
+        with self._state_lock:
+            pose_at = self._pose_at
+            stereo_at = self._stereo_at
+            near_raw = bool(self._near)
+            falling = bool(self._fall_active)
+            map_yaw_rev = int(self._map_yaw_rev)
+            map_shift_rev = int(self._map_shift_rev)
+            grounded = self._vert_grounded
+        pose_stale = bool(pose_at is None or max(0.0, tick - float(pose_at)) > float(c.pose_stale_s))
+        stereo_stale = bool(stereo_at is None or max(0.0, tick - float(stereo_at)) > float(c.stereo_stale_s))
+        airborne = bool(self._is_airborne(tick))
+        xy = est.get("xy")
+        pose_xy = (float(xy[0]), float(xy[1])) if (est.get("state") == "localized" and xy is not None) else None
+        th_raw = est.get("theta")
+        pose_th = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
+
+        goal_tol_m = float(getattr(getattr(follower, "cfg", None), "goal_tol_m", 0.30))
+        direct_dist: float | None = None
+        if pose_xy is not None and goal_xy_m is not None:
+            direct_dist = float(math.hypot(goal_xy_m[0] - pose_xy[0], goal_xy_m[1] - pose_xy[1]))
+        elif out.get("dist_to_goal_m") is not None:
+            direct_dist = float(out["dist_to_goal_m"])
+
+        pts_local: tuple[tuple[float, float], ...] = ()
+        goal_local: tuple[float, float] | None = None
+        rem_path_m: float | None = (
+            float(out["remaining_m"]) if out.get("remaining_m") is not None else direct_dist
+        )
+        lookahead_err: float | None = (
+            float(out["lookahead_err_rad"]) if out.get("lookahead_err_rad") is not None else goal_err_rad
+        )
+        turning_in_place = bool(out.get("state") == "turning" or getattr(follower, "_turning_in_place", False))
+        path_id = int(getattr(follower, "path_id", 0) or 0)
+
+        if follower is not None and pose_xy is not None and pose_th is not None:
+            chase_fn = getattr(follower, "ardy_chase_snapshot", None)
+            if callable(chase_fn):
+                try:
+                    csnap = chase_fn(pose_xy, pose_th, horizon_m=3.6)
+                    pts_local = tuple(csnap.get("points_local") or ())
+                    gl = csnap.get("goal_local")
+                    if isinstance(gl, (list, tuple)) and len(gl) >= 2:
+                        goal_local = (float(gl[0]), float(gl[1]))
+                    if csnap.get("remaining_m") is not None:
+                        rem_path_m = float(csnap["remaining_m"])
+                    if lookahead_err is None and csnap.get("lookahead_err_rad") is not None:
+                        lookahead_err = float(csnap["lookahead_err_rad"])
+                    turning_in_place = turning_in_place or bool(csnap.get("turning_in_place"))
+                except Exception:
+                    pass
+
+        in_goal_tol = bool(
+            out.get("state") in ("arriving", "arrived")
+            or (direct_dist is not None and direct_dist <= goal_tol_m)
+        )
+        avoid_bias = float(getattr(self, "_avoid_bias_ema", 0.0) or 0.0)
+
+        # 分离“可用的追目标路点”与“仍有效的停距约束”
+        wp_block: str | None = None
+        if follower is None or len(pts_local) < 2:
+            wp_block = "no_path_points"
+        elif self._avoid_stopped or near_eff:
+            wp_block = "avoid_stopped"
+        elif abs(avoid_bias) >= 0.45:
+            wp_block = "avoid_bias_high"
+        elif str(out.get("state") or "") != "following":
+            wp_block = f"state:{out.get('state')}"
+        elif step_info.get("avoid_pivot") or step_info.get("bump_barrier_added") or step_info.get("avoid_clear"):
+            wp_block = "local_avoid_override"
+        elif turning_in_place:
+            wp_block = "turning_in_place"
+        elif rem_path_m is not None and rem_path_m < 0.25:
+            wp_block = "within_min_chase_dist"
+        path_waypoints_usable = (wp_block is None)
+
+        # 剩余 0.325 m 等近终点且路点被门控（如避障偏置 >= 0.45）时，显式验证短路径安全性
+        short_step_allowed = False
+        short_step_block: str | None = None
+        dist_for_short = direct_dist if direct_dist is not None else rem_path_m
+        if (
+            not path_waypoints_usable
+            and not in_goal_tol
+            and not near_eff
+            and not steep_drop
+            and not turning_in_place
+            and pose_xy is not None
+            and goal_xy_m is not None
+            and dist_for_short is not None
+            and goal_tol_m < dist_for_short <= 0.65
+        ):
+            if lookahead_err is not None and abs(lookahead_err) > math.radians(35.0):
+                short_step_block = "short_step_heading_unaligned"
+            elif float(clr[0]) < max(float(c.stop_ahead_m), dist_for_short + 0.15):
+                short_step_block = "short_step_clearance_insufficient"
+            else:
+                with self._nav_lock:
+                    verify_fn = getattr(self.session, "verify_short_path", None)
+                    if callable(verify_fn):
+                        short_step_allowed, short_step_block = verify_fn(pose_xy, goal_xy_m)
+                    else:
+                        short_step_block = "short_path_verifier_unavailable"
+        elif not path_waypoints_usable:
+            short_step_block = wp_block
+
+        vrc_fwd_max = VRC_DEFAULT_FWD_MAX_MPS
+        if callable(self._vrc_fwd_max_mps_fn):
+            try:
+                vrc_fwd_max = float(self._vrc_fwd_max_mps_fn())
+            except Exception:
+                vrc_fwd_max = VRC_DEFAULT_FWD_MAX_MPS
+        desired_speed = vrc_axis_to_speed_mps(forward_axis, vrc_fwd_max)
+        dc = float(clr[0]) if len(clr) > 0 else 9.9
+        stop_reason: str | None = None
+        if not self.running:
+            stop_reason = "not_running"
+        elif not self.drive_enabled:
+            stop_reason = "drive_disabled"
+        elif self._drive_block:
+            stop_reason = f"drive_block:{self._drive_block}"
+        elif falling:
+            stop_reason = "falling"
+        elif steep_drop:
+            stop_reason = "steep_drop"
+        elif pose_stale:
+            stop_reason = "pose_stale"
+        elif stereo_stale:
+            stop_reason = "stereo_stale"
+        elif near_eff or near_raw:
+            stop_reason = "near_obstacle"
+        elif math.isfinite(dc) and dc < 0.65:
+            stop_reason = "narrow_front"
+
+        return NavLocomotionSnapshot(
+            snapshot_at_s=float(tick),
+            valid_until_s=float(tick) + NAV_INTENT_TTL_S,
+            running=bool(self.running),
+            goal_id=int(goal_id),
+            goal_kind=str(goal_kind),
+            path_id=path_id,
+            mode=str(mode),
+            state=str(out.get("state") or "idle"),
+            reason="avoid_pivot" if step_info.get("avoid_pivot") else str(out.get("reason") or ""),
+            goal_xy_m=None if goal_xy_m is None else (float(goal_xy_m[0]), float(goal_xy_m[1])),
+            points_local=pts_local,
+            goal_local=goal_local,
+            remaining_path_m=rem_path_m,
+            direct_goal_dist_m=direct_dist,
+            desired_forward_axis=float(forward_axis),
+            desired_speed_mps=float(desired_speed),
+            lookahead_err_rad=lookahead_err,
+            requested_turn_rate_rps=float(out.get("turn_rate") or 0.0),
+            avoid_turn_rate_rps=float(turn_rate_rps),
+            avoid_bias_ema=avoid_bias,
+            clearance_m=(
+                float(clr[0]) if len(clr) > 0 else 9.9,
+                float(clr[1]) if len(clr) > 1 else 9.9,
+                float(clr[2]) if len(clr) > 2 else 9.9,
+            ),
+            near_obstacle=bool(near_eff or near_raw),
+            steep_drop=bool(steep_drop),
+            falling=falling,
+            drive_enabled=bool(self.drive_enabled),
+            drive_block=self._drive_block,
+            # 最终前进轴可能已被碰壁检测清零。不能凭旧的 following 状态或在播步态恢复平移。
+            translation_allowed=(
+                stop_reason is None and not turning_in_place and not in_goal_tol
+                and out.get("state") == "following" and forward_axis > 0.0
+            ),
+            stop_reason=stop_reason,
+            pose_xy_m=pose_xy,
+            pose_theta_rad=pose_th,
+            pose_at_s=None if pose_at is None else float(pose_at),
+            pose_stale=pose_stale,
+            stereo_stale=stereo_stale,
+            map_yaw_rev=map_yaw_rev,
+            map_shift_rev=map_shift_rev,
+            odometry_m=float(self.dr.dist_m),
+            grounded=grounded,
+            airborne=airborne,
+            in_goal_tol=in_goal_tol,
+            goal_tol_m=goal_tol_m,
+            turning_in_place=turning_in_place,
+            path_waypoints_usable=path_waypoints_usable,
+            path_waypoints_block_reason=wp_block,
+            short_step_allowed=short_step_allowed,
+            short_step_block_reason=short_step_block,
+        )
+
+    def locomotion_snapshot(self) -> NavLocomotionSnapshot | None:
+        """读取最新 10 Hz 导航运动快照，并用 50 Hz 轻量安全态叠加即时覆盖近障/陡降/过期标记。"""
+        with self._state_lock:
+            snap = self._locomotion_snapshot
+        if snap is None:
+            return None
+        safety = self.motion_safety_snapshot()
+        if (
+            not safety["running"] or safety["goal_id"] != snap.goal_id
+            or safety["goal_kind"] != snap.goal_kind
+        ):
+            # 新目标还没有自己的路径快照，不能把旧路点和旧转向重新标成新目标。
+            return None
+        near_now = bool(snap.near_obstacle or safety["near_obstacle"])
+        drop_now = bool(snap.steep_drop or safety["steep_drop"])
+        fall_now = bool(snap.falling or safety["falling"])
+        # 绝不把新版 map_yaw_rev 与旧版 pose_theta_rad 错配叠加：若期间发生地图基准跳变，
+        # 保留 snap.map_yaw_rev 与其配对位姿，同时把 pose_stale 置位暂停平移与转向推进，
+        # 等待下一拍 10 Hz 快照以原子配对的新 (pose_theta_rad, map_yaw_rev) 刷新。
+        yaw_rev_changed = int(safety["map_yaw_rev"]) != snap.map_yaw_rev
+        # 高频安全态可以撤销旧快照，恢复推进须等导航重算出有效的路径和转向。
+        pose_stale_now = bool(snap.pose_stale or safety["pose_stale"] or yaw_rev_changed)
+        stereo_stale_now = bool(snap.stereo_stale or safety["stereo_stale"])
+        eff_drive_block = safety["drive_block"]
+        if not eff_drive_block and safety.get("dashboard_visible"):
+            eff_drive_block = "dashboard_visible"
+        trans_ok = bool(
+            snap.translation_allowed and safety["translation_allowed"]
+            and not pose_stale_now and not stereo_stale_now
+        )
+        if yaw_rev_changed:
+            stop_r: str | None = "map_yaw_reoriented"
+        else:
+            stop_r = safety["stop_reason"] if not safety["translation_allowed"] else snap.stop_reason
+        return replace(
+            snap,
+            running=bool(safety["running"]),
+            near_obstacle=near_now,
+            steep_drop=drop_now,
+            falling=fall_now,
+            pose_stale=pose_stale_now,
+            stereo_stale=stereo_stale_now,
+            clearance_m=safety["clearance_m"],
+            drive_enabled=bool(safety["drive_enabled"]),
+            drive_block=eff_drive_block,
+            grounded=safety["grounded"],
+            airborne=bool(safety["airborne"]),
+            map_yaw_rev=snap.map_yaw_rev,
+            map_shift_rev=int(safety.get("map_shift_rev", snap.map_shift_rev)),
+            odometry_m=float(safety["odometry_m"]) if safety.get("odometry_m") is not None else snap.odometry_m,
+            translation_allowed=trans_ok,
+            stop_reason=stop_r,
+        )
+
+    def confirm_goal_arrived(
+        self,
+        goal_id: int,
+        *,
+        first_tol_to_settled_m: float | None = None,
+        first_tol_odometry_m: float | None = None,
+        first_tol_map_correction_m: float | None = None,
+    ) -> bool:
+        """两阶段到达确认停稳后清空目标并发一次 arrived 事件。"""
+        with self._nav_lock:
+            if goal_id <= 0 or goal_id != self._nav_goal_id:
+                return False
+            if self._goal_event_emitted_id == goal_id:
+                return False
+            self._goal_event_emitted_id = goal_id
+            est = self._est()
+            cur_xy = est.get("xy") if est.get("state") == "localized" else None
+            confirm_fn = getattr(self.session, "confirm_arrival", None)
+            if callable(confirm_fn):
+                confirm_fn()
+            else:
+                self.session.cancel()
+            self._nav_goal_id = 0
+            self._nav_goal_kind = "idle"
+            self._last_emitted_blocked = None
+            self._last_step = {
+                "state": "arrived",
+                "reason": "goal_settled",
+                "forward": 0.0,
+                "turn_rate": 0.0,
+                "first_tol_to_settled_m": first_tol_to_settled_m,
+                "first_tol_odometry_m": first_tol_odometry_m,
+                "first_tol_map_correction_m": first_tol_map_correction_m,
+            }
+        with self._state_lock:
+            self._locomotion_snapshot = None
+        self._emit_nav_event("arrived", {
+            "reason": "goal_settled",
+            "xy_m": None if cur_xy is None else [round(float(cur_xy[0]), 2), round(float(cur_xy[1]), 2)],
+            "first_tol_to_settled_m": first_tol_to_settled_m,
+            "first_tol_odometry_m": first_tol_odometry_m,
+            "first_tol_map_correction_m": first_tol_map_correction_m,
+        })
+        return True
+
+    def abort_goal_unconfirmed(self, goal_id: int, reason: str) -> bool:
+        """到达确认超时或反馈缺失：保持停止、清目标并报告 arrival_unconfirmed（不发 arrived）。"""
+        with self._nav_lock:
+            if goal_id <= 0 or goal_id != self._nav_goal_id:
+                return False
+            if self._goal_event_emitted_id == goal_id:
+                return False
+            self._goal_event_emitted_id = goal_id
+            abort_fn = getattr(self.session, "abort_unconfirmed_arrival", None)
+            if callable(abort_fn):
+                abort_fn()
+            else:
+                self.session.cancel()
+            self._nav_goal_id = 0
+            self._nav_goal_kind = "idle"
+            self._last_step = {
+                "state": "arrival_unconfirmed",
+                "reason": str(reason or "settle_timeout"),
+                "forward": 0.0,
+                "turn_rate": 0.0,
+            }
+        with self._state_lock:
+            self._locomotion_snapshot = None
+        self._halt(soft=False)
+        self._emit_nav_event("arrival_unconfirmed", {"reason": str(reason or "settle_timeout")})
+        return True
+
+    def report_turn_no_progress(
+        self,
+        goal_id: int,
+        diagnostic: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """原地转向超过 1.45 s 无实质进展：撤销平移与转向、停止本次尝试并报一次 turn_no_progress。"""
+        with self._nav_lock:
+            if goal_id <= 0 or goal_id != self._nav_goal_id:
+                return False
+            if self._goal_event_emitted_id == goal_id:
+                return False
+            self._goal_event_emitted_id = goal_id
+            self.session.cancel()
+            self._nav_goal_id = 0
+            self._nav_goal_kind = "idle"
+            self._last_step = {
+                "state": "stopped",
+                "reason": "turn_no_progress",
+                "forward": 0.0,
+                "turn_rate": 0.0,
+            }
+        with self._state_lock:
+            self._locomotion_snapshot = None
+        self._halt(soft=False)
+        payload = {"reason": "turn_no_progress"}
+        if isinstance(diagnostic, Mapping):
+            payload.update(dict(diagnostic))
+        self._emit_nav_event("turn_no_progress", payload)
+        return True
+
+    def request_short_path_revalidation(self, goal_id: int) -> bool:
+        """离开容差时请求先重新验证短路径，避免反复盲目补步。"""
+        with self._nav_lock:
+            if goal_id <= 0 or goal_id != self._nav_goal_id or self.session.mode != "goto":
+                return False
+            self.session._arriving = False
+            self.session.follower = None
+            self.session._awaiting = True
+        self._request_map_update()
+        return True
 
     def _rate_summary(self) -> dict[str, Any]:
         """实测频率 —— 与配置值**并排**报，缺口自己会说话。
@@ -9943,6 +11147,8 @@ class OnlineNavigator:
         est = self._est()
         with self._state_lock:
             near, near_pts, stereo_at = self._near, self._near_pts, self._stereo_at
+            near_diag = list(self._near_obstacle_diag)
+            near_pivot_pending = bool(near and self._near_defer_pivot)
             errors, info, stereo_ms = list(self._errors), self._sensor_info, self._stereo_ms
             baseline_check = self._baseline_check
             loop_status, last_loop = self._loop_status, self._last_loop
@@ -10049,11 +11255,24 @@ class OnlineNavigator:
             "camera_height_m": round(cam_h * self.cfg.world_scale, 3),
             "camera_height_track_m": round(cam_h, 3),
             "near_obstacle": {"stop": near, "points": near_pts, "ahead_m": self.cfg.stop_ahead_m},
+            "near_obstacle_diag": near_diag,
+            "near_pivot_pending": near_pivot_pending,
+            "self_hand_cull": {
+                "enabled": bool(self.cfg.self_hand_cull),
+                "last_culled_pts": int(self._self_hand_culled_pts),
+                "culled_frames": int(self._self_hand_culled_frames),
+                "capsules": int(self._self_hand_capsules_n),
+            },
             "drive_block": self._drive_block,
             "falling": bool(self._fall_active),
+            "airborne_events": list(self._airborne_events),
             "recovering": bool(self._recovering),
             "pose_reason": None if est.get("state") == "localized" else est.get("reason"),
             "map_yaw_offset_deg": round(math.degrees(float(self._map_yaw_offset_rad)), 2),
+            "map_yaw_rev": int(self._map_yaw_rev),
+            "map_shift_rev": int(self._map_shift_rev),
+            "goal_id": int(self._nav_goal_id),
+            "goal_kind": str(self._nav_goal_kind),
             "respawn_count": int(self._respawn_count),
             "respawn": dict(self._last_respawn) if self._last_respawn is not None else None,
             "fall_hazards": int(self._fall_hazards_count),
