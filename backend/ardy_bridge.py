@@ -280,6 +280,7 @@ class MotionContext:
     nav_mode: str = "idle"  # walking | turning | following | holding | idle
     mood: str = ""  # curious | excited | relaxed | sociable | cautious | content | ""
     navigation: bool = False  # 仅导航发起的走位及其减速阶段
+    path_target: Mapping[str, Any] | None = None  # NavMesh 未来 2 s 真实局部路径与目标点快照
 
 
 @dataclass
@@ -302,6 +303,12 @@ class _MotionChunk:
     start_offset_s: float = 0.0
     is_braking: bool = False
     navigation: bool = False  # 行走来源，或尚在继承导航落脚位置的后续段
+    path_chase: bool = False  # True = 由真实 NavMesh 稀疏路点追目标生成（帧同步偏航过户）
+    goal_approach: bool = False  # True = 本段已自带目标点前自然减速与站稳落脚
+    goal_arrive_s: float | None = None  # goal_approach 段真正落稳站立的起始时刻（秒）
+    goal_xy_m: tuple[float, float] | None = None  # 导航世界终点坐标，用于区分同目标地图刷新与新目标改道
+    path_id: int = 0
+    inherited_heading: float | None = None
     is_rising: bool = False
     is_living_idle: bool = False
     travel_generation: int | None = None
@@ -399,6 +406,329 @@ def _same_walking_prompt_tier(prompt_a: str, prompt_b: str) -> bool:
         or ("right" in prompt_a and "right" in prompt_b)
         or ("left" in prompt_a and "left" in prompt_b)
     )
+
+
+def project_path_target_for_branch(
+    path_target: Mapping[str, Any],
+    chunk: _MotionChunk,
+    cur_elapsed_s: float,
+    cutover_elapsed_s: float,
+) -> tuple[dict[str, Any], float | None]:
+    """将当前时刻机体系 ``path_target`` 精确前推到分支/续接时刻 ``cutover_elapsed_s`` 的预测机体坐标系。
+
+    消除行走中生成下一段（尤其是 ``goal_approach``）时因 GPU 推理前瞻窗（0.35-0.95 s）继续前行
+    而产生的 0.40-0.60 m 过冲偏差；同时返回分支时刻的预测线速度 ``v_at_cut_mps``。
+    """
+    dt_lead = max(0.0, float(cutover_elapsed_s) - float(cur_elapsed_s))
+    if dt_lead <= 0.04 or not chunk.root_vels:
+        return dict(path_target), None
+
+    fps = max(1.0, float(chunk.fps))
+    n_steps = max(1, int(math.ceil(dt_lead * fps)))
+    dt_step = dt_lead / n_steps
+    use_yaw = bool(chunk.path_chase and chunk.frame_anchors)
+    h0 = _sample_anchor_yaw(chunk.frame_anchors, cur_elapsed_s, fps) if use_yaw else 0.0
+    lead_f = 0.0
+    lead_r = 0.0
+    lead_arc = 0.0
+    for i in range(n_steps):
+        t_mid = min(chunk.duration_s, max(0.0, cur_elapsed_s + (i + 0.5) * dt_step))
+        vf_m, vr_m = sample_velocity_at(chunk.root_vels, t_mid, fps=fps)
+        if use_yaw:
+            h_m = _sample_anchor_yaw(chunk.frame_anchors, t_mid, fps)
+            dy_m = ((h_m - h0 + math.pi) % (2.0 * math.pi)) - math.pi
+        else:
+            dy_m = 0.0
+        c_m, s_m = math.cos(dy_m), math.sin(dy_m)
+        lead_f += (vf_m * c_m + vr_m * s_m) * dt_step
+        lead_r += (-vf_m * s_m + vr_m * c_m) * dt_step
+        lead_arc += math.hypot(vf_m, vr_m) * dt_step
+
+    if use_yaw:
+        h_cut = _sample_anchor_yaw(chunk.frame_anchors, min(chunk.duration_s, cutover_elapsed_s), fps)
+        lead_dyaw = ((h_cut - h0 + math.pi) % (2.0 * math.pi)) - math.pi
+    else:
+        lead_dyaw = 0.0
+    vf_cut, vr_cut = sample_velocity_at(chunk.root_vels, min(chunk.duration_s, cutover_elapsed_s), fps=fps)
+    v_cut = math.hypot(vf_cut, vr_cut)
+
+    raw_pts = path_target.get("points_local")
+    if not raw_pts or len(raw_pts) < 2:
+        return dict(path_target), v_cut
+    pts: list[tuple[float, float]] = []
+    for item in raw_pts:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            f_v, r_v = float(item[0]), float(item[1])
+            if math.isfinite(f_v) and math.isfinite(r_v):
+                pts.append((f_v, r_v))
+    if len(pts) < 2:
+        return dict(path_target), v_cut
+
+    cum_s: list[float] = [0.0]
+    for a, b in zip(pts, pts[1:]):
+        cum_s.append(cum_s[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+    poly_len = cum_s[-1]
+    if poly_len <= 1e-6:
+        return dict(path_target), v_cut
+
+    # 在 [0, min(poly_len, lead_arc + 0.35)] 范围内沿折线单调投影预测落点，防止折返弯道跨段误跳
+    s_search_max = min(poly_len, lead_arc + 0.35)
+    best_s = min(poly_len, lead_arc)
+    best_d2 = float("inf")
+    for i in range(len(pts) - 1):
+        seg_s0 = cum_s[i]
+        if seg_s0 > s_search_max + 1e-9:
+            break
+        seg_len = cum_s[i + 1] - seg_s0
+        if seg_len <= 1e-9:
+            continue
+        ax, ay = pts[i]
+        bx, by = pts[i + 1]
+        dx, dy = bx - ax, by - ay
+        u_max = min(1.0, max(0.0, (s_search_max - seg_s0) / seg_len))
+        u = ((lead_f - ax) * dx + (lead_r - ay) * dy) / (seg_len * seg_len)
+        u = max(0.0, min(u_max, u))
+        px, py = ax + dx * u, ay + dy * u
+        d2 = (lead_f - px) ** 2 + (lead_r - py) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_s = seg_s0 + u * seg_len
+
+    c_d, s_d = math.cos(lead_dyaw), math.sin(lead_dyaw)
+
+    def _to_cut(f_v: float, r_v: float) -> tuple[float, float]:
+        ef = f_v - lead_f
+        er = r_v - lead_r
+        return (ef * c_d - er * s_d, ef * s_d + er * c_d)
+
+    def _pt_at_s(s_val: float) -> tuple[float, float]:
+        sc = max(0.0, min(poly_len, s_val))
+        for i in range(len(pts) - 1):
+            if sc <= cum_s[i + 1] + 1e-9 or i == len(pts) - 2:
+                span = cum_s[i + 1] - cum_s[i]
+                u = 0.0 if span <= 1e-9 else max(0.0, min(1.0, (sc - cum_s[i]) / span))
+                return (
+                    pts[i][0] + (pts[i + 1][0] - pts[i][0]) * u,
+                    pts[i][1] + (pts[i + 1][1] - pts[i][1]) * u,
+                )
+        return pts[-1]
+
+    new_pts: list[tuple[float, float]] = [(0.0, 0.0)]
+    s_first = min(poly_len, best_s + 0.20)
+    if s_first < poly_len - 1e-6:
+        p_first = _to_cut(*_pt_at_s(s_first))
+        if math.hypot(p_first[0], p_first[1]) >= 0.04:
+            new_pts.append(p_first)
+    for i in range(1, len(pts) - 1):
+        if cum_s[i] > s_first + 0.04:
+            pt_t = _to_cut(*pts[i])
+            if math.hypot(pt_t[0] - new_pts[-1][0], pt_t[1] - new_pts[-1][1]) >= 0.04:
+                new_pts.append(pt_t)
+    end_t = _to_cut(*pts[-1])
+    if len(new_pts) == 1 or math.hypot(end_t[0] - new_pts[-1][0], end_t[1] - new_pts[-1][1]) >= 0.02:
+        new_pts.append(end_t)
+
+    new_poly_len = sum(
+        math.hypot(b[0] - a[0], b[1] - a[1])
+        for a, b in zip(new_pts, new_pts[1:])
+    )
+    reaches_goal = bool(path_target.get("reaches_goal"))
+    orig_rem = float(path_target.get("remaining_m") or poly_len)
+    extra_beyond = max(0.0, orig_rem - poly_len)
+    new_rem = new_poly_len if reaches_goal else (new_poly_len + extra_beyond)
+
+    out = dict(path_target)
+    out["points_local"] = tuple(new_pts)
+    out["remaining_m"] = float(new_rem)
+    gl = path_target.get("goal_local")
+    if isinstance(gl, (list, tuple)) and len(gl) >= 2:
+        out["goal_local"] = _to_cut(float(gl[0]), float(gl[1]))
+    return out, v_cut
+
+
+def build_chase_waypoints_local(
+    path_target: Mapping[str, Any] | None,
+    *,
+    stride_scale: float = 1.0,
+    cur_speed_mps: float = 0.0,
+    is_starting: bool = False,
+    allow_short_stop: bool = False,
+    fps: float = 20.0,
+    frames: int = 40,
+) -> tuple[list[dict[str, Any]], bool, float, float, float]:
+    """把 NavMesh 未来局部折线编译为 ARDY 源骨架尺度的稀疏 2D 路点列表。
+
+    返回 ``(waypoints_local, reaches_goal_in_chunk, peak_speed_mps, net_turn_deg, max_lat_m)``：
+    - 巡航段每 8 帧（0.40 s）给 1 个沿真实弯道采样的稀疏 2D 点（不钉朝向，让 ARDY 自由协调转身倾身）；
+    - 起步段用 0.36 s smoothstep 加速斜坡，消除起步滑步；
+    - 终点进入 2.0 s 视野时按舒适制动能带 ``v <= sqrt(2 * a_brake * d_rem)`` 自动收速，
+      在 ``arrive_frame`` 前留出自然收步自由窗，再把真实终点钉在 ``arrive_frame`` 与段末站稳锚点上。
+    """
+    if not isinstance(path_target, Mapping):
+        return [], False, 0.0, 0.0, 0.0
+    raw_pts = path_target.get("points_local")
+    if not raw_pts or len(raw_pts) < 2:
+        return [], False, 0.0, 0.0, 0.0
+    pts: list[tuple[float, float]] = []
+    for item in raw_pts:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        f_val, r_val = float(item[0]), float(item[1])
+        if math.isfinite(f_val) and math.isfinite(r_val):
+            pts.append((f_val, r_val))
+    if len(pts) < 2:
+        return [], False, 0.0, 0.0, 0.0
+
+    cum_s: list[float] = [0.0]
+    seg_dirs: list[float] = []
+    for a, b in zip(pts, pts[1:]):
+        df = b[0] - a[0]
+        dr = b[1] - a[1]
+        d = math.hypot(df, dr)
+        cum_s.append(cum_s[-1] + d)
+        seg_dirs.append(math.atan2(-dr, df) if d > 1e-6 else 0.0)
+    poly_len = cum_s[-1]
+    remaining_m = max(poly_len, float(path_target.get("remaining_m") or poly_len))
+    reaches_goal_in_poly = bool(path_target.get("reaches_goal"))
+    if poly_len < 0.25 or remaining_m < 0.25:
+        if allow_short_stop and reaches_goal_in_poly and not is_starting:
+            # 预测分支点已非常贴近终点（<0.25 m）：直接生成原位收步停稳锚点，绝不退回全速直行冲过终点。
+            inv_scale_s = 1.0 / max(0.68, min(1.0, float(stride_scale)))
+            last_idx_s = max(8, int(frames)) - 1
+            arrive_s = min(10, max(6, int(round(max(0.4, float(cur_speed_mps)) * 6.0))))
+            stop_f = max(0.0, min(0.25, pts[-1][0])) * inv_scale_s
+            stop_r = max(-0.20, min(0.20, pts[-1][1])) * inv_scale_s
+            mid_s = (arrive_s + last_idx_s) // 2
+            wps_s = [
+                {"frame": int(idx_s), "forward": round(stop_f, 4), "right": round(stop_r, 4), "heading_delta": 0.0}
+                for idx_s in sorted({arrive_s, mid_s, last_idx_s})
+            ]
+            return wps_s, True, max(0.3, float(cur_speed_mps)), 0.0, abs(pts[-1][1])
+        return [], False, 0.0, 0.0, 0.0
+
+    def _sample_poly(s: float) -> tuple[float, float, float]:
+        s_clamped = max(0.0, min(poly_len, s))
+        for i in range(len(seg_dirs)):
+            if s_clamped <= cum_s[i + 1] + 1e-9 or i == len(seg_dirs) - 1:
+                span = cum_s[i + 1] - cum_s[i]
+                u = 0.0 if span <= 1e-9 else max(0.0, min(1.0, (s_clamped - cum_s[i]) / span))
+                f_out = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * u
+                r_out = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * u
+                return f_out, r_out, seg_dirs[i]
+        return pts[-1][0], pts[-1][1], seg_dirs[-1]
+
+    def _smooth_dir(s: float) -> float:
+        a_f, a_r, d_s = _sample_poly(max(0.0, s - 0.15))
+        b_f, b_r, _ = _sample_poly(min(poly_len, s + 0.55))
+        df_c, dr_c = b_f - a_f, b_r - a_r
+        if math.hypot(df_c, dr_c) > 0.08:
+            return math.atan2(-dr_c, df_c)
+        return d_s
+
+    safe_fps = max(1.0, float(fps))
+    dt = 1.0 / safe_fps
+    n_frames = max(8, int(frames))
+    v_cruise = max(0.75, min(2.20, float(path_target.get("cruise_speed_mps") or 1.35)))
+    a_brake = 1.30
+    ramp_s = 0.36 if is_starting else 0.12
+    v_prev = 0.0 if is_starting else max(0.0, min(2.4, float(cur_speed_mps)))
+    s_cur = 0.0
+    s_traj: list[float] = []
+    h_traj: list[float] = []
+    h_prev = 0.0
+    max_yaw_step = math.radians(85.0) * dt
+    v_peak = 0.0
+    arrive_frame: int | None = None
+
+    for k in range(n_frames):
+        t_k = (k + 1) * dt
+        _, _, dir_now = _sample_poly(s_cur)
+        _, _, dir_ahead = _sample_poly(min(poly_len, s_cur + 0.80))
+        turn_ahead = abs(((dir_ahead - dir_now + math.pi) % (2.0 * math.pi)) - math.pi)
+        # 含起步偏角：首点偏移过大时温和限速让模型顺滑迈出过弯步。
+        eff_turn = max(turn_ahead, abs(dir_now) if s_cur < 0.40 else 0.0)
+        curve_factor = 1.0 - 0.35 * min(1.0, eff_turn / math.radians(60.0))
+        v_cap = max(0.80, v_cruise * curve_factor)
+        if reaches_goal_in_poly:
+            d_rem = max(0.0, poly_len - s_cur)
+            v_brake = math.sqrt(2.0 * a_brake * d_rem)
+            v_cap = min(v_cap, v_brake)
+        if is_starting and t_k < ramp_s:
+            u = t_k / ramp_s
+            v_k = v_cap * (u * u * (3.0 - 2.0 * u))
+        else:
+            v_k = max(v_prev - 2.0 * dt, min(v_prev + 2.2 * dt, v_cap))
+        v_k = max(0.0, v_k)
+        s_cur = min(poly_len, s_cur + v_k * dt)
+        s_traj.append(s_cur)
+        if reaches_goal_in_poly and arrive_frame is not None:
+            h_k = h_prev
+        else:
+            # 平滑前瞻切向角并按自然步转角速度（<=85°/s）限幅：
+            # 既防止 heading=None 时 45-70° 偏角起步“横着螃蟹走”及终点后自由乱拧，
+            # 又只在稀疏 0.4 s 路点帧施加软朝向引导，保留中间 7 帧全部步态弹性。
+            des_dir = _smooth_dir(s_cur)
+            dh = ((des_dir - h_prev + math.pi) % (2.0 * math.pi)) - math.pi
+            h_k = h_prev + max(-max_yaw_step, min(max_yaw_step, dh))
+            h_k = max(-math.pi + 0.05, min(math.pi - 0.05, h_k))
+        h_traj.append(h_k)
+        h_prev = h_k
+        v_prev = v_k
+        if v_k > v_peak:
+            v_peak = v_k
+        if reaches_goal_in_poly and arrive_frame is None and (poly_len - s_cur) <= 0.03:
+            arrive_frame = k
+
+    last_idx = n_frames - 1
+    reaches_goal_in_chunk = bool(
+        reaches_goal_in_poly and arrive_frame is not None and arrive_frame <= last_idx - 3
+    )
+    if reaches_goal_in_chunk and arrive_frame is not None:
+        # 到达终点前留出 >= 6 帧（0.30 s）自由收步窗，再把真实终点钉在 arrive_frame 与段末锚点。
+        indices: list[int] = [i for i in range(7, max(0, arrive_frame - 5), 8)]
+        if arrive_frame not in indices:
+            indices.append(arrive_frame)
+        # 若到达后仍有 > 0.65 s 静止站立余量，中段补一个轻锚点防止 ARDY 站稳后游走。
+        if last_idx - arrive_frame >= 14:
+            mid_hold = (arrive_frame + last_idx) // 2
+            if mid_hold not in indices:
+                indices.append(mid_hold)
+        if last_idx not in indices:
+            indices.append(last_idx)
+        indices = sorted(set(indices))
+    else:
+        indices = list(range(min(7, last_idx), n_frames, 8))
+        if indices[-1] != last_idx:
+            indices.append(last_idx)
+
+    inv_scale = 1.0 / max(0.68, min(1.0, float(stride_scale)))
+    waypoints_local: list[dict[str, Any]] = []
+    max_lat_m = 0.0
+    end_dir = 0.0
+    for idx in indices:
+        if reaches_goal_in_chunk and arrive_frame is not None and idx >= arrive_frame:
+            fwd_w, right_w = pts[-1]
+            d_ang = seg_dirs[-1]
+            h_delta = h_traj[arrive_frame]
+        else:
+            fwd_w, right_w, d_ang = _sample_poly(s_traj[idx])
+            h_delta = h_traj[idx]
+        max_lat_m = max(max_lat_m, abs(right_w))
+        end_dir = d_ang
+        fwd_src = max(-7.5, min(7.5, fwd_w * inv_scale))
+        right_src = max(-7.5, min(7.5, right_w * inv_scale))
+        waypoints_local.append({
+            "frame": int(idx),
+            "forward": round(fwd_src, 4),
+            "right": round(right_src, 4),
+            "heading_delta": round(float(h_delta), 4),
+        })
+
+    # 综合终点切向与起终点弦角估计净转向角（度，左正右负）
+    last_w = pts[-1] if reaches_goal_in_chunk else _sample_poly(s_traj[-1])[:2]
+    chord_ang = math.atan2(-last_w[1], last_w[0]) if math.hypot(last_w[0], last_w[1]) > 0.20 else 0.0
+    net_turn_deg = math.degrees(end_dir if abs(end_dir) >= abs(chord_ang) else chord_ang)
+    return waypoints_local, reaches_goal_in_chunk, float(v_peak), float(net_turn_deg), float(max_lat_m)
 
 
 def _turning_onset_offset_s(
@@ -742,6 +1072,23 @@ def _pose_drift_metrics(
         return 0.0, 0.0, None, 0.0
 
 
+def _pose_min_root_y_ratio(pose_dict: Mapping[str, Any]) -> float | None:
+    """计算单段内骨盆相对起帧高度的最低比值（用于拦截行走/转身/抵近中抽到前扑趴地坏种子）。"""
+    roots = pose_dict.get("root_positions")
+    if roots is None:
+        return None
+    try:
+        if len(roots) < 2:
+            return None
+        y0 = float(roots[0][1])
+        if y0 <= 0.55:
+            return None
+        min_y = min(float(pt[1]) for pt in roots)
+        return min_y / y0
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
 class ArdyHttpClient:
     """Minimal loopback HTTP JSON client for motion-service /health and /pcvr/*."""
 
@@ -814,6 +1161,7 @@ class ArdyMotionBridge:
         self._server_head_seq: int = 0
         self._state = "offline" if self._enabled else "disabled"
         self._service_ready = False
+        self._path_waypoints_supported = False
         self._text_encoder_mode: str | None = None
         self._last_error: str | None = None
         self._consecutive_failures = 0
@@ -832,6 +1180,7 @@ class ArdyMotionBridge:
         self._blend_started_at: float | None = None
         self._blend_duration_s: float = max(0.0, settings.crossfade_ms / 1000.0)
         self._pending_yaw_handoff_rad: float = 0.0
+        self._last_emitted_align_theta: float | None = None
 
         self._explicit_prompt: str | None = None
         self._explicit_expires_at: float | None = None
@@ -971,6 +1320,22 @@ class ArdyMotionBridge:
                 return True
             return False
 
+    def is_path_chase_active(self) -> bool:
+        """当前在播段是否处于真实 NavMesh 稀疏路点追目标模式（此时由帧同步 yaw_handoff 1:1 驱动偏航）。"""
+        with self._lock:
+            if not self._enabled or self._state != "active":
+                return False
+            cur = self._current_chunk
+            return bool(cur is not None and cur.started_at is not None and cur.path_chase)
+
+    def is_goal_approach_active(self) -> bool:
+        """当前在播段是否自带目标点前平滑减速与站稳落脚。"""
+        with self._lock:
+            if not self._enabled or self._state != "active":
+                return False
+            cur = self._current_chunk
+            return bool(cur is not None and cur.started_at is not None and cur.goal_approach)
+
     def set_living_idle(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
             self._living_idle_enabled = bool(enabled)
@@ -1013,6 +1378,7 @@ class ArdyMotionBridge:
                 self._blend_from_yaw_offset_rad = 0.0
                 self._blend_started_at = None
                 self._pending_yaw_handoff_rad = 0.0
+                self._last_emitted_align_theta = None
                 self._rising_chain_len = 0
                 self._gen_ms_ema = None
             else:
@@ -1082,6 +1448,27 @@ class ArdyMotionBridge:
 
     def notify_context_changed(self) -> None:
         """Wake the producer immediately when locomotion/turn/stop state changes."""
+        self._wakeup.set()
+
+    def notify_locomotion_resumed(self) -> None:
+        """行走恢复（例如瞬态近障已解除）时 0 ms 立即解冻硬急停时间制动，不干等后台 GPU 推理返回。"""
+        now = self._clock()
+        with self._lock:
+            brake_cur = self._hard_stop_brake
+            if brake_cur is not None:
+                c_live = self._current_chunk
+                if c_live is not None and c_live.seq == brake_cur[2] and c_live.started_at is not None:
+                    dt_b = max(0.0, now - brake_cur[0])
+                    span = c_live.stop_span_s
+                    braked_el = min(
+                        c_live.duration_s,
+                        brake_cur[1] + span * (1.0 - math.exp(-dt_b / span)),
+                    )
+                    c_live.started_at = now - braked_el
+                self._hard_stop_brake = None
+                self._hard_stop_until = 0.0
+                if self._explicit_prompt is None and c_live is not None and c_live.regime == "walking":
+                    self._urgent_cutover = False
         self._wakeup.set()
 
     def is_active(self) -> bool:
@@ -1173,7 +1560,6 @@ class ArdyMotionBridge:
                 self._hard_stop_brake is not None
                 and self._hard_stop_brake[2] == chunk.seq
                 and chunk.regime == "walking"
-                and (now - self._hard_stop_brake[0]) <= 1.2
             ):
                 return (0.0, 0.0, "idle", True)
             elapsed = now - chunk.started_at
@@ -1346,6 +1732,28 @@ class ArdyMotionBridge:
     def _activate_chunk_locked(self, chunk: _MotionChunk, now: float) -> None:
         prev_chunk = self._current_chunk
         handoff = float(chunk.yaw_handoff_rad)
+        # 若上一段处于 path_chase 连续偏航追踪，先把 _last_emitted_align_theta 到新段 inherited_heading 的
+        # 末帧微小余量补齐进 handoff，确保跨段/切入 idle 的偏航过户严格伸缩守恒（0° 掉角、0° 跳变）。
+        if (
+            prev_chunk is not None
+            and prev_chunk.path_chase
+            and self._last_emitted_align_theta is not None
+            and chunk.inherited_heading is not None
+            and not chunk.reanchored
+        ):
+            residual = ((float(chunk.inherited_heading) - self._last_emitted_align_theta + math.pi) % (2.0 * math.pi)) - math.pi
+            handoff += residual
+        if (
+            chunk.path_chase
+            and chunk.frame_anchors
+            and float(chunk.start_offset_s) > 1e-6
+            and not chunk.reanchored
+        ):
+            # 若 path_chase 跳过第 0 帧起播，同步把 [0 -> start_offset_s] 的微小 align_theta 差并入 handoff，
+            # 确保与 _last_emitted_align_theta 严格伸缩守恒（0° 掉角）。
+            start_align = _sample_anchor_yaw(chunk.frame_anchors, max(0.0, float(chunk.start_offset_s)), chunk.fps)
+            skip_dy = ((start_align - float(chunk.frame_anchors[0][0]) + math.pi) % (2.0 * math.pi)) - math.pi
+            handoff += skip_dy
         if abs(handoff) > 1e-9:
             # 原子朝向过户：新段局部系已旋转 -handoff，待发给 scheduler._yaw_rad 累加 +handoff 抵消；
             # 同步把上一帧快照也转到新局部系，确保接缝差距检测与跨段融合完全在同坐标系下进行。
@@ -1435,6 +1843,14 @@ class ArdyMotionBridge:
             self._blend_duration_s = 0.0
         chunk.started_at = now - max(0.0, float(chunk.start_offset_s))
         self._current_chunk = chunk
+        if chunk.path_chase and chunk.frame_anchors:
+            self._last_emitted_align_theta = _sample_anchor_yaw(
+                chunk.frame_anchors,
+                max(0.0, float(chunk.start_offset_s)),
+                chunk.fps,
+            )
+        else:
+            self._last_emitted_align_theta = None
         if chunk.gesture_hit and chunk.prompt_generation == self._explicit_generation and self._gesture_result:
             # 慢起手可能在第二段才完成，未播出的预取段不能提前报命中。
             self._gesture_result = {**self._gesture_result, "hit": True}
@@ -1484,22 +1900,42 @@ class ArdyMotionBridge:
                     and self._next_chunk is None and self._hard_stop_brake is None):
                 chunk.ease_idle_tail(now)
             elapsed = now - chunk.started_at
-            overflow = elapsed - chunk.duration_s
+            brake = self._hard_stop_brake
+            braked_live = bool(
+                brake is not None
+                and brake[2] == chunk.seq
+                and (chunk.regime == "walking" or chunk.travel_generation is not None)
+            )
+            overflow = (now - brake[0]) if (braked_live and brake is not None) else (elapsed - chunk.duration_s)
             if overflow > self.settings.stale_after_s:
                 # Producer stalled/offline — drop frame so CompositeIdleSource falls back cleanly.
                 self._state = "stale"
                 return None
 
             sample_elapsed = max(0.0, elapsed)
-            brake = self._hard_stop_brake
-            if brake is not None and brake[2] == chunk.seq and (
-                chunk.regime == "walking" or chunk.travel_generation is not None
-            ):
+            if braked_live and brake is not None:
                 dt_b = max(0.0, now - brake[0])
-                if dt_b <= 1.2 or chunk.travel_generation is not None:
-                    span = chunk.stop_span_s
-                    sample_elapsed = min(chunk.duration_s, brake[1] + span * (1.0 - math.exp(-dt_b / span)))
+                span = chunk.stop_span_s
+                sample_elapsed = min(chunk.duration_s, brake[1] + span * (1.0 - math.exp(-dt_b / span)))
             frame = sample_chunk_at(chunk.frames, sample_elapsed, fps=chunk.fps)
+            # 路径追目标模式（path_chase）：每帧将 ARDY 真实 align_theta 连续变化原子过户给 BodyScheduler._yaw_rad，
+            # 与 retarget 内部的 R_y(-align_theta) 逐帧精确抵消，过弯/折线行走时支撑脚对地 0° 拧滑。
+            if (
+                chunk.path_chase
+                and chunk.frame_anchors
+                and not (brake is not None and brake[2] == chunk.seq)
+            ):
+                cur_align = _sample_anchor_yaw(chunk.frame_anchors, sample_elapsed, chunk.fps)
+                if self._last_emitted_align_theta is not None:
+                    dy = ((cur_align - self._last_emitted_align_theta + math.pi) % (2.0 * math.pi)) - math.pi
+                    if abs(dy) > 1e-6:
+                        dy = max(-math.radians(30.0), min(math.radians(30.0), dy))
+                        self._pending_yaw_handoff_rad += dy
+                        if self._blend_from_chunk is not None:
+                            self._blend_from_yaw_offset_rad -= dy
+                        elif self._blend_from is not None:
+                            self._blend_from = rotate_frame_yaw(self._blend_from, -dy)
+                self._last_emitted_align_theta = cur_align
             if self._blend_from is not None and self._blend_started_at is not None:
                 blend_dur = self._blend_duration_s
                 if blend_dur > 0.0:
@@ -1540,6 +1976,10 @@ class ArdyMotionBridge:
         """移动段覆盖实测约 1.1 秒的偶发慢帧，同时只预取一段。"""
         if chunk is None:
             return self._prefetch_s
+        if chunk.goal_approach:
+            # 自带目标停步的追目标段已包含完整减速到站稳过程；延迟到末段（剩余 <= 0.45 s）再预取，
+            # 避免走了一半时导航仍在 following 就提前预取第二段多余的行走。
+            return min(0.45, max(0.25, chunk.duration_s * 0.35))
         lead = self._prefetch_s
         if chunk.regime == "walking" or chunk.travel_generation is not None or chunk.is_braking:
             lead = max(lead, 1.25)
@@ -1563,6 +2003,9 @@ class ArdyMotionBridge:
                 "state": self._state if self._enabled else "disabled",
                 "service_url": self.settings.service_url,
                 "service_ready": self._service_ready,
+                "path_waypoints_supported": self._path_waypoints_supported,
+                "path_chase_active": bool(cur is not None and cur.started_at is not None and cur.path_chase),
+                "goal_approach_active": bool(cur is not None and cur.started_at is not None and cur.goal_approach),
                 "text_encoder_mode": self._text_encoder_mode,
                 "hmd_stabilize": self.settings.hmd_stabilize,
                 "stabilize_mode": self._last_stabilize_mode,
@@ -1693,10 +2136,83 @@ class ArdyMotionBridge:
         # changes (e.g. idle <-> walking <-> turning, walk_back <-> walk_fwd <-> strafe, or walk -> run),
         # even if a stale prefetched `nxt` chunk from the previous regime/direction already exists!
         live_speed = math.hypot(float(ctx.v_fwd_mps), float(ctx.v_right_mps))
+        path_target = ctx.path_target if isinstance(ctx.path_target, Mapping) else None
+        req_path_id = int(path_target.get("path_id") or 0) if path_target is not None else 0
+        raw_goal_xy = path_target.get("goal_xy_m") if path_target is not None else None
+        req_goal_xy: tuple[float, float] | None = None
+        if isinstance(raw_goal_xy, (list, tuple)) and len(raw_goal_xy) >= 2:
+            try:
+                gx_v, gy_v = float(raw_goal_xy[0]), float(raw_goal_xy[1])
+                if math.isfinite(gx_v) and math.isfinite(gy_v):
+                    req_goal_xy = (gx_v, gy_v)
+            except (TypeError, ValueError):
+                req_goal_xy = None
+        same_goal_landing = bool(
+            cur is not None
+            and cur.goal_approach
+            and cur.goal_xy_m is not None
+            and req_goal_xy is not None
+            and math.hypot(req_goal_xy[0] - cur.goal_xy_m[0], req_goal_xy[1] - cur.goal_xy_m[1]) < 0.30
+        )
+        path_replanned = bool(
+            cur is not None
+            and cur.path_chase
+            and not same_goal_landing
+            and regime == "walking"
+            and explicit is None
+            and req_path_id > 0
+            and cur.path_id > 0
+            and req_path_id != cur.path_id
+        )
+        with self._lock:
+            _hard_stop_now = now <= self._hard_stop_until
+            _wp_sup_now = self._path_waypoints_supported
+        cur_elapsed_now = (
+            max(0.0, now - cur.started_at)
+            if (cur is not None and cur.started_at is not None)
+            else 0.0
+        )
+        cur_rem_now = max(0.0, cur.duration_s - cur_elapsed_now) if cur is not None else 0.0
+        goal_approach_urgent = bool(
+            cur is not None
+            and cur.regime == "walking"
+            and cur.navigation
+            and _wp_sup_now
+            and not cur.goal_approach
+            and cur.started_at is not None
+            and cur_rem_now > 0.65
+            and regime == "walking"
+            and explicit is None
+            and path_target is not None
+            and bool(path_target.get("reaches_goal"))
+            and float(path_target.get("remaining_m") or 99.0) <= 1.75
+        )
+        # 若 goal_approach 段已在前半段提前落稳停步（如定位回跳或小幅欠走），但导航仍在 walking
+        # 且本段还剩 > 0.55 s 站立尾帧，立刻触发补迈步，绝不原地干等剩余 1.4 s。
+        goal_undershoot_resume = bool(
+            cur is not None
+            and cur.goal_approach
+            and cur.started_at is not None
+            and cur.goal_arrive_s is not None
+            and cur_elapsed_now >= cur.goal_arrive_s + 0.18
+            and cur_rem_now > 0.55
+            and regime == "walking"
+            and explicit is None
+        )
+        # 若当前段已自带目标点前自然减速落脚（goal_approach）且未触发硬急停，
+        # 导航宣布 arrived 切回 idle 时直接让本段自然站稳收尾，不强切额外刹车段破坏丝滑停步。
+        goal_landing_in_progress = bool(
+            cur is not None
+            and cur.goal_approach
+            and regime == "idle"
+            and explicit is None
+            and not _hard_stop_now
+        )
         speed_diverged = (
             cur is not None
             and cur.regime == "walking"
             and regime == "walking"
+            and not cur.path_chase
             and abs(live_speed - cur.target_speed_mps) >= 1.45
         )
         same_walking_prompt_tier = (
@@ -1714,9 +2230,13 @@ class ArdyMotionBridge:
         active_mismatch = (
             cur is not None
             and explicit is None
+            and not goal_landing_in_progress
             and (
                 cur.regime != regime
                 or (ordinary_walk and cur.navigation != ctx.navigation)
+                or path_replanned
+                or goal_approach_urgent
+                or goal_undershoot_resume
                 or (
                     not cur.explicit
                     and not (cur.is_braking and regime == "idle")
@@ -1732,6 +2252,8 @@ class ArdyMotionBridge:
             nxt is not None
             and nxt.regime == regime
             and (not ordinary_walk or nxt.navigation == ctx.navigation)
+            and (not path_replanned or nxt.path_id == req_path_id)
+            and (not goal_approach_urgent or nxt.goal_approach)
             and (
                 explicit is not None
                 or (
@@ -1745,7 +2267,7 @@ class ArdyMotionBridge:
                     )
                 )
             )
-            and (regime != "walking" or abs(live_speed - nxt.target_speed_mps) < 1.10)
+            and (regime != "walking" or nxt.path_chase or abs(live_speed - nxt.target_speed_mps) < 1.10)
         )
         regime_changed = bool(active_mismatch and not nxt_already_matches)
 
@@ -1764,6 +2286,7 @@ class ArdyMotionBridge:
             pcvr_ok = bool(health.get("pcvr_supported", True))
             with self._lock:
                 self._text_encoder_mode = health.get("text_encoder_mode")
+                self._path_waypoints_supported = bool(health.get("pcvr_path_waypoints", False))
                 if not pcvr_ok:
                     self._service_ready = False
                     self._state = "error"
@@ -1922,6 +2445,7 @@ class ArdyMotionBridge:
             and explicit is None
             and cur is not None
             and cur.regime == "walking"
+            and not cur.goal_approach
             and regime == "idle"
             and cur.target_speed_mps >= 0.25
         )
@@ -2078,10 +2602,81 @@ class ArdyMotionBridge:
                            v_right_mps=walk[1], yaw_rate_rps=0.0)
         if history_frames is not None:
             payload["history_frames"] = history_frames
+        path_chase_used = False
+        goal_approach_chunk = False
+        chase_is_curved = False
+        chase_waypoints: list[dict[str, Any]] = []
+        with self._lock:
+            wp_supported = self._path_waypoints_supported
         if (
-            regime == "walking"
+            ordinary_walk
+            and ctx.navigation
+            and wp_supported
             and payload.get("constraint_mode") == "waypoints"
-            and (cur is None or cur.regime in ("idle", "turning"))
+            and path_target is not None
+            and not settling
+            and not path_retry
+            and walk is None
+        ):
+            chase_starting = bool(
+                cur is None
+                or cur.regime in ("idle", "turning")
+                or do_reset
+                or goal_undershoot_resume
+            )
+            eff_path_target: Mapping[str, Any] = path_target
+            cur_spd_est = 0.0 if chase_starting else float(cur.target_speed_mps if cur is not None else live_speed)
+            branch_projected = False
+            if (
+                not chase_starting
+                and cur is not None
+                and cur.regime == "walking"
+                and cur.started_at is not None
+            ):
+                if branch_target is cur and branch_frame is not None:
+                    t_cut_el = min(cur.duration_s, float(branch_frame) / max(1.0, cur.fps))
+                elif branch_frame is None:
+                    t_cut_el = cur.duration_s
+                else:
+                    t_cut_el = cur_elapsed_now
+                if t_cut_el > cur_elapsed_now + 0.04:
+                    eff_path_target, v_cut = project_path_target_for_branch(
+                        path_target, cur, cur_elapsed_now, t_cut_el
+                    )
+                    branch_projected = True
+                    if v_cut is not None and v_cut > 0.10:
+                        cur_spd_est = v_cut
+            chase_waypoints, goal_approach_chunk, chase_peak_spd, chase_turn_deg, chase_max_lat = build_chase_waypoints_local(
+                eff_path_target,
+                stride_scale=stride_scale,
+                cur_speed_mps=cur_spd_est,
+                is_starting=chase_starting,
+                allow_short_stop=branch_projected,
+                fps=20.0,
+                frames=40,
+            )
+            if chase_waypoints:
+                path_chase_used = True
+                chase_is_curved = bool(abs(chase_turn_deg) > 12.0 or chase_max_lat > 0.08)
+                payload["waypoints_local"] = chase_waypoints
+                payload["waypoint_heading"] = True
+                if goal_approach_chunk:
+                    prompt = "A person walks forward smoothly to the destination, slows down naturally with a stopping step, and stands calmly upright."
+                    payload["prompt"] = prompt
+                    payload["cfg_text"] = 2.0
+                elif chase_turn_deg > 22.0:
+                    prompt = "A person walks forward naturally, curving smoothly to the left."
+                    payload["prompt"] = prompt
+                elif chase_turn_deg < -22.0:
+                    prompt = "A person walks forward naturally, curving smoothly to the right."
+                    payload["prompt"] = prompt
+                if chase_peak_spd > 0.0:
+                    live_speed = max(live_speed, chase_peak_spd)
+        if (
+            not path_chase_used
+            and regime == "walking"
+            and payload.get("constraint_mode") == "waypoints"
+            and (cur is None or cur.regime in ("idle", "turning") or goal_undershoot_resume)
         ):
             # 静止/原地转首次起走用 0.36 s 加速斜坡（对齐第 8 帧 0.40 s 首个路点，离线 4-seed 扫描全局最优）：
             # 既消除 0.12 s 弹射起步导致的 33-42 cm 抬脚前滑步，又确保首步在 0.25-0.30 s 内干脆抬脚。
@@ -2186,15 +2781,16 @@ class ArdyMotionBridge:
                 inherited_origin = anc_o
                 inherited_heading = anc_h
 
-        # 逃逸/哑火种子护栏：拦截极少数扩散坏种子（free 原地转身画大圈 >0.45 m、反向转或原地哑火 <12°、
-        # free 待机狂飘 >0.32 m 或刹停末速未收稳 >0.35 m/s），精确回退到同一分支源重采样 1 次。
+        # 逃逸/哑火/塌陷种子护栏：拦截极少数扩散坏种子（free 原地转身画大圈 >0.45 m、反向转或原地哑火 <12°、
+        # free 待机狂飘 >0.32 m、刹停末速未收稳 >0.60 m/s、追目标段跑反/偏离过远、或行走/转身前扑趴地塌陷），
+        # 精确回退到同一分支源重采样 1 次。
         if (
             not do_reset
             and explicit is None
             and retry is None
             and not settling
             and not rising_to_stand
-            and (regime == "turning" or calm_idle_free or braking_from_walk)
+            and (regime in ("walking", "turning") or calm_idle_free or braking_from_walk or path_chase_used)
         ):
             span_m, tail_speed_mps, max_origin_r, hdg_delta_deg = _pose_drift_metrics(
                 pose_dict,
@@ -2202,6 +2798,8 @@ class ArdyMotionBridge:
                 fps=fps,
                 inherited_origin=inherited_origin,
             )
+            min_y_ratio = _pose_min_root_y_ratio(pose_dict)
+            posture_collapse = bool(min_y_ratio is not None and min_y_ratio < 0.72)
             want_turn_sign = 1.0 if safe_yaw_rate > 0.0 else (-1.0 if safe_yaw_rate < 0.0 else 0.0)
             signed_turn_deg = hdg_delta_deg * want_turn_sign
             has_turn_signal = span_m > 1e-4 or abs(hdg_delta_deg) > 0.05
@@ -2216,9 +2814,29 @@ class ArdyMotionBridge:
                 and signed_turn_deg < 12.0
             )
             turn_runaway = turn_drift_bad or turn_dir_bad
-            idle_runaway = bool(calm_idle_free and (span_m > 0.32 or tail_speed_mps > 0.25))
-            brake_runaway = bool(braking_from_walk and tail_speed_mps > 0.35)
-            if turn_runaway or idle_runaway or brake_runaway:
+            idle_runaway = bool(calm_idle_free and (span_m > 0.32 or tail_speed_mps > 0.25 or abs(hdg_delta_deg) > 25.0))
+            brake_runaway = bool(braking_from_walk and tail_speed_mps > 0.60)
+            chase_err_m = 0.0
+            chase_runaway = False
+            if path_chase_used and chase_waypoints:
+                roots_c = pose_dict.get("root_positions")
+                hdgs_c = pose_dict.get("root_heading")
+                if roots_c is not None and len(roots_c) >= 2:
+                    h0_c = float(hdgs_c[0]) if (hdgs_c is not None and len(hdgs_c) > 0) else float(inherited_heading or 0.0)
+                    dx_c = float(roots_c[-1][0]) - float(roots_c[0][0])
+                    dz_c = float(roots_c[-1][2]) - float(roots_c[0][2])
+                    act_f = dx_c * math.sin(h0_c) + dz_c * math.cos(h0_c)
+                    act_r = -dx_c * math.cos(h0_c) + dz_c * math.sin(h0_c)
+                    wp_last = chase_waypoints[-1]
+                    tgt_f = float(wp_last["forward"])
+                    tgt_r = float(wp_last["right"])
+                    wp_dist_w = math.hypot(tgt_f, tgt_r) * stride_scale
+                    chase_err_m = math.hypot(act_f - tgt_f, act_r - tgt_r) * stride_scale
+                    wrong_way = bool(wp_dist_w >= 0.45 and (act_f * tgt_f + act_r * tgt_r) < -0.15)
+                    off_target = bool(wp_dist_w >= 0.45 and chase_err_m > max(0.85, 0.55 * wp_dist_w))
+                    goal_overshoot = bool(goal_approach_chunk and tail_speed_mps > 0.40)
+                    chase_runaway = wrong_way or off_target or goal_overshoot
+            if turn_runaway or idle_runaway or brake_runaway or chase_runaway or posture_collapse:
                 retry_payload = dict(payload)
                 retry_bf: int | None = None
                 if branch_target is not None and branch_target.seq > 0 and branch_target.frames:
@@ -2281,16 +2899,41 @@ class ArdyMotionBridge:
                         fps=fps2,
                         inherited_origin=anc_o2,
                     )
+                    min_y_ratio2 = _pose_min_root_y_ratio(pose2)
+                    collapse2 = bool(min_y_ratio2 is not None and min_y_ratio2 < 0.72)
                     signed2 = hdg2_deg * want_turn_sign
-                    if turn_runaway:
+                    if posture_collapse:
+                        better = (min_y_ratio2 if min_y_ratio2 is not None else 1.0) > (
+                            min_y_ratio if min_y_ratio is not None else 0.0
+                        )
+                    elif collapse2:
+                        better = False
+                    elif turn_runaway:
                         if turn_dir_bad and not turn_drift_bad:
                             better = (signed2 > signed_turn_deg) and (span2 <= 0.55)
                         elif turn_drift_bad and not turn_dir_bad:
                             better = (span2 < span_m) and (signed2 >= 12.0 or signed_turn_deg < 12.0)
                         else:
                             better = (signed2 > signed_turn_deg) or (span2 < span_m)
+                    elif chase_runaway:
+                        roots2 = pose2.get("root_positions")
+                        hdgs2 = pose2.get("root_heading")
+                        err2_m = chase_err_m
+                        if roots2 is not None and len(roots2) >= 2 and chase_waypoints:
+                            h0_2 = float(hdgs2[0]) if (hdgs2 is not None and len(hdgs2) > 0) else float(anc_h2 or 0.0)
+                            dx2 = float(roots2[-1][0]) - float(roots2[0][0])
+                            dz2 = float(roots2[-1][2]) - float(roots2[0][2])
+                            af2 = dx2 * math.sin(h0_2) + dz2 * math.cos(h0_2)
+                            ar2 = -dx2 * math.cos(h0_2) + dz2 * math.sin(h0_2)
+                            wp_last = chase_waypoints[-1]
+                            err2_m = math.hypot(af2 - float(wp_last["forward"]), ar2 - float(wp_last["right"])) * stride_scale
+                        better = (err2_m < chase_err_m) or (goal_approach_chunk and tail2 < tail_speed_mps)
                     else:
-                        better = tail2 < tail_speed_mps or span2 < span_m
+                        better = (
+                            tail2 < tail_speed_mps
+                            or span2 < span_m
+                            or (idle_runaway and abs(hdg2_deg) < abs(hdg_delta_deg))
+                        )
                     if better:
                         resp = dict(resp2)
                         pose_dict = pose2
@@ -2347,8 +2990,13 @@ class ArdyMotionBridge:
             preserve_relative_yaw=(expressive_stationary or rising_to_stand),
             expressive_travel=travel_enabled,
             is_braking=braking_from_walk,
-            navigation_settle=navigation_settle,
-            preserve_gait=ordinary_walk and ctx.v_fwd_mps > abs(ctx.v_right_mps),
+            goal_plant=goal_approach_chunk,
+            navigation_settle=(navigation_settle or goal_approach_chunk),
+            preserve_gait=(
+                ordinary_walk
+                and (not path_chase_used or (not chase_is_curved and not goal_approach_chunk))
+                and ctx.v_fwd_mps > abs(ctx.v_right_mps)
+            ),
             anchor_heading_rad=inherited_heading,
             anchor_origin_xz=inherited_origin,
             out_anchors=frame_anchors,
@@ -2476,6 +3124,14 @@ class ArdyMotionBridge:
             fps=fps,
             scale=float(getattr(self.retargeter, "_scale", 1.0)),
         )
+        goal_arrive_s: float | None = None
+        if goal_approach_chunk and root_vels:
+            last_moving_idx = -1
+            for idx_v, (vf_v, vr_v) in enumerate(root_vels):
+                if math.hypot(vf_v, vr_v) > 0.18:
+                    last_moving_idx = idx_v
+            if 0 <= last_moving_idx < len(root_vels) - 4:
+                goal_arrive_s = (last_moving_idx + 1) / max(1.0, float(fps))
         chunk = _MotionChunk(
             seq=int(resp.get("seq") or 0),
             prompt=prompt,
@@ -2490,7 +3146,13 @@ class ArdyMotionBridge:
             root_vels=root_vels,
             target_speed_mps=live_speed,
             is_braking=braking_from_walk or settling,
-            navigation=(ordinary_walk and ctx.navigation) or navigation_settle,
+            navigation=(ordinary_walk and ctx.navigation) or navigation_settle or goal_approach_chunk,
+            path_chase=path_chase_used,
+            goal_approach=goal_approach_chunk,
+            goal_arrive_s=goal_arrive_s,
+            goal_xy_m=req_goal_xy if path_chase_used else None,
+            path_id=req_path_id if path_chase_used else 0,
+            inherited_heading=inherited_heading,
             prompt_generation=explicit_gen if explicit else None,
             gesture_hit=track_continuation and hit,
             is_rising=rising_to_stand,

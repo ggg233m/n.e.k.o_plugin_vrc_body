@@ -3024,6 +3024,1027 @@ def test_walk_start_grace_waits_for_slow_gpu_without_skating_and_exposes_awaitin
     assert len(osc.axes_calls) == 1
 
 
+def test_build_chase_waypoints_local_cruising_curve_and_goal_decel():
+    """稀疏追目标路点编译器：巡航弯道每 8 帧给点+0.36s 起步斜坡；终点进视野时自带减速与站稳锚点。"""
+    from neko_anyadance_body.backend.ardy_bridge import build_chase_waypoints_local
+
+    # 1) 4 m 长弯道（左拐），从静止起步
+    curve_pts = [(0.0, 0.0)]
+    for i in range(1, 21):
+        s = i * 0.20
+        ang = min(math.radians(40.0), s * 0.25)
+        curve_pts.append((s * math.cos(ang * 0.5), -s * math.sin(ang * 0.5)))
+    wps, reaches, peak, net_deg, max_lat = build_chase_waypoints_local(
+        {
+            "path_id": 7,
+            "points_local": tuple(curve_pts),
+            "remaining_m": 4.0,
+            "reaches_goal": False,
+            "cruise_speed_mps": 1.35,
+        },
+        stride_scale=0.8314,
+        cur_speed_mps=0.0,
+        is_starting=True,
+    )
+    assert reaches is False
+    assert [w["frame"] for w in wps] == [7, 15, 23, 31, 39]
+    assert net_deg > 15.0  # 左拐为正
+    assert max_lat > 0.20
+    # 稀疏路点附带平滑限速（<=85°/s）的切向朝向引导，避免偏角起步横着螃蟹走
+    assert all("heading_delta" in w for w in wps)
+    assert 0.0 < wps[0]["heading_delta"] <= math.radians(36.0)
+    assert wps[-1]["heading_delta"] >= wps[0]["heading_delta"]
+    # 起步首段受 0.36 s 斜坡柔化，首 0.4 s 世界位移远小于满速 0.54 m
+    d0_world = math.hypot(wps[0]["forward"], wps[0]["right"]) * 0.8314
+    assert 0.12 < d0_world < 0.42
+
+    # 2) 1.2 m 目标抵近（巡航中进入终点视野）：必须自带减速并把精确终点钉在到达帧与末帧 39
+    goal_pts = [(0.0, 0.0), (0.4, -0.05), (0.8, -0.15), (1.15, -0.30)]
+    wps_g, reaches_g, _, _, _ = build_chase_waypoints_local(
+        {
+            "path_id": 8,
+            "points_local": tuple(goal_pts),
+            "remaining_m": 1.20,
+            "reaches_goal": True,
+            "cruise_speed_mps": 1.30,
+        },
+        stride_scale=0.8314,
+        cur_speed_mps=1.30,
+        is_starting=False,
+    )
+    assert reaches_g is True
+    assert wps_g[-1]["frame"] == 39
+    # 倒数最后两个锚点均钉在同一精确终点（源骨架米）且站稳朝向保持恒定，防原地自由乱拧
+    assert abs(wps_g[-1]["forward"] * 0.8314 - 1.15) < 0.01
+    assert abs(wps_g[-1]["right"] * 0.8314 - (-0.30)) < 0.01
+    assert abs(wps_g[-2]["forward"] - wps_g[-1]["forward"]) < 1e-4
+    assert abs(wps_g[-2]["right"] - wps_g[-1]["right"]) < 1e-4
+    assert abs(wps_g[-2]["heading_delta"] - wps_g[-1]["heading_delta"]) < 1e-4
+
+
+def test_path_chase_sends_waypoints_heading_none_and_telescopes_yaw_handoff():
+    """端到端追目标链路：
+    1) motion-service 宣告 pcvr_path_waypoints=True 时发送 waypoints_local + waypoint_heading=False；
+    2) 过弯播放及跨段切入 idle 全程，累计 yaw_handoff_rad 与 align_theta 严格伸缩抵消（0° 漂移/跳变）；
+    3) 旧版 motion-service 未宣告 pcvr_path_waypoints 时自动退回常规速度路点。"""
+    from neko_anyadance_body.backend.ardy_bridge import _sample_anchor_yaw
+
+    def _ry_mat(deg: float) -> list[list[float]]:
+        r = math.radians(deg)
+        c, s = math.cos(r), math.sin(r)
+        return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+
+    def _curved_pose(start_x: float, start_z: float, start_deg: float, delta_deg: float, step_m: float):
+        eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        rots, roots, hdgs = [], [], []
+        x, z = start_x, start_z
+        for t in range(40):
+            u = t / 39.0
+            deg = start_deg + delta_deg * u
+            h = math.radians(deg)
+            if t > 0 and step_m > 0.0:
+                x += step_m * math.sin(h)
+                z += step_m * math.cos(h)
+            r_list = [eye for _ in range(27)]
+            r_list[0] = _ry_mat(deg)
+            rots.append(r_list)
+            roots.append([x, 0.96, z])
+            hdgs.append(h)
+        return {
+            "local_rot_mats": rots,
+            "root_positions": roots,
+            "root_heading": hdgs,
+            "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+        }
+
+    class _PathClient:
+        def __init__(self, support_wp: bool):
+            self.support_wp = support_wp
+            self.payloads: list[dict] = []
+            self.seq = 0
+            self.end_pose = (0.0, 0.0, 0.0)
+
+        def health(self, timeout_s=None):
+            return {
+                "ready": True,
+                "pcvr_supported": True,
+                "pcvr_path_waypoints": self.support_wp,
+                "text_encoder_mode": "minilm_onnx",
+            }
+
+        def step(self, payload, timeout_s=None):
+            self.payloads.append(dict(payload))
+            self.seq += 1
+            x0, z0, d0 = self.end_pose
+            if payload.get("waypoints_local"):
+                pose = _curved_pose(x0, z0, d0, 36.0, 0.055)
+            else:
+                pose = _curved_pose(x0, z0, d0, 0.0, 0.0)
+            lp = pose["root_positions"][-1]
+            lh = math.degrees(pose["root_heading"][-1])
+            self.end_pose = (lp[0], lp[2], lh)
+            return {
+                "ok": True,
+                "seq": self.seq,
+                "fps": 20.0,
+                "frames": 40,
+                "generation_ms": 120.0,
+                "pose": pose,
+            }
+
+    now = [100.0]
+    ctx_box = [
+        MotionContext(
+            v_fwd_mps=1.30,
+            nav_mode="walking",
+            navigation=True,
+            path_target={
+                "path_id": 11,
+                "points_local": ((0.0, 0.0), (0.8, -0.12), (1.6, -0.45), (2.4, -0.95)),
+                "remaining_m": 4.2,
+                "reaches_goal": False,
+                "cruise_speed_mps": 1.30,
+            },
+        )
+    ]
+    client = _PathClient(support_wp=True)
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, service_url="http://127.0.0.1:2346", living_idle=False),
+        BodyProfile(),
+        SafetyConfig(),
+        client=client,  # type: ignore[arg-type]
+        context_provider=lambda: ctx_box[0],
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert len(client.payloads) == 1
+    p0 = client.payloads[0]
+    assert p0["constraint_mode"] == "waypoints"
+    assert p0["waypoint_heading"] is True
+    assert isinstance(p0.get("waypoints_local"), list) and len(p0["waypoints_local"]) == 5
+    assert all("heading_delta" in w for w in p0["waypoints_local"])
+
+    # 激活播放并逐拍采样：累计 scheduler_yaw 必须与当前 align_theta 严格一致（世界系 0° 误差）
+    f_start = bridge.latest_frame()
+    assert f_start is not None
+    assert bridge.is_path_chase_active() is True
+    assert bridge.snapshot()["path_chase_active"] is True
+    sched_yaw = float(getattr(f_start, "yaw_handoff_rad", 0.0) or 0.0)
+    cur0 = bridge._current_chunk
+    assert cur0 is not None and cur0.frame_anchors
+    base_diff = sched_yaw - cur0.frame_anchors[0][0]
+
+    for step_i in range(1, 35):
+        now[0] += 0.05
+        fr = bridge.latest_frame()
+        assert fr is not None
+        sched_yaw += float(getattr(fr, "yaw_handoff_rad", 0.0) or 0.0)
+        el = now[0] - cur0.started_at
+        expected_align = _sample_anchor_yaw(cur0.frame_anchors, el, cur0.fps)
+        err = ((sched_yaw - expected_align - base_diff + math.pi) % (2.0 * math.pi)) - math.pi
+        assert abs(err) < 1e-4, f"step {step_i} yaw drift {math.degrees(err):.4f} deg"
+
+    # 切回 idle 并接续下一段：跨段边界余量自动补齐，总偏航严格等于 +36°（0° 掉角）
+    ctx_box[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", navigation=True)
+    assert bridge.step_once_for_test() is True
+    now[0] += 0.50
+    f_idle = bridge.latest_frame()
+    assert f_idle is not None
+    sched_yaw += float(getattr(f_idle, "yaw_handoff_rad", 0.0) or 0.0)
+    cur1 = bridge._current_chunk
+    assert cur1 is not None and cur1.frame_anchors
+    err_end = ((sched_yaw - cur1.frame_anchors[0][0] - base_diff + math.pi) % (2.0 * math.pi)) - math.pi
+    assert abs(err_end) < 1e-4
+    assert abs(math.degrees(sched_yaw) - 36.0) < 0.5
+
+    # 旧版 motion-service（pcvr_path_waypoints=False）自动退回常规速度路点
+    client_old = _PathClient(support_wp=False)
+    bridge_old = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, service_url="http://127.0.0.1:2346", living_idle=False),
+        BodyProfile(),
+        SafetyConfig(),
+        client=client_old,  # type: ignore[arg-type]
+        context_provider=lambda: MotionContext(
+            v_fwd_mps=1.20,
+            nav_mode="walking",
+            navigation=True,
+            path_target={"path_id": 1, "points_local": ((0.0, 0.0), (1.5, -0.3)), "remaining_m": 2.0, "reaches_goal": False},
+        ),
+        clock=lambda: 200.0,
+    )
+    assert bridge_old.step_once_for_test() is True
+    assert "waypoints_local" not in client_old.payloads[0]
+    assert bridge_old.latest_frame() is not None
+    assert bridge_old.is_path_chase_active() is False
+
+
+def test_service_path_chase_defers_open_loop_turn_and_tracks_curved_lateral_vel_drive(tmp_path):
+    """service 耦合闭环验收：
+    1) path_chase 行走中 _navigator_send_turn 绝不再向 scheduler 下发开环 turn 造成双倍拧脚；
+    2) 过弯/斜步时 _step_ardy_vel_drive 1:1 透传显著侧向速度（>=0.16 m/s）；
+    3) goal_approach 落脚降至 <0.20 m/s 时立刻松杆归零。"""
+    from neko_anyadance_body.backend.service import BackendService
+
+    svc = BackendService({}, config_dir=tmp_path, state_dir=tmp_path)
+    svc._started = True
+
+    class _SchedStub:
+        def __init__(self):
+            self.turns = []
+
+        def submit(self, kind, params):
+            self.turns.append((kind, dict(params)))
+            return {"accepted": True}
+
+    class _OscStub:
+        def __init__(self):
+            self.axes_calls = []
+            self.stops = 0
+
+        def motion_feedback(self, max_age_ms=350):
+            return {"available": False}
+
+        def set_axes(self, axes, ttl):
+            self.axes_calls.append(dict(axes))
+            return True, None
+
+        def stop_axes(self, axes=None):
+            self.stops += 1
+            return True, None
+
+        def stop_all_axes(self):
+            self.stops += 1
+            return True, None
+
+    class _ArdyChaseStub:
+        def __init__(self):
+            self.regime = "walking"
+            self.vf = 1.05
+            self.vr = -0.32
+            self.path_chase = True
+            self.goal_approach = False
+
+        def is_active(self):
+            return True
+
+        def is_standing_idle(self):
+            return self.regime == "idle"
+
+        def is_path_chase_active(self):
+            return self.path_chase
+
+        def is_goal_approach_active(self):
+            return self.goal_approach
+
+        def snapshot(self):
+            return {"stabilize_mode": self.regime}
+
+        def notify_context_changed(self):
+            pass
+
+        def notify_locomotion_stopped(self):
+            pass
+
+        def sample_root_velocity(self, *, lead_s=0.06):
+            return (self.vf, self.vr, self.regime, True)
+
+    sched = _SchedStub()
+    osc = _OscStub()
+    ardy = _ArdyChaseStub()
+    svc.scheduler = sched  # type: ignore[assignment]
+    svc.osc = osc  # type: ignore[assignment]
+    svc.ardy = ardy  # type: ignore[assignment]
+    svc._navmesh_near_obstacle_stop = lambda: False  # type: ignore[method-assign]
+    svc._start_ardy_vel_drive_thread = lambda: None  # type: ignore[method-assign]
+
+    ok, _ = svc.set_locomotion(0.36, 0.0, 400, navigation=True)
+    assert ok is True
+    t0 = svc._locomotion_intent.created_at
+
+    # 1) path_chase 行走中（及 awaiting_walk_start 等待起步首段期间）_navigator_send_turn 直接让位，不重复向 scheduler 发开环 turn
+    assert svc._navigator_send_turn(4.5) is True
+    assert sched.turns == []
+    ardy.path_chase = False
+    ardy.regime = "idle"
+    svc._locomotion_intent.awaiting_walk_start = True
+    assert svc._navigator_send_turn(4.5) is True
+    assert sched.turns == []
+    svc._locomotion_intent.awaiting_walk_start = False
+    ardy.regime = "walking"
+    ardy.path_chase = True
+
+    # 2) 过弯时 1:1 透传前向与显著侧向速度（|v_right| = 0.32 >= 0.16）
+    assert svc._step_ardy_vel_drive(t0 + 0.05) is True
+    assert len(osc.axes_calls) == 1
+    assert osc.axes_calls[-1]["move_vertical"] > 0.20
+    assert osc.axes_calls[-1]["move_horizontal"] < -0.10
+
+    # 3) goal_approach 落脚降至 <0.20 m/s 时干脆归零松杆
+    ardy.goal_approach = True
+    ardy.vf = 0.12
+    ardy.vr = -0.05
+    assert svc._step_ardy_vel_drive(t0 + 0.10) is True
+    assert osc.stops >= 1
+    assert svc._vel_drive_last_axes == (0.0, 0.0)
+
+
+def test_goal_approach_urgent_upgrades_fallback_walk_and_resumes_early_plant():
+    """回归实机 verify_96_v2 Clip 1 两处边界：
+    1) 出发瞬时遇障退回直行（path_chase=False）后路径恢复畅通且距终点 <= 1.25 m，
+       立即触发 goal_approach_urgent 切入精准停步，避免巡航直冲过终点；
+    2) goal_approach 在前半段提前落稳停步（如定位回跳）但导航仍在 walking，
+       落稳 0.18 s 后立即按静止起步（is_starting=True）补迈步，不原地空等 1.4 s；
+       而正常到达切回 idle 时保持 goal_landing_in_progress 绝不打断。"""
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+    def _pose_seq(move_frames: int, step_m: float):
+        rots = [[eye for _ in range(27)] for _ in range(40)]
+        roots = []
+        z = 0.0
+        for t in range(40):
+            if 0 < t <= move_frames:
+                z += step_m
+            roots.append([0.0, 0.96, z])
+        return {
+            "local_rot_mats": rots,
+            "root_positions": roots,
+            "root_heading": [0.0 for _ in range(40)],
+            "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+        }
+
+    class _EdgeClient:
+        def __init__(self):
+            self.payloads: list[dict] = []
+            self.seq = 0
+
+        def health(self, timeout_s=None):
+            return {
+                "ready": True,
+                "pcvr_supported": True,
+                "pcvr_path_waypoints": True,
+                "text_encoder_mode": "minilm_onnx",
+            }
+
+        def step(self, payload, timeout_s=None):
+            self.payloads.append(dict(payload))
+            self.seq += 1
+            # 第 1 段为纯直行巡航；后续 goal_approach 段在前 10 帧走完、后 30 帧原地站稳
+            if payload.get("waypoints_local"):
+                pose = _pose_seq(move_frames=10, step_m=0.055)
+            else:
+                pose = _pose_seq(move_frames=39, step_m=0.065)
+            return {
+                "ok": True,
+                "seq": self.seq,
+                "fps": 20.0,
+                "frames": 40,
+                "generation_ms": 110.0,
+                "pose": pose,
+            }
+
+    now = [300.0]
+    ctx_box = [MotionContext(v_fwd_mps=1.30, nav_mode="walking", navigation=True, path_target=None)]
+    client = _EdgeClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, service_url="http://127.0.0.1:2346", living_idle=False),
+        BodyProfile(),
+        SafetyConfig(),
+        client=client,  # type: ignore[arg-type]
+        context_provider=lambda: ctx_box[0],
+        clock=lambda: now[0],
+    )
+    # 1) 初始瞬时遇障（path_target=None）生成降级直行段（path_chase=False, goal_approach=False）
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    assert bridge.is_path_chase_active() is False
+    assert bridge.is_goal_approach_active() is False
+
+    # 0.25 s 后前方开阔且距终点 0.90 m：即使 cur.path_chase=False 也必须立刻升级为 goal_approach！
+    now[0] += 0.25
+    ctx_box[0] = MotionContext(
+        v_fwd_mps=1.30,
+        nav_mode="walking",
+        navigation=True,
+        path_target={
+            "path_id": 21,
+            "points_local": ((0.0, 0.0), (0.45, -0.05), (0.90, -0.10)),
+            "remaining_m": 0.90,
+            "reaches_goal": True,
+            "cruise_speed_mps": 1.30,
+        },
+    )
+    assert bridge.step_once_for_test() is True
+    assert len(client.payloads) == 2
+    assert isinstance(client.payloads[1].get("waypoints_local"), list)
+    # 激活该 goal_approach 段并验证 goal_arrive_s 已准确标出（~0.55 s）
+    now[0] += 0.20
+    assert bridge.latest_frame() is not None
+    assert bridge.is_goal_approach_active() is True
+    ga_chunk = bridge._current_chunk
+    assert ga_chunk is not None and ga_chunk.goal_arrive_s is not None
+    assert 0.40 <= ga_chunk.goal_arrive_s <= 0.75
+
+    # 2a) 正常到达切回 idle 时：落稳后继续保持站立收尾，绝不打断生成额外段
+    now[0] = ga_chunk.started_at + ga_chunk.goal_arrive_s + 0.25
+    ctx_box[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", navigation=True, path_target=None)
+    assert bridge.step_once_for_test() is False
+    assert len(client.payloads) == 2
+
+    # 2b) 若定位回跳导致导航仍处于 walking（还剩 > 0.55 s 尾帧）：立即触发 goal_undershoot_resume 补迈步！
+    ctx_box[0] = MotionContext(
+        v_fwd_mps=1.00,
+        nav_mode="walking",
+        navigation=True,
+        path_target={
+            "path_id": 22,
+            "points_local": ((0.0, 0.0), (0.35, 0.05), (0.65, 0.12)),
+            "remaining_m": 0.66,
+            "reaches_goal": True,
+            "cruise_speed_mps": 1.20,
+        },
+    )
+    assert bridge.step_once_for_test() is True
+    assert len(client.payloads) == 3
+    # 补迈步必须按静止起步（0.36 s 柔化斜坡），首路点世界位移明显小于满速 0.48 m
+    wps_resume = client.payloads[2]["waypoints_local"]
+    assert isinstance(wps_resume, list) and len(wps_resume) >= 2
+    d0_w = math.hypot(wps_resume[0]["forward"], wps_resume[0]["right"]) * float(bridge.retargeter._scale)
+    assert d0_w < 0.42
+
+
+def test_decel_tail_bounds_walk_wait_and_cuts_quickly_on_walk_to_turn(tmp_path):
+    """回归实机飞车：
+    1) 非 goal_approach 巡航段软停后若 ARDY 因预取/慢帧超 0.35 s 仍滞留 regime='walking'，
+       _DecelTail 必须在 0.35..0.63 s 平滑收零，绝不再满速 1.45 m/s 飞出 1.5 s；
+    2) 行走切入原地转向（_nav_turn_rate_rps 活跃）时，立即清侧向速度并在 0.25 s 内收零，绝不飞过弯口。"""
+    import time
+    from neko_anyadance_body.backend.service import BackendService
+
+    svc = BackendService({}, config_dir=tmp_path, state_dir=tmp_path)
+
+    class _OscStub:
+        def __init__(self):
+            self.axes = []
+            self.stops = 0
+
+        def snapshot(self, include_parameters=False):
+            return {"active_axes": {}}
+
+        def motion_feedback(self, max_age_ms=350):
+            return {"available": False}
+
+        def set_axes(self, axes, ttl):
+            self.axes.append(dict(axes))
+            return True, None
+
+        def stop_axes(self, axes=None):
+            self.stops += 1
+            return True, None
+
+        def stop_all_axes(self):
+            self.stops += 1
+            return True, None
+
+    class _WalkStub:
+        def __init__(self):
+            self.vf = 1.45
+            self.vr = 0.35
+            self.regime = "walking"
+            self.path_chase = False
+            self.goal_approach = False
+
+        def is_active(self):
+            return True
+
+        def is_standing_idle(self):
+            return False
+
+        def is_braking_or_walking(self):
+            return True
+
+        def is_path_chase_active(self):
+            return self.path_chase
+
+        def is_goal_approach_active(self):
+            return self.goal_approach
+
+        def snapshot(self):
+            return {"stabilize_mode": self.regime}
+
+        def notify_context_changed(self):
+            pass
+
+        def notify_locomotion_stopped(self):
+            pass
+
+        def sample_root_velocity(self, *, lead_s=0.06):
+            return (self.vf, self.vr, self.regime, True)
+
+    svc.osc = _OscStub()  # type: ignore[assignment]
+    ardy = _WalkStub()
+    svc.ardy = ardy  # type: ignore[assignment]
+    svc._navmesh_near_obstacle_stop = lambda: False  # type: ignore[method-assign]
+    svc._start_ardy_vel_drive_thread = lambda: None  # type: ignore[method-assign]
+
+    # 1) 正常停止但 ARDY 滞留 walking：0.20 s 内 1:1 跟随，0.50 s 已明显衰减，0.65 s 彻底归零
+    svc.set_locomotion(0.45, 0.0, 400, navigation=True)
+    t0 = time.monotonic()
+    assert svc._step_ardy_vel_drive(t0 + 0.02) is True
+    svc.soft_stop_locomotion()
+    t_s = svc._locomotion_decel_tail.started_at
+    assert svc._step_ardy_vel_drive(t_s + 0.20) is True
+    assert svc._vel_drive_last_ardy_vel[0] >= 1.35
+    assert svc._step_ardy_vel_drive(t_s + 0.50) is True
+    assert 0.30 < svc._vel_drive_last_ardy_vel[0] < 0.90
+    assert svc._step_ardy_vel_drive(t_s + 0.65) is False
+    assert svc._locomotion_decel_tail is None
+    assert svc._vel_drive_last_axes == (0.0, 0.0)
+
+    # 2) 行走切原地转向：侧向立刻清零，0.125 s 半速，0.26 s 彻底归零
+    ardy.path_chase = True
+    svc.set_locomotion(0.45, 0.0, 400, navigation=True)
+    t1 = time.monotonic()
+    assert svc._step_ardy_vel_drive(t1 + 0.02) is True
+    svc.soft_stop_locomotion()
+    t_turn = svc._locomotion_decel_tail.started_at
+    svc._nav_turn_rate_rps = 1.10
+    svc._nav_turn_last_mono = t_turn + 0.01
+    assert svc._step_ardy_vel_drive(t_turn + 0.125) is True
+    assert abs(svc._vel_drive_last_ardy_vel[1]) < 1e-6  # 侧向速度立刻清零
+    assert 0.50 < svc._vel_drive_last_ardy_vel[0] < 0.90
+    assert svc._step_ardy_vel_drive(t_turn + 0.26) is False
+    assert svc._locomotion_decel_tail is None
+    assert svc._vel_drive_last_axes == (0.0, 0.0)
+
+
+def test_idle_runaway_catches_post_turn_momentum_spin_and_retries():
+    """回归 verify_96_v2 clip1 t=8.85：turning 切回 free idle 时若原地不漂但惯性空拧 +52°，
+    idle_runaway 必须拦截并自动改用 waypoints(v=0, yaw_rate=0) 重采样停稳。"""
+    now = [400.0]
+    ctx = [MotionContext(yaw_rate_rps=+1.10, nav_mode="turning", navigation=True)]
+
+    class _SpinIdleClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self._seq = 0
+            self.idle_tries = 0
+
+        def health(self, *, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_supported": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+            self.calls.append(dict(payload))
+            self._seq += 1
+            pose = _make_fake_pose(frames=40)
+            prompt = str(payload.get("prompt") or "")
+            if "turns around" in prompt:
+                for i in range(40):
+                    pose["root_heading"][i] = math.radians(60.0 * (i / 39.0))
+            elif "stands calmly" in prompt:
+                self.idle_tries += 1
+                if self.idle_tries == 1:
+                    # 原地几乎无位移（0.02 m），但惯性猛拧 +52°
+                    for i in range(40):
+                        pose["root_heading"][i] = math.radians(60.0 + 52.0 * (i / 39.0))
+                else:
+                    # 重试后 waypoints(v=0, yaw=0) 稳住仅微晃 2°
+                    for i in range(40):
+                        pose["root_heading"][i] = math.radians(60.0 + 2.0 * (i / 39.0))
+            return {
+                "ok": True,
+                "seq": self._seq,
+                "fps": 20.0,
+                "branch_frame": payload.get("branch_frame"),
+                "pose": pose,
+            }
+
+    client = _SpinIdleClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    now[0] += 0.30
+    ctx[0] = MotionContext(nav_mode="idle", navigation=True)
+    assert bridge.step_once_for_test() is True
+    assert client.idle_tries == 2
+    assert client.calls[-2]["constraint_mode"] == "free"
+    assert client.calls[-1]["constraint_mode"] == "waypoints"
+    assert client.calls[-1]["yaw_rate_rps"] == 0.0
+
+
+def test_hard_stop_brake_never_teleports_past_1_2s_and_resumes_immediately_on_walk():
+    """回归 verify_97 Clip 2 t=6.34s & Clip 1 t=7.85-8.92s：
+    1) 硬急停时间制动超过 1.2 s 后绝不脱落跳回 +1.2 s 未来帧（消灭 1 帧瞬移）；
+    2) 瞬态近障解除调用 notify_locomotion_resumed() 后 0 ms 立即解冻并恢复根速度，不干等后台 GPU 推理返回。"""
+    now = [200.0]
+    ctx = [MotionContext(v_fwd_mps=1.35, nav_mode="walking", navigation=True)]
+    client = _FakeArdyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, stale_after_s=4.0),
+        BodyProfile(),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    chunk = bridge._current_chunk
+    assert chunk is not None
+    for idx, fr in enumerate(chunk.frames):
+        fr.devices["left_foot"].position = (0.0, 0.08, idx * 0.025)
+    chunk.root_vels = [(1.35, 0.0) for _ in chunk.frames]
+
+    # 推进 0.50 s（frame 10, z=0.25）后触发硬急停
+    now[0] += 0.50
+    f0 = bridge.latest_frame()
+    assert f0 is not None and abs(f0.devices["left_foot"].position[2] - 0.25) < 1e-4
+    bridge.notify_hard_stop()
+
+    # 即使 GPU 重试耗时 1.50 s（超过旧 1.2 s 阈值），仍然稳稳锁在制动落点（~0.2825），绝不瞬移到末帧！
+    now[0] += 1.50
+    f_late = bridge.latest_frame()
+    assert f_late is not None
+    z_late = f_late.devices["left_foot"].position[2]
+    assert 0.275 <= z_late <= 0.290, f"hard-stop teleported at dt_b=1.50s: z={z_late}"
+    assert bridge.sample_root_velocity(lead_s=0.06) == (0.0, 0.0, "idle", True)
+
+    # 瞬态近障解除：调用 notify_locomotion_resumed() 0 ms 立即解冻（无需等 step_once_for_test！）
+    bridge.notify_locomotion_resumed()
+    assert bridge._hard_stop_brake is None
+    f_res0 = bridge.latest_frame()
+    assert f_res0 is not None and abs(f_res0.devices["left_foot"].position[2] - z_late) < 1e-3
+    vf_r, vr_r, reg_r, act_r = bridge.sample_root_velocity(lead_s=0.06)
+    assert act_r is True and reg_r == "walking" and vf_r > 1.0
+    # 再推进 0.20 s，脚部平滑继续前进 4 帧（+0.10 m）
+    now[0] += 0.20
+    f_res1 = bridge.latest_frame()
+    assert f_res1 is not None
+    assert abs((f_res1.devices["left_foot"].position[2] - z_late) - 0.10) < 0.015
+
+
+def test_project_path_target_for_branch_eliminates_goal_overshoot_and_same_goal_replan():
+    """回归 verify_97 Leg 2/4/7：
+    1) project_path_target_for_branch 按当前段在 [cur_elapsed, cutover] 间的真实前移与偏航
+       把目标折线变换到分支时刻机体系，消除 GPU 0.4 s 前瞻窗造成的 0.4-0.55 m 终点过冲；
+    2) 已在 goal_approach 落脚时，同终点（<0.30 m）的常规地图刷新 path_id 递增不得打断正在停步的段，
+       而新终点（>=0.30 m）改道仍立即打断。"""
+    from neko_anyadance_body.backend.ardy_bridge import (
+        _MotionChunk,
+        build_chase_waypoints_local,
+        project_path_target_for_branch,
+    )
+
+    # 1a) 直行 1.25 m/s，分支前瞻 0.40 s -> 扣除 0.50 m 行程（1.30 m -> 0.80 m）
+    base_fr = neutral_frame()
+    dummy_frames = [base_fr for _ in range(40)]
+    straight_chunk = _MotionChunk(
+        seq=1,
+        prompt="walk",
+        stabilize_mode="walking",
+        fps=20.0,
+        frames=dummy_frames,
+        regime="walking",
+        root_vels=[(1.25, 0.0) for _ in range(40)],
+        path_chase=False,
+    )
+    pt_in = {
+        "path_id": 5,
+        "points_local": ((0.0, 0.0), (0.65, 0.0), (1.30, 0.0)),
+        "goal_local": (1.30, 0.0),
+        "goal_xy_m": (-1.95, -0.75),
+        "remaining_m": 1.30,
+        "reaches_goal": True,
+        "cruise_speed_mps": 1.35,
+    }
+    pt_proj, v_cut = project_path_target_for_branch(pt_in, straight_chunk, 0.50, 0.90)
+    assert v_cut is not None and abs(v_cut - 1.25) < 1e-3
+    assert abs(pt_proj["remaining_m"] - 0.80) < 0.03
+    assert abs(pt_proj["points_local"][-1][0] - 0.80) < 0.03
+    assert abs(pt_proj["goal_local"][0] - 0.80) < 0.03
+
+    # 1a-2) 弯道 path_chase 旋转符号校验：原地左转 +90° 后，原正前方 (1.0, 0.0) 应落在新机体系正右侧 (0.0, +1.0)
+    curved_anchors = [(math.radians(90.0 * min(1.0, i / 10.0)), (0.0, 0.0)) for i in range(40)]
+    curved_chunk = _MotionChunk(
+        seq=2,
+        prompt="walk",
+        stabilize_mode="walking",
+        fps=20.0,
+        frames=dummy_frames,
+        regime="walking",
+        root_vels=[(0.0, 0.0) for _ in range(40)],
+        frame_anchors=curved_anchors,
+        path_chase=True,
+    )
+    pt_rot, _ = project_path_target_for_branch(
+        {
+            "path_id": 6,
+            "points_local": ((0.0, 0.0), (1.0, 0.0)),
+            "goal_local": (1.0, 0.0),
+            "remaining_m": 1.0,
+            "reaches_goal": True,
+        },
+        curved_chunk,
+        0.0,
+        0.50,
+    )
+    assert abs(pt_rot["goal_local"][0]) < 0.02
+    assert abs(pt_rot["goal_local"][1] - 1.0) < 0.02
+
+    # 1b) 极端贴近终点（分支投影后 <0.25 m）必须输出短刹停 goal_approach，绝不回退全速直走
+    pt_near, _ = project_path_target_for_branch(
+        {**pt_in, "points_local": ((0.0, 0.0), (0.55, 0.0)), "goal_local": (0.55, 0.0), "remaining_m": 0.55},
+        straight_chunk,
+        0.50,
+        0.90,
+    )
+    assert pt_near["remaining_m"] < 0.15
+    wps_short, ga_short, _, _, _ = build_chase_waypoints_local(
+        pt_near, stride_scale=0.83, cur_speed_mps=1.25, is_starting=False, allow_short_stop=True
+    )
+    assert ga_short is True and len(wps_short) >= 2
+    assert wps_short[-1]["forward"] * 0.83 <= 0.26
+
+    # 2) 已在 goal_approach 落脚时：同终点 path_id 刷新不打断；新终点改道立刻打断
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+    def _walk_pose(step_m: float = 0.055):
+        rots = [[eye for _ in range(27)] for _ in range(40)]
+        roots = [[0.0, 0.96, min(20, t) * step_m] for t in range(40)]
+        return {
+            "local_rot_mats": rots,
+            "root_positions": roots,
+            "root_heading": [0.0 for _ in range(40)],
+            "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+        }
+
+    class _GoalClient:
+        def __init__(self):
+            self.calls: list[dict] = []
+            self.seq = 0
+
+        def health(self, timeout_s=None):
+            return {"ready": True, "pcvr_supported": True, "pcvr_path_waypoints": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload, timeout_s=None):
+            self.calls.append(dict(payload))
+            self.seq += 1
+            return {
+                "ok": True,
+                "seq": self.seq,
+                "fps": 20.0,
+                "frames": 40,
+                "generation_ms": 120.0,
+                "pose": _walk_pose(),
+            }
+
+    now = [400.0]
+    ctx = [
+        MotionContext(
+            v_fwd_mps=1.20,
+            nav_mode="walking",
+            navigation=True,
+            path_target={
+                "path_id": 10,
+                "points_local": ((0.0, 0.0), (0.60, 0.0), (1.15, 0.0)),
+                "goal_local": (1.15, 0.0),
+                "goal_xy_m": (-3.10, -0.50),
+                "remaining_m": 1.15,
+                "reaches_goal": True,
+                "cruise_speed_mps": 1.25,
+            },
+        )
+    ]
+    gc = _GoalClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.6),
+        BodyProfile(),
+        SafetyConfig(),
+        client=gc,  # type: ignore[arg-type]
+        context_provider=lambda: ctx[0],
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    assert bridge.is_goal_approach_active() is True
+    assert len(gc.calls) == 1
+
+    # 0.45 s 后常规 SLAM 刷新递增 path_id=11 但 goal_xy_m 仅漂 5 cm -> 不得打断当前 goal_approach！
+    now[0] += 0.45
+    ctx[0] = MotionContext(
+        v_fwd_mps=1.20,
+        nav_mode="walking",
+        navigation=True,
+        path_target={
+            "path_id": 11,
+            "points_local": ((0.0, 0.0), (0.40, 0.0), (0.75, 0.0)),
+            "goal_local": (0.75, 0.0),
+            "goal_xy_m": (-3.07, -0.52),
+            "remaining_m": 0.75,
+            "reaches_goal": True,
+            "cruise_speed_mps": 1.25,
+        },
+    )
+    assert bridge.step_once_for_test() is False
+    assert len(gc.calls) == 1
+
+    # 换成全新终点（>1.0 m 外）且 path_id=12 -> 必须立刻打断改道！
+    ctx[0] = MotionContext(
+        v_fwd_mps=1.20,
+        nav_mode="walking",
+        navigation=True,
+        path_target={
+            "path_id": 12,
+            "points_local": ((0.0, 0.0), (0.90, -0.30), (1.80, -0.60)),
+            "goal_local": (1.80, -0.60),
+            "goal_xy_m": (-1.50, -2.00),
+            "remaining_m": 1.80,
+            "reaches_goal": True,
+            "cruise_speed_mps": 1.25,
+        },
+    )
+    assert bridge.step_once_for_test() is True
+    assert len(gc.calls) == 2
+
+
+def test_posture_collapse_retries_and_decel_tail_never_rebounds_on_late_idle(tmp_path):
+    """回归实机 verify_98：
+    1) goal_approach 行走段若抽到骨盆塌陷/前扑趴地坏种子（root Y 掉 <72%），必须在入队前同分支重采样 1 次，
+       替换为直立段，绝不让角色在 VRChat 中趴地；
+    2) _DecelTail 在非 goal_approach 超过 0.35 s 开始衰减后，若迟到的刹车段于 0.50 s 才切入 idle，
+       输出速度严禁反向回弹加速，必须在 0.65 s 前平稳收零。"""
+    import time
+    from neko_anyadance_body.backend.service import BackendService
+
+    # 1) posture_collapse 1-retry guard
+    now = [900.0]
+    ctx = [
+        MotionContext(
+            v_fwd_mps=1.20,
+            nav_mode="walking",
+            navigation=True,
+            path_target={
+                "path_id": 20,
+                "points_local": ((0.0, 0.0), (0.60, 0.0), (1.20, 0.0)),
+                "goal_local": (1.20, 0.0),
+                "goal_xy_m": (1.20, 0.0),
+                "remaining_m": 1.20,
+                "reaches_goal": True,
+                "cruise_speed_mps": 1.25,
+            },
+        )
+    ]
+
+    class _CollapseOnceClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self._seq = 0
+            self.walk_tries = 0
+
+        def health(self, timeout_s: float = 1.0) -> dict[str, Any]:
+            return {"ready": True, "pcvr_path_waypoints": True}
+
+        def step(self, payload: dict[str, Any], timeout_s: float = 3.0) -> dict[str, Any]:
+            self.calls.append(dict(payload))
+            self._seq += 1
+            eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            rots = [[eye for _ in range(27)] for _ in range(40)]
+            if payload.get("waypoints_local"):
+                self.walk_tries += 1
+                if self.walk_tries == 1:
+                    # 模拟 verify_98 clip2 leg6 前扑趴地坏种子：root Y 从 0.96 暴跌到 0.05
+                    roots = [[0.0, max(0.05, 0.96 - 0.91 * (t / 39.0)), min(1.44, 1.44 * (t / 28.0))] for t in range(40)]
+                else:
+                    # 重采样后的正常直立抵近停稳段
+                    roots = [[0.0, 0.96, min(1.44, 1.44 * (t / 30.0))] for t in range(40)]
+            else:
+                roots = [[0.0, 0.96, 0.0] for _ in range(40)]
+            return {
+                "ok": True,
+                "seq": self._seq,
+                "fps": 20.0,
+                "generation_ms": 220.0,
+                "branch_frame": payload.get("branch_frame"),
+                "pose": {
+                    "local_rot_mats": rots,
+                    "root_positions": roots,
+                    "root_heading": [0.0] * 40,
+                },
+            }
+
+        def reset(self, session_id: str, timeout_s: float = 1.5) -> dict[str, Any]:
+            return {"ok": True}
+
+    client = _CollapseOnceClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, hmd_stabilize=True),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        context_provider=lambda: ctx[0],
+        client=client,
+        clock=lambda: now[0],
+    )
+    # 先起一段 calm idle 建立历史，再切 goal_approach 触发非 reset 路径
+    idle_ctx = MotionContext(nav_mode="idle", navigation=False)
+    orig_ctx = ctx[0]
+    ctx[0] = idle_ctx
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    ctx[0] = orig_ctx
+    now[0] += 0.30
+    assert bridge.step_once_for_test() is True
+    assert client.walk_tries == 2
+    assert bridge.snapshot()["rejected_chunks"] == 0
+    # 选中直立重采样段：末帧 hip Y 必须保持直立（> 0.85 m）
+    nxt = bridge._next_chunk or bridge._current_chunk
+    assert nxt is not None
+    assert min(f.devices["hip"].position[1] for f in nxt.frames) > 0.85
+
+    # 2) _DecelTail late-idle transition must not rebound speed
+    svc = BackendService({}, config_dir=tmp_path, state_dir=tmp_path)
+
+    class _OscStub:
+        def snapshot(self, include_parameters=False):
+            return {"active_axes": {}}
+
+        def motion_feedback(self, max_age_ms=350):
+            return {"available": False}
+
+        def set_axes(self, axes, ttl):
+            return True, None
+
+        def stop_axes(self, axes=None):
+            return True, None
+
+        def stop_all_axes(self):
+            return True, None
+
+    class _LateIdleStub:
+        def __init__(self):
+            self.vf = 1.23
+            self.regime = "walking"
+
+        def is_active(self):
+            return True
+
+        def is_standing_idle(self):
+            return False
+
+        def is_braking_or_walking(self):
+            return True
+
+        def is_path_chase_active(self):
+            return False
+
+        def is_goal_approach_active(self):
+            return False
+
+        def snapshot(self):
+            return {"stabilize_mode": self.regime}
+
+        def notify_context_changed(self):
+            pass
+
+        def notify_locomotion_stopped(self):
+            pass
+
+        def sample_root_velocity(self, *, lead_s=0.06):
+            return (self.vf, 0.0, self.regime, True)
+
+    ardy_stub = _LateIdleStub()
+    svc.osc = _OscStub()  # type: ignore[assignment]
+    svc.ardy = ardy_stub  # type: ignore[assignment]
+    svc._navmesh_near_obstacle_stop = lambda: False  # type: ignore[method-assign]
+    svc._start_ardy_vel_drive_thread = lambda: None  # type: ignore[method-assign]
+
+    svc.set_locomotion(0.38, 0.0, 400, navigation=True)
+    t0 = time.monotonic()
+    assert svc._step_ardy_vel_drive(t0 + 0.02) is True
+    svc.soft_stop_locomotion()
+    t_s = svc._locomotion_decel_tail.started_at
+    # 0.50 s 时仍在 walking，已衰减到 ~0.57 m/s
+    assert svc._step_ardy_vel_drive(t_s + 0.50) is True
+    v_at_50 = svc._vel_drive_last_ardy_vel[0]
+    assert 0.35 < v_at_50 < 0.70
+    # 0.55 s 迟到刹车段切入 idle 且新段初速 0.82 m/s -> 严禁从 v_at_50 反弹到 0.82！
+    ardy_stub.regime = "idle"
+    ardy_stub.vf = 0.82
+    svc._step_ardy_vel_drive(t_s + 0.55)
+    assert svc._vel_drive_last_ardy_vel[0] <= v_at_50
+    # 0.65 s 必须彻底收零
+    assert svc._step_ardy_vel_drive(t_s + 0.65) is False
+    assert svc._locomotion_decel_tail is None
+
+
+
+
+
+
 
 
 

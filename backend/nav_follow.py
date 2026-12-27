@@ -13,11 +13,14 @@
 """
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass
 from typing import Any, Sequence
 
 import numpy as np
+
+_PATH_ID_COUNTER = itertools.count(1)
 
 
 def wrap(a: float) -> float:
@@ -164,6 +167,7 @@ class PathFollower:
         self._cum = np.concatenate([[0.0], np.cumsum(self._seg_len)])
         self._progress = 0.0        # 沿路径弧长，只增不减，防止回头
         self._turning_in_place = False
+        self.path_id: int = next(_PATH_ID_COUNTER)
 
     @property
     def length_m(self) -> float:
@@ -239,6 +243,63 @@ class PathFollower:
             d = self._point_at(prog + k * float(step_m)) - p
             out.append((float(d[0] * fy - d[1] * fx), float(d[0] * fx + d[1] * fy)))
         return out
+
+    def ardy_chase_snapshot(
+        self,
+        xy: Sequence[float],
+        theta: float,
+        *,
+        horizon_m: float = 3.6,
+        sample_step_m: float = 0.20,
+    ) -> dict[str, Any]:
+        """提取未来 ``horizon_m`` 内沿 A* 验证路径的机体系局部折线 ``(forward_m, right_m)`` 给 ARDY 追目标。
+
+        以角色当前真实位置 ``(0, 0)`` 为起点平滑并回路径，末端在路径进入视野时精确落在真实终点
+        ``self.path[-1]``，以便 ARDY 自行规划过弯倾身、步幅收放与目标点前自然减速停步。
+        """
+        p = np.asarray(xy, float)
+        prog = self._query_progress(p)
+        fx, fy = math.cos(float(theta)), math.sin(float(theta))
+
+        def _to_local(q: np.ndarray) -> tuple[float, float]:
+            d = q - p
+            return (float(d[0] * fx + d[1] * fy), float(d[0] * fy - d[1] * fx))
+
+        s_end = min(self.length_m, prog + max(0.5, float(horizon_m)))
+        step = max(0.08, float(sample_step_m))
+        pts_local: list[tuple[float, float]] = [(0.0, 0.0)]
+        # 首点跳过过近投影点（>= 0.25 m 或终点），避免轻微偏线时在 t=0 产生突兀横拉。
+        s_first = min(s_end, prog + max(0.25, step))
+        s_cur = s_first
+        while s_cur < s_end - 1e-6:
+            pt = _to_local(self._point_at(s_cur))
+            if math.hypot(pt[0] - pts_local[-1][0], pt[1] - pts_local[-1][1]) >= 0.04:
+                pts_local.append(pt)
+            s_cur += step
+        end_pt = _to_local(self._point_at(s_end))
+        if math.hypot(end_pt[0] - pts_local[-1][0], end_pt[1] - pts_local[-1][1]) >= 0.02 or len(pts_local) == 1:
+            pts_local.append(end_pt)
+
+        reaches_goal = bool(s_end >= self.length_m - 1e-6)
+        goal_local = _to_local(self.path[-1])
+        # 以从当前真实位置出发的折线弧长加上视野外余长作为精确剩余行程
+        poly_len = sum(
+            math.hypot(b[0] - a[0], b[1] - a[1])
+            for a, b in zip(pts_local, pts_local[1:])
+        )
+        remaining_m = poly_len + max(0.0, self.length_m - s_end)
+        la_target = self._point_at(prog + self.cfg.lookahead_m)
+        lookahead_err_rad = wrap(math.atan2(la_target[1] - p[1], la_target[0] - p[0]) - float(theta))
+        return {
+            "path_id": int(self.path_id),
+            "points_local": tuple(pts_local),
+            "goal_local": goal_local,
+            "goal_xy_m": (float(self.path[-1][0]), float(self.path[-1][1])),
+            "remaining_m": float(remaining_m),
+            "reaches_goal": reaches_goal,
+            "lookahead_err_rad": float(lookahead_err_rad),
+            "turning_in_place": bool(self._turning_in_place),
+        }
 
     def step(self, est: dict[str, Any], *, local_stop: bool = False) -> dict[str, Any]:
         cfg = self.cfg

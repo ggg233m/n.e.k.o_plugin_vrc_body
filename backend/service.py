@@ -337,6 +337,10 @@ class _DecelTail:
     max_right_mps: float
     low_vel_since: float = 0.0
     navigation: bool = False
+    path_chase: bool = False
+    late_ramped: bool = False
+    last_out_fwd_mps: float = 0.0
+    last_out_right_mps: float = 0.0
 
 
 class _DryRunDatagramTransport:
@@ -4122,12 +4126,25 @@ class BackendService:
                                 notify_fn()
                         if (now_t - wait_since) < 0.85:
                             return True
-        elif ardy_active and has_move and abs(float(delta_deg)) >= 1.5:
-            # 行进中弯道转向：仅对 >=15°/s 的明显弯道喂轻柔角速度（上限 0.35 rad/s），
-            # 既保留轻柔过弯感，又避免 49°/s 急弯路点与 Playspace 旋转叠加导致大外八拧脚并破坏直走步态保护。
-            inst_dps = abs(float(delta_deg)) * 10.0
-            self._nav_curve_yaw_rps = math.copysign(min(0.35, math.radians(inst_dps) * 0.55), float(delta_deg))
-            self._nav_curve_last_mono = time.monotonic()
+        elif ardy_active and has_move:
+            chase_fn = getattr(ardy, "is_path_chase_active", None)
+            if callable(chase_fn):
+                try:
+                    if bool(chase_fn()):
+                        # 路径追目标模式：ARDY 正沿 NavMesh 真实弯道走，并通过帧同步 yaw_handoff_rad
+                        # 1:1 驱动 BodyScheduler._yaw_rad，绝不再叠加开环 turn_rate 造成双倍转向拧脚。
+                        return True
+                except Exception:
+                    pass
+            if abs(float(delta_deg)) >= 1.5:
+                # 行进中弯道转向：仅对 >=15°/s 的明显弯道喂轻柔角速度（上限 0.35 rad/s），
+                # 既保留轻柔过弯感，又避免 49°/s 急弯路点与 Playspace 旋转叠加导致大外八拧脚并破坏直走步态保护。
+                inst_dps = abs(float(delta_deg)) * 10.0
+                self._nav_curve_yaw_rps = math.copysign(min(0.35, math.radians(inst_dps) * 0.55), float(delta_deg))
+                self._nav_curve_last_mono = time.monotonic()
+            if self._ardy_awaiting_walk_start():
+                # 起步等待 ARDY 生成首段 walking 期间角色仍静止在原地，保留弯道角速度提示但暂缓向调度器发转盘旋转。
+                return True
         result = scheduler.submit("turn", turn_payload)
         accepted = bool(result.get("accepted"))
         if accepted and wake_ardy_turn and ardy is not None:
@@ -4489,6 +4506,20 @@ class BackendService:
 
             sample_lead_s = _ARDY_VEL_DRIVE_BRAKE_LEAD_S if (intent is None and decel is not None) else _ARDY_VEL_DRIVE_LEAD_S
             v_fwd, v_right, regime, ardy_ok = bridge.sample_root_velocity(lead_s=sample_lead_s)
+            path_chase_fn = getattr(bridge, "is_path_chase_active", None)
+            goal_approach_fn = getattr(bridge, "is_goal_approach_active", None)
+            path_chase_active = False
+            goal_approach_active = False
+            if callable(path_chase_fn):
+                try:
+                    path_chase_active = bool(path_chase_fn())
+                except Exception:
+                    path_chase_active = False
+            if callable(goal_approach_fn):
+                try:
+                    goal_approach_active = bool(goal_approach_fn())
+                except Exception:
+                    goal_approach_active = False
             if not ardy_ok:
                 self._locomotion_intent = None
                 self._locomotion_decel_tail = None
@@ -4527,10 +4558,11 @@ class BackendService:
                         decel = _DecelTail(
                             started_at=t,
                             navigation=intent.navigation,
+                            path_chase=path_chase_active,
                             sign_fwd=(1.0 if intent.vertical > 0.0 else (-1.0 if intent.vertical < 0.0 else 0.0)),
                             sign_right=(1.0 if intent.horizontal > 0.0 else (-1.0 if intent.horizontal < 0.0 else 0.0)),
                             max_fwd_mps=max(abs(last_vel[0]), intent.peak_fwd_mps, tgt_f_exp * 1.28),
-                            max_right_mps=max(abs(last_vel[1]), intent.peak_right_mps, tgt_r_exp * 1.28),
+                            max_right_mps=max(abs(last_vel[1]), intent.peak_right_mps, tgt_r_exp * 1.28, 1.40 if path_chase_active else 0.0),
                         )
                         self._locomotion_decel_tail = decel
                     self._locomotion_intent = None
@@ -4569,16 +4601,30 @@ class BackendService:
                                 out_v_fwd = 0.0
                                 out_v_right = 0.0
                     else:
-                        if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
-                            out_v_fwd = math.copysign(
-                                min(abs(v_fwd), abs(tgt_fwd) * 1.28),
-                                intent.vertical,
-                            )
-                        if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
-                            out_v_right = math.copysign(
-                                min(abs(v_right), abs(tgt_right) * 1.28),
-                                intent.horizontal,
-                            )
+                        if path_chase_active:
+                            cap_f = max(abs(tgt_fwd) * 1.35, 1.80)
+                            if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
+                                out_v_fwd = math.copysign(min(abs(v_fwd), cap_f), intent.vertical)
+                            if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
+                                out_v_right = math.copysign(min(abs(v_right), abs(tgt_right) * 1.28), intent.horizontal)
+                            elif abs(v_right) >= 0.16:
+                                # 过弯迈步/斜向起步的真实局部侧向速度 1:1 同步到横移轴，消除弯道脚底侧滑；
+                                # 直走段因 _straight_walk_path 严格 v_right==0，绝不抖动横移轴。
+                                out_v_right = math.copysign(min(abs(v_right), 1.40), v_right)
+                            if goal_approach_active and math.hypot(out_v_fwd, out_v_right) < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
+                                out_v_fwd = 0.0
+                                out_v_right = 0.0
+                        else:
+                            if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
+                                out_v_fwd = math.copysign(
+                                    min(abs(v_fwd), abs(tgt_fwd) * 1.28),
+                                    intent.vertical,
+                                )
+                            if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
+                                out_v_right = math.copysign(
+                                    min(abs(v_right), abs(tgt_right) * 1.28),
+                                    intent.horizontal,
+                                )
                         if regime == "walking":
                             intent.peak_fwd_mps = max(intent.peak_fwd_mps, abs(out_v_fwd), abs(tgt_fwd) * 1.28)
                             intent.peak_right_mps = max(intent.peak_right_mps, abs(out_v_right), abs(tgt_right) * 1.28)
@@ -4586,45 +4632,88 @@ class BackendService:
             if intent is None and decel is not None:
                 dt_decel = t - decel.started_at
                 near_obs = self._navmesh_near_obstacle_stop()
+                turning_requested = bool(
+                    (t - float(getattr(self, "_nav_turn_last_mono", 0.0) or 0.0)) <= 0.25
+                    and abs(float(getattr(self, "_nav_turn_rate_rps", 0.0) or 0.0)) >= 0.30
+                )
                 if near_obs or dt_decel >= _ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S or regime not in ("walking", "idle"):
                     self._locomotion_decel_tail = None
                     decel = None
                 else:
                     # 仅在进入刹车/静止段（regime == "idle"）后收紧单调上限防止再加速；
-                    # GPU 仍在生成刹车段的最初 ~0.3 s（regime == "walking"）保留起步巡航上限，
-                    # 避免单步双脚支撑波谷把最后一迈的收脚步速度永久砍半造成脚滑。
+                    # GPU 仍在生成刹车段的最初 ~0.35 s（regime == "walking"）保留起步巡航上限，
+                    # 避免单步双脚支撑波谷把最后一迈的收脚步速度永久砍半造成脚滑；
+                    # 但若正在走切转（turning_requested）或非 goal_approach 段超 0.35 s 仍未切进 idle 刹停段，
+                    # 立即按时间平滑收速归零，彻底杜绝停步/拐弯后继续满速飞出 1.3–2.0 m！
                     in_braking_idle = (regime == "idle")
-                    if decel.sign_fwd != 0.0 and (v_fwd * decel.sign_fwd > 0.0):
-                        mag = min(abs(v_fwd), decel.max_fwd_mps)
-                        if in_braking_idle:
-                            decel.max_fwd_mps = mag
-                        out_v_fwd = math.copysign(mag, decel.sign_fwd)
-                    elif in_braking_idle:
-                        decel.max_fwd_mps = 0.0
-                    if decel.sign_right != 0.0 and (v_right * decel.sign_right > 0.0):
-                        mag = min(abs(v_right), decel.max_right_mps)
-                        if in_braking_idle:
-                            decel.max_right_mps = mag
-                        out_v_right = math.copysign(mag, decel.sign_right)
-                    elif in_braking_idle:
-                        decel.max_right_mps = 0.0
-
-                    spd = math.hypot(out_v_fwd, out_v_right)
-                    still_braking = True
-                    braking_check = getattr(bridge, "is_braking_or_walking", None)
-                    if callable(braking_check):
-                        try:
-                            still_braking = bool(braking_check())
-                        except Exception:
-                            still_braking = True
-                    # 达到落脚阈值（< 0.20 m/s）或 ARDY 已切回平静站立时立刻松杆归零（不再多等 60 ms 发 0.12 非零杆推滑行）。
-                    if (in_braking_idle and not still_braking and spd < 0.22) or spd < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
+                    walk_wait_scale = 1.0
+                    if not in_braking_idle:
+                        if turning_requested:
+                            walk_wait_scale = max(0.0, 1.0 - dt_decel / 0.25)
+                        elif not goal_approach_active and dt_decel > 0.35:
+                            walk_wait_scale = max(0.0, 1.0 - (dt_decel - 0.35) / 0.28)
+                            decel.late_ramped = True
+                    elif decel.late_ramped and not goal_approach_active and dt_decel > 0.35:
+                        # 刹车段迟于 0.35 s 才切入 idle 时沿同一衰减包络平稳收零，严禁反弹加速过冲。
+                        walk_wait_scale = max(0.0, 1.0 - (dt_decel - 0.35) / 0.28)
+                    if walk_wait_scale <= 1e-4:
                         out_v_fwd = 0.0
                         out_v_right = 0.0
                         self._locomotion_decel_tail = None
                         decel = None
                     else:
-                        decel.low_vel_since = 0.0
+                        if decel.sign_fwd != 0.0 and (v_fwd * decel.sign_fwd > 0.0):
+                            mag = min(abs(v_fwd), decel.max_fwd_mps)
+                            if in_braking_idle and not decel.late_ramped:
+                                decel.max_fwd_mps = mag
+                            out_mag = mag * walk_wait_scale
+                            if decel.last_out_fwd_mps > 0.0 and (in_braking_idle or decel.late_ramped):
+                                out_mag = min(out_mag, decel.last_out_fwd_mps)
+                            decel.last_out_fwd_mps = out_mag
+                            out_v_fwd = math.copysign(out_mag, decel.sign_fwd)
+                        elif in_braking_idle:
+                            decel.max_fwd_mps = 0.0
+                            decel.last_out_fwd_mps = 0.0
+                        if turning_requested and not in_braking_idle:
+                            out_v_right = 0.0
+                        elif decel.sign_right != 0.0 and (v_right * decel.sign_right > 0.0):
+                            mag = min(abs(v_right), decel.max_right_mps)
+                            if in_braking_idle and not decel.late_ramped:
+                                decel.max_right_mps = mag
+                            out_mag_r = mag * walk_wait_scale
+                            if decel.last_out_right_mps > 0.0 and (in_braking_idle or decel.late_ramped):
+                                out_mag_r = min(out_mag_r, decel.last_out_right_mps)
+                            decel.last_out_right_mps = out_mag_r
+                            out_v_right = math.copysign(out_mag_r, decel.sign_right)
+                        elif decel.path_chase and abs(v_right) >= 0.16:
+                            mag = min(abs(v_right), decel.max_right_mps)
+                            if in_braking_idle and not decel.late_ramped:
+                                decel.max_right_mps = mag
+                            out_mag_r = mag * walk_wait_scale
+                            if decel.last_out_right_mps > 0.0 and (in_braking_idle or decel.late_ramped):
+                                out_mag_r = min(out_mag_r, decel.last_out_right_mps)
+                            decel.last_out_right_mps = out_mag_r
+                            out_v_right = math.copysign(out_mag_r, v_right)
+                        elif in_braking_idle:
+                            decel.max_right_mps = 0.0
+                            decel.last_out_right_mps = 0.0
+
+                        spd = math.hypot(out_v_fwd, out_v_right)
+                        still_braking = True
+                        braking_check = getattr(bridge, "is_braking_or_walking", None)
+                        if callable(braking_check):
+                            try:
+                                still_braking = bool(braking_check())
+                            except Exception:
+                                still_braking = True
+                        # 达到落脚阈值（< 0.20 m/s）或 ARDY 已切回平静站立时立刻松杆归零（不再多等 60 ms 发 0.12 非零杆推滑行）。
+                        if (in_braking_idle and not still_braking and spd < 0.22) or spd < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
+                            out_v_fwd = 0.0
+                            out_v_right = 0.0
+                            self._locomotion_decel_tail = None
+                            decel = None
+                        else:
+                            decel.low_vel_since = 0.0
 
             # 长收脚可能超过最初的反馈屏蔽窗口。以最后一次松杆为准，隔离迟到的速度回传。
             if intent is None and decel is None and travel is None and last_axes != (0.0, 0.0):
@@ -4761,7 +4850,11 @@ class BackendService:
             if self._started and (self._vel_drive_thread is None or not self._vel_drive_thread.is_alive()):
                 self._start_ardy_vel_drive_thread()
             if self.ardy is not None:
-                self.ardy.notify_context_changed()
+                resume_fn = getattr(self.ardy, "notify_locomotion_resumed", None)
+                if callable(resume_fn):
+                    resume_fn()
+                else:
+                    self.ardy.notify_context_changed()
             self._vel_drive_wakeup.set()
             record(True)
             return True, None
@@ -5004,13 +5097,22 @@ class BackendService:
                     tgt_r = abs(vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps))
                     init_r = max(init_r, intent.peak_right_mps, tgt_r * 1.28)
                 if sign_f != 0.0 or sign_r != 0.0:
+                    bridge_cur = self.ardy
+                    chase_fn = getattr(bridge_cur, "is_path_chase_active", None)
+                    in_chase = False
+                    if callable(chase_fn):
+                        try:
+                            in_chase = bool(chase_fn())
+                        except Exception:
+                            in_chase = False
                     self._locomotion_decel_tail = _DecelTail(
                         started_at=now,
                         navigation=bool(intent and intent.navigation),
+                        path_chase=in_chase,
                         sign_fwd=sign_f,
                         sign_right=sign_r,
                         max_fwd_mps=max(0.25, init_f),
-                        max_right_mps=max(0.25, init_r),
+                        max_right_mps=max(0.25, init_r, 1.40 if in_chase else 0.0),
                     )
                     self._locomotion_intent = None
                     self._notify_ardy_walk_stopped()
@@ -5581,13 +5683,24 @@ class BackendService:
                 mood_tag = str(drives_obj.snapshot().get("mood") or "")
             except Exception:
                 mood_tag = ""
+        is_nav_motion = bool(motion and motion.navigation)
+        path_target: dict[str, Any] | None = None
+        if is_nav_motion and nav_mode == "walking":
+            nav_obj = getattr(self, "navmesh", None)
+            pt_fn = getattr(nav_obj, "ardy_path_target", None) if nav_obj is not None else None
+            if callable(pt_fn):
+                try:
+                    path_target = pt_fn(cruise_speed_mps=max(0.75, speed))
+                except Exception:
+                    path_target = None
         return MotionContext(
             v_fwd_mps=v_fwd,
             v_right_mps=v_right,
             yaw_rate_rps=yaw_rate,
             nav_mode=nav_mode,
             mood=mood_tag,
-            navigation=bool(motion and motion.navigation),
+            navigation=is_nav_motion,
+            path_target=path_target,
         )
 
     def _record_ardy_prompt_event(

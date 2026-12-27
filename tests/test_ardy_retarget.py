@@ -445,6 +445,19 @@ def test_assess_chunk_health_accepts_calm_and_rejects_twitch_or_crouch():
     ok_c, reason_c, _ = assess_chunk_health(crouch, fps=20.0, mode="idle", profile=retargeter.profile)
     assert ok_c is False and reason_c is not None and "crouch" in reason_c
 
+    # Walking/turning face-plant collapse (hips drop to floor) -> rejected in walking/turning,
+    # still permitted in expressive mode (e.g. intentional lying/rising performance).
+    rots_f, roots_f, headings_f = _rest_pose(frames=10)
+    for t in range(10):
+        roots_f[t, 1] -= 0.70 * (t / 9.0)
+    fall = retargeter.retarget_arrays(rots_f, roots_f, headings_f, stabilize_mode="walking")
+    ok_fw, reason_fw, _ = assess_chunk_health(fall, fps=20.0, mode="walking", profile=retargeter.profile)
+    assert ok_fw is False and reason_fw is not None and "collapse" in reason_fw
+    ok_ft, reason_ft, _ = assess_chunk_health(fall, fps=20.0, mode="turning", profile=retargeter.profile)
+    assert ok_ft is False and reason_ft is not None and "collapse" in reason_ft
+    ok_fe, reason_fe, _ = assess_chunk_health(fall, fps=20.0, mode="expressive", profile=retargeter.profile)
+    assert ok_fe is True and reason_fe is None
+
 
 def test_turning_roomscale_preserves_zero_slip_pivot_arc():
     """During stabilize_mode='turning', hips & HMD may travel within 0.28 m pivot radius while
@@ -1187,6 +1200,115 @@ def test_forward_walk_glide_return_progress_weighted_and_caps_lateral_slip():
     # 3) 纵向偏心（-0.30 m <= 0.14 * 2.48 m）完整、平滑地融入步进速度中消化掉
     end_z_err = abs((roots[-1, 2] - anchors[-1][1][1]))
     assert end_z_err < 0.01
+
+
+def test_goal_plant_tracks_curved_approach_then_freezes_planted_feet():
+    """目标追随带自带停步（goal_plant=True）：前段过弯完整剥离弧线位移与偏航，
+    双脚在终点落稳后冻结 root_xz_origin 与 align_theta，后段微晃绝不产生滑步或偏航飘移。"""
+    from neko_anyadance_body.backend.ardy_retarget import compute_local_root_velocities
+
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=40)
+    # 帧 0..22 沿左弯走 1.1 m 并转向 +35°；帧 23..39 停稳（仅留 1.5 cm 轻微重心晃动与 4° 髋微摆）
+    x_cur, z_cur = 0.0, 0.0
+    for t in range(40):
+        if t <= 22:
+            u = t / 22.0
+            yaw_deg = 35.0 * u
+            spd = 0.065 * math.sin(u * math.pi)
+            h = math.radians(yaw_deg)
+            if t > 0:
+                x_cur += spd * math.sin(h)
+                z_cur += spd * math.cos(h)
+            roots[t, 0] = x_cur
+            roots[t, 2] = z_cur
+            rots[t, 0] = _ry(yaw_deg)
+            hdgs[t] = h
+        else:
+            u_idle = (t - 22) / 17.0
+            roots[t, 0] = x_cur + 0.012 * math.sin(u_idle * math.pi)
+            roots[t, 2] = z_cur + 0.010 * math.sin(u_idle * math.pi)
+            yaw_deg = 35.0 + 4.0 * math.sin(u_idle * math.pi)
+            rots[t, 0] = _ry(yaw_deg)
+            hdgs[t] = math.radians(yaw_deg)
+
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        stabilize_mode="walking",
+        goal_plant=True,
+        navigation_settle=True,
+        preserve_gait=False,
+        out_anchors=anchors,
+    )
+    vels = compute_local_root_velocities(anchors, fps=20.0, scale=rt._scale)
+    # 1) 前段弯道行走完整剥离出向前速度与弯道转向角（末速跌破 0.30 m/s 时在第 20 帧 ≈31.8° 处自然冻结落脚）
+    assert max(v[0] for v in vels[:20]) > 0.85
+    assert 30.0 < math.degrees(anchors[20][0]) <= 35.5
+    # 2) 末段站稳后（帧 22..39）地板原点与参考偏航完全冻结，零速度零偏航滑移
+    tail_origin = anchors[22][1]
+    tail_yaw = anchors[22][0]
+    for a in anchors[22:]:
+        assert abs(a[0] - tail_yaw) < 1e-6
+        assert math.hypot(a[1][0] - tail_origin[0], a[1][1] - tail_origin[1]) < 1e-6
+    assert max(math.hypot(v[0], v[1]) for v in vels[24:]) < 1e-6
+
+
+def test_goal_plant_glides_entry_offset_during_walk_then_freezes_and_bounds_turning():
+    """回归多跳偏心累积导致转弯绕原点甩飞/回弹：
+    1) goal_plant=True 入段带 0.35 m 偏心行走 1.2 m 后停步：行走阶段平滑把偏心消化回原点，
+       落稳后（t >= brake_plant_idx）地板严格冻结 0 cm 滑移，偏心绝不越滚越大；
+    2) turning_roomscale 在 navigation_settle=True 下不再允许偏心从 0.10 m 一路外漂到 1.00 m。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=40)
+    z_cur = 0.0
+    for t in range(40):
+        if t <= 22:
+            u = t / 22.0
+            spd = 0.085 * math.sin(u * math.pi)
+            if t > 0:
+                z_cur += spd
+            roots[t, 2] = z_cur
+        else:
+            roots[t, 2] = z_cur
+
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        stabilize_mode="walking",
+        goal_plant=True,
+        navigation_settle=True,
+        preserve_gait=False,
+        anchor_origin_xz=(0.0, -0.35),  # 入段偏心 +0.35 m
+        out_anchors=anchors,
+    )
+    # 停稳后相对偏移显著收缩（不再维持或累加 0.35 m -> 0.70 m -> 1.00 m）
+    end_err_m = math.hypot(roots[-1, 0] - anchors[-1][1][0], roots[-1, 2] - anchors[-1][1][1])
+    assert end_err_m < 0.16
+    # 落稳段（帧 22..39）锚点纹丝不动（0 cm 滑移）
+    for a in anchors[22:]:
+        assert math.hypot(a[1][0] - anchors[22][1][0], a[1][1] - anchors[22][1][1]) < 1e-6
+
+    # turning_roomscale 从 0.10 m 偏心向外狂飘 0.75 m 时被 0.32 m 包络拦住，绝不扩成 0.85 m 甩飞杠杆臂
+    rots_t, roots_t, hdgs_t = _rest_pose(frames=30)
+    roots_t[:, 2] = np.linspace(0.0, 0.75, 30)
+    anchors_t: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots_t,
+        roots_t,
+        hdgs_t,
+        stabilize_mode="turning",
+        navigation_settle=True,
+        anchor_origin_xz=(0.0, -0.10),
+        out_anchors=anchors_t,
+    )
+    end_turn_err = math.hypot(roots_t[-1, 0] - anchors_t[-1][1][0], roots_t[-1, 2] - anchors_t[-1][1][1])
+    assert end_turn_err <= 0.33
+
 
 
 

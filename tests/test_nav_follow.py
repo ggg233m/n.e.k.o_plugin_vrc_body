@@ -191,6 +191,30 @@ class FollowerTests(unittest.TestCase):
         out_tiny = fol_tiny.step(self.est(1.0, 0.0, 0.0, sigma=0.2))
         self.assertAlmostEqual(out_tiny["forward"], 0.20, places=6)
 
+    def test_ardy_chase_snapshot_transforms_curve_and_goal_to_body_local(self):
+        # L 形左拐路径：(0,0) -> (1,0) -> (1,1.5)
+        f1 = PathFollower([[0.0, 0.0], [1.0, 0.0], [1.0, 1.5]])
+        f2 = PathFollower([[0.0, 0.0], [1.0, 0.0], [1.0, 1.5]])
+        self.assertGreater(f2.path_id, f1.path_id)
+
+        snap = f1.ardy_chase_snapshot((0.0, 0.0), 0.0, horizon_m=3.6, sample_step_m=0.25)
+        self.assertTrue(snap["reaches_goal"])
+        self.assertAlmostEqual(snap["remaining_m"], 2.5, places=2)
+        # 朝 +x 时左拐目标 (1.0, 1.5) 在机体系为 forward=+1.0, right=-1.5（左负右正）
+        self.assertAlmostEqual(snap["goal_local"][0], 1.0, places=5)
+        self.assertAlmostEqual(snap["goal_local"][1], -1.5, places=5)
+        self.assertEqual(snap["goal_xy_m"], (1.0, 1.5))
+        self.assertEqual(snap["points_local"][0], (0.0, 0.0))
+        self.assertAlmostEqual(snap["points_local"][-1][0], 1.0, places=5)
+        self.assertAlmostEqual(snap["points_local"][-1][1], -1.5, places=5)
+
+        # 视野小于路径长度时 reaches_goal=False，且旋转朝向 +pi/2 时右侧符号正确
+        snap_short = f1.ardy_chase_snapshot((0.0, 0.0), math.pi / 2.0, horizon_m=1.0, sample_step_m=0.25)
+        self.assertFalse(snap_short["reaches_goal"])
+        # 朝 +y 时 (1.0, 0.0) 在正右侧 -> forward=0, right=+1.0
+        self.assertAlmostEqual(snap_short["points_local"][-1][0], 0.0, places=5)
+        self.assertAlmostEqual(snap_short["points_local"][-1][1], 1.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

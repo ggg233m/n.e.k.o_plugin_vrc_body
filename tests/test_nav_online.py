@@ -2665,6 +2665,45 @@ class Batch0OnlineFixesTest(unittest.TestCase):
             t += 0.2
         self.assertGreaterEqual(len(bumps), 1)
 
+    def test_ardy_path_target_gates_on_safety_and_returns_live_path(self) -> None:
+        from neko_anyadance_body.backend.nav_follow import PathFollower
+
+        now = [50.0]
+        nav = self._make_nav(clock=lambda: now[0])
+        nav._has_alive_threads = lambda: True  # type: ignore[method-assign]
+        nav._pose_at = 50.0
+        nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+        nav.session.mode = "goto"
+        nav.session.follower = PathFollower([[0.0, 0.0], [1.2, 0.0], [1.2, 1.0]])
+        nav._last_step = {"state": "following"}
+
+        snap = nav.ardy_path_target(cruise_speed_mps=1.30)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertTrue(snap["reaches_goal"])
+        self.assertAlmostEqual(snap["cruise_speed_mps"], 1.30, places=4)
+        self.assertAlmostEqual(snap["goal_local"][0], 1.2, places=4)
+        self.assertAlmostEqual(snap["goal_local"][1], -1.0, places=4)
+
+        # 安全门：近障停、强避障偏航、avoid_clear、原地转向或位姿过期必须返回 None
+        nav._avoid_stopped = True
+        self.assertIsNone(nav.ardy_path_target())
+        nav._avoid_stopped = False
+
+        nav._avoid_bias_ema = 0.50
+        self.assertIsNone(nav.ardy_path_target())
+        nav._avoid_bias_ema = 0.0
+
+        nav._last_step = {"state": "following", "avoid_clear": True}
+        self.assertIsNone(nav.ardy_path_target())
+
+        nav._last_step = {"state": "turning"}
+        self.assertIsNone(nav.ardy_path_target())
+
+        nav._last_step = {"state": "following"}
+        now[0] = 60.0  # pose stale
+        self.assertIsNone(nav.ardy_path_target())
+
     def test_or16_semantic_reproj_busy_and_accum(self) -> None:
         now = [100.0]
         nav = self._make_nav(clock=lambda: now[0])

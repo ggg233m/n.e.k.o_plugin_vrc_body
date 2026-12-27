@@ -452,6 +452,11 @@ def assess_chunk_health(
             return False, f"hand_pos_jitter(med={med_speed:.2f}mps,p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
         return True, None, metrics
 
+    # 行走/转身（含刹停）只允许自然屈膝，绝不允许抽到前扑趴地/深蹲塌陷坏种子；
+    # expressive 模式保留无限制（允许主动坐下/蹲下/躺卧/起身表演）。
+    if mode in ("walking", "turning") and min_hip_ratio < 0.68:
+        return False, f"locomotion_collapse_drift(hip_ratio={min_hip_ratio:.2f})", metrics
+
     # Expressive / locomotion chunks legitimately reach ~3.5-5 m/s and occasional single-frame
     # fast wrist pronation snaps (~3500 dps at 20 Hz) during boxing punches; reject sustained
     # violent rotation divergence via median/p90 rather than single-frame max_rot.
@@ -915,6 +920,7 @@ class ArdyRetargeter:
         hand_pose: str | None = None,
         preserve_relative_yaw: bool = False,
         is_braking: bool = False,
+        goal_plant: bool = False,
         navigation_settle: bool = False,
         preserve_gait: bool = True,
         expressive_travel: bool = False,
@@ -1023,9 +1029,9 @@ class ArdyRetargeter:
             recenter_thresh_m = 0.10
             recenter_step_m = 0.10
 
-        # 合法的跨模式原点偏移不会超过最大房间活动半径（max(0.75, 1.00) + 容差 0.15 m）；
-        # 若因上游序列号错位出现数米级的伪跳变，直接熔断忽略，防止把角色甩出安全边界。
-        _max_sane_origin_err = max(_EXPRESSIVE_ROOMSCALE_RADIUS_M, _NAVIGATION_SETTLE_MAX_RADIUS_M) + 0.15
+        # 合法的跨模式原点偏移不会超过安全余量（1.80 m，远高于最大房间活动半径 1.00 m）；
+        # 避免在 1.15 m 临界边缘被一帧清零瞬移回弹，仅拦截真正数米级的序列号错位伪跳变。
+        _max_sane_origin_err = max(_EXPRESSIVE_ROOMSCALE_RADIUS_M, _NAVIGATION_SETTLE_MAX_RADIUS_M, 1.80)
         if anchor_origin_xz is not None and allow_roomscale_xz:
             cand_origin = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
             if math.hypot(float(frame0_xz[0] - cand_origin[0]), float(frame0_xz[2] - cand_origin[2])) <= _max_sane_origin_err:
@@ -1036,11 +1042,15 @@ class ArdyRetargeter:
             start_origin_xz = frame0_xz.copy()
         origin_err = frame0_xz - start_origin_xz
         origin_err_dist = math.hypot(float(origin_err[0]), float(origin_err[2]))
-        if navigation_settle and (idle_roomscale or turning_roomscale):
-            # 保留导航末帧已占用的局部空间。既不主动回中，也不设中间子半径壁垒在收步/续段时撞墙拖滑双脚；
-            # 统一封顶在 _NAVIGATION_SETTLE_MAX_RADIUS_M（0.75 m），防止多段续播无限外漂。
+        if navigation_settle and idle_roomscale:
+            # 待机落脚保留导航末帧已占用的局部空间（不主动拉回拖滑双脚），封顶在 _NAVIGATION_SETTLE_MAX_RADIUS_M。
             recenter_thresh_m = math.inf
             roomscale_radius_m = max(origin_err_dist, _NAVIGATION_SETTLE_MAX_RADIUS_M)
+        elif navigation_settle and turning_roomscale:
+            # 原地转身保留入段偏心（0 mm 切入无拖脚），但不再放任转身把偏心向外扩到 1.00 m，
+            # 防止大杠杆臂在 BodyScheduler._apply_play_space_yaw 旋转时把整个人绕原点甩飞。
+            recenter_thresh_m = math.inf
+            roomscale_radius_m = max(origin_err_dist, 0.32)
         if expressive_travel:
             roomscale_radius_m = max(roomscale_radius_m, origin_err_dist)
         if allow_roomscale_xz and origin_err_dist > recenter_thresh_m:
@@ -1051,8 +1061,7 @@ class ArdyRetargeter:
             origin_recenter = np.zeros(3, dtype=np.float64)
 
         entry_origin_offset = np.zeros(3, dtype=np.float64)
-        origin_glide_return = np.zeros(3, dtype=np.float64)
-        glide_progress: np.ndarray | None = None
+        raw_off_dist = 0.0
         if not allow_roomscale_xz and anchor_origin_xz is not None:
             anc_o_vec = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
             raw_off = frame0_xz - anc_o_vec
@@ -1060,51 +1069,13 @@ class ArdyRetargeter:
             min_offset = 0.0 if course is not None else 0.005
             if min_offset < raw_off_dist <= _max_sane_origin_err:
                 entry_origin_offset = raw_off
-                # 导航刹停本身就要保留落脚点，不能在制动期间把入段偏移强行回中成额外滑步。
-                if not (is_braking and navigation_settle):
-                    walk_delta = locked_xz[-1] - locked_xz[0]
-                    walk_dist = float(math.hypot(float(walk_delta[0]), float(walk_delta[1])))
-                    walk_angle = (
-                        math.atan2(float(walk_delta[0]), float(walk_delta[1]))
-                        if walk_dist > 1e-6
-                        else frame0_theta
-                    )
-                    forward_walk_glide = (
-                        stabilize_mode == "walking"
-                        and not is_braking
-                        and walk_dist >= 0.30
-                        and math.cos(frame0_theta - walk_angle) >= math.cos(math.radians(25.0))
-                    )
-                    if forward_walk_glide:
-                        # 直走回中按真实步进进度调制，避免起步 0 速段反拉与 vel_drive 限幅截断，
-                        # 且限制直走无横向摇杆时的侧向回中速率（<= 4 cm/段，防大偏心横向冰滑）。
-                        h_walk = course if course is not None else walk_angle
-                        fwd_u = np.asarray((math.sin(h_walk), 0.0, math.cos(h_walk)), dtype=np.float64)
-                        right_u = np.asarray((-math.cos(h_walk), 0.0, math.sin(h_walk)), dtype=np.float64)
-                        d_fwd = float(np.dot(entry_origin_offset, fwd_u))
-                        d_right = float(np.dot(entry_origin_offset, right_u))
-                        max_fwd_g = min(_GLIDE_RETURN_MAX_OFFSET_M, 0.14 * walk_dist)
-                        g_fwd = max(-max_fwd_g, min(max_fwd_g, d_fwd))
-                        max_right_g = 0.04 if abs(d_right) <= 0.45 else min(0.15, abs(d_right) - 0.41)
-                        g_right = max(-max_right_g, min(max_right_g, d_right))
-                        origin_glide_return = fwd_u * g_fwd + right_u * g_right
-                        proj = (locked_xz - locked_xz[0]) @ np.asarray(
-                            (math.sin(h_walk), math.cos(h_walk)), dtype=np.float64
-                        )
-                        mono_proj = np.maximum.accumulate(np.maximum(0.0, proj))
-                        end_proj = float(mono_proj[-1])
-                        if end_proj > 1e-6:
-                            glide_progress = np.clip(mono_proj / end_proj, 0.0, 1.0)
-                    else:
-                        return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
-                        origin_glide_return = entry_origin_offset * return_frac
 
-        # 导航收脚要等双脚落稳再冻结地板，普通走位沿用原骨盆速度判据。
+        # 导航收脚（含目标追随自带停步段）要等双脚落稳再冻结地板，普通走位沿用原骨盆速度判据。
         brake_plant_idx: int | None = None
-        if is_braking and not allow_roomscale_xz and navigation_settle:
+        if (is_braking or goal_plant) and not allow_roomscale_xz and navigation_settle:
             brake_plant_idx = _navigation_plant_frame(posed_joints, root_positions, foot_contacts, self._scale, fps)
             # 若骨盆速度已永久落到低速慢收脚阈值（0.30 m/s）以下、剩余行程 <= 0.35 m 且冻地后
-            # 不超 0.75 m 安全封顶，则提前冻结地板，避免 vel_drive 松杆归零后本地 Root-Lock 倒拖支撑脚。
+            # 不超 1.00 m 安全封顶，则提前冻结地板，避免 vel_drive 松杆归零后本地 Root-Lock 倒拖支撑脚。
             if t_len >= 2:
                 hip_speeds = np.linalg.norm(np.diff(root_positions[:, (0, 2)], axis=0), axis=1) * self._scale * max(1.0, float(fps))
                 fast_steps = np.flatnonzero(hip_speeds > _BRAKE_SUB_CUTOFF_SPEED_MPS)
@@ -1135,6 +1106,79 @@ class ArdyRetargeter:
                         break
                 else:
                     low_streak = 0
+
+        origin_glide_return = np.zeros(3, dtype=np.float64)
+        glide_progress: np.ndarray | None = None
+        if not allow_roomscale_xz and raw_off_dist > 0.0 and float(np.linalg.norm(entry_origin_offset)) > 0.0:
+            # 纯导航刹停（is_braking）本身已在收脚，绝不回中以免产生额外滑步；
+            # 而 goal_plant 停步前仍有真实行走行程（0 .. brake_plant_idx），在行走阶段按步进进度把偏心
+            # 平滑消化回 playspace 原点，落稳后（t >= brake_plant_idx）严格冻结 0 cm 滑移，杜绝多跳偏心越滚越大！
+            if not (is_braking and navigation_settle):
+                walk_end_idx = (
+                    brake_plant_idx
+                    if (goal_plant and brake_plant_idx is not None and brake_plant_idx > 0)
+                    else (t_len - 1)
+                )
+                walk_delta = locked_xz[walk_end_idx] - locked_xz[0]
+                walk_dist = float(math.hypot(float(walk_delta[0]), float(walk_delta[1])))
+                walk_angle = (
+                    math.atan2(float(walk_delta[0]), float(walk_delta[1]))
+                    if walk_dist > 1e-6
+                    else frame0_theta
+                )
+                if goal_plant and navigation_settle:
+                    if walk_dist >= 0.25:
+                        fwd_u = np.asarray((math.sin(walk_angle), 0.0, math.cos(walk_angle)), dtype=np.float64)
+                        right_u = np.asarray((-math.cos(walk_angle), 0.0, math.sin(walk_angle)), dtype=np.float64)
+                        d_fwd = float(np.dot(entry_origin_offset, fwd_u))
+                        d_right = float(np.dot(entry_origin_offset, right_u))
+                        max_fwd_g = min(_GLIDE_RETURN_MAX_OFFSET_M, 0.22 * walk_dist)
+                        g_fwd = max(-max_fwd_g, min(max_fwd_g, d_fwd))
+                        max_right_g = (
+                            min(_GLIDE_RETURN_MAX_OFFSET_M, 0.22 * walk_dist)
+                            if abs(d_right) > 0.25
+                            else min(0.06, 0.15 * walk_dist)
+                        )
+                        g_right = max(-max_right_g, min(max_right_g, d_right))
+                        origin_glide_return = fwd_u * g_fwd + right_u * g_right
+                        seg_lens = np.zeros(t_len, dtype=np.float64)
+                        if walk_end_idx > 0:
+                            diffs_w = np.linalg.norm(np.diff(locked_xz[: walk_end_idx + 1], axis=0), axis=1)
+                            seg_lens[1 : walk_end_idx + 1] = np.cumsum(diffs_w)
+                            total_arc = float(seg_lens[walk_end_idx])
+                            if total_arc > 1e-6:
+                                seg_lens[walk_end_idx:] = total_arc
+                                glide_progress = np.clip(seg_lens / total_arc, 0.0, 1.0)
+                else:
+                    forward_walk_glide = (
+                        stabilize_mode == "walking"
+                        and not is_braking
+                        and walk_dist >= 0.30
+                        and math.cos(frame0_theta - walk_angle) >= math.cos(math.radians(25.0))
+                    )
+                    if forward_walk_glide:
+                        # 直走回中按真实步进进度调制，避免起步 0 速段反拉与 vel_drive 限幅截断，
+                        # 且限制直走无横向摇杆时的侧向回中速率（<= 4 cm/段，防大偏心横向冰滑）。
+                        h_walk = course if course is not None else walk_angle
+                        fwd_u = np.asarray((math.sin(h_walk), 0.0, math.cos(h_walk)), dtype=np.float64)
+                        right_u = np.asarray((-math.cos(h_walk), 0.0, math.sin(h_walk)), dtype=np.float64)
+                        d_fwd = float(np.dot(entry_origin_offset, fwd_u))
+                        d_right = float(np.dot(entry_origin_offset, right_u))
+                        max_fwd_g = min(_GLIDE_RETURN_MAX_OFFSET_M, 0.14 * walk_dist)
+                        g_fwd = max(-max_fwd_g, min(max_fwd_g, d_fwd))
+                        max_right_g = 0.04 if abs(d_right) <= 0.45 else min(0.15, abs(d_right) - 0.41)
+                        g_right = max(-max_right_g, min(max_right_g, d_right))
+                        origin_glide_return = fwd_u * g_fwd + right_u * g_right
+                        proj = (locked_xz - locked_xz[0]) @ np.asarray(
+                            (math.sin(h_walk), math.cos(h_walk)), dtype=np.float64
+                        )
+                        mono_proj = np.maximum.accumulate(np.maximum(0.0, proj))
+                        end_proj = float(mono_proj[-1])
+                        if end_proj > 1e-6:
+                            glide_progress = np.clip(mono_proj / end_proj, 0.0, 1.0)
+                    else:
+                        return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
+                        origin_glide_return = entry_origin_offset * return_frac
         brake_plant_origin: np.ndarray | None = None
         brake_plant_theta: float | None = None
         brake_plant_radius: float = _IDLE_ROOMSCALE_RADIUS_M
@@ -1309,6 +1353,7 @@ class ArdyRetargeter:
         hand_pose: str | None = None,
         preserve_relative_yaw: bool = False,
         is_braking: bool = False,
+        goal_plant: bool = False,
         navigation_settle: bool = False,
         preserve_gait: bool = True,
         expressive_travel: bool = False,
@@ -1332,6 +1377,7 @@ class ArdyRetargeter:
             hand_pose=hand_pose,
             preserve_relative_yaw=preserve_relative_yaw,
             is_braking=is_braking,
+            goal_plant=goal_plant,
             navigation_settle=navigation_settle,
             preserve_gait=preserve_gait,
             expressive_travel=expressive_travel,

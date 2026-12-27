@@ -823,7 +823,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             elif self.path == "/worldmodel/navmesh/act":
                 result = self.server.service.navmesh_act(value)
             elif self.path == "/worldmodel/navmesh/cancel":
-                result = self.server.service.navmesh_cancel()
+                result = self.server.service.navmesh_cancel(soft=value.get("soft") is True)
             elif self.path == "/worldmodel/navmesh/recover":
                 result = self.server.service.navmesh_recover_tracking(
                     mode=str(value.get("mode") or "auto"),

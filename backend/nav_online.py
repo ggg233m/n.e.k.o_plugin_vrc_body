@@ -9852,6 +9852,51 @@ class OnlineNavigator:
             return None
         return follower.path_ahead(est["xy"], float(est["theta"]), steps, step_m)
 
+    def ardy_path_target(
+        self,
+        *,
+        cruise_speed_mps: float = 1.35,
+        horizon_m: float = 3.6,
+    ) -> dict[str, Any] | None:
+        """返回当前活跃 A* 导航路径的局部目标快照，供 ARDY 直接沿路径追目标。
+
+        任一安全门触发（未运行、未定位、位姿过期、原地转向、近距急停、窄道强避障纠偏或已抵近 <0.25 m）
+        时返回 ``None``，调用方自动退回常规速度路点或安全停步。
+        """
+        if not self.running:
+            return None
+        now = self._clock()
+        with self._state_lock:
+            pose_at = self._pose_at
+        if pose_at is None or (now - float(pose_at)) > float(self.cfg.pose_stale_s):
+            return None
+        est = self._est()
+        if est.get("state") != "localized":
+            return None
+        with self._nav_lock:
+            follower, mode = self.session.follower, self.session.mode
+            last_step = dict(self._last_step) if isinstance(self._last_step, dict) else {}
+        if follower is None or mode in ("idle", "done"):
+            return None
+        if self._avoid_stopped:
+            return None
+        if abs(float(getattr(self, "_avoid_bias_ema", 0.0) or 0.0)) >= 0.45:
+            return None
+        step_state = str(last_step.get("state") or "")
+        if step_state and step_state != "following":
+            return None
+        if last_step.get("avoid_pivot") or last_step.get("bump_barrier_added") or last_step.get("avoid_clear"):
+            return None
+        snap = follower.ardy_chase_snapshot(
+            est["xy"],
+            float(est["theta"]),
+            horizon_m=horizon_m,
+        )
+        if snap.get("turning_in_place") or float(snap.get("remaining_m") or 0.0) < 0.25:
+            return None
+        snap["cruise_speed_mps"] = float(cruise_speed_mps)
+        return snap
+
     def _rate_summary(self) -> dict[str, Any]:
         """实测频率 —— 与配置值**并排**报，缺口自己会说话。
 
