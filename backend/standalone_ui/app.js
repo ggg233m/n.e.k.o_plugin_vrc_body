@@ -640,7 +640,6 @@ function collectConfig() {
       enabled: byId("cfgVisionEnabled").checked,
       source: "none",
       capture: value("cfgCapture", "desktop_mirror"),
-      local_backend: "openvino",
       window_title: value("cfgWindowTitle"),
       device: value("cfgDevice", "AUTO"),
       model_path: value("cfgModelPath") || null,
