@@ -436,13 +436,24 @@ def test_fresh_sensor_cannot_reauthorize_stale_snapshot(sim, stale):
 
 
 def test_explore_takes_over_without_late_unified_stop(sim):
+    """goto 切入 explore 后由统一运动控制器无缝接管（不退回旧版直写，也无残留旧目标急停）。"""
     sim.tick(100.0)
+    prev_goal_id = sim.svc._unified_nav_snapshot.goal_id
     assert sim.svc.navmesh_explore()["ok"]
-    # 仍能行走的探索路线必须在旧版开始推杆之前交还控制权。
     sim.nav.session.follower = PathFollower([(0., 0.), (1., 0.)])
+    legacy_calls = []
+    sim.nav._send_move = lambda *args: legacy_calls.append(sim.svc._unified_nav_snapshot)
+    sim.tick(100.1)
+    assert legacy_calls == []
+    snap = sim.svc._unified_nav_snapshot
+    assert snap is not None and snap.mode == "explore" and snap.goal_kind == "explore"
+    assert snap.goal_id != prev_goal_id
+    assert sim.svc._step_unified_locomotion(100.12) is True
+    # 真正非统一模式（如 goto_route / follow）切入时，仍必须在旧版推杆前完整交还控制权。
+    sim.nav._nav_goal_kind = "route"
     ownership = []
     sim.nav._send_move = lambda *args: ownership.append(sim.svc._unified_nav_snapshot)
-    sim.tick(100.1)
+    sim.tick(100.2)
     assert ownership == [None]
     assert sim.svc.osc.log[-1] == (0.0, 0.0)
     assert not sim.svc._step_unified_locomotion(101.)

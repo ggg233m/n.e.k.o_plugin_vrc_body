@@ -42,6 +42,7 @@ from neko_anyadance_body.backend.ardy_bridge import (
     _pose_drift_metrics,
     _yaw_span_rad,
 )
+from neko_anyadance_body.backend.ardy_footwork import InPlaceStop, _point, sole_height
 from neko_anyadance_body.backend.locomotion import (
     ArdyMotionSample,
     LocomotionController,
@@ -96,6 +97,7 @@ class _TracingClient:
                 "prompt": payload.get("prompt"),
                 "constraint_mode": payload.get("constraint_mode"),
                 "wp_hdg": payload.get("waypoint_heading"),
+                "joint_target_count": len(payload.get("joint_targets") or ()),
                 "cfg_text": payload.get("cfg_text"),
                 "bf_req": payload.get("branch_frame"),
                 "bf_used": resp.get("branch_frame") if isinstance(resp, Mapping) else None,
@@ -450,7 +452,7 @@ def scenario_post_turn_halt_turn(url: str) -> dict[str, Any]:
 
 
 def scenario_soft_cancel_foot_slide(url: str, trials: int) -> dict[str, Any]:
-    print(f"\n[5/5] soft_cancel_foot_slide ({trials} trials, 60 Hz support-foot drift check)")
+    print(f"\n[5/5] soft_cancel_foot_slide ({trials} trials, 60 Hz sole-contact & settle handoff audit)")
     rows = []
     for k in range(trials):
         now = [500.0]
@@ -470,58 +472,108 @@ def scenario_soft_cancel_foot_slide(url: str, trials: int) -> dict[str, Any]:
             # Soft cancel mid-stride (exact unified locomotion soft cancel path)
             ctx[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)
             bridge.notify_locomotion_stopped(clear_style=True, axes_zeroed=True)
+            plan = bridge._hard_stop_footdown
+            stop_spec = plan[7] if plan and len(plan) >= 8 and isinstance(plan[7], InPlaceStop) else None
             f0 = bridge.latest_frame()
             assert f0 is not None
-            lf0 = f0.devices["left_foot"].position
-            rf0 = f0.devices["right_foot"].position
-            support_dev = "left_foot" if lf0[1] <= rf0[1] else "right_foot"
-            sup0 = lf0 if support_dev == "left_foot" else rf0
+            support_dev = (
+                stop_spec.support.name
+                if stop_spec is not None
+                else (
+                    "left_foot"
+                    if sole_height(f0, "left_foot", bridge.retargeter)
+                    <= sole_height(f0, "right_foot", bridge.retargeter)
+                    else "right_foot"
+                )
+            )
+            sup_pivot = (
+                stop_spec.support.pivot
+                if stop_spec is not None
+                else bridge.retargeter.sole_offsets[support_dev][1]
+            )
+            sup_p0 = _point(f0.devices[support_dev], sup_pivot)
+            t_cancel = now[0]
 
             # Sample 0.35 s while GPU generates settle chunk, then install settle chunk and sample 1.2 s
             samples_brake = _advance_and_sample(bridge, now, 0.35, hz=60.0)
+            calls_before_settle = len(cli.calls)
             assert bridge.step_once_for_test()
+            settle_call = cli.calls[calls_before_settle] if len(cli.calls) > calls_before_settle else {}
             samples_settle = _advance_and_sample(bridge, now, 1.20, hz=60.0)
-            samples = samples_brake + samples_settle
 
-            # Measure support foot horizontal drift separately in brake window (0..0.35s) and settle crossfade (0.35..0.80s)
-            # Note: AnyaDance foot tracker is at ankle height (~0.25-0.27 m when flat on floor), so compare lift vs sup0[1].
-            brake_drifts_cm = [
-                math.hypot(fr.devices[support_dev].position[0] - sup0[0], fr.devices[support_dev].position[2] - sup0[2]) * 100.0
-                for _, fr in samples_brake
-            ]
-            settle_drifts_cm = []
-            max_foot_lift_after_08 = 0.0
-            t_cancel = samples[0][0]
-            ankle_floor_y = min(lf0[1], rf0[1])
+            # 1) Beat-1 (0..0.24 s) support-foot ground contact pivot drift (should be ~0 cm)
+            # 2) Brake window (0..0.35 s) grounded toe slide while sole_height < 1.5 cm
+            beat1_pivot_cm = 0.0
+            prev_toe = {
+                nm: _point(f0.devices[nm], bridge.retargeter.sole_offsets[nm][1])
+                for nm in ("left_foot", "right_foot")
+            }
+            prev_sole = {nm: sole_height(f0, nm, bridge.retargeter) for nm in ("left_foot", "right_foot")}
+            brake_slide = {"left_foot": 0.0, "right_foot": 0.0}
+            for t_s, fr in samples_brake:
+                dt = t_s - t_cancel
+                if dt <= 0.24:
+                    pp = _point(fr.devices[support_dev], sup_pivot)
+                    beat1_pivot_cm = max(beat1_pivot_cm, math.hypot(pp[0] - sup_p0[0], pp[2] - sup_p0[2]) * 100.0)
+                for nm in ("left_foot", "right_foot"):
+                    tp = _point(fr.devices[nm], bridge.retargeter.sole_offsets[nm][1])
+                    sh = sole_height(fr, nm, bridge.retargeter)
+                    if sh < 0.015 and prev_sole[nm] < 0.015:
+                        brake_slide[nm] += math.hypot(tp[0] - prev_toe[nm][0], tp[2] - prev_toe[nm][2]) * 100.0
+                    prev_toe[nm] = tp
+                    prev_sole[nm] = sh
+
+            # 3) Post-landing settle handoff (0.50..1.55 s) net toe displacement & >=0.8 s sole lift
+            post_ref: dict[str, tuple[float, float, float]] | None = None
+            max_settle_toe_cm = 0.0
+            max_sole_after_08 = 0.0
             for t_s, fr in samples_settle:
                 dt = t_s - t_cancel
-                if dt <= 0.80:
-                    sp = fr.devices[support_dev].position
-                    settle_drifts_cm.append(math.hypot(sp[0] - sup0[0], sp[2] - sup0[2]) * 100.0)
+                if dt >= 0.50:
+                    cur_toes = {
+                        nm: _point(fr.devices[nm], bridge.retargeter.sole_offsets[nm][1])
+                        for nm in ("left_foot", "right_foot")
+                    }
+                    if post_ref is None:
+                        post_ref = cur_toes
+                    else:
+                        for nm in ("left_foot", "right_foot"):
+                            d_cm = math.hypot(cur_toes[nm][0] - post_ref[nm][0], cur_toes[nm][2] - post_ref[nm][2]) * 100.0
+                            max_settle_toe_cm = max(max_settle_toe_cm, d_cm)
                 if dt >= 0.80:
-                    max_foot_lift_after_08 = max(
-                        max_foot_lift_after_08,
-                        fr.devices["left_foot"].position[1] - ankle_floor_y,
-                        fr.devices["right_foot"].position[1] - ankle_floor_y,
+                    max_sole_after_08 = max(
+                        max_sole_after_08,
+                        sole_height(fr, "left_foot", bridge.retargeter),
+                        sole_height(fr, "right_foot", bridge.retargeter),
                     )
-            brake_cm = round(max(brake_drifts_cm) if brake_drifts_cm else 0.0, 2)
-            settle_cm = round(max(settle_drifts_cm) if settle_drifts_cm else 0.0, 2)
+            st = bridge.snapshot()
             row = {
                 "trial": k + 1,
                 "support_foot": support_dev,
-                "brake_drift_0.35s_cm": brake_cm,
-                "settle_drift_0.80s_cm": settle_cm,
-                "max_foot_lift_after_08s_m": round(max_foot_lift_after_08, 3),
+                "joint_targets_sent": bool(settle_call.get("joint_target_count")),
+                "rejected": int(st.get("rejected_chunks") or 0),
+                "beat1_pivot_drift_cm": round(beat1_pivot_cm, 2),
+                "brake_grounded_slide_cm": round(max(brake_slide.values()), 2),
+                "settle_toe_slide_cm": round(max_settle_toe_cm, 2),
+                "max_sole_after_08s_m": round(max_sole_after_08, 3),
             }
             rows.append(row)
             print(
-                f"  trial {k+1}: support={support_dev}, brake_0.35s={brake_cm:.2f}cm, "
-                f"settle_0.80s={settle_cm:.2f}cm, foot_lift@>=0.8s={row['max_foot_lift_after_08s_m']:+.3f}m"
+                f"  trial {k+1}: support={support_dev}, jt={row['joint_targets_sent']}, rej={row['rejected']}, "
+                f"beat1_pivot={row['beat1_pivot_drift_cm']:.2f}cm, brake_slide={row['brake_grounded_slide_cm']:.2f}cm, "
+                f"settle_0.50..1.55s={row['settle_toe_slide_cm']:.2f}cm, sole@>=0.8s={row['max_sole_after_08s_m']:+.3f}m"
             )
         finally:
             _cleanup_session(bridge, cli)
 
-    ok = all(r["brake_drift_0.35s_cm"] <= 4.0 and r["max_foot_lift_after_08s_m"] <= 0.06 for r in rows)
+    ok = all(
+        r["rejected"] == 0
+        and r["beat1_pivot_drift_cm"] <= 1.0
+        and r["brake_grounded_slide_cm"] <= 4.0
+        and r["settle_toe_slide_cm"] <= 5.0
+        and r["max_sole_after_08s_m"] <= 0.04
+        for r in rows
+    )
     return {"pass": ok, "trials": rows}
 
 
@@ -533,7 +585,11 @@ def main() -> None:
 
     t_start = time.perf_counter()
     health = ArdyHttpClient(args.url, timeout_s=3.0).health()
-    print(f"ARDY health: ready={health.get('ready')}, encoder={health.get('text_encoder_mode')}, waypoints={health.get('pcvr_path_waypoints')}")
+    print(
+        f"ARDY health: ready={health.get('ready')}, encoder={health.get('text_encoder_mode')}, "
+        f"waypoints={health.get('pcvr_path_waypoints')}, joint_targets={health.get('pcvr_joint_targets')}, "
+        f"root_y={health.get('pcvr_root_y')}"
+    )
     if not health.get("ready"):
         raise SystemExit("ARDY motion-service is not ready!")
 

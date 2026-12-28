@@ -406,13 +406,16 @@ def assess_chunk_health(
     dt = 1.0 / max(1.0, float(fps))
     profile_scale = (profile.height_m if profile else _CANONICAL_HEIGHT_M) / _CANONICAL_HEIGHT_M
     rest_hip_y = float(_CANONICAL_FBT_POSITIONS["hip"][1]) * profile_scale
+    rest_hmd_y = float(profile.height_m if profile else _CANONICAL_HEIGHT_M)
 
     hand_speeds: list[float] = []
     hand_rot_dps: list[float] = []
     hip_ys = [float(frames[0].devices["hip"].position[1])]
+    hmd_ys = [float(frames[0].devices["hmd"].position[1])]
 
     for prev, curr in zip(frames, frames[1:]):
         hip_ys.append(float(curr.devices["hip"].position[1]))
+        hmd_ys.append(float(curr.devices["hmd"].position[1]))
         for dev in CONTROLLER_IDS:
             pa = prev.devices[dev].position
             pb = curr.devices[dev].position
@@ -431,6 +434,7 @@ def assess_chunk_health(
     p90_rot = hand_rot_dps[min(n - 1, int(n * 0.90))]
     max_rot = hand_rot_dps[-1]
     min_hip_ratio = min(hip_ys) / max(0.2, rest_hip_y)
+    min_hmd_ratio = min(hmd_ys) / max(0.3, rest_hmd_y)
 
     metrics = {
         "median_hand_speed_mps": round(med_speed, 3),
@@ -440,6 +444,7 @@ def assess_chunk_health(
         "p90_hand_rot_dps": round(p90_rot, 1),
         "max_hand_rot_dps": round(max_rot, 1),
         "min_hip_y_ratio": round(min_hip_ratio, 3),
+        "min_hmd_y_ratio": round(min_hmd_ratio, 3),
     }
 
     if mode == "idle":
@@ -452,10 +457,13 @@ def assess_chunk_health(
             return False, f"hand_pos_jitter(med={med_speed:.2f}mps,p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
         return True, None, metrics
 
-    # 行走/转身（含刹停）只允许自然屈膝，绝不允许抽到前扑趴地/深蹲塌陷坏种子；
+    # 行走/转身（含刹停）只允许自然屈膝，绝不允许抽到前扑趴地/深弯腰低头撞地坏种子（如头显骤降 40 cm 穿模黑屏）；
     # expressive 模式保留无限制（允许主动坐下/蹲下/躺卧/起身表演）。
-    if mode in ("walking", "turning") and min_hip_ratio < 0.68:
-        return False, f"locomotion_collapse_drift(hip_ratio={min_hip_ratio:.2f})", metrics
+    if mode in ("walking", "turning"):
+        if min_hip_ratio < 0.68:
+            return False, f"locomotion_collapse_drift(hip_ratio={min_hip_ratio:.2f})", metrics
+        if min_hmd_ratio < 0.82:
+            return False, f"locomotion_collapse_drift(hmd_ratio={min_hmd_ratio:.2f})", metrics
 
     # Expressive / locomotion chunks legitimately reach ~3.5-5 m/s and occasional single-frame
     # fast wrist pronation snaps (~3500 dps at 20 Hz) during boxing punches; reject sustained
@@ -1058,10 +1066,10 @@ class ArdyRetargeter:
             recenter_thresh_m = math.inf
             roomscale_radius_m = max(origin_err_dist, _NAVIGATION_SETTLE_MAX_RADIUS_M)
         elif navigation_settle and turning_roomscale:
-            # 原地转身保留入段偏心（0 mm 切入无拖脚），但不再放任转身把偏心向外扩到 1.00 m，
-            # 防止大杠杆臂在 BodyScheduler._apply_play_space_yaw 旋转时把整个人绕原点甩飞。
+            # 原地转身保留入段偏心（0 mm 切入无拖脚），同时收紧转身外扩包络至 0.16 m（原 0.32 m），
+            # 配合 BodyScheduler 的 HMD 枢轴转向补偿，防止转身把偏心扩到 25–41 cm 甩飞。
             recenter_thresh_m = math.inf
-            roomscale_radius_m = max(origin_err_dist, 0.32)
+            roomscale_radius_m = max(origin_err_dist, 0.16)
         if expressive_travel:
             roomscale_radius_m = max(roomscale_radius_m, origin_err_dist)
         if allow_roomscale_xz and origin_err_dist > recenter_thresh_m:
@@ -1198,6 +1206,27 @@ class ArdyRetargeter:
             out_anchors.clear()
 
         braking_fixed_yaw = bool(is_braking and not preserve_relative_yaw and not allow_roomscale_xz)
+        # 弯道行走（course is None 且未冻结偏航）对 align_theta 做零相位平滑（严格钉住首末两帧），
+        # 将 ARDY 步态骨盆左右摆动（±8–10°）与短促 0.2 s 偏航突刺留在骨盆自身而非灌给 1P 镜头和
+        # BodyScheduler._yaw_rad，同时保持 R(+align_theta)@R(-align_theta)=I（0° 脚滑）与跨段伸缩守恒。
+        smooth_walk_headings: np.ndarray | None = None
+        if (
+            not free_yaw_mode
+            and not braking_fixed_yaw
+            and course is None
+            and stabilize_mode == "walking"
+            and t_len >= 12
+        ):
+            unwrapped_h = np.unwrap(headings)
+            lin_h = np.linspace(float(unwrapped_h[0]), float(unwrapped_h[-1]), t_len, dtype=np.float64)
+            dev_h = unwrapped_h - lin_h
+            kernel = np.asarray((1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 3.0, 2.0, 1.0), dtype=np.float64)
+            kernel /= float(np.sum(kernel))
+            pad = len(kernel) // 2
+            dev_smooth = np.convolve(np.pad(dev_h, (pad, pad), mode="constant"), kernel, mode="valid")
+            idx_arr = np.arange(t_len, dtype=np.float64)
+            end_taper = np.minimum(1.0, np.minimum(idx_arr, (t_len - 1.0) - idx_arr) / 2.0)
+            smooth_walk_headings = lin_h + dev_smooth * end_taper
         frames: list[FrameState] = []
         denom = float(max(1, t_len - 1))
         for t in range(t_len):
@@ -1222,7 +1251,12 @@ class ArdyRetargeter:
                         excess_yaw = intra_yaw - _soft_clamp(intra_yaw, math.radians(_IDLE_MAX_REL_YAW_DEG))
                         brake_plant_theta = (start_theta - rem_yaw_t) + excess_yaw
                     else:
-                        brake_plant_theta = (course if course is not None else frame_theta) - rem_yaw_t
+                        base_walk_theta = (
+                            course
+                            if course is not None
+                            else (float(smooth_walk_headings[t]) if smooth_walk_headings is not None else frame_theta)
+                        )
+                        brake_plant_theta = base_walk_theta - rem_yaw_t
                 align_theta = brake_plant_theta
             elif braking_fixed_yaw:
                 # 刹停期间 BodyScheduler._yaw_rad 已静止；锁定固定参考航向 start_theta（仅对 >18° 异常大拧转
@@ -1233,7 +1267,12 @@ class ArdyRetargeter:
                 align_theta = (start_theta - rem_yaw_t) + excess_yaw
             else:
                 rem_yaw_t = entry_yaw_err - yaw_glide_return * u
-                align_theta = (course if course is not None else frame_theta) - rem_yaw_t
+                base_walk_theta = (
+                    course
+                    if course is not None
+                    else (float(smooth_walk_headings[t]) if smooth_walk_headings is not None else frame_theta)
+                )
+                align_theta = base_walk_theta - rem_yaw_t
             body_rel_yaw_deg = math.degrees((frame_theta - align_theta + math.pi) % (2.0 * math.pi) - math.pi)
 
             if allow_roomscale_xz:

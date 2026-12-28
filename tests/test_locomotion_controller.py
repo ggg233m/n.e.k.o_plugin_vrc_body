@@ -855,7 +855,7 @@ def test_p2_walk_style_preserves_distinct_prompts_across_all_5_paths_and_same_go
             clock=lambda: 100.0,
         )
         assert bridge_n.step_once_for_test() is True
-        assert cli_n.prompts[0] == "A person walks forward naturally."
+        assert cli_n.prompts[0] == "A person walks forward naturally, swinging their arms gently."
 
     # 同目标重规划（path_id 递增但 goal_id 不变）不重抽风格
     now = [200.0]

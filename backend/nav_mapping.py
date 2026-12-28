@@ -2369,17 +2369,39 @@ def _sample_follower_ahead(follower: Any, start_s: float, horizon_m: float, step
     return pts
 
 
+def _project_point_arc_s(pt: np.ndarray, poly: np.ndarray) -> float:
+    """将 2D 点投影到折线上并返回最近点对应的弧长 s（米）。"""
+    if len(poly) <= 1:
+        return 0.0
+    a = poly[:-1]
+    b = poly[1:]
+    ab = b - a
+    seg_len = np.linalg.norm(ab, axis=1)
+    ab_len2 = seg_len * seg_len
+    ap = pt - a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(ab_len2 > 1e-12, np.einsum("ij,ij->i", ap, ab) / ab_len2, 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    proj = a + t[:, None] * ab
+    d2 = np.einsum("ij,ij->i", pt - proj, pt - proj)
+    idx = int(np.argmin(d2))
+    cum = float(np.sum(seg_len[:idx])) if idx > 0 else 0.0
+    return cum + float(t[idx] * seg_len[idx])
+
+
 def _paths_equivalent_ahead(
     prev_follower: Any,
     new_follower: Any,
     *,
     horizon_m: float = 3.6,
     tol_m: float = 0.28,
+    check_goal_end: bool = True,
 ) -> bool:
     """判断常规地图刷新产生的新路径在未来 horizon_m 内是否仍与旧路径几何重合（<= tol_m）。
 
-    仅比较终点与前方视距内的对称折线距离：真正绕新障碍（侧移 > 0.28 m）或终点改道时返回 False，
-    让 ARDY 立刻换道；常规关键帧栅格微抖（0–15 cm）时返回 True 以保持 path_id 稳定不断步。
+    仅比较前方视距内的对称折线距离（goto 模式额外校验终点重合，explore 模式允许前方推进的前沿终点延伸）：
+    真正绕新障碍（侧移 > tol_m）或换方向时返回 False 让 ARDY 立刻换道；常规关键帧建图推进/微抖时返回 True
+    以保持 path_id 稳定不断步。
     """
     prev_path = getattr(prev_follower, "path", None)
     new_path = getattr(new_follower, "path", None)
@@ -2387,20 +2409,33 @@ def _paths_equivalent_ahead(
         return False
     prev_arr = np.asarray(prev_path, dtype=float).reshape(-1, 2)
     new_arr = np.asarray(new_path, dtype=float).reshape(-1, 2)
-    if float(math.hypot(float(prev_arr[-1, 0] - new_arr[-1, 0]), float(prev_arr[-1, 1] - new_arr[-1, 1]))) > tol_m:
-        return False
+    if check_goal_end:
+        if float(math.hypot(float(prev_arr[-1, 0] - new_arr[-1, 0]), float(prev_arr[-1, 1] - new_arr[-1, 1]))) > tol_m:
+            return False
     prev_prog = float(getattr(prev_follower, "_progress", 0.0) or 0.0)
-    prev_start_s = max(0.0, prev_prog - 0.5)
-    prev_rem_pts = _sample_follower_ahead(prev_follower, prev_start_s, max(horizon_m + 1.0, float(getattr(prev_follower, "length_m", 0.0) or 0.0) - prev_start_s))
+    prev_len = float(getattr(prev_follower, "length_m", 0.0) or 0.0)
+    new_len = float(getattr(new_follower, "length_m", 0.0) or 0.0)
+    if check_goal_end:
+        prev_ahead_s = prev_prog
+        eff_horizon = horizon_m
+    else:
+        # explore 后台重规划耗时期间角色可能已前进 0.3-0.5 m；将新路径起点投影回旧路径，
+        # 只在双方共享的前方重叠走廊（>=0.45 m）内比对，避免旧起点滞后或前沿前移造成误判。
+        prev_ahead_s = max(prev_prog, _project_point_arc_s(new_arr[0], prev_arr))
+        eff_horizon = min(horizon_m, max(0.0, prev_len - prev_ahead_s), new_len)
+        if eff_horizon < 0.45:
+            return False
+    prev_start_s = max(0.0, prev_ahead_s - 0.5)
+    prev_rem_pts = _sample_follower_ahead(prev_follower, prev_start_s, max(eff_horizon + 1.0, prev_len - prev_start_s))
     prev_rem_poly = np.asarray(prev_rem_pts, dtype=float).reshape(-1, 2) if prev_rem_pts else prev_arr
-    new_pts = _sample_follower_ahead(new_follower, 0.0, horizon_m)
+    new_pts = _sample_follower_ahead(new_follower, 0.0, eff_horizon)
     if not new_pts:
         return False
     for pt in new_pts:
         if _point_to_polyline_dist_m(pt, prev_rem_poly) > tol_m:
             return False
     # 反向抽查旧路径前方是否被新路径绕开（防止新路径拐大弯而首尾恰好相近）
-    prev_ahead_pts = _sample_follower_ahead(prev_follower, prev_prog, horizon_m)
+    prev_ahead_pts = _sample_follower_ahead(prev_follower, prev_ahead_s, eff_horizon)
     for pt in prev_ahead_pts:
         if _point_to_polyline_dist_m(pt, new_arr) > tol_m:
             return False
@@ -3379,17 +3414,25 @@ class NavSession:
         prev_mode = self.mode
         prev_follower = self.follower
         new_follower = res["follower"]
-        # 同一 goto 目标在常规关键帧建图刷新时，若新旧 A* 路径在未来 3.6 m 视距内仍重合（<= 0.28 m），
+        # 同一 goto / explore 会话在常规关键帧建图刷新时，若新旧 A* 路径在前方视距内仍几何重合，
         # 沿用原 path_id（仍换上最新路点几何），避免每 0.4 s 误触发 ARDY path_replanned 步中强切导致一瘸一拐。
         if (
-            prev_mode == "goto"
-            and res["mode"] == "goto"
-            and int(res["gen"]) == self._applied_gen
+            int(res["gen"]) == self._applied_gen
             and prev_follower is not None
             and new_follower is not None
-            and _paths_equivalent_ahead(prev_follower, new_follower)
         ):
-            new_follower.path_id = prev_follower.path_id
+            if (
+                prev_mode == "goto"
+                and res["mode"] == "goto"
+                and _paths_equivalent_ahead(prev_follower, new_follower, horizon_m=3.6, tol_m=0.28, check_goal_end=True)
+            ):
+                new_follower.path_id = prev_follower.path_id
+            elif (
+                prev_mode == "explore"
+                and res["mode"] == "explore"
+                and _paths_equivalent_ahead(prev_follower, new_follower, horizon_m=2.6, tol_m=0.35, check_goal_end=False)
+            ):
+                new_follower.path_id = prev_follower.path_id
         self._applied_gen = int(res["gen"])
         # 同一目标重规划（gen 未变，含异步重规划期间 follower 暂为 None）重建跟随器时保留原地转向滞回状态，
         # 避免 53°→49°→45° 重规划瞬间清掉 _turning_in_place 导致未对正就误起步。
@@ -3398,14 +3441,14 @@ class NavSession:
             or (prev_follower is not None and bool(getattr(prev_follower, "_turning_in_place", False)))
         )
         if (
-            prev_mode == "goto"
-            and res["mode"] == "goto"
+            prev_mode == res["mode"]
+            and res["mode"] in ("goto", "explore")
             and new_follower is not None
             and was_turning_in_place
         ):
             new_follower._turning_in_place = True
             self._turning_in_place = True
-        elif res["mode"] != "goto":
+        elif res["mode"] not in ("goto", "explore"):
             self._turning_in_place = False
         self.mode, self._anchor, self.follower = res["mode"], res["anchor"], new_follower
         if res["mode"] == "explore" and res["anchor"] is not None:

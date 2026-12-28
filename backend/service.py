@@ -2174,6 +2174,7 @@ class BackendService:
                     self.config.safety,
                     context_provider=self._ardy_motion_context,
                     path_limit=self.navmesh.expression_path_limit,
+                    world_scale_provider=self._ardy_world_scale,
                     logger=self.logger,
                 )
                 if ardy_enabled:
@@ -4757,13 +4758,26 @@ class BackendService:
         self._notify_ardy_walk_stopped(clear_style=True, axes_zeroed=True)
         return True
 
+    def _ardy_world_scale(self) -> float:
+        """读取当前导航会话动态标定的 world_scale（VRChat 世界米 / SteamVR 追踪米）。"""
+        nav = getattr(self, "navmesh", None)
+        nav_cfg = getattr(nav, "cfg", None) if nav is not None else None
+        ws = getattr(nav_cfg, "world_scale", None)
+        if ws is None:
+            ws = getattr(getattr(self.config, "navmesh", None), "world_scale", None)
+        try:
+            val = float(ws) if ws is not None else 1.0
+        except (TypeError, ValueError):
+            return 1.0
+        return val if (math.isfinite(val) and val > 0.0) else 1.0
+
     def _on_navmesh_control_snapshot(self, nav_snap: NavLocomotionSnapshot | None) -> bool:
-        """OnlineNavigator 10 Hz 单回调入口：影子模式只记录，统一模式原子接管普通 goto / goto_relative。"""
+        """OnlineNavigator 10 Hz 单回调入口：影子模式只记录，统一模式原子接管普通 goto / goto_relative 与 explore。"""
         ctrl = getattr(self, "_locomotion_controller", None)
         if ctrl is None:
             return False
         with self._vel_drive_lock:
-            if nav_snap is None or not nav_snap.is_plain_goto():
+            if nav_snap is None or not nav_snap.is_unified_nav():
                 self._release_unified_navigation_locked()
                 return False
             ctrl.set_vrc_max_speeds(self._vrc_fwd_max_mps, self._vrc_right_max_mps)
@@ -4885,7 +4899,7 @@ class BackendService:
             ):
                 return False
             if (
-                live_snap is None or not live_snap.running or not live_snap.is_plain_goto()
+                live_snap is None or not live_snap.running or not live_snap.is_unified_nav()
                 or live_snap.goal_id != cached.goal_id
             ):
                 self._release_unified_navigation_locked()
@@ -4978,9 +4992,10 @@ class BackendService:
                         payload["speed_dps"] = float(decision.turn_speed_dps)
                     accepted_t = bool(scheduler.submit("turn", payload).get("accepted"))
 
-            # 行走切入原地转向时，立刻撤销旧 walking 段的 path_chase 偏航过户，防止旧弯道段继续向反方向甩头。
+            # 行走切入原地转向或避障脱困转向时，立刻撤销旧 walking 段的 path_chase 偏航过户，
+            # 防止旧弯道段继续叠加偏航与 recovery_turn 双重甩头。
             if (
-                decision.phase == "turning_in_place"
+                decision.phase in ("turning_in_place", "recovery_turn")
                 and ardy_sample.active
                 and ardy_sample.regime == "walking"
                 and self.ardy is not None
@@ -5724,7 +5739,7 @@ class BackendService:
             return None
         if snap is None or not isinstance(snap, NavLocomotionSnapshot):
             return None
-        if not snap.is_plain_goto():
+        if not snap.is_unified_nav():
             return None
         sm = self._locomotion_controller.stop_model
         budgets: list[float] = []
@@ -6228,12 +6243,14 @@ class BackendService:
             sent_mv_axis, sent_mh_axis = self._vel_drive_last_axes
             if self._vel_drive_nonzero_since > 0.0:
                 vel_drive_pushing_s = max(0.0, now_mono - self._vel_drive_nonzero_since)
-            if unified_snap is not None and unified_snap.is_plain_goto():
+            if unified_snap is not None and unified_snap.is_unified_nav():
                 now_p = time.perf_counter()
                 if not unified_snap.is_expired(now_p):
                     ctrl_turning = bool(self._locomotion_controller.turn_monitor.active)
                     recovery_yaw = unified_snap.recovery_turn_rate_rps()
-                    if unified_snap.in_goal_tol or unified_snap.state in ("arriving", "arrived"):
+                    if unified_snap.in_goal_tol or unified_snap.state in (
+                        "arriving", "arrived", "frontier_reached", "explore_done",
+                    ):
                         has_cmd_move = False
                         cmd_fwd = 0.0
                         cmd_right = 0.0
@@ -6263,12 +6280,12 @@ class BackendService:
                             else None
                         )
                         des_spd = float(unified_snap.desired_speed_mps)
-                        if unified_snap.short_step_allowed and not unified_snap.path_waypoints_usable:
-                            # 0.325 m 有界短步期间确保满足 ARDY 起步阈值（>=0.25 m/s），防止 avoid_slow 压低期望速卡死在 idle；
-                            # 实际摇杆位移仍受 LocomotionController 物理停距与 short_step_budget_m 严格限制。
-                            des_spd = max(0.45, des_spd)
                         if rec_spd is not None and rec_spd > 0.25:
                             des_spd = min(des_spd, float(rec_spd))
+                        # 只要统一导航授权平移（can_translate=True），就确保给 ARDY 喂 >=0.45 m/s 的起步步速，
+                        # 防止 avoid_slow 将 desired_speed_mps 压至 <0.25 m/s 导致 ARDY 持续生成 idle、
+                        # 控制器死等 awaiting_walk_start；实际摇杆位移仍受 LocomotionController 净空/停距严格限幅。
+                        des_spd = max(0.45, des_spd)
                         cmd_fwd = max(0.0, des_spd)
                         has_cmd_move = cmd_fwd > 0.02
             elif intent is not None and (intent.awaiting_walk_start or now_mono < intent.expires_at):
@@ -6517,7 +6534,7 @@ class BackendService:
                 mood_tag = str(drives_obj.snapshot().get("mood") or "")
             except Exception:
                 mood_tag = ""
-        is_nav_motion = bool((motion and motion.navigation) or (unified_snap is not None and unified_snap.is_plain_goto()))
+        is_nav_motion = bool((motion and motion.navigation) or (unified_snap is not None and unified_snap.is_unified_nav()))
         path_target: dict[str, Any] | None = None
         if is_nav_motion and nav_mode == "walking":
             nav_obj = getattr(self, "navmesh", None)
@@ -6533,7 +6550,7 @@ class BackendService:
                 if callable(snap_fn):
                     try:
                         cand_snap = snap_fn()
-                        if cand_snap is not None and cand_snap.is_plain_goto() and not cand_snap.is_expired(time.perf_counter()):
+                        if cand_snap is not None and cand_snap.is_unified_nav() and not cand_snap.is_expired(time.perf_counter()):
                             eff_nav_snap = cand_snap
                     except Exception:
                         eff_nav_snap = None

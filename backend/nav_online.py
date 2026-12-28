@@ -255,7 +255,7 @@ class OnlineNavConfig:
     self_hand_cull: bool = True
     self_hand_radius_m: float = 0.18
     self_forearm_radius_m: float = 0.15
-    self_torso_radius_m: float = 0.25
+    self_torso_radius_m: float = 0.30
     # 基于单帧双目深度（1–4 cm 精度，无全局漂移）的动态速度衰减 + 轻柔侧向避障
     local_avoid: bool = True
     cold_start_exit: bool = True     # explore 遇到 start_unknown 盲区时，仅在双目确认前方有平地时自动缓行脱盲
@@ -1802,7 +1802,7 @@ def build_self_hand_capsules_from_poses(
     # 自身躯干/胸口胶囊：上端对齐领口（眼下 14 cm），在 clip_self_hand_points 中沿脊柱上端平切于眼下 4 cm，
     # 消除低头 -10°..-25° 时双目底沿扫到自身领结/胸口/上裙触发 0.16 m 假近障，绝不遮蔽眼平或 >= 0.28 m 真实障碍。
     if torso_r > 0.0:
-        p_top = p_arr - 0.14 * up_s + 0.04 * fwd_h
+        p_top = p_arr - 0.14 * up_s + 0.055 * fwd_h
         p_bot: np.ndarray | None = None
         if hip_pos is not None:
             hp = np.asarray(hip_pos, dtype=np.float64).reshape(-1)
@@ -1810,9 +1810,9 @@ def build_self_hand_capsules_from_poses(
                 dy_h = float(p_arr[1] - hp[1])
                 dh_h = float(math.hypot(float(hp[0] - p_arr[0]), float(hp[2] - p_arr[2])))
                 if 0.15 <= dy_h <= 0.85 and dh_h <= 0.45:
-                    p_bot = hp - 0.14 * up_s + 0.04 * fwd_h
+                    p_bot = hp - 0.14 * up_s + 0.055 * fwd_h
         if p_bot is None:
-            p_bot = p_arr - 0.58 * up_s + 0.03 * fwd_h
+            p_bot = p_arr - 0.58 * up_s + 0.04 * fwd_h
         if float(p_bot[1]) > float(p_top[1]) - 0.08:
             p_bot = p_top - 0.08 * up_s
         a_torso = _to_base(p_top)
@@ -1869,17 +1869,21 @@ def clip_self_hand_points(
             d2 = np.einsum("ij,ij->i", diff, diff)
             tight = (d2 <= r * r) & below_eye
             if np.any(tight):
-                # 贴墙护栏：若躯干上方眼平视野在同一极近深度存在连续实体墙面（>=60 点），
-                # 说明角色正贴墙站立，放弃躯干剔除以保留完整墙面点云。
+                # 贴墙护栏：仅当躯干上方眼平中央视野（|y|<=0.30 m）存在横向连续（>=16 cm）的实体墙面（>=60 点）时，
+                # 才放弃躯干剔除以保留完整墙面点云；防止脸侧 4-5 cm 宽的发丝反杀整个胸口/领口剔除。
                 t_max_x = float(max(a[0], b[0]) + r)
                 t_eye_z = float(a[2] + 0.12)
                 wall_above = (
                     (points_base[:, 0] > 0.0)
                     & (points_base[:, 0] <= t_max_x + 0.04)
+                    & (np.abs(points_base[:, 1]) <= 0.30)
                     & (points_base[:, 2] >= t_eye_z)
                 )
-                if np.count_nonzero(wall_above) >= 60:
-                    continue
+                n_wa = int(np.count_nonzero(wall_above))
+                if n_wa >= 60:
+                    wy = points_base[wall_above, 1]
+                    if float(np.max(wy) - np.min(wy)) >= 0.16:
+                        continue
                 drop |= tight
             continue
         # 手柄坐标只是先验。骨段穿过障碍物时，不能拿障碍物本身当作手腕的证据。
@@ -2473,6 +2477,9 @@ class OnlineNavigator:
         self._self_hand_culled_pts: int = 0
         self._self_hand_culled_frames: int = 0
         self._self_hand_capsules_n: int = 0
+        self._self_occlusion_filtered_frames: int = 0
+        self._self_whip_frames: int = 0
+        self._self_whip_since: float | None = None
         self._floor_safe: tuple[bool, int, int, bool] = (False, 0, 0, False)
         self._stereo_pts_snap: tuple[float, np.ndarray, tuple[float, float, float, int, int]] | None = None
         self._person_bboxes_fn: Callable[[], list[tuple[float, float, float, float]]] | None = getattr(self, "_person_bboxes_fn", None)
@@ -7004,6 +7011,17 @@ class OnlineNavigator:
                 and self._follow_goal is None
                 and self._nav_goal_id > 0
             )
+            is_unified_nav = bool(
+                is_plain_goto
+                or (
+                    mode == "explore"
+                    and self._nav_goal_kind == "explore"
+                    and act_snap is None
+                    and self._route_look_at is None
+                    and self._follow_goal is None
+                    and self._nav_goal_id > 0
+                )
+            )
             use_two_stage_arrival = bool(
                 is_plain_goto
                 and (self._motion_feedback_fn is not None or self._unified_control_cb is not None)
@@ -7456,8 +7474,8 @@ class OnlineNavigator:
         with self._state_lock:
             self._locomotion_snapshot = nav_snap
 
-        # P1 统一接管（仅限普通 NavMesh goto / goto_relative）：单回调原子交接，避免同一拍分别写转向和前进。
-        owner_snap = nav_snap if is_plain_goto and not blind_active else None
+        # P1 统一接管（普通 NavMesh goto / goto_relative 与自主 explore）：单回调原子交接，避免同一拍分别写转向和前进。
+        owner_snap = nav_snap if is_unified_nav and not blind_active else None
         if owner_snap is not None or not early_handover:
             taken_over = self._dispatch_unified_control(owner_snap)
             if taken_over is None:
@@ -10522,10 +10540,115 @@ class OnlineNavigator:
         """
         c = self.cfg
         dc_raw = float(raw_clr[0]) if len(raw_clr) > 0 else 9.9
+        with self._state_lock:
+            prev_near_pre = bool(self._near)
+            prev_dc_pre = float(self._clearance[0]) if len(self._clearance) > 0 else 9.9
+        # 自身贴镜穿模过滤（发丝/贝雷帽檐/底边衣领/转身甩发糊镜/极小高分噪点）：
+        # 仅在 >=0.28 m 真实障碍区无足够实体点时触发，并按剔除贴镜自遮挡点后的剩余点云重新计算
+        # near_obstacle 与 local_clearance——若发丝背后确有真墙/家具（如 0.55 m），仍 0 ms 照常急停。
+        self_occ_reason: str | None = None
+        coords_full = _corridor_coords(pts_eff, r_ob, self._cam_h, scale) if (raw_near or dc_raw < 0.65) else None
+        hit_mask: np.ndarray | None = None
+        if coords_full is not None and (raw_near or dc_raw < 0.65):
+            along_f, across_f, h_f = coords_full
+            hit_mask = (
+                (along_f > 0.0)
+                & (along_f < float(c.stop_ahead_m))
+                & (np.abs(across_f) < float(stop_hw))
+                & (h_f > float(c.mapper.ground_tol_m))
+                & (h_f < float(c.mapper.obst_top_m))
+            )
+            n_hit_f = int(np.count_nonzero(hit_mask))
+            if n_hit_f > 0:
+                za_f = along_f[hit_mask]
+                ha_f = h_f[hit_mask]
+                ca_f = across_f[hit_mask]
+                n_real_far = int(np.count_nonzero(za_f >= 0.28))
+                z_p05, z_p50, z_p95 = (float(v) for v in np.percentile(za_f, (5, 50, 95)))
+                h_p05, h_p50, h_p95 = (float(v) for v in np.percentile(ha_f, (5, 50, 95)))
+                c_p05, c_p50, c_p95 = (float(v) for v in np.percentile(ca_f, (5, 50, 95)))
+                h_span = h_p95 - h_p05
+                c_span = c_p95 - c_p05
+                img_h = int(left_img.shape[0]) if hasattr(left_img, "shape") and len(left_img.shape) >= 2 else 0
+                img_size = int(getattr(left_img, "size", 0) or 0)
+                info_i = self._sensor_info or {}
+                fx_i, cy_i = info_i.get("fx"), info_i.get("cy")
+                bottom_frac = 0.0
+                head_pitch_deg_f = math.degrees(math.asin(max(-1.0, min(1.0, float(r_ob[2, 0])))))
+                if (
+                    img_h >= 200
+                    and isinstance(fx_i, (int, float)) and isinstance(cy_i, (int, float))
+                    and math.isfinite(float(fx_i)) and math.isfinite(float(cy_i))
+                ):
+                    xyz_h = pts_eff[hit_mask]
+                    valid_x = xyz_h[:, 0] > 1e-4
+                    if np.any(valid_x):
+                        v_px = float(cy_i) - xyz_h[valid_x, 2] * (float(fx_i) / xyz_h[valid_x, 0])
+                        bottom_frac = float(np.mean(v_px >= (0.78 * float(img_h))))
+                if n_real_far < int(c.stop_min_pts):
+                    # 1) 脸侧眼平/帽檐薄条发丝（|across|>=0.13m 且水平窄条 <0.18m、垂直薄条 <0.24m；
+                    #    正前方居中 |across|<0.13m 仍保留给 eye_level_cluster 0 ms 急停）
+                    if z_p50 < 0.28 and abs(c_p50) >= 0.13 and c_span < 0.18 and (
+                        (h_span < 0.24 and h_p05 > float(self._cam_h) - 0.35)
+                        or (h_p50 > float(self._cam_h) - 0.08 and h_span < 0.28)
+                    ):
+                        self_occ_reason = "self_hair_cluster"
+                    # 2) 平视时画面最底 22% 边缘衣领/领结/胸口条带（< 0.34 m 且严格低于眼平，低头俯视时不触发）
+                    elif (
+                        z_p50 < 0.34
+                        and head_pitch_deg_f > -18.0
+                        and bottom_frac >= 0.85
+                        and h_p95 < float(self._cam_h) - 0.08
+                    ):
+                        self_occ_reason = "self_bottom_collar"
+                    # 3) 转身中 PhysBones 甩发糊镜（< 0.22 m 贴眼，|yaw_rate|>=40°/s，上一帧开阔，封顶 <=4 帧/0.45 s）
+                    elif (
+                        z_p50 < 0.22
+                        and abs(float(self._last_yaw_rate_dps)) >= 40.0
+                        and (
+                            (self._self_whip_frames == 0 and not prev_near_pre and prev_dc_pre >= 0.85)
+                            or (
+                                self._self_whip_frames > 0
+                                and self._self_whip_frames < 4
+                                and self._self_whip_since is not None
+                                and (tick - self._self_whip_since) < 0.45
+                            )
+                        )
+                    ):
+                        self_occ_reason = "self_turn_hair_whip"
+                    # 4) 高分双目极稀疏噪点（>=10 万像素画面内 <140 点且全在 <0.32 m 或前方净空 >=0.70 m）
+                    elif img_size >= 100_000 and raw_pts < 140 and (dc_raw >= 0.70 or z_p95 < 0.32):
+                        self_occ_reason = "sparse_near_speck"
+        if self_occ_reason == "self_turn_hair_whip":
+            if self._self_whip_frames == 0:
+                self._self_whip_since = tick
+            self._self_whip_frames += 1
+        elif not raw_near and dc_raw >= 0.65:
+            self._self_whip_frames = 0
+            self._self_whip_since = None
+
+        if self_occ_reason is not None and hit_mask is not None and coords_full is not None:
+            along_f, _, _ = coords_full
+            strip_mask = hit_mask if self_occ_reason == "sparse_near_speck" else (hit_mask & (along_f < 0.34))
+            pts_rem = pts_eff[~strip_mask]
+            raw_near, raw_pts = near_obstacle(
+                pts_rem, r_ob, cam_h=self._cam_h, scale=scale, ahead_m=float(c.stop_ahead_m),
+                half_width_m=stop_hw, ground_tol_m=float(c.mapper.ground_tol_m),
+                top_m=float(c.mapper.obst_top_m), min_pts=int(c.stop_min_pts),
+            )
+            raw_clr = local_clearance(
+                pts_rem, r_ob, cam_h=self._cam_h, scale=scale,
+                ground_tol_m=float(c.mapper.ground_tol_m), top_m=float(c.mapper.obst_top_m),
+                center_half_w_m=stop_hw,
+            )
+            dc_raw = float(raw_clr[0]) if len(raw_clr) > 0 else 9.9
+            with self._state_lock:
+                self._self_occlusion_filtered_frames += 1
+
         # 仅把集中在相机附近的近距点标成待确认，绝不据此丢点、放行平移或屏蔽陡降。
         # 新的一次遮挡立即采样，避免沿用前一次障碍的分类。
         start_near = raw_near and self._near_eye_since is None and not self._near
-        if (raw_near or dc_raw < 0.35) and (start_near or tick - self._near_diag_last_t >= 0.18):
+        if (raw_near or dc_raw < 0.35 or self_occ_reason is not None) and (start_near or tick - self._near_diag_last_t >= 0.18):
             self._near_diag_last_t = tick
             try:
                 lg, rg = _gray_pair(left_img, right_img)
@@ -10543,7 +10666,9 @@ class OnlineNavigator:
                 "yaw_rate_dps": round(float(self._last_yaw_rate_dps), 1),
                 "self_hand_culled_pts": int(self_culled),
             }
-            coords = _corridor_coords(pts_eff, r_ob, self._cam_h, scale)
+            if self_occ_reason is not None:
+                diag["self_occlusion_filtered"] = self_occ_reason
+            coords = coords_full if coords_full is not None else _corridor_coords(pts_eff, r_ob, self._cam_h, scale)
             eye_level = False
             if coords is not None:
                 along, across, h = coords
@@ -11262,6 +11387,7 @@ class OnlineNavigator:
                 "last_culled_pts": int(self._self_hand_culled_pts),
                 "culled_frames": int(self._self_hand_culled_frames),
                 "capsules": int(self._self_hand_capsules_n),
+                "self_occlusion_filtered_frames": int(self._self_occlusion_filtered_frames),
             },
             "drive_block": self._drive_block,
             "falling": bool(self._fall_active),

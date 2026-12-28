@@ -264,6 +264,12 @@ class NavLocomotionSnapshot:
     def is_plain_goto(self) -> bool:
         return self.mode == "goto" and self.goal_kind in ("goto", "goto_relative") and self.goal_id > 0
 
+    def is_unified_nav(self) -> bool:
+        """统一运动控制器接管的导航模式：普通 goto / goto_relative 与自主 explore。"""
+        return self.is_plain_goto() or (
+            self.mode == "explore" and self.goal_kind == "explore" and self.goal_id > 0
+        )
+
     def is_expired(self, now_s: float) -> bool:
         return float(now_s) > float(self.valid_until_s)
 
@@ -1572,8 +1578,8 @@ class LocomotionController:
         dt = 0.02 if self._last_tick_s is None else max(0.005, min(0.25, now - self._last_tick_s))
         self._last_tick_s = now
 
-        # Inactive / non-goto / cancelled goal
-        if not nav.running or not nav.is_plain_goto():
+        # Inactive / non-unified / cancelled goal
+        if not nav.running or not nav.is_unified_nav():
             if self._active_goal_id != 0:
                 self.reset_goal_state()
             return self._finish(
@@ -1684,8 +1690,31 @@ class LocomotionController:
                 )
             )
 
-        # 2) Two-stage arrival confirmation when inside goal tolerance
-        if nav.in_goal_tol or nav.state in ("arriving", "arrived"):
+        # 2) Explore frontier arrival/completion: cleanly settle without goto's 2-stage terminal arrival
+        if not nav.is_plain_goto() and (
+            nav.in_goal_tol or nav.state in ("frontier_reached", "arrived", "explore_done")
+        ):
+            self._short_step_started = False
+            self.turn_monitor.reset()
+            return self._finish(
+                LocomotionDecision(
+                    now_s=now,
+                    goal_id=nav.goal_id,
+                    phase="hold_stop",
+                    approved_v_fwd_mps=0.0,
+                    approved_v_right_mps=0.0,
+                    axis_vertical=0.0,
+                    axis_horizontal=0.0,
+                    axis_ttl_s=0.0,
+                    halt_turn=True,
+                    hard_stop=False,
+                    intervention="stop",
+                    reasons=(nav.state or "frontier_reached",),
+                )
+            )
+
+        # 2b) Two-stage arrival confirmation when inside goal tolerance (plain goto only)
+        if nav.is_plain_goto() and (nav.in_goal_tol or nav.state in ("arriving", "arrived")):
             self._short_step_started = False
             # Always command zero translation axes once in tolerance; count axes as zero
             # only once previous output has already been cleared (never on a tick still braking).
@@ -1823,8 +1852,11 @@ class LocomotionController:
         if recovery_rate:
             return self._recovery_turn(nav, ardy, sched, recovery_rate, now)
 
-        # Wait for map / replan without stepping blindly (preserve active turn_monitor across transient replan!)
+        # Wait for map / replan without stepping blindly (preserve active turn_monitor across transient replan,
+        # but reset on frontier_pause between explore frontiers)
         if nav.state == "wait_map":
+            if nav.reason == "frontier_pause":
+                self.turn_monitor.reset()
             return self._finish(
                 LocomotionDecision(
                     now_s=now,

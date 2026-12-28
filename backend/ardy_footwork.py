@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
+from typing import Any
 
 from ..model import DeviceState, FrameState, Quat, Vec3
 from ..motion import quat_multiply, quat_slerp, smoothstep, vec_lerp
@@ -190,6 +191,115 @@ def plan_in_place_stop(
     rx, rz = heel_target(placements[swing])
     shift = _limit((.5*(lx+rx) - hx)*.55, (.5*(lz+rz) - hz)*.55, .04 * scale)
     return InPlaceStop(placements[support], placements[swing], shift)
+
+
+def plan_inplace_stop_joint_targets(
+    stop: InPlaceStop,
+    start_frame: FrameState,
+    branch_frame: FrameState,
+    model: ArdyRetargeter,
+    *,
+    cur_speed_mps: float = 0.0,
+    include_root_y: bool = False,
+    frames: int = 40,
+    fps: float = 20.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """将 InPlaceStop 的落稳骨盆与双脚/脚尖坐标换算为 ARDY 原生稀疏关节约束。
+
+    返回 ``(waypoints_local, joint_targets, settle_frame)``：仅在自然减速落稳后的中途与段末帧施加约束
+    （并同步约束直立骨盆高度 ``root_y`` 对齐 ARDY 训练分布），交接时由 ``plan_stance_alignment`` 整体平移对齐。
+    """
+    scale = max(0.5, float(getattr(model, "_scale", model.profile.height_m / 1.806)))
+    hip_start = _point(start_frame.devices["hip"], model.hip_joint_offset)
+    hip_landed = (
+        hip_start[0] + float(stop.hip_shift[0]),
+        hip_start[1],
+        hip_start[2] + float(stop.hip_shift[1]),
+    )
+    hip_branch = _point(branch_frame.devices["hip"], model.hip_joint_offset)
+    landed = start_frame.clone()
+    stop.place_feet(landed, stop.duration_s)
+
+    # AnyaDance (+X 右, -Z 前) -> ARDY 分支帧局部系 (+forward, +right, 源米)
+    delta_h = quat_yaw_rad(branch_frame.devices["hip"].rotation)
+    cos_h, sin_h = math.cos(delta_h), math.sin(delta_h)
+    inv_scale = 1.0 / scale
+
+    def _to_ardy(dx_a: float, dz_a: float) -> tuple[float, float]:
+        fwd_a = -dz_a
+        right_a = dx_a
+        fwd_b = (fwd_a * cos_h - right_a * sin_h) * inv_scale
+        right_b = (fwd_a * sin_h + right_a * cos_h) * inv_scale
+        return fwd_b, right_b
+
+    # 行走中急停时保留 ~0.30-0.36 m 自然减速行程（远在 StanceAlignment 0.40 m 刚性对齐上限内），
+    # 避免在 0.50 s 内把 1.25 m/s 惯性撞墙钉死在原地诱发蹲膝；慢走/已近静止时直接原位收步。
+    spd = max(0.0, float(cur_speed_mps))
+    brake_fwd = min(0.36, spd * 0.28 * inv_scale) if spd >= 0.40 else 0.0
+    hip_fwd_base, hip_right = _to_ardy(hip_landed[0] - hip_branch[0], hip_landed[2] - hip_branch[2])
+    hip_fwd = max(-0.35, min(0.45, hip_fwd_base + brake_fwd))
+    hip_right = max(-0.35, min(0.35, hip_right))
+
+    base_land_f = max(8, min(frames - 10, int(round(stop.duration_s * max(1.0, float(fps))))))
+    f_land = max(base_land_f, min(frames - 14, 16)) if spd >= 0.40 else base_land_f
+    f_mid = min(frames - 2, max(f_land + 8, (f_land + frames - 1) // 2))
+    f_end = max(f_land, frames - 1)
+    key_frames = sorted({f_land, f_mid, f_end})
+
+    standing_root_y = max(0.88, min(0.98, hip_start[1] * inv_scale))
+    waypoints_local = []
+    for f in key_frames:
+        wp: dict[str, Any] = {
+            "frame": f,
+            "forward": round(hip_fwd, 4),
+            "right": round(hip_right, 4),
+            "heading_delta": 0.0,
+        }
+        if include_root_y:
+            wp["root_y"] = round(standing_root_y, 4)
+        waypoints_local.append(wp)
+
+    mount_offsets = getattr(model, "_fbt_mount_offsets", {})
+    foot_specs: list[tuple[str, float, float, float]] = []
+    for dev_name, ankle_joint, toe_joint in (
+        ("left_foot", "LeftFoot", "LeftToeBase"),
+        ("right_foot", "RightFoot", "RightToeBase"),
+    ):
+        raw_mount = mount_offsets.get(dev_name)
+        ankle_off: Vec3 = (
+            (float(-raw_mount[0]), float(-raw_mount[1]), float(-raw_mount[2]))
+            if raw_mount is not None
+            else (0.0, 0.0, 0.0)
+        )
+        ankle_pos = _point(landed.devices[dev_name], ankle_off)
+        toe_pos = _point(landed.devices[dev_name], model.sole_offsets[dev_name][1])
+        af, ar = _to_ardy(ankle_pos[0] - hip_landed[0], ankle_pos[2] - hip_landed[2])
+        tf, tr = _to_ardy(toe_pos[0] - hip_landed[0], toe_pos[2] - hip_landed[2])
+        foot_specs.append((
+            ankle_joint,
+            max(-1.2, min(1.2, ar)),
+            max(0.03, min(0.12, ankle_pos[1] * inv_scale)),
+            max(-1.2, min(1.2, af)),
+        ))
+        foot_specs.append((
+            toe_joint,
+            max(-1.2, min(1.2, tr)),
+            max(-0.02, min(0.06, toe_pos[1] * inv_scale)),
+            max(-1.2, min(1.2, tf)),
+        ))
+
+    joint_targets = [
+        {
+            "frame": f,
+            "joint": joint,
+            "right": round(r, 4),
+            "height": round(h, 4),
+            "forward": round(fwd, 4),
+        }
+        for f in key_frames
+        for joint, r, h, fwd in foot_specs
+    ]
+    return waypoints_local, joint_targets, f_land
 
 
 @dataclass(frozen=True)
