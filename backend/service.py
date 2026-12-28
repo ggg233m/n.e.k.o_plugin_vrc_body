@@ -857,6 +857,10 @@ class BackendService:
             res = self.navmesh.start(record=record, record_images=record_images, semantic=semantic)
             return {"ok": True, **res}
 
+    def navmesh_set_dashboard_auto_close(self, enabled: bool) -> dict[str, Any]:
+        self.navmesh.dashboard_auto_close.set_enabled(enabled)
+        return {"ok": True, **self.navmesh.dashboard_auto_close.status()}
+
     def navmesh_las2_restart(self, force: bool = False) -> dict[str, Any]:
         """关闭旧 LAS2 子进程并在后台重新预热；navmesh 运行中时暂跑 SGBM，就绪后自动热切回 LAS2。"""
         if not self._started:

@@ -769,6 +769,8 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                                                            semantic=sem_opt)
             elif self.path == "/worldmodel/navmesh/stop":
                 result = self.server.service.navmesh_stop()
+            elif self.path == "/worldmodel/navmesh/dashboard/auto-close":
+                result = self.server.service.navmesh_set_dashboard_auto_close(value.get("enabled"))
             elif self.path == "/worldmodel/navmesh/las2/restart":
                 result = self.server.service.navmesh_las2_restart(force=value.get("force") is True)
             elif self.path == "/worldmodel/navmesh/las2/aoti/build":

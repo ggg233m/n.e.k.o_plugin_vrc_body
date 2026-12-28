@@ -210,6 +210,22 @@ $("start").onclick = () => act("启动", "/worldmodel/navmesh/start",
   {record: $("record").checked, record_images: $("record").checked && $("recordImages").checked,
    semantic: $("semantic") ? $("semantic").checked : undefined});
 $("record").onchange = () => { $("recordImages").disabled = !$("record").checked; };
+let dashboardChangeBusy = false;
+$("autoCloseDashboard").onchange = async () => {
+  const box = $("autoCloseDashboard");
+  const enabled = box.checked;
+  dashboardChangeBusy = box.disabled = true;
+  try {
+    await command("/worldmodel/navmesh/dashboard/auto-close", {enabled});
+    $("msg").textContent = enabled ? "已启用自动关闭仪表盘，后端重启后失效。" : "已停用自动关闭仪表盘。";
+  } catch (e) {
+    box.checked = !enabled;
+    $("msg").textContent = `设置自动关闭仪表盘失败：${e.message}`;
+  } finally {
+    dashboardChangeBusy = false;
+    poll();
+  }
+};
 $("stop").onclick = () => act("停止", "/worldmodel/navmesh/stop");
 $("explore").onclick = () => act("探索", "/worldmodel/navmesh/explore");
 $("cancel").onclick = () => act("取消目标", "/worldmodel/navmesh/cancel");
@@ -384,8 +400,26 @@ function render(s, auto, ardy) {
     $("toggleArdy").classList.toggle("primary", !enabled);
     $("toggleArdy").disabled = ardyToggleBusy;
   }
-  $("state").textContent = running ? "运行中" : "未运行";
-  $("state").className = `state ${running ? "running" : "stopped"}`;
+  // 仪表盘遮挡双目画面时只暂停建图，会话仍在运行，启动和停止按钮仍跟随 running。
+  const dashboardPaused = running && s.dashboard_visible === true;
+  const stateLabel = dashboardPaused ? "建图已暂停" : running ? "运行中" : "未运行";
+  // 轮询时避免读屏软件重复播报同一状态。
+  if ($("state").textContent !== stateLabel) $("state").textContent = stateLabel;
+  $("state").className = dashboardPaused ? "state paused" : running ? "state running" : "state stopped";
+  const close = s.dashboard_auto_close;
+  if (!dashboardChangeBusy) {
+    $("autoCloseDashboard").checked = !!close?.enabled;
+    $("autoCloseDashboard").disabled = !close;
+    $("autoCloseDashboard").parentElement.title = close
+      ? "只在建图期间生效，每次打开尝试一次。后端重启后默认关闭此选项。"
+      : "当前后端尚不支持此选项，请重启后端加载新版。";
+  }
+  const action = !dashboardPaused || !close?.enabled ? ""
+    : close.state === "failed" ? "自动关闭未成功，请手动关闭。"
+    : close.state === "closing" ? "正在尝试自动关闭。"
+    : "持续显示 2 秒后将尝试自动关闭。";
+  if ($("dashboardAction").textContent !== action) $("dashboardAction").textContent = action;
+  $("dashboardHint").hidden = !dashboardPaused;
   $("start").disabled = running; $("stop").disabled = !running; $("explore").disabled = !running;
   $("record").disabled = running;
   $("recordImages").disabled = running || !$("record").checked;
@@ -636,7 +670,10 @@ function render(s, auto, ardy) {
   else if (png !== lastPng) { lastPng = png; img.src = `data:image/png;base64,${png}`; }
   else draw();
   paintLegend(meta);
-  if (!pending && meta) $("clickInfo").textContent = "点击栅格选择目标。";
+  if (!pending) {
+    $("clickInfo").textContent = meta ? "点击栅格选择目标。" : running
+      ? "等待生成首张栅格。" : "还没有栅格：先点「启动」，再手动走几步生成关键帧。";
+  }
 }
 
 // 底图图例：三态用离散色块，其余用色条。色条两端读后端回的 ramp.vmin/vmax
@@ -735,7 +772,13 @@ async function poll() {
         ardy.status === "fulfilled" ? ardy.value : null,
       );
     }
-    else { $("state").textContent = "后端不可达"; $("state").className = "state lost"; $("msg").textContent = String(nav.reason); }
+    else {
+      $("state").textContent = "后端不可达";
+      $("state").className = "state lost";
+      $("dashboardHint").hidden = true;
+      $("autoCloseDashboard").disabled = true;
+      $("msg").textContent = String(nav.reason);
+    }
   } finally { pollBusy = false; }
 }
 

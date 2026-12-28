@@ -56,6 +56,7 @@ import numpy as np
 # 读数台阶 16.000 ms。两者叠加让 pose_hz=20 的循环实测只有 16.1 Hz（gap p50 62 ms）。
 # Pacer 用绝对截止点 + time.sleep（高精度 waitable timer，不受 tick 影响）+ 1.5 ms
 # 自旋收尾，实测 |err|p99 = 0.014 ms、spin_frac 2.32%。详见 backend/pacing.py。
+from .nav_dashboard import DashboardAutoClose
 from .nav_grid import FREE, OCC, UNK
 from .locomotion import (
     ArrivalConfirmationTracker,
@@ -1684,6 +1685,16 @@ class OpenVRSensors:
                     return False
         return False
 
+    def dashboard_command(self) -> Path:
+        """只允许收起 VRChat 场景的仪表盘，使用当前 OpenVR 运行时自带的命令。"""
+        from .openvr_source import vrchat_scene
+        if not vrchat_scene(self._compositor):
+            raise RuntimeError("无法确认当前场景为 VRChat")
+        runtime = Path(self._vr.getRuntimePath())
+        if not runtime.is_absolute():
+            raise RuntimeError("SteamVR 运行时路径不可用")
+        return runtime / "bin" / "win64" / "vrcmd.exe"
+
     def close(self) -> None:
         self._close_eyes()
         self._compositor = None
@@ -2416,6 +2427,7 @@ class OnlineNavigator:
         # stop() 因建图线程存活超时而跳过收尾时置 True；待旧线程退出后在下次 stop()/start() 补齐收尾，
         # 避免 NavMemoryStore._active 长期残留 session_already_active 或泄漏 SessionRecorder 写线程。
         self._finalize_pending = False
+        self.dashboard_auto_close = DashboardAutoClose()
         self._reset()
 
     def _clock_domain_name(self) -> str:
@@ -2572,6 +2584,7 @@ class OnlineNavigator:
         self._last_kf_stereo_fp: tuple[tuple[int, int], int, int] | None = None
         self._kf_dashboard_skipped = 0
         self._dashboard_visible = False
+        self.dashboard_auto_close.reset()
         self._ft_used = 0
         self._ft_fallback = 0
         self._vert_grounded: bool | None = None
@@ -5041,6 +5054,8 @@ class OnlineNavigator:
                                     dash_vis = bool(dash_fn())
                                 except Exception:  # noqa: BLE001
                                     dash_vis = False
+                            if self._dashboard_visible and not dash_vis:
+                                self.dashboard_auto_close.reset()
                             self._dashboard_visible = dash_vis
                             if self.share_vision:
                                 from .openvr_source import vrchat_scene
@@ -5054,6 +5069,7 @@ class OnlineNavigator:
                                         width = left_rgb.shape[1]
                                         self._vision_sample = (tick, left_rgb, (sensors.fx / width, sensors.cx / width))
                             if dash_vis:
+                                self.dashboard_auto_close.on_visible(tick, lambda: sensors.dashboard_command(), stop_ev)
                                 # SteamVR Dashboard 悬浮窗会直接覆盖在镜像眼画面上（实测 20261219_001359
                                 # 打出 1.5–3.4 万个近带假障碍点）：跳过 LAS2、近距避障与关键帧入图，
                                 # 并由 _control_step 以 drive_block="dashboard_visible" 安全停车。
@@ -5291,6 +5307,8 @@ class OnlineNavigator:
         finally:
             try:
                 with self._state_lock:
+                    if gen == self._gen:
+                        self.dashboard_auto_close.reset()
                     if not self._is_stale(gen, stop_ev):
                         self._dashboard_visible = False
                         self._vision_sample = None
@@ -11355,6 +11373,7 @@ class OnlineNavigator:
             "kf_frozen_frame_skipped": int(self._kf_frozen_frame_skipped),
             "kf_dashboard_skipped": int(self._kf_dashboard_skipped),
             "dashboard_visible": bool(self._dashboard_visible),
+            "dashboard_auto_close": self.dashboard_auto_close.status(),
             "kf_fast_turn": int(self._kf_fast_turn),
             "map_updates": self._map_updates,
             # 节流自适应（2026-10-29）：跳过节流的次数，与上一轮看到的积压帧数。
