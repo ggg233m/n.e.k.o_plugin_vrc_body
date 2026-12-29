@@ -20,7 +20,7 @@ from neko_anyadance_body.backend.locomotion import (
     NavLocomotionSnapshot, SchedulerHeadingSample, wrap_rad,
 )
 from neko_anyadance_body.backend.nav_follow import PathFollower
-from neko_anyadance_body.backend.nav_online import OnlineNavigator, OnlineNavConfig
+from neko_anyadance_body.backend.nav_online import OnlineNavigator, OnlineNavConfig, _MapObservation
 from neko_anyadance_body.backend.service import BackendService
 
 
@@ -87,6 +87,56 @@ def sim(tmp_path, monkeypatch):
         return svc._locomotion_controller._last_decision
 
     return SimpleNamespace(svc=svc, nav=nav, tick=tick, turns=turns, clock=clock)
+
+
+def test_map_lag_limits_ardy_until_fresh_observation(sim):
+    nav = sim.nav
+    nav._map_observation = _MapObservation(1, 99.0, 0.0, 0.0)
+    # 仅时间久、仅地图坐标被回环修正都不能限速。
+    nav._map_shift_rev += 1
+    assert sim.tick(100.0).approved_v_fwd_mps == pytest.approx(1.2)
+    nav.dr.dist_m = 1.3
+    capped = sim.tick(100.1)
+    assert capped.approved_v_fwd_mps == pytest.approx(0.8 / 1.1)
+    assert "map_lag" in capped.reasons
+    assert nav.locomotion_snapshot().desired_speed_mps == pytest.approx(0.8 / 1.1)
+    # 50 Hz 控制器复用 10 Hz 路径时也要限制仍在播放的 ARDY 步态。
+    sim.svc._step_unified_locomotion(now_perf=100.12)
+    assert sim.svc._locomotion_controller._last_decision.approved_v_fwd_mps <= 0.8 / 1.1 + 1e-6
+    nav._map_observation = _MapObservation(2, 100.15, 1.25, 0.0)
+    assert sim.tick(100.2).approved_v_fwd_mps == pytest.approx(1.2)
+    assert nav.locomotion_snapshot().map_speed_cap_mps is None
+
+
+def test_map_lag_legacy_never_overrides_stop_or_boosts_slow_motion(sim):
+    nav = sim.nav
+    nav._unified_control_cb = None
+    nav._vrc_fwd_max_mps_fn = lambda: 4.0
+    nav._map_observation = _MapObservation(1, 95.0, 0.0, 0.0)
+    nav.dr.dist_m = 1.0
+    sent = []
+    nav._send_move = lambda fwd, ms: sent.append(fwd)
+    sim.tick(100.0)
+    assert sent == pytest.approx([0.1 + 0.9 * 0.55 / 4.0])
+    nav.session.step = lambda *a, **kw: {"state": "following", "forward": 0.15}
+    sim.tick(100.1)
+    assert sent[-1] == 0.15
+    nav.session.step = lambda *a, **kw: {"state": "stopped", "forward": 0.0}
+    nav._near = True
+    sim.tick(100.2)
+    assert len(sent) == 2
+    assert nav._locomotion_snapshot.desired_forward_axis == 0.0
+
+
+def test_map_lag_requires_both_time_and_distance_and_respects_opt_out(sim):
+    nav = sim.nav
+    nav._map_observation = _MapObservation(2, 99.7, 0.0, 0.0)
+    nav.dr.dist_m = 1.5
+    sim.tick(100.0)
+    assert nav.locomotion_snapshot().map_speed_cap_mps is None
+    nav.cfg.map_adaptive_refresh = False
+    assert sim.tick(101.0).approved_v_fwd_mps == pytest.approx(1.2)
+    assert nav.locomotion_snapshot().map_speed_cap_mps is None
 
 
 def test_switch_goal_with_new_near_obstacle(sim):

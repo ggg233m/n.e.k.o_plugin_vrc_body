@@ -12,8 +12,7 @@
   **距离/转角/时长**触发关键帧（``KeyframePolicy``：快转推迟、原地补帧替换）。
 * 关键帧：**实测全程平均 1.86 Hz**，但它不是周期量——跑动时 46.1% 的间隔卡在双目台阶
   （7.94 Hz），原地时落到 0.3–0.7 Hz。
-* 地图更新：有新关键帧才栅格化 + 重规划，``map_min_interval_s = 0.3`` ⇒ 上限 3.3 Hz
-  （栅格化已是增量，853 帧约 50 ms）。
+* 地图更新：默认在上次发布后节流 0.3 s。导航时按移动速度缩短等待，转弯、近障和脱困优先处理新帧。
 * 控制：目标 ``control_hz = 10``：跟随器吃最新位姿，每拍重发带 400 ms 自动过期的轴
   （线程死了人就停）。
 
@@ -67,6 +66,7 @@ from .locomotion import (
     NavLocomotionSnapshot,
     VRC_DEFAULT_FWD_MAX_MPS,
     vrc_axis_to_speed_mps,
+    vrc_speed_mps_to_axis,
 )
 
 # 视觉历史帧间隔唯一真源（research/tools 是训练/推理共用目录）。
@@ -218,6 +218,7 @@ class OnlineNavConfig:
     # 实测（`20261026_184318` 的 ``vert.jsonl``）：11 次台阶事件、每次落差 5–7 cm、净 −0.682 m。
     enable_vertical: bool = False
     map_min_interval_s: float = 0.3  # 栅格化已是增量（853 帧 ~50 ms），且不再占着导航锁
+    map_adaptive_refresh: bool = True  # 导航时缩短新帧等待，地图明显落后时限制前进速度
     loop_mapper_min_interval_s: float = 3.0      # 高频小回环合并写入 mapper.update_poses 的最小间隔（秒），避免小地图连环全量 rasterize
     loop_mapper_immediate_shift_m: float = 0.25  # 累计/单次回环修正 >= 该值（世界米）时绕过合并间隔立即同步位姿
     # 每批最多吃多少个关键帧。见 _mapping_loop 的注释：不设上限时 pending 积压会让单次
@@ -397,6 +398,26 @@ class RateMeter:
 
     def samples(self) -> int:
         return len(self._t)
+
+
+@dataclass(frozen=True)
+class _MapObservation:
+    """地图实际包含的最新关键帧。重规划不能把旧观测的时间和里程刷新。"""
+
+    kf: int
+    at_s: float
+    dist_m: float
+    yaw: float
+
+    def forward_cap(self, now: float, dist_m: float, kf_dist_m: float) -> float | None:
+        # 时间和里程都超限才降速。静止补帧、纯转向和回环平移不增加 OSC 里程。
+        age = now - self.at_s
+        moved = dist_m - self.dist_m
+        budget = max(0.8, 2.0 * kf_dist_m)
+        if not (math.isfinite(age) and math.isfinite(moved) and age > 0.6 and moved > budget):
+            return None
+        # 把下一段同等延迟内的行程压回预算，保留缓行能力，决不抬高本来更低的速度。
+        return max(0.55, budget / age)
 
 
 class KeyframePolicy:
@@ -2621,6 +2642,9 @@ class OnlineNavigator:
         self._kf_policy: KeyframePolicy | None = None
         self._map_updates = 0
         self._map_published_kf = -1
+        self._map_observation: _MapObservation | None = None
+        self._map_publish_latency_s: float | None = None
+        self._map_accelerated = 0
         # 2026-10-29：节流**自适应**的两个观测（只在建图线程写）。
         # 记住上一轮醒来时队列里还剩多少帧没吃；>0 = 建图跟不上采集。
         # 见 _mapping_loop 里 wait 的算法：有积压时不再死等 map_min_interval_s。
@@ -5941,6 +5965,32 @@ class OnlineNavigator:
                 if self._stop is stop_ev:
                     self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
 
+    def _map_interval(self, pending: _MapObservation | None) -> float:
+        """只对待发布的新观测缩短节流，单纯重规划和空闲建图保留配置间隔。"""
+        c = self.cfg
+        base = c.map_min_interval_s
+        if pending is None or not c.map_adaptive_refresh or not self.drive_enabled:
+            return base
+        with self._nav_lock:
+            if self.session.mode not in ("goto", "explore"):
+                return base
+            prev = self._map_observation
+            state = self._last_step.get("state")
+        if prev is None:
+            return base
+        with self._state_lock:
+            near = self._near or (c.local_avoid and self._clearance[0] < 2.2)
+        turned = abs(math.degrees(_wrap(pending.yaw - prev.yaw))) >= c.kf_turn_deg * 0.5
+        if near or turned or state in ("turning", "blind_spot_exit", "obstacle_escape", "wait_map"):
+            return 0.0
+        # 用相邻观测的实际里程估速，不受地图平移校正和线程排队时间影响。
+        dt = pending.at_s - prev.at_s
+        moved = pending.dist_m - prev.dist_m
+        if dt <= 0.0 or moved <= 0.0:
+            return base
+        # 直行最多多等半个关键帧间距，常规刷新无需比控制周期更密。
+        return min(base, max(1.0 / c.control_hz, 0.5 * c.kf_dist_m * dt / moved))
+
     def _mapping_loop_body(self, gen: int, stop_ev: threading.Event,
                            map_ev: threading.Event) -> None:
         c = self.cfg
@@ -5949,6 +5999,7 @@ class OnlineNavigator:
         timeout = c.map_min_interval_s
         rec = self.recorder
         pending_offset: np.ndarray | None = None
+        pending_obs: _MapObservation | None = None
         loop_updated = False
         loop_poses_dirty = False
         loop_sync_at = -math.inf
@@ -6088,6 +6139,8 @@ class OnlineNavigator:
                                                 self._avoid_reset_gen += 1
                                         self._last_applied_jump_seq = max(self._last_applied_jump_seq, kf_jump_seq)
                                         self._last_mapped_kf = (int(k), T_attach.copy())
+                                        pending_obs = _MapObservation(
+                                            int(k), t_kf, dist, math.atan2(T_attach[1, 0], T_attach[0, 0]))
                                         self._keyframes += 1
                                         pending_offset = new_off
                                         loop_updated = True
@@ -6393,6 +6446,7 @@ class OnlineNavigator:
                         if kf_frozen:
                             self._kf_frozen += 1
                         self._last_mapped_kf = (int(k), T_arr.copy())
+                        pending_obs = _MapObservation(int(k), t_kf, dist, math.atan2(T_arr[1, 0], T_arr[0, 0]))
                     elif kind == "trail":
                         k, T, dist, t_tr = item
                         if rec is not None:
@@ -6491,20 +6545,23 @@ class OnlineNavigator:
                     #
                     # 判据：本轮被截断放回或上一轮 compute() 结束后队列里剩余的 kf 数 > 0
                     # ⇒ 采集快于建图 ⇒ 跳过本轮节流（直接 compute）；有回环更新时同样绕过节流。
-                    # 没有积压时行为**逐位不变**（仍然按 map_min_interval_s 节流，省 CPU）。
+                    # 无积压时，导航中的新观测按运动状态缩短等待，其余沿用原节流。
                     # 本机 20 逻辑核，写线程占约 0.23 核、LAS2 在子进程，节流省不出什么，
                     # 但低核机器/单核场景仍需要它 —— 所以是自适应，不是删掉。
                     backlogged = self._map_backlog_seen > 0
                     self._map_backlog_seen = 0
-                    wait = c.map_min_interval_s - (self._clock() - last_update)
-                    if wait > 0.0 and not backlogged and not loop_updated:
+                    bypass = backlogged or loop_updated
+                    interval = 0.0 if bypass else self._map_interval(pending_obs)
+                    elapsed = self._clock() - last_update
+                    wait = interval - elapsed
+                    if wait > 0.0 and not bypass:
                         # 节流中：不等下一个关键帧，时间一到就补这次更新（不 set map_ev，避免空转）。
-                        timeout = wait
+                        timeout = min(timeout, wait)
                         with self._state_lock:
                             if not self._is_stale(gen, stop_ev):
                                 self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
                     else:
-                        if wait > 0.0:
+                        if elapsed < c.map_min_interval_s:
                             self._map_throttle_skips += 1
                         t0 = time.perf_counter()
                         t_lock0 = time.perf_counter()
@@ -6571,6 +6628,13 @@ class OnlineNavigator:
                             if self._is_stale(gen, stop_ev):
                                 return
                             self.session.apply(res)
+                            if pending_obs is not None:
+                                if not bypass and elapsed < c.map_min_interval_s:
+                                    self._map_accelerated += 1
+                                self._map_observation = pending_obs
+                                self._map_published_kf = pending_obs.kf
+                                self._map_publish_latency_s = max(0.0, self._clock() - pending_obs.at_s)
+                                pending_obs = None
                             if update_layers:
                                 self._band_snap = band_snap
                                 self._layer_snap = layer_snap
@@ -6641,8 +6705,6 @@ class OnlineNavigator:
                         batch_kf = 0
                         dirty = False
                         self._map_updates += 1
-                        if self._last_mapped_kf is not None:
-                            self._map_published_kf = int(self._last_mapped_kf[0])
                         # 2026-10-29 修：判据原来是「因 map_max_kf_per_batch 上限被截断的 kf 数」，
                         # 而 20261029_060258 实测每批平均只有 3.23 帧 < 上限 4 ⇒ **永不触发**，
                         # map_throttle_skips 全程 0。真实积压信号是「这一轮处理完后队列里还有」。
@@ -7048,6 +7110,7 @@ class OnlineNavigator:
                 self.session.defer_goto_arrival = use_two_stage_arrival
             out = self.session.step(est, local_stop=near_eff)
             ng_cur = self.session.ng
+            map_obs = self._map_observation
             follower_cur = self.session.follower
             goal_xy_cur = self.session.goal_xy()
             goal_id_cur = int(self._nav_goal_id)
@@ -7471,6 +7534,12 @@ class OnlineNavigator:
             self._push_stall_origin = None
             self._push_stall_s = 0.0
             self._push_stall_prev_t = -math.inf
+        # 使用本拍实际跟随的地图。仅限制普通前进，不改变停车、转向和独立的脱困动作。
+        map_cap = None
+        if (c.map_adaptive_refresh and map_obs is not None and mode in ("goto", "explore")
+                and st_out == "following" and not blind_active and not near_eff and not steep_drop
+                and forward > 0.0):
+            map_cap = map_obs.forward_cap(tick, self.dr.dist_m, c.kf_dist_m)
         # 发布同一时刻一致的 10 Hz 导航运动快照（供 P0/P1 50 Hz 控制器与影子对比共用）
         nav_snap = self._build_locomotion_snapshot(
             tick=tick,
@@ -7488,7 +7557,14 @@ class OnlineNavigator:
             steep_drop=steep_drop,
             clr=clr,
             goal_err_rad=goal_err_rad,
+            map_speed_cap_mps=map_cap,
         )
+        if map_cap is not None:
+            forward = nav_snap.desired_forward_axis
+            step_info.update(map_speed_cap_mps=round(map_cap, 3), forward=forward)
+            with self._nav_lock:
+                if self._avoid_reset_gen == step_avoid_gen:
+                    self._last_step = dict(step_info)
         with self._state_lock:
             self._locomotion_snapshot = nav_snap
 
@@ -10886,6 +10962,7 @@ class OnlineNavigator:
         steep_drop: bool,
         clr: tuple[float, float, float],
         goal_err_rad: float | None,
+        map_speed_cap_mps: float | None = None,
     ) -> NavLocomotionSnapshot:
         """构建单一时刻一致的 10 Hz 导航运动快照，分离“可用路点”和“停距约束”。"""
         c = self.cfg
@@ -10999,6 +11076,8 @@ class OnlineNavigator:
                 vrc_fwd_max = float(self._vrc_fwd_max_mps_fn())
             except Exception:
                 vrc_fwd_max = VRC_DEFAULT_FWD_MAX_MPS
+        if map_speed_cap_mps is not None:
+            forward_axis = min(forward_axis, vrc_speed_mps_to_axis(map_speed_cap_mps, vrc_fwd_max))
         desired_speed = vrc_axis_to_speed_mps(forward_axis, vrc_fwd_max)
         dc = float(clr[0]) if len(clr) > 0 else 9.9
         stop_reason: str | None = None
@@ -11038,6 +11117,7 @@ class OnlineNavigator:
             direct_goal_dist_m=direct_dist,
             desired_forward_axis=float(forward_axis),
             desired_speed_mps=float(desired_speed),
+            map_speed_cap_mps=map_speed_cap_mps,
             lookahead_err_rad=lookahead_err,
             requested_turn_rate_rps=float(out.get("turn_rate") or 0.0),
             avoid_turn_rate_rps=float(turn_rate_rps),
@@ -11304,6 +11384,7 @@ class OnlineNavigator:
             last = dict(self.session.last)
             mode = self.session.mode
             last_step = dict(self._last_step)
+            obs, latency = self._map_observation, self._map_publish_latency_s
         cam_h = self._cam_h
         loop = None if loop_status is None else {**loop_status, "last": last_loop}
         now = self._clock()
@@ -11377,10 +11458,17 @@ class OnlineNavigator:
             "kf_fast_turn": int(self._kf_fast_turn),
             "map_updates": self._map_updates,
             # 节流自适应（2026-10-29）：跳过节流的次数，与上一轮看到的积压帧数。
-            # 判读：skips>0 且 backlog 经常 >0 = 采集确实快于建图，节流在没有意义地拖后腿
-            # （20261029_024332 实测：511 ms/帧里 300 ms 是这里 sleep，compute 只 186 ms）。
+            # skips 含导航主动提速，积压需结合 backlog 与实际发布延迟判读。
             "map_throttle_skips": self._map_throttle_skips,
             "map_backlog_seen": self._map_backlog_seen,
+            "map_freshness": {
+                "adaptive": bool(self.cfg.map_adaptive_refresh),
+                "accelerated_updates": self._map_accelerated,
+                "keyframe": None if obs is None else obs.kf,
+                "age_s": None if obs is None else _rnd(max(0.0, now - obs.at_s)),
+                "travel_m": None if obs is None else _rnd(max(0.0, self.dr.dist_m - obs.dist_m)),
+                "publish_latency_ms": None if latency is None else _rnd(latency * 1000.0, 1),
+            },
             "map_update_ms": None if self._map_ms is None else round(self._map_ms, 1),
             # 分段：哪一段吃掉了 map_update_ms。空字典 = 还没建过图。
             "map_segments_ms": {k: round(v, 1) for k, v in self._map_segments.items()},

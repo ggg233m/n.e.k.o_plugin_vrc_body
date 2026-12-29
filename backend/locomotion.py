@@ -260,6 +260,7 @@ class NavLocomotionSnapshot:
     short_step_allowed: bool = False
     short_step_block_reason: str | None = None
     safety_read_error: str | None = None
+    map_speed_cap_mps: float | None = None  # 地图滞后时的前进上限，独立于步态的巡航峰值
 
     def is_plain_goto(self) -> bool:
         return self.mode == "goto" and self.goal_kind in ("goto", "goto_relative") and self.goal_id > 0
@@ -1315,6 +1316,7 @@ class ControllerStats:
     clamp_lateral_ticks: int = 0
     clamp_brake_ticks: int = 0
     clamp_clearance_ticks: int = 0
+    clamp_map_lag_ticks: int = 0
     veto_stop_ticks: int = 0
     turn_wait_ticks: int = 0
     turn_assist_ticks: int = 0
@@ -1497,6 +1499,7 @@ class LocomotionController:
                 "clamp_lateral_ticks": self.stats.clamp_lateral_ticks,
                 "clamp_brake_ticks": self.stats.clamp_brake_ticks,
                 "clamp_clearance_ticks": self.stats.clamp_clearance_ticks,
+                "clamp_map_lag_ticks": self.stats.clamp_map_lag_ticks,
                 "veto_stop_ticks": self.stats.veto_stop_ticks,
                 "turn_wait_ticks": self.stats.turn_wait_ticks,
                 "turn_assist_ticks": self.stats.turn_assist_ticks,
@@ -2148,6 +2151,14 @@ class LocomotionController:
                 out_fwd = cruise_cap
                 clamped = True
                 reasons.append("cruise_speed_cap")
+        # ARDY 追路可高于期望巡航速度，旧步态也会继续播，必须在实际摇杆输出前再次限幅。
+        if nav.map_speed_cap_mps is not None and 0.0 < nav.map_speed_cap_mps < out_fwd:
+            out_fwd = nav.map_speed_cap_mps
+            clamped = True
+            reasons.append("map_lag")
+            self.stats.clamp_map_lag_ticks += 1
+            if intervention == "adopt_ardy":
+                intervention = "clamp_map_lag"
         if abs(out_right) > 1.40:
             out_right = math.copysign(1.40, out_right)
             clamped = True

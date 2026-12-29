@@ -284,6 +284,7 @@ NAVMESH_ONLINE_KEYS: dict[str, tuple[type, float, float]] = {
     # 也能吃到 LAS2；关掉 = 回到进程内后端（仅 .venv_las 启动时可用）。A/B 用。
     "stereo_subprocess": (bool, 0, 1),
     "map_min_interval_s": (float, 0.05, 10.0),
+    "map_adaptive_refresh": (bool, 0, 1),
     "kf_dist_m": (float, 0.05, 5.0),
     "kf_turn_deg": (float, 1.0, 180.0),
     "kf_max_age_s": (float, 0.1, 60.0),

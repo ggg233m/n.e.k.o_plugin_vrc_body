@@ -965,6 +965,72 @@ class SnapshotDevicesTest(unittest.TestCase):
             "每批吃太多帧会让单次 rasterize 退化成全量重投（实测 418 帧 21.9 s）")
 
 
+    def test_adaptive_map_interval_uses_motion_only_during_navigation(self) -> None:
+        nav = Batch0OnlineFixesTest._make_nav(cfg=OnlineNavConfig(loop_closure=False))
+        obs = nav_online._MapObservation
+        nav._map_observation = obs(3, 10.0, 2.0, math.radians(179))
+        fast = obs(4, 10.2, 2.4, math.radians(-179))
+        self.assertEqual(nav._map_interval(fast), 0.3)
+        nav.session.mode = "goto"
+        self.assertAlmostEqual(nav._map_interval(fast), 0.1)
+        self.assertAlmostEqual(nav._map_interval(obs(4, 10.4, 2.4, math.pi)), 0.2)
+        self.assertEqual(nav._map_interval(obs(4, 13.0, 2.0, math.pi)), 0.3)
+        nav.session.mode = "explore"
+        self.assertEqual(nav._map_interval(obs(4, 10.1, 2.0, 0.0)), 0.0)
+        nav._last_step = {"state": "obstacle_escape"}
+        self.assertEqual(nav._map_interval(fast), 0.0)
+        nav._last_step = {}
+        nav._near = True
+        self.assertEqual(nav._map_interval(fast), 0.0)
+        self.assertEqual(nav._map_interval(None), 0.3)
+        nav.drive_enabled = False
+        self.assertEqual(nav._map_interval(fast), 0.3)
+        nav.drive_enabled = True
+        nav.cfg.map_adaptive_refresh = False
+        self.assertEqual(nav._map_interval(fast), 0.3)
+
+    def test_map_freshness_advances_on_publication_only(self) -> None:
+        # 同一段时序：第二帧等够 100 ms 就发布，再用旧观测重规划，观测时间不得被改写。
+        now = [10.0]
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(loop_closure=False, stereo_backend="sgbm"), clock=lambda: now[0])
+        pts = ground_and_wall(None)
+        nav.session.mode = "goto"
+        steps = iter(range(5))
+        waits = []
+
+        class Events(threading.Event):
+            def wait(self, timeout=None):
+                i = next(steps)
+                waits.append((timeout, nav._map_published_kf))
+                if i < 2:
+                    now[0] = 10.0 + i * 0.05
+                    # 第 0 帧耗时 200 ms，故第 1 帧只比上次发布晚 50 ms。
+                    nav._commit_keyframe(i, pts, Batch0OnlineFixesTest._pose(i * 0.5),
+                                         None, 9.8 + i * 0.2, "new", None, None, None, None,
+                                         dist_m=i * 0.4, map_ev=self)
+                elif i == 2:
+                    now[0] = 10.11
+                elif i == 3:
+                    now[0] = 11.0
+                    nav._request_map_update()
+                else:
+                    nav._stop.set()
+                return True
+
+        nav._mapping_loop(nav._gen, nav._stop, Events())
+        self.assertEqual(nav._errors, [])
+        self.assertEqual([kf for _, kf in waits], [-1, 0, 0, 1, 1])
+        self.assertAlmostEqual(waits[2][0], 0.05)
+        self.assertEqual(nav._map_updates, 3)
+        nav.dr.dist_m = 1.1
+        info = nav.status()["map_freshness"]
+        self.assertEqual(info["accelerated_updates"], 1)
+        self.assertEqual(info["publish_latency_ms"], 110.0)
+        self.assertEqual((info["age_s"], info["travel_m"]), (1.0, 0.7))
+        nav._reset()
+        self.assertIsNone(nav.status()["map_freshness"]["age_s"])
+
     def test_backlog_skips_map_throttle(self) -> None:
         """OR-4：积压时跳过 map_min_interval_s 节流且计数递增；非积压仍节流且不空转。"""
         pts = ground_and_wall(None)
@@ -1646,10 +1712,12 @@ class ConfigSurfaceTest(unittest.TestCase):
     def test_overrides_and_validation(self) -> None:
         nav = config.PluginConfig.from_mapping({"navmesh": {
             "world_scale": 0.8, "kf_dist_m": 0.5, "stop_min_pts": 20, "loop_closure": False,
+            "map_adaptive_refresh": False,
             "mapper": {"range_m": 4.0, "ray_clear": False}, "loop": {"min_inliers": 40},
             "prior": {"min_constraints": 12, "max_pos_med_m": 0.25}}}).navmesh
         c = OnlineNavConfig.from_plugin(nav)
         self.assertEqual((c.world_scale, c.kf_dist_m, c.stop_min_pts, c.loop_closure), (0.8, 0.5, 20, False))
+        self.assertFalse(c.map_adaptive_refresh)
         self.assertEqual((c.mapper.range_m, c.mapper.ray_clear, c.mapper.world_scale), (4.0, False, 0.8))
         self.assertEqual((c.loop.min_inliers, c.loop.world_scale), (40, 0.8))
         self.assertEqual((c.prior.min_constraints, c.prior.max_pos_med_m), (12, 0.25))
