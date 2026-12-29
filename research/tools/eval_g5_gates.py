@@ -322,7 +322,7 @@ def build_eval_pools(dataset_dir, n_1a_goto=16, n_1a_follow=14, n_1b=40, n_2a=20
 
 # ---------------------------------------------------------------- 模型推理器
 class EvalModel:
-    def __init__(self, model_path, lora_path, device="xpu", seed=42, cadence_ms=200):
+    def __init__(self, model_path, lora_path, device="auto", seed=42, cadence_ms=200):
         import torch
         from PIL import Image
         from transformers import (
@@ -336,7 +336,8 @@ class EvalModel:
         self.Image = Image
         self.ACT, self.PR, self.POL = load_official_all()
         self.pol_cfg = self.POL.PolicyConfig(max_tokens=320, temperature=1.0, reasoning=True)
-        self.device = device
+        from gpu_accel import default_device
+        self.device = device = default_device() if device == "auto" else device
         self.seed = int(seed)
         self.cadence_ms = int(cadence_ms)
 
@@ -366,8 +367,10 @@ class EvalModel:
     def close(self):
         del self.model
         gc.collect()
-        if self.device == "xpu" and self.torch.xpu.is_available():
-            self.torch.xpu.empty_cache()
+        from gpu_accel import gpu_api
+        gpu = gpu_api(self.device)
+        if gpu is not None:
+            gpu.empty_cache()
 
     def open_img(self, path, flip=False):
         im = self.Image.open(path).convert("RGB")
@@ -2060,7 +2063,7 @@ def main(argv=None):
     ap.add_argument("--out", default=str(OUT_DEFAULT))
     ap.add_argument("--models", default="g5,base", help="逗号分隔：g5,base")
     ap.add_argument("--temps", default="0.0,1.0")
-    ap.add_argument("--device", default="xpu")
+    ap.add_argument("--device", default="auto", help="auto = 有 N 卡用 cuda，否则 xpu")
     ap.add_argument("--backend", default="pytorch", choices=["pytorch", "inferzero"])
     ap.add_argument("--server-url", default="http://127.0.0.1:18100/v1")
     ap.add_argument("--image-format", default="png")

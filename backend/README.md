@@ -525,7 +525,7 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 * 位姿：OSC `VelocityX/Z` 零阶保持积分 × HMD 朝向（航位推算，20 Hz），再由
   `nav_loop.LoopCloser` 做回环（ORB + 双目 PnP，只修平移；PnP 相对 yaw 必须与 HMD 一致）。
 * 地图：`nav_mapping.KeyframeGridMapper` 按关键帧融合双目点云，三态 free / occupied / unknown；
-  unknown 永远不当作可通行。`[navmesh]` 的 `stereo_backend` 默认 `las2`，缺 `.venv_las`/XPU/
+  unknown 永远不当作可通行。`[navmesh]` 的 `stereo_backend` 默认 `las2`，缺 `.venv_las`/GPU/
   权重或加载失败时回退 `sgbm`（见下文「LAS2 双目后端」）。
 * 控制：基础入口 `goto`（地图系 `x/y`）、`explore`（前沿探索）、`cancel`；另有
   `GET /worldmodel/navmesh/brief` / `POST /worldmodel/navmesh/act` 高层接口（见下；插件方法体
@@ -688,7 +688,7 @@ OSC 接收器保存每个 `VelocityX/Z` 样本的接收单调时间，光流处�
 ## LAS2 双目后端与 AOTInductor 加速包
 
 在线 navmesh 的 `stereo_backend` 默认是 `"las2"`（`backend/nav_online.py::OnlineNavConfig`）；也可在
-`[navmesh]` 设为 `"sgbm"` 做 A/B。LAS2（学习型立体）的 torch-xpu + timm 只在 `.venv_las` 里（当前仓库
+`[navmesh]` 设为 `"sgbm"` 做 A/B。LAS2（学习型立体）的 torch（CUDA 或 XPU 版）+ timm 只在 `.venv_las` 里（当前仓库
 为 CPython 3.14，主 `.venv` 为 CPython 3.12；精确小版本以各自 `pyvenv.cfg` 为准）。主后端不需要装 torch
 —— 默认 `stereo_subprocess=True`，会把 `.venv_las\Scripts\python.exe -m backend.stereo_worker` 拉起成独立子进程。
 
@@ -707,16 +707,18 @@ OSC 接收器保存每个 `VelocityX/Z` 样本的接收单调时间，光流处�
    PyTorch 版本与格式 `aoti_spv_v1` 查找匹配缓存；命中时直接用 `AOTIModelPackageLoader` 加载，
    **不需要编译器，也不拉起 16 进程编译池**。`run_single_threaded=True` 是并发稳定的前提（否则
    XPU AOTI 在 VRChat/ARDY 并发下会随机 `DEVICE_LOST`）。实机数据与根因排查见下方专题文档。
-2. **回退 `torch.compile`**：无 `.pt2`、元数据过期/失配、加载失败或设了 `NEKO_LAS_AOTI=0` 时走
-   16 线程编译路径（热缓存约 126–292 s，需要 MSVC `cl` 等构建环境；`_las2_env()` 会自动找 vcvars64）。
-3. 编译失败退 **eager**（慢但结果相同）；缺少 `.venv_las`/XPU/权重或其它 LAS2 启动失败则**退回 SGBM**，
+2. **回退 `torch.compile`**（XPU 或已装 Triton 的 CUDA）：无 `.pt2`、元数据过期/失配、加载失败或设了 `NEKO_LAS_AOTI=0` 时走
+   编译路径（XPU 热缓存约 126–292 s，需要 MSVC `cl` 等构建环境；`_las2_env()` 会自动找 vcvars64）。
+   CUDA 缺少 Triton（Windows 为 `triton-windows`、Linux 为 `triton`）时会跳过 `torch.compile`，直接使用 **eager**。
+3. 编译失败退 **eager**（慢但结果相同）；缺少 `.venv_las` 或权重、同时缺少可用 CUDA 与 XPU 设备，或其它 LAS2 启动失败则**退回 SGBM**，
    后端保持可用。
 
 **构建加速包（按需，约 10–15 分钟）**：在 `/navmesh` 页面点“编译加速包”，或调用
 `POST /worldmodel/navmesh/las2/aoti/build`（JSON `{"force": true}` 可强编），后台低优先级子进程先写临时
 文件并用结构化双目做 `mae < 0.5 px` 自检，通过后原子替换 `.pt2` 和 `.json`。默认缓存在
 `_tc_inductor_314/aoti`（`NEKO_LAS_AOTI_DIR` 可覆盖；`TORCHINDUCTOR_CACHE_DIR` 会改变其根目录）。
-编译需要 `.venv_las` 中的 torch-xpu 与 Intel oneAPI 工具链（`setvars.bat`/`icx-cl`）。
+XPU 编译需要 Intel oneAPI 工具链（`setvars.bat`/`icx-cl`）；CUDA 编译需要 CUDA Toolkit（Windows 另需 `clang-cl` + `triton-windows`，Linux 需 `g++` + `triton`，实验）。
+N 卡的安装、选卡与环境变量见 [NVIDIA CUDA 移植（2026-12-24）](../Docs/NVIDIA-CUDA移植（2026-12-24）.md)。
 
 **重新拉起**：页面“重新拉起 LAS2”或 `POST /worldmodel/navmesh/las2/restart`；导航运行中会先由 SGBM 兜底，
 新子进程就绪后自动切回。首次编译/重编完成后，按页面提示重启后端或重新拉起 LAS2 使其生效。
@@ -749,11 +751,12 @@ stereo_backend = "sgbm"     # 直接禁用 LAS2，走 CPU SGBM
 
 | 条件 | 缺失时的行为 |
 |---|---|
-| `.venv_las` 里有 torch-xpu + timm | 启动失败 → 退回 SGBM |
-| XPU 设备可用 | 同上 |
+| `.venv_las` 里有 torch（CUDA / XPU 版）+ timm | 启动失败 → 退回 SGBM |
+| CUDA 或 XPU 设备可用 | 同上 |
 | `las_ckpt/LAS2_M.pth` | 同上 |
-| 匹配的 `.pt2` 缓存 | 缺失/失配/加载失败 → 回退 `torch.compile` |
-| AOTI 构建所需的 oneAPI `icx-cl` 工具链 | 不能新编 `.pt2`；已有 `.pt2` 的运行时加载不需要它 |
+| 匹配的 `.pt2` 缓存 | 缺失/失配/加载失败 → XPU 或已装 Triton 的 CUDA 回退 `torch.compile` |
+| CUDA 环境下的 `triton`（Windows 为 `triton-windows`） | 无可用 `.pt2`、需回退 PyTorch 模型时跳过 `torch.compile`，直接使用 eager（慢但结果同）；命中 `.pt2` 仍优先运行 `.pt2` |
+| AOTI 构建所需的工具链（XPU：Windows 为 oneAPI，Linux 为 `icpx`/`g++`；CUDA：CUDA Toolkit + Windows 为 `clang-cl`/`triton-windows`，Linux 为 `g++`/`triton`） | 不能新编 `.pt2`；已有 `.pt2` 的运行时加载不需要它 |
 | `torch.compile` 所需的 MSVC `cl`（vcvars64） | compile 失败 → eager（慢但结果同）；`_las2_env()` 会自动找 vcvars64 |
 | `PYTHONUTF8=1` | `_las2_env()` 自动补，避免 inductor 用 gbk 解 cl 输出报 UnicodeDecodeError |
 

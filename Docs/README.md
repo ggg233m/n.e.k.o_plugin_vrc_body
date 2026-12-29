@@ -94,6 +94,7 @@ rg <关键词> Docs/archive/    # 只搜历史
 | **文档维护规程（怎么清漂移）** | 现行条款：本文 §四 + `research/tools/doc_health.py`；历史背景见 `Docs/archive/engineering/文档清理方法（2026-09-29）.md` | 配套工具：`doc_health.py`（结构门禁 + 引用软报告 + **FACTS 证据校验 + 索引差集**）、`import_audit.py`（发行面跨根依赖）。2026-12-30 已复跑并修绿；**尚未接入 CI**，提交前须手动运行 |
 | **点云精度：融合收益与供给上限** | `Docs/多帧融合-实测收益与供给（2026-10-06）.md` | 融合**已在生效**（体素质心 ≡ 逐帧质心加权）；收益 `err(k)²=σ²/k+σ²/n_ref`、无共模地板；但 **51–61% 体素只被 1 帧看到**（C29）。⚠️ 只吃「帧间独立」项 |
 | **LAS2 XPU AOTI 加速包与 Level-Zero 并发排障** | `Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md` | ✅。**2026-12-22 新增**。① AOTInductor `.pt2`（`aoti_spv_v1`，UI 按钮按需编译）将热启从 126–292 s（16 进程 ~6.9 GB）降至 62–69 s、实机 `las2_launch p50 = 32–34 ms`、`mae = 0.00624 px`；OpenVINO GPU 判否（慢且 `CACHE_DIR` 精度漂移 60×）；② 根治 PyTorch 2.14 XPU AOTI 并发随机 `UR_RESULT_ERROR_DEVICE_LOST`（根因：`run_single_threaded=False` 每帧 `ext_oneapi_submit_barrier()`，改 `True` 后离线 4,500 帧 + 实机 7,206+ 帧零崩溃）；③ 汇总本仓 Arc A770 多进程并发 6 条硬守则 |
+| **在 NVIDIA 显卡上运行** | `Docs/NVIDIA-CUDA移植（2026-12-24）.md` | 2026-12-24 新增。安装脚本、选卡、环境变量、与 XPU 的行为差异；含 RTX 3070 真机数字；未连 VRChat 联调 |
 | **学习型立体能不能用** | `Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md` + `Docs/双目解耦线程与学习型立体取舍实测（2026-10-24）.md` | 当前在线默认 `stereo_backend="las2"`；LAS2-M AOTI 加速包已上线（有 `.pt2` 约 60s 启动，无则回退 torch.compile；缺 `.venv_las`/XPU 回退 SGBM）。CREStereo 不采纳（C30，太慢）；10-07 的「先抬视差预算」仅是历史推理，按当前选择看新文档 |
 | **ARDY 生成式全身动作 / 与 VMC 的主备关系** | `Docs/ARDY接入与VMC回退（现行）.md` | 默认关闭；启用后 ARDY 为主、VMC 回退；配置、`motion_prompt`、根速度闭环与排障统一看这篇 |
 | **NavMesh Agent 工具面 / 12 月新能力** | `Docs/NavMesh-Agent工具面与当前能力（现行）.md` | 顶部 2026-12-30 工具面补丁（主模型经 `body_goal` 委派；`vrc_nav_brief`/`vrc_nav_act` 未注册进任何枚举）；brief/act 接口的 goto/find_and_goto/follow/approach_player/explore/cancel，3D SoM、镜面防护、10Hz 跟随、`dsh_nav_ctl` |
@@ -111,13 +112,13 @@ rg <关键词> Docs/archive/    # 只搜历史
 
 ---
 
-## 三、文档地图（现役 77 份 ｜ 归档 62 份）
+## 三、文档地图（现役 78 份 ｜ 归档 62 份）
 
 > **详细状态说明在各文档自己的抬头里**；本表只给"这是什么、现在什么状态"。
 > 归档层（§3.2）在 `Docs/archive/`，**默认不参与检索**（`Docs/.ignore`）。
 > 本表由 `doc_health.py` 的 **D 类门禁**（差集检查）守住 —— 新增文档没登记会直接 FAIL。
 
-### 3.1 现役层（`Docs/*.md`，77 份登记）
+### 3.1 现役层（`Docs/*.md`，78 份登记）
 
 图例：⭐ 真值/索引 ｜ ✅ 现行权威 ｜ 📊 数据有效（"当前状态"描述可能失效）｜ 📑 外部调研 ｜ ⚠️ 结论已失效或被取代
 
@@ -137,6 +138,7 @@ rg <关键词> Docs/archive/    # 只搜历史
 | `Qwen3.5-2B与4B截停-置信度-镜像与显存实测（2026-12-17）.md` | 📊 | 2B/4B 截停、logprobs 置信度、镜像与显存实测；选定 2B 研究上机、4B 不进实时环 |
 | `Qwen3.5-0.8B零样本接地补测（2026-12-16）.md` | 📊 | 0.8B 零样本接地补测；明显弱于 2B/4B，不作主定位模型 |
 | `LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md` | ✅ | **2026-12-22 新增**：Arc A770 上 LAS2-M AOTInductor `.pt2` 选型与工具链避坑（OpenVINO 判否）、`run_single_threaded=True` 根治 XPU Level-Zero 随机 `DEVICE_LOST` 完整受控排查，以及多进程 XPU 并发 6 条工程守则 |
+| `NVIDIA-CUDA移植（2026-12-24）.md` | ✅ | **2026-12-24 新增**：NVIDIA CUDA 移植说明、Windows 安装脚本（`setup_nvidia.ps1`）、选卡与环境变量、与 XPU 的行为差异及 RTX 3070 真机数据（未连 VRChat 联调） |
 | `P0.3b会话末自动采纳（2026-10-03）.md` | ✅ | 会话末自动采纳 |
 | `世界模型路线约束（现行）.md` | ✅ | 仍生效的硬约束（§五改法/输出契约/§17.8） |
 | `业界世界模型方案落地评估（2026-09-29）.md` | ✅ | 业界方案裁决 |

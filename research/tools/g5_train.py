@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import g5_protocol as G5                                    # noqa: E402
+from gpu_accel import default_device, gpu_api               # noqa: E402
 
 DS = Path(r"G:/vrc_recording/vrc_model/dataset/m0_policy_448_v11rpos_v2")
 DEFAULT_MODEL = r"G:\vrc_recording\vrc_model\weights\GameScaling-0.8B-S3"
@@ -125,17 +126,21 @@ def parse_args(argv=None):
     ap.add_argument("--delta-checkpoints", type=int, default=9)
     ap.add_argument("--chunk-size", type=int, default=384)
     ap.add_argument("--compile-layers", dest="compile_layers",
-                    action="store_true", default=True)
+                    action="store_true", default=None)
     ap.add_argument("--no-compile-layers", dest="compile_layers", action="store_false")
     ap.add_argument("--mem-frac", type=float, default=0.90)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--log-every", type=int, default=1)
-    ap.add_argument("--device", default="xpu")
+    ap.add_argument("--device", default=default_device())
     a = ap.parse_args(argv)
-    xpu = (a.device == "xpu") and torch.xpu.is_available()
+    a._gpu = gpu_api(a.device)            # torch.cuda / torch.xpu / None
+    # 编译加速默认只在 CUDA 上关：那套 lowering 补丁是绕 Arc A770 的 Triton 限制写的，
+    # 在 CUDA 上没有验证过，且 Windows 的 CUDA 轮子不带 Triton。想试就显式传 --compile-*。
+    cuda = torch.device(a.device).type == "cuda"
+    if a.compile_layers is None:
+        a.compile_layers = not cuda
     if a.compile_delta is None:
-        a.compile_delta = xpu
-    a._xpu = xpu
+        a.compile_delta = a._gpu is not None and not cuda
     return a
 
 
@@ -998,18 +1003,18 @@ def main(argv=None):
     proc = AutoProcessor.from_pretrained(a.model)
     tok_asst_marker = proc.tokenizer.encode("<|im_start|>assistant\n",
                                              add_special_tokens=False)
-    # XPU 关键保护：限制分配器预留量（不加会涨到物理上限以上，长跑后
+    # GPU 关键保护（最初为 XPU 加的）：限制分配器预留量（不加会涨到物理上限以上，长跑后
     # 报 UR_RESULT_ERROR_UNKNOWN。sft_train 实测 0.9 时 reserved 稳定 9.36 GB）
-    if a._xpu:
+    if a._gpu:
         try:
-            torch.xpu.set_per_process_memory_fraction(a.mem_frac)
+            a._gpu.set_per_process_memory_fraction(a.mem_frac)
             print("[gpu] memory_fraction=%.2f -> %.2f GB 上限"
-                  % (a.mem_frac, a.mem_frac * torch.xpu.mem_get_info()[1] / 1e9),
+                  % (a.mem_frac, a.mem_frac * a._gpu.mem_get_info()[1] / 1e9),
                   flush=True)
         except Exception as _e:  # noqa: BLE001
             print("[gpu] set_per_process_memory_fraction 不可用: %s" % str(_e)[:80],
                   flush=True)
-        torch.xpu.empty_cache()
+        a._gpu.empty_cache()
     model = AutoModelForImageTextToText.from_pretrained(
         a.model, dtype=torch.bfloat16, attn_implementation="eager")
     ck = out / "lora"
@@ -1033,8 +1038,8 @@ def main(argv=None):
             bias="none", target_modules=tgt_mods, task_type="CAUSAL_LM")
         model = get_peft_model(model, lora_cfg)
     model.to(a.device)
-    if a._xpu:
-        torch.xpu.reset_peak_memory_stats()
+    if a._gpu:
+        a._gpu.reset_peak_memory_stats()
     # 梯度检查点 + 让冻结输入的梯度可回传（sft_train 已验证 7.72 GB 的配置）
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
@@ -1176,8 +1181,8 @@ def main(argv=None):
                         or nb >= len(rows)):
                     el = time.time() - t_ep
                     eta = el / max(1, nb) * max(0, len(rows) - nb)
-                    pk = (torch.xpu.max_memory_allocated() / 1e9) if a._xpu else 0.0
-                    al = (torch.xpu.memory_allocated() / 1e9) if a._xpu else 0.0
+                    pk = (a._gpu.max_memory_allocated() / 1e9) if a._gpu else 0.0
+                    al = (a._gpu.memory_allocated() / 1e9) if a._gpu else 0.0
                     print("  ep%d step%d (mb=%d/%d) loss=%.4f gn=%.3f lr=%.2e "
                           "%.2fs/mb alloc=%.2f peak=%.2fGB vcache=%d/%d el=%.0fs eta=%.0fs"
                           % (epoch, gstep, nb, len(rows), ep_loss / max(1, nb), gn,
@@ -1192,11 +1197,11 @@ def main(argv=None):
             gstep += 1
 
         dt = time.time() - t_ep
-        if a._xpu:
-            torch.xpu.synchronize()
-            _al = torch.xpu.memory_allocated() / 1e9
-            _rs = torch.xpu.memory_reserved() / 1e9
-            _pk = torch.xpu.max_memory_allocated() / 1e9
+        if a._gpu:
+            a._gpu.synchronize()
+            _al = a._gpu.memory_allocated() / 1e9
+            _rs = a._gpu.memory_reserved() / 1e9
+            _pk = a._gpu.max_memory_allocated() / 1e9
         else:
             _al = _rs = _pk = 0.0
         # ⚠️ 不在 epoch 边界调用 torch.xpu.empty_cache()（会触发 0xC0000005 原生崩溃）

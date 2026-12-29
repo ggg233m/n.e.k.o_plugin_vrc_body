@@ -12,6 +12,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import action_text as AT
+from gpu_accel import default_device
 from sft_corpus import attach_history, build_messages
 
 THINK_CLOSE = "\n\n</think>\n\n"
@@ -25,7 +26,7 @@ def main(argv=None):
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--n-history", type=int, default=5)
     ap.add_argument("--max-new", type=int, default=64)
-    ap.add_argument("--device", default="xpu")
+    ap.add_argument("--device", default=default_device())
     ap.add_argument("--out", default=r".venv_xpu\runs\sft_eval")
     a = ap.parse_args(argv)
 

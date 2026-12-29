@@ -30,6 +30,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import action_text as AT
+from gpu_accel import default_device, gpu_api
 from sft_corpus import attach_history, build_messages
 
 THINK_CLOSE = "\n\n</think>\n\n"
@@ -125,7 +126,7 @@ def parse_args(argv=None):
     ap.add_argument("--card-dropout", type=float, default=0.0)
     ap.add_argument("--balance", action="store_true", default=True)
     ap.add_argument("--no-balance", dest="balance", action="store_false")
-    ap.add_argument("--device", default="xpu")
+    ap.add_argument("--device", default=default_device())
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--ckpt-every", type=int, default=1, help="每 N 个 epoch 存一次")
     ap.add_argument("--stop-loss", type=float, default=-1.0,
@@ -622,14 +623,17 @@ def train(a, scope):
     # 2026-11-25：改成可配置（默认 0.9）。batch=2 时 0.9 只给 14.00 GB 上限，
     # 实测 OOM（已分配 10.27 + 申请 3.32 = 13.6 GB，余量仅 0.4）。
     # 提到 0.95 可把上限升到 14.78 GB。注意别设 1.0：留一点给驱动/系统。
+    gpu = gpu_api(a.device)
+    if gpu is None:
+        raise SystemExit("--device %s 不可用：训练需要 CUDA 或 XPU" % a.device)
     try:
-        torch.xpu.set_per_process_memory_fraction(a.mem_frac)
+        gpu.set_per_process_memory_fraction(a.mem_frac)
         print("[gpu] memory_fraction=%.2f -> %.2f GB 上限"
-              % (a.mem_frac, a.mem_frac * torch.xpu.mem_get_info()[1] / 1e9), flush=True)
+              % (a.mem_frac, a.mem_frac * gpu.mem_get_info()[1] / 1e9), flush=True)
     except Exception as _e:
         print("[gpu] set_per_process_memory_fraction 不可用: %s" % str(_e)[:80], flush=True)
-    torch.xpu.empty_cache()
-    torch.xpu.reset_peak_memory_stats()
+    gpu.empty_cache()
+    gpu.reset_peak_memory_stats()
     model = AutoModelForImageTextToText.from_pretrained(
         a.model, dtype=torch.bfloat16, attn_implementation="eager")
     model.to(a.device)
@@ -663,7 +667,7 @@ def train(a, scope):
     n_tr = sum(param.numel() for param in params)
     print("[model] LoRA r=%d  trainable=%.2fM  ckpt=%s  alloc=%.2f GB"
           % (a.lora_r, n_tr / 1e6, model.is_gradient_checkpointing,
-             torch.xpu.memory_allocated() / 1e9), flush=True)
+             gpu.memory_allocated() / 1e9), flush=True)
 
     base_model = model.get_base_model()
     visual = base_model.model.visual
@@ -736,16 +740,16 @@ def train(a, scope):
                 print("  ep%d step%d  loss=%.4f  X_loss=%.4f  gnorm=%.3f  %.1f s/step  elapsed=%.0fs  eta=%.0fs"
                       % (ep + a.start_epoch, nb, _acc, _xacc, _gn, _el / nb, _el, _eta), flush=True)
         dt = time.time() - t_ep
-        torch.xpu.synchronize()
-        _al = torch.xpu.memory_allocated() / 1e9
-        _rs = torch.xpu.memory_reserved() / 1e9
-        _pk = torch.xpu.max_memory_allocated() / 1e9
-        _fr = torch.xpu.mem_get_info()[0] / 1e9
+        gpu.synchronize()
+        _al = gpu.memory_allocated() / 1e9
+        _rs = gpu.memory_reserved() / 1e9
+        _pk = gpu.max_memory_allocated() / 1e9
+        _fr = gpu.mem_get_info()[0] / 1e9
         # 2026-11-23：**不要在这里 empty_cache()**。实测 epoch 边界调用后，
         # 下一个 epoch 第一次 backward 就原生崩溃 0xC0000005。
         # 移除后 6 epoch 连跑零崩溃（过拟合测试 8/8 全对）。
-        _rs2 = torch.xpu.memory_reserved() / 1e9
-        _fr2 = torch.xpu.mem_get_info()[0] / 1e9
+        _rs2 = gpu.memory_reserved() / 1e9
+        _fr2 = gpu.mem_get_info()[0] / 1e9
         # 2026-12-02：累加器是 GPU 张量，这里统一取回一次
         _acc_ep = float(acc_t) / max(nb, 1)
         _xacc_ep = float(x_acc_t) / max(x_nb, 1)
