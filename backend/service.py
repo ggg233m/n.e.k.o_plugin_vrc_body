@@ -5160,6 +5160,9 @@ class BackendService:
                 self._vel_drive_last_ardy_vel = (0.0, 0.0)
                 self._vel_drive_nonzero_since = 0.0
                 set_axes = getattr(osc, "set_axes", None)
+                # 下线移交也要遵守导航急停，不能把上一拍的旧意图直接续发给 OSC。
+                if intent is not None and intent.navigation and self._navmesh_near_obstacle_stop():
+                    intent = None
                 if intent is not None and rem > 0.05 and callable(set_axes):
                     set_axes({"move_vertical": intent.vertical, "move_horizontal": intent.horizontal}, rem)
                 elif last_axes != (0.0, 0.0):
@@ -5599,6 +5602,13 @@ class BackendService:
         ):
             if not self._anticipate_locomotion_start(normalized_vertical, normalized_horizontal):
                 return False, "locomotion cancelled by stop_movement during start anticipation"
+        # 起步预热期间可能收到新的近障或陡降帧。仅限制导航推杆，手动操作和归零不受影响。
+        if navigation and (normalized_vertical or normalized_horizontal):
+            blocked, reason, _ = self._navmesh_safety_check()
+            if blocked:
+                self.stop_movement()
+                record(False)
+                return False, reason
         set_axes = getattr(self.osc, "set_axes", None)
         if callable(set_axes):
             result = set_axes(

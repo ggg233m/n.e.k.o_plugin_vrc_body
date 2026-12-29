@@ -89,6 +89,35 @@ def sim(tmp_path, monkeypatch):
     return SimpleNamespace(svc=svc, nav=nav, tick=tick, turns=turns, clock=clock)
 
 
+@pytest.mark.parametrize("navigation", [True, False])
+@pytest.mark.parametrize("handover", [True, False])
+def test_osc_rechecks_navigation_after_warmup_or_ardy_disconnect(sim, navigation, handover):
+    svc, nav = sim.svc, sim.nav
+    nav._pose_at = nav._stereo_at = sim.clock[0]
+    nav._drive_block = None
+    assert nav.motion_safety_snapshot()["translation_allowed"]
+    svc._ardy_vel_drive_active = lambda: handover
+    svc._should_anticipate_locomotion_start = lambda *args: True
+
+    def obstacle_during_start(*args):
+        nav._near = True
+        return True
+
+    svc._anticipate_locomotion_start = obstacle_during_start
+    ok, reason = svc.set_locomotion(0.35, 0., 400, navigation=navigation)
+    if handover:
+        assert ok
+        nav._near = True
+        svc._ardy_vel_drive_active = lambda: False
+        svc._vel_drive_last_axes = (0.35, 0.)
+        svc._step_ardy_vel_drive()
+    elif navigation:
+        assert not ok and reason == "near_obstacle"
+    else:
+        assert ok
+    assert svc.osc.log == ([(0., 0.)] if navigation else [(0.35, 0.)])
+
+
 def test_map_lag_limits_ardy_until_fresh_observation(sim):
     nav = sim.nav
     nav._map_observation = _MapObservation(1, 99.0, 0.0, 0.0)

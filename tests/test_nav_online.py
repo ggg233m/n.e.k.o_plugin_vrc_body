@@ -630,6 +630,157 @@ class Harness:
 
 
 class ControlTickTest(unittest.TestCase):
+    def _follow_nav(self):
+        h = Harness()
+        self.prime(h)
+        nav = h.nav
+        nav._has_alive_threads = lambda: True
+        nav._clearance = (2.8, 2.8, 2.8)
+        player = {"id": "p", "tag": "Alice", "bearing_deg": 0.0}
+        nav._players_provider = lambda: {"visible": [player]}
+        self.assertTrue(nav.follow_player(target="Alice")["ok"])
+        return h, player
+
+    def test_cancel_during_initial_player_lookup(self) -> None:
+        h, player = self._follow_nav()
+        nav = h.nav
+
+        def provider():
+            nav.cancel()
+            return {"visible": [player]}
+
+        nav._players_provider = provider
+        self.assertEqual(nav.follow_player(target="Alice"), {"ok": False, "reason": "goal_changed"})
+        self.assertIsNone(nav._follow_goal)
+
+    def test_follow_discards_observation_after_cancel_or_retarget(self) -> None:
+        for change in ("cancel", "goto", "follow"):
+            with self.subTest(change=change):
+                h, player = self._follow_nav()
+                nav = h.nav
+                nav.mapper.add_keyframe(0, np.array([[2., 0., -1.2]], np.float32), np.eye(4))
+                changes = []
+
+                def provider():
+                    # 读取玩家信息尚未返回时，另一条请求已完成目标切换。
+                    if change == "cancel":
+                        changes.append(nav.cancel())
+                    elif change == "goto":
+                        changes.append(nav.goto(4., 0.))
+                        player["dist_m"] = 1.
+                    else:
+                        nav._players_provider = lambda: {"visible": []}
+                        changes.append(nav.follow_player(target="Bob"))
+                        player["bearing_deg"] = 40.
+                    return {"visible": [player]}
+
+                nav._players_provider = provider
+                before = nav.event_seq()
+                nav._control_tick(nav._clock())
+                self.assertTrue(changes[0]["ok"])
+                self.assertEqual((h.moves, h.turns), ([], []))
+                events = nav.wait_events(since=before, wait_s=0.)["events"]
+                self.assertNotIn("player_reached", [e["kind"] for e in events])
+                if change == "goto":
+                    self.assertEqual(nav.session.goal_xy(), (4., 0.))
+                elif change == "follow":
+                    self.assertEqual(nav._follow_goal["target"], "Bob")
+                else:
+                    self.assertIsNone(nav._follow_goal)
+
+    def test_follow_creep_requires_fresh_safe_path_and_bearing(self) -> None:
+        for case in ("clear", "near", "drop", "stale", "closer", "unknown", "nan"):
+            with self.subTest(case=case):
+                h, player = self._follow_nav()
+                nav = h.nav
+
+                def provider():
+                    if case == "near":
+                        nav._near = True
+                    elif case == "drop":
+                        nav._floor_safe = (False, 0, 0, True)
+                    elif case == "stale":
+                        nav._pose_at -= 5.
+                    elif case == "closer":
+                        nav._clearance = (1.8, 2.8, 2.8)
+                    elif case == "unknown":
+                        player.pop("bearing_deg")
+                    elif case == "nan":
+                        player["bearing_deg"] = math.nan
+                    return {"visible": [player]}
+
+                nav._players_provider = provider
+                nav._moving = True
+                nav._control_tick(nav._clock())
+                self.assertEqual(h.moves, [(0.35, 400)] if case == "clear" else [])
+                self.assertEqual(h.stops, int(case != "clear"))
+
+    def test_follow_checks_before_and_after_player_lookup(self) -> None:
+        h, player = self._follow_nav()
+        nav = h.nav
+        nav._players_provider = mock.Mock(return_value={"visible": [player]})
+        nav._dashboard_visible = True
+        nav._control_tick(nav._clock())
+        nav._players_provider.assert_not_called()
+        nav._dashboard_visible = False
+
+        def provider():
+            nav._dashboard_visible = True
+            return {"visible": [dict(player, bearing_deg=40.)]}
+
+        nav._players_provider = provider
+        nav._control_tick(nav._clock())
+        self.assertEqual((h.moves, h.turns), ([], []))
+        self.assertEqual(nav._drive_block, "dashboard_visible")
+
+    def test_follow_creep_resumes_after_clearance_then_stops_before_turn(self) -> None:
+        h, player = self._follow_nav()
+        nav = h.nav
+        nav._near = True
+        nav._control_tick(nav._clock())
+        self.assertTrue(nav._avoid_stopped)
+        self.assertEqual(h.moves, [])
+        nav._near = False
+        nav._control_tick(nav._clock())
+        self.assertEqual(h.moves, [(0.35, 400)])
+        player["bearing_deg"] = 40.
+        nav._control_tick(nav._clock())
+        self.assertEqual((len(h.moves), h.stops, len(h.turns)), (1, 1, 1))
+
+    def test_legacy_rechecks_after_planning_and_handover(self) -> None:
+        for case in ("near", "drop", "narrow", "cancel", "cancel_on_turn"):
+            with self.subTest(case=case):
+                h = Harness()
+                self.prime(h)
+                nav = h.nav
+                nav._has_alive_threads = lambda: True
+                nav.session.explore()
+                nav._moving = True
+                nav._clearance = (2.8, 2.8, 2.8)
+
+                def step(est, local_stop=False):
+                    if case == "near":
+                        nav._near = True
+                    elif case == "drop":
+                        nav._floor_safe = (False, 0, 0, True)
+                    elif case == "narrow":
+                        nav._clearance = (0.45, 2., 2.)
+                    return {"state": "following", "forward": 0.4,
+                            "turn_rate": 0.2 if case.startswith("cancel") else 0.}
+
+                nav.session.step = step
+                if case == "cancel":
+                    nav._unified_control_cb = lambda snap: nav.cancel() and False
+                if case == "cancel_on_turn":
+                    nav._send_turn = lambda deg: nav.cancel()
+                nav._control_tick(nav._clock())
+                self.assertEqual((h.moves, h.turns, h.stops), ([], [], 1))
+                if not case.startswith("cancel"):
+                    snap = nav._locomotion_snapshot
+                    self.assertFalse(snap.translation_allowed)
+                    self.assertEqual(snap.stop_reason, nav.motion_safety_snapshot()["stop_reason"])
+                    self.assertEqual(nav._last_step["forward"], 0.)
+
     def test_turn_no_progress_stops_and_reports_current_goal_once(self) -> None:
         h = Harness()
         nav = h.nav
@@ -732,6 +883,7 @@ class ControlTickTest(unittest.TestCase):
     def test_follower_output_mapped_to_commands(self) -> None:
         h = Harness()
         self.prime(h)
+        h.nav._has_alive_threads = lambda: True
         h.nav.session.explore()
         with mock.patch.object(h.nav.session, "step",
                                return_value={"state": "following", "forward": 0.6, "turn_rate": math.radians(30)}):
@@ -3559,6 +3711,44 @@ class Batch1LifecycleTests(unittest.TestCase):
 
 class Batch2OnlineFixesTest(unittest.TestCase):
     """OR-5 / OR-7 / OR-8 / ST-7 / FD-5 / FD-6 回归测试。"""
+
+    def test_stereo_safety_precedes_features_in_both_paths(self) -> None:
+        pts = np.tile(np.array([0.53, 0., -0.65], np.float32), (360, 1))
+        for decoupled in (False, True):
+            for outcome in ("ok", "rejected", "error"):
+                with self.subTest(decoupled=decoupled, outcome=outcome):
+                    nav = Batch0OnlineFixesTest._make_nav(
+                        cfg=OnlineNavConfig(stereo_backend="sgbm", decoupled=decoupled, stereo_period_s=0.01,
+                                            stereo_min_period_s=0., stereo_prewarm=False, loop_closure=False),
+                        clock=lambda: 0.9,
+                    )
+                    nav.loops = mock.Mock()
+                    nav._make_matcher = mock.Mock(return_value=_FakeMatcher())
+                    nav._select_keyframe = mock.Mock(return_value=("new", -math.inf))
+                    nav._validate_keyframe = mock.Mock(return_value=(outcome != "rejected", None))
+                    nav._keyframe_features = mock.Mock(
+                        return_value=(None, None), side_effect=RuntimeError("ORB error") if outcome == "error" else None,
+                    )
+                    with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([1.])), \
+                         mock.patch.object(nav_online._StereoFrame, "point_cloud", return_value=(pts, 0)):
+                        nav._perception_loop()
+                        if decoupled:
+                            # 手动消费唯一的采集帧，下一次取帧时结束，不启动真实线程。
+                            def get_job(timeout):
+                                if nav._stereo_q.empty():
+                                    nav._stop.set()
+                                    return None
+                                return nav._stereo_q.get_nowait()
+
+                            nav._stereo_worker_loop(stereo_q=mock.Mock(get=get_job))
+                    self.assertTrue(nav._near)
+                    self.assertEqual(nav._stereo_at, 1.)
+                    self.assertEqual(nav._keyframe_features.call_count, int(outcome != "rejected"))
+                    self.assertEqual(nav._kf_next_id, int(outcome == "ok"))
+                    self.assertEqual(nav._last_committed_kf, 0 if outcome == "ok" else -1)
+                    self.assertEqual([item[0] for kind, item in nav._pending if kind == "kf"],
+                                     [0] if outcome == "ok" else [])
+                    self.assertEqual(bool(nav._errors), outcome == "error")
 
     def test_or5_commit_keyframe_uses_captured_dist_m(self) -> None:
         z = np.zeros((4, 4), np.uint8)

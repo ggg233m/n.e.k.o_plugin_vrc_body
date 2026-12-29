@@ -591,6 +591,8 @@ class OnlineNavigator:
         self._clock = clock
         self._state_lock = threading.Lock()
         self._nav_lock = threading.RLock()
+        # 目标切换与最终发令串行。先取此锁，再取导航锁、状态锁；调用外部驱动时不持后两把锁。
+        self._command_lock = threading.RLock()
         self._event_cond = threading.Condition()
         self._events: deque[dict[str, Any]] = deque(maxlen=64)
         self._event_seq: int = 0
@@ -2676,7 +2678,6 @@ class OnlineNavigator:
         param_seen = 0
         matcher = None
         orb = None
-        kf_id = -1
         policy = KeyframePolicy(c)
         with self._state_lock:
             if not self._is_stale(gen, stop_ev):
@@ -2829,8 +2830,6 @@ class OnlineNavigator:
                                 self._yaw_jump_seq += 1
                                 self._yaw_jumps = (self._yaw_jumps + [{
                                     "t_s": round(tick - (self._started_at or tick), 2),
-                                    # 用已入队的号：局部 kf_id 在解耦分支永不递增，会永远记 -1
-                            # （2026-10-24 审查发现，与 trail 是同一个根因）。
                             "delta_deg": round(dyaw, 1),
                             "keyframe": self._last_committed_kf,
                                     "odometry_m": round(self.dr.dist_m, 2),
@@ -2848,11 +2847,6 @@ class OnlineNavigator:
                     self._update_fall_state(tick, T)
                     # trail 挂到「最近一个**已入队**的关键帧」上（_last_committed_kf 由
                     # _commit_keyframe 在同一临界区里发布）。
-                    # ⚠️ 两个坑都踩过（2026-10-24）：
-                    #   ① 用局部 kf_id —— 解耦分支在下面 continue 掉了，它永远 -1 ⇒ 一次都不写；
-                    #   ② 用 _kf_next_id-1 —— 那是**正在提交**的那帧，mapper 里还没有，
-                    #      add_trail 的 `if k not in self._pose: return` 会静默丢弃；
-                    #      且 inline 路径根本不递增 _kf_next_id，kid 恒为 -1 ⇒ 一条都不写。
                     if trail_gate.due(tick):
                         with self._state_lock:
                             if self._is_stale(gen, stop_ev):
@@ -3019,14 +3013,12 @@ class OnlineNavigator:
                             extreme_pose, extreme_reason = self._is_extreme_hmd_pose(r_img, sensors, tick)
                             self._extreme_pose_reason = extreme_reason
                             hand_caps = self._capture_self_hand_capsules(sensors)
+                            # 两条路径都按采集时间计算转速并选帧，只有异步路径需要处理工作线程的退帧。
+                            yaw = math.atan2(r_img[1, 0], r_img[0, 0])
+                            (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
+                            rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
+                            self._last_yaw_rate_dps = float(rate)
                             if c.decoupled:
-                                # 只交接，不在这里算视差（见 _stereo_worker_loop）。
-                                # 关键帧判定也在这里做：它按 tick 算位移/转角/时长，
-                                # 必须在位姿线程的时钟上。切点一并算好递过去。
-                                yaw = math.atan2(r_img[1, 0], r_img[0, 0])
-                                (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
-                                rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
-                                self._last_yaw_rate_dps = float(rate)
                                 with self._state_lock:
                                     if self._is_stale(gen, stop_ev):
                                         break
@@ -3036,10 +3028,11 @@ class OnlineNavigator:
                                 if undo_seq is not None and undo_seq == last_kf_seq:
                                     policy.undo()
                                     last_kf_seq = None
-                                kf_kind, reloc_probe_at = self._select_keyframe(
-                                    policy, tick, T[:2, 3], yaw, rate,
-                                    extreme_pose=extreme_pose, reloc_probe_at=reloc_probe_at,
-                                )
+                            kf_kind, reloc_probe_at = self._select_keyframe(
+                                policy, tick, T[:2, 3], yaw, rate,
+                                extreme_pose=extreme_pose, reloc_probe_at=reloc_probe_at,
+                            )
+                            if c.decoupled:
                                 self._stereo_seq += 1
                                 # 交给实际使用灰度的后端按需转换，丢弃的帧不做转换。
                                 # 末尾附带采集时刻的 yaw_rate_dps，避免异步消费时读到 ~80 ms 后的新值。
@@ -3079,14 +3072,17 @@ class OnlineNavigator:
                             safety = self._evaluate_stereo_safety(
                                 frame, pts, T_img, r_img, c, tick=tick, self_culled=self_culled,
                             )
-                            yaw = math.atan2(r_img[1, 0], r_img[0, 0])
-                            (t_a, y_a), (t_b, y_b) = yaw_hist[0], yaw_hist[-1]
-                            rate = math.degrees(y_b - y_a) / (t_b - t_a) if t_b > t_a else 0.0
-                            self._last_yaw_rate_dps = float(rate)
-                            kf_kind, reloc_probe_at = self._select_keyframe(
-                                policy, tick, T[:2, 3], yaw, rate,
-                                extreme_pose=extreme_pose, reloc_probe_at=reloc_probe_at,
-                            )
+                            # 与异步路径一致，先发布安全结果，录制和特征提取失败也不会吞掉近障。
+                            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                            intr = frame.intrinsics()
+                            self._rate_stereo.mark(tick)
+                            with self._state_lock:
+                                if self._is_stale(gen, stop_ev):
+                                    break
+                                self._publish_stereo_frame_locked(
+                                    safety, tick, intr, elapsed_ms=elapsed_ms,
+                                    self_culled=self_culled, hand_count=len(hand_caps),
+                                )
                             inline_fp = None
                             if kf_kind is not None:
                                 checked = self._validate_keyframe(frame, kf_kind, gen, stop_ev)
@@ -3101,20 +3097,8 @@ class OnlineNavigator:
                             feat = None
                             if kf_kind is not None and (self.loops is not None or mem is not None):
                                 orb, feat = self._keyframe_features(frame, orb, c.loop, suppress_orb=safety.suppress_orb)
-                            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                            intr = frame.intrinsics()
-                            self._rate_stereo.mark(tick)
-                            with self._state_lock:
-                                if self._is_stale(gen, stop_ev):
-                                    break
-                                self._publish_stereo_frame_locked(
-                                    safety, tick, intr, elapsed_ms=elapsed_ms,
-                                    self_culled=self_culled, hand_count=len(hand_caps),
-                                )
                             if kf_kind is not None:
-                                if inline_fp is not None:
-                                    self._last_kf_stereo_fp = inline_fp
-                                self._commit_keyframe(kf_id, pts, T_img, feat, tick, kf_kind,
+                                self._commit_keyframe(None, pts, T_img, feat, tick, kf_kind,
                                                       mem, left_rgb, rgb, frame.pair, intr=intr,
                                                       yaw_rate_dps=float(rate),
                                                       dist_m=dist_snap,
@@ -3123,8 +3107,7 @@ class OnlineNavigator:
                                                       yaw_jump_seq=jump_seq_snap,
                                                       img_age_s=img_age_snap,
                                                       ft_ts=ft_ts_snap,
-                                                      gen=gen, stop_ev=stop_ev, map_ev=map_ev)
-                                kf_id += 1
+                                                      frame_fp=inline_fp, gen=gen, stop_ev=stop_ev, map_ev=map_ev)
         except OSError as exc:  # noqa: BLE001 - 原生层崩（SteamVR 被关掉/退出）走这里
             # 本地 VR 上下文已失效，本场不可能自愈：把话说到"该怎么办"，并保留原始错误文本。
             self._fail_if_current("perception", RuntimeError(_steamvr_failed(exc)), gen, stop_ev)
@@ -3166,7 +3149,7 @@ class OnlineNavigator:
             self._fail("record_devices", exc)
             return None
 
-    def _commit_keyframe(self, kf_id: int, pts: Any, T: np.ndarray, feat: Any, tick: float,
+    def _commit_keyframe(self, kf_id: int | None, pts: Any, T: np.ndarray, feat: Any, tick: float,
                          kf_kind: str, mem: Any, left_rgb: Any, rgb: Any, pair: Any,
                          *, intr: tuple[float, float, float, int, int] | None = None,
                          yaw_rate_dps: float | None = None,
@@ -3176,6 +3159,7 @@ class OnlineNavigator:
                          yaw_jump_seq: int = 0,
                          img_age_s: float | None = None,
                          ft_ts: float | None = None,
+                         frame_fp: _StereoFingerprint | None = None,
                          gen: int | None = None, stop_ev: threading.Event | None = None,
                          map_ev: threading.Event | None = None) -> None:
         """关键帧入队。内联与解耦两条路径共用，保证行为逐位相同。"""
@@ -3205,17 +3189,20 @@ class OnlineNavigator:
                 self._pose_trust(tick) if pose_trust is None
                 else (None if pose_trust[0] is None else float(pose_trust[0]), bool(pose_trust[1]))
             )
+            # 在线帧在入队时统一编号，拒帧和特征失败均不消耗编号。
+            if kf_id is None:
+                kf_id = self._kf_next_id
             frame = PendingKeyframe(
                 kf_id, pts, T.copy(), dist_val, feat, tick, kf_kind == "refresh", thumb, imgs,
                 semantic=sem_payload, fast_turn=fast_turn, rot_src=str(rot_src), pose_trust=trust_val,
                 jump_seq=int(yaw_jump_seq), img_age_s=finite_float_or_none(img_age_s), ft_ts=finite_float_or_none(ft_ts),
             )
             self._pending.append(("kf", frame))
+            self._kf_next_id = max(self._kf_next_id, kf_id + 1)
+            if frame_fp is not None:
+                self._last_kf_stereo_fp = frame_fp
             # 发布「已入队」的关键帧号：它与上面的 append 在同一个临界区里，且排在任何
             # 后续 trail 入队之前 ⇒ 建图线程按 _pending 顺序必先见到 kf、再见 trail。
-            # trail 必须挂这个号，不能挂 _kf_next_id-1（那是**正在提交**的那一帧，
-            # mapper 里还没有它，add_trail 会静默丢弃），也不能挂局部 kf_id（解耦路径
-            # 永远停在 -1，inline 路径又根本不递增 _kf_next_id）。
             if not (self._fall_active or self._respawn_reloc_pending or self._respawn_reloc_failed):
                 self._last_committed_kf = int(kf_id)
         (self._map_event if map_ev is None else map_ev).set()
@@ -3312,7 +3299,7 @@ class OnlineNavigator:
         min_vy = float(self._fall_min_vy)
         self._ungrounded_since = None
         self._fall_min_vy = 0.0
-        with self._nav_lock:
+        with self._command_lock, self._nav_lock:
             was_explore = (self.session.mode == "explore")
             has_map = len(self.mapper) > 0
             if pre_xy is not None:
@@ -3627,14 +3614,10 @@ class OnlineNavigator:
                 with self._state_lock:
                     if self._is_stale(gen, stop_ev):
                         return
-                    kid = self._kf_next_id
-                    self._kf_next_id += 1
-                    if frame_fp is not None:
-                        self._last_kf_stereo_fp = frame_fp
                     mem_ref = self._mem
-                self._commit_keyframe(kid, pts, job.pose, feat, tick, kf_kind, mem_ref,
+                self._commit_keyframe(None, pts, job.pose, feat, tick, kf_kind, mem_ref,
                                       job.rgb[0] if job.rgb is not None else None, job.rgb, frame.pair, intr=intr,
-                                      yaw_rate_dps=job_yaw_rate,
+                                      frame_fp=frame_fp, yaw_rate_dps=job_yaw_rate,
                                       dist_m=job.dist_m,
                                       rot_src=job.rot_src,
                                       pose_trust=job.pose_trust,
@@ -4951,6 +4934,8 @@ class OnlineNavigator:
             steep_drop=steep_drop, defer_pivot=defer_pivot,
         )
         with self._nav_lock:
+            if avoid_gen != self._avoid_reset_gen:
+                return
             is_plain_goto = bool(
                 mode == "goto"
                 and self._nav_goal_kind in ("goto", "goto_relative")
@@ -5165,7 +5150,6 @@ class OnlineNavigator:
             est=est,
             near_eff=near_eff,
             steep_drop=steep_drop,
-            clr=clr,
             goal_err_rad=goal_err_rad,
             map_speed_cap_mps=map_cap,
         )
@@ -5175,22 +5159,25 @@ class OnlineNavigator:
             with self._nav_lock:
                 if self._avoid_reset_gen == step_avoid_gen:
                     self._last_step = dict(step_info)
-        with self._state_lock:
-            self._locomotion_snapshot = nav_snap
+        with self._command_lock:
+            if step_avoid_gen != self._avoid_reset_gen or self._stop.is_set():
+                return
+            with self._state_lock:
+                self._locomotion_snapshot = nav_snap
 
-        # P1 统一接管（普通 NavMesh goto / goto_relative 与自主 explore）：单回调原子交接，避免同一拍分别写转向和前进。
-        owner_snap = nav_snap if is_unified_nav and escape is None else None
-        if owner_snap is not None or not early_handover:
-            taken_over = self._dispatch_unified_control(owner_snap)
-            if taken_over is None:
-                return
-            if taken_over:
-                self._moving = bool(
-                    nav_snap.state in ("following", "turning", "arriving")
-                    or forward > 0.0
-                    or abs(turn_rate) > 0.0
-                )
-                return
+            # P1 统一接管（普通 NavMesh goto / goto_relative 与自主 explore）：单回调原子交接，避免同一拍分别写转向和前进。
+            owner_snap = nav_snap if is_unified_nav and escape is None else None
+            if owner_snap is not None or not early_handover:
+                taken_over = self._dispatch_unified_control(owner_snap)
+                if taken_over is None or step_avoid_gen != self._avoid_reset_gen:
+                    return
+                if taken_over:
+                    self._moving = bool(
+                        nav_snap.state in ("following", "turning", "arriving")
+                        or forward > 0.0
+                        or abs(turn_rate) > 0.0
+                    )
+                    return
 
         # P0 两阶段到达确认（旧版/影子模式同样生效）：进入容差后先保留目标停稳，确认后才清目标并发一次 arrived。
         if is_plain_goto and st_out == "arriving":
@@ -5222,31 +5209,60 @@ class OnlineNavigator:
                     if self._avoid_reset_gen == step_avoid_gen:
                         self._last_step = dict(step_info)
 
-        if forward <= 0.0 and turn_rate == 0.0:
-            _soft_wait_map = bool(
-                st_out == "wait_map"
-                and str(step_info.get("reason") or "") in ("replanning", "frontier_pause", "need_plan", "")
-            )
-            self._halt(soft=bool((st_out == "arrived" or _soft_wait_map) and not near_eff and not steep_drop))
-            return
+        with self._command_lock:
+            if step_avoid_gen != self._avoid_reset_gen or self._stop.is_set():
+                return
+            if forward <= 0.0 and turn_rate == 0.0:
+                _soft_wait_map = bool(
+                    st_out == "wait_map"
+                    and str(step_info.get("reason") or "") in ("replanning", "frontier_pause", "need_plan", "")
+                )
+                self._halt(soft=bool((st_out == "arrived" or _soft_wait_map) and not near_eff and not steep_drop))
+                return
+            self._moving = True
+            if forward <= 0.0 and self._last_sent_forward:
+                # 行走切入原地转向（forward 归零但 turn_rate 非零）：立刻停止前向移动，
+                # 防止旧的 400 ms move_hold_ms 继续向前推杆导致边原地转边滑步。
+                self._last_sent_forward = False
+                try:
+                    if near_eff or steep_drop:
+                        self._stop_motion()
+                    else:
+                        self._soft_stop_motion()
+                except Exception as exc:  # noqa: BLE001
+                    self._fail("stop_motion", exc)
+            if turn_rate != 0.0 and step_avoid_gen == self._avoid_reset_gen:
+                self._send_turn(math.degrees(turn_rate) / c.control_hz)
+            if forward > 0.0 and step_avoid_gen == self._avoid_reset_gen:
+                self._send_safe_forward(forward, planned=nav_snap)
+
+    def _send_safe_forward(
+        self, forward: float, *, planned: NavLocomotionSnapshot | None = None,
+        follow_clearance: float | None = None,
+    ) -> bool:
+        """持发令锁调用。规划、玩家查询或转向期间可能已有新帧，直发前复查实时安全条件。"""
+        safety = self.motion_safety_snapshot()
+        dc = safety["clearance_m"][0]
+        # 脱困缓行不属于常规 following，但仍须遵守规划时和当前两次安全判定。
+        reason = safety["stop_reason"]
+        if self._stop.is_set():
+            reason = "not_running"
+        elif planned is not None:
+            if safety["map_yaw_rev"] != planned.map_yaw_rev:
+                reason = "map_yaw_reoriented"
+            else:
+                reason = reason or planned.stop_reason
+        elif follow_clearance is not None and not follow_clearance <= dc < 9.0:
+            reason = reason or "follow_clearance"
+        if reason is not None:
+            with self._nav_lock:
+                self._last_step = {**self._last_step, "forward": 0.0, "stop_reason": reason}
+            self._halt()
+            return False
         self._moving = True
-        if forward <= 0.0 and self._last_sent_forward:
-            # 行走切入原地转向（forward 归零但 turn_rate 非零）：立刻停止前向移动，
-            # 防止旧的 400 ms move_hold_ms 继续向前推杆导致边原地转边滑步。
-            self._last_sent_forward = False
-            try:
-                if near_eff or steep_drop:
-                    self._stop_motion()
-                else:
-                    self._soft_stop_motion()
-            except Exception as exc:  # noqa: BLE001
-                self._fail("stop_motion", exc)
-        if turn_rate != 0.0:
-            # correction_deg 相对**当前实际** yaw 算目标，每拍重发不会累加超调。
-            self._send_turn(math.degrees(turn_rate) / c.control_hz)
-        if forward > 0.0:
-            self._last_sent_forward = True
-            self._send_move(min(1.0, forward), c.move_hold_ms)
+        self._last_sent_forward = True
+        self._send_move(min(1.0, forward), self._cfg_eff.move_hold_ms)
+        return True
 
     def _goal_block_locked(self, *, require_map: bool = False) -> str | None:
         if self._respawn_reloc_pending:
@@ -5300,7 +5316,7 @@ class OnlineNavigator:
                 "requested_waypoints": [[round(p[0], 2), round(p[1], 2)] for p in raw_pts],
             }
 
-        with self._nav_lock:
+        with self._command_lock, self._nav_lock:
             block = self._goal_block_locked(require_map=True)
             if block is not None:
                 return {"ok": False, "reason": block}
@@ -5358,7 +5374,7 @@ class OnlineNavigator:
                 return target
             tx, ty = target.xy
             clamped, clamp_reason = target.clamped, target.clamp_reason
-        with self._nav_lock:
+        with self._command_lock, self._nav_lock:
             block = self._goal_block_locked(require_map=True)
             if block is not None:
                 return {"ok": False, "reason": block}
@@ -5496,7 +5512,7 @@ class OnlineNavigator:
     def explore(self) -> dict[str, Any]:
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
-        with self._nav_lock:
+        with self._command_lock, self._nav_lock:
             block = self._start_explore_locked()
         if block is not None:
             return {"ok": False, "reason": block}
@@ -5504,17 +5520,18 @@ class OnlineNavigator:
         return {"ok": True, "mode": "explore", "event_seq": self.event_seq()}
 
     def cancel(self, *, soft: bool = False) -> dict[str, Any]:
-        with self._nav_lock:
-            if self._find_goal is not None and self._find_goal.get("state") in ("searching", "found_approaching"):
-                self._find_goal["state"] = "cancelled"
-            if self._follow_goal is not None and self._follow_goal.get("state") not in ("arrived", "lost", "cancelled"):
-                self._follow_goal["state"] = "cancelled"
-            self._replace_goal_locked("idle", numbered=False)
-            self.session.cancel()
-        with self._state_lock:
-            self._locomotion_snapshot = None
-        self._halt(soft=bool(soft))
-        self._emit_nav_event("cancelled")
+        with self._command_lock:
+            with self._nav_lock:
+                if self._find_goal is not None and self._find_goal.get("state") in ("searching", "found_approaching"):
+                    self._find_goal["state"] = "cancelled"
+                if self._follow_goal is not None and self._follow_goal.get("state") not in ("arrived", "lost", "cancelled"):
+                    self._follow_goal["state"] = "cancelled"
+                self._replace_goal_locked("idle", numbered=False)
+                self.session.cancel()
+            with self._state_lock:
+                self._locomotion_snapshot = None
+            self._halt(soft=bool(soft))
+            self._emit_nav_event("cancelled")
         return {"ok": True, "mode": "idle", "event_seq": self.event_seq()}
 
     # ---- 语义地标对外 API（供高层 LLM 与 /navmesh UI）----
@@ -5656,7 +5673,7 @@ class OnlineNavigator:
         with self._nav_lock:
             ng_snap = self.session.ng
         chosen_vp, (gx, gy), snap_d = self._pick_landmark_goal(sm, vp, ng_snap, here)
-        with self._nav_lock:
+        with self._command_lock, self._nav_lock:
             if not self._landmark_request_current_locked(request):
                 return {"ok": False, "reason": "goal_changed"}
             if search is not None and (self._find_goal is not search or search.get("state") != "searching"):
@@ -5790,7 +5807,7 @@ class OnlineNavigator:
             if not res.get("ok"):
                 return res
             return {**res, "mode": "find_and_goto", "phase": "approaching", "found_immediately": True}
-        with self._nav_lock:
+        with self._command_lock, self._nav_lock:
             if not self._landmark_request_current_locked(request):
                 return {"ok": False, "reason": "goal_changed"}
             block = self._start_explore_locked(search)
@@ -5854,6 +5871,8 @@ class OnlineNavigator:
         """
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
+        with self._nav_lock:
+            goal_version = self._avoid_reset_gen
         prov = self._players_provider
         if not callable(prov):
             return {"ok": False, "reason": "players_provider_unavailable"}
@@ -5892,7 +5911,9 @@ class OnlineNavigator:
         if pick is not None and init_dist is not None and init_dist <= sd + 0.15:
             init_state = "holding"
 
-        with self._nav_lock:
+        with self._command_lock, self._nav_lock:
+            if goal_version != self._avoid_reset_gen or self._stop.is_set():
+                return {"ok": False, "reason": "goal_changed"}
             block = self._goal_block_locked()
             if block is not None:
                 return {"ok": False, "reason": block}
@@ -5954,38 +5975,61 @@ class OnlineNavigator:
         """社交跟随 10 Hz 步进：返回 ``True`` 表示本拍控制已完全处理；返回 ``False`` 表示交由下方 A* + 避障推进。"""
         with self._nav_lock:
             fg = self._follow_goal
-        if not isinstance(fg, dict):
-            return False
-        st = str(fg.get("state") or "")
-        if st in ("arrived", "lost", "cancelled"):
+            goal_version = self._avoid_reset_gen
+        if not isinstance(fg, dict) or fg.get("state") in ("arrived", "lost", "cancelled"):
             return False
 
-        c = self._cfg_eff
-        block = self._drive_block_reason()
-        with self._state_lock:
-            stereo_at, clr = self._stereo_at, self._clearance
-        if block is None:
-            block = self._stereo_block_reason(tick, stereo_at, c.stereo_stale_s)
-        if block is not None:
-            self._drive_block = block
-            self._reset_avoid()
-            self._halt()
-            return True
-        self._drive_block = None
-
-        est = self._est()
-        loc_ok = est.get("state") == "localized" and est.get("xy") is not None and est.get("theta") is not None
-        here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
-        theta = float(est["theta"]) if loc_ok else None
-
+        # 已知禁行时立即停车，不等待玩家查询。查询期间允许取消或换目标，返回后重新核对。
+        block = self._follow_block_reason(tick)
         prov = self._players_provider
         visible: list[dict[str, Any]] = []
-        if callable(prov):
+        if block is None and callable(prov):
             try:
                 pinfo = prov() or {}
                 visible = list(pinfo.get("visible") or ())
             except Exception:  # noqa: BLE001
                 visible = []
+            block = self._follow_block_reason(self._clock())
+        with self._command_lock:
+            if fg is not self._follow_goal or goal_version != self._avoid_reset_gen or self._stop.is_set():
+                return True
+            self._drive_block = block
+            if (block or not self.drive_enabled or self._fall_active
+                    or self._respawn_reloc_pending or self._respawn_reloc_failed):
+                self._reset_avoid()
+                self._halt()
+                return True
+            return self._apply_follow_observation(tick, fg, visible)
+
+    def _follow_block_reason(self, tick: float) -> str | None:
+        block = self._drive_block_reason()
+        with self._state_lock:
+            return block or self._stereo_block_reason(tick, self._stereo_at, self._cfg_eff.stereo_stale_s)
+
+    def _follow_turn(self, step_deg: float, reason: str, *, state: str = "follow_facing", **details: Any) -> bool:
+        """转向前撤销上一拍仍在保持的前推，防止扫描或面向玩家时滑步。"""
+        if self._last_sent_forward:
+            self._halt()
+        self._moving = True
+        with self._nav_lock:
+            self._last_step = {
+                "state": state, "reason": reason, "forward": 0.0,
+                "turn_rate": round(math.radians(step_deg * self._cfg_eff.control_hz), 3),
+                **details,
+            }
+        self._send_turn(step_deg)
+        return True
+
+    def _apply_follow_observation(
+        self, tick: float, fg: dict[str, Any], visible: list[dict[str, Any]],
+    ) -> bool:
+        """已核对目标并持有发令锁。返回 False 时沿用常规路径规划和避障。"""
+        c = self._cfg_eff
+        st = str(fg["state"])
+        est = self._est()
+        loc_ok = est.get("state") == "localized" and est.get("xy") is not None and est.get("theta") is not None
+        here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
+        theta = float(est["theta"]) if loc_ok else None
 
         last_xy_raw = fg.get("last_xy_m")
         last_xy = (float(last_xy_raw[0]), float(last_xy_raw[1])) if (isinstance(last_xy_raw, list) and len(last_xy_raw) >= 2) else None
@@ -6005,7 +6049,9 @@ class OnlineNavigator:
             fg["last_seen_at"] = tick
             fg["scan_accum_deg"] = 0.0
             b_deg = float(pick["bearing_deg"]) if isinstance(pick.get("bearing_deg"), (int, float)) else None
-            if b_deg is not None and math.isfinite(b_deg):
+            if b_deg is not None and not math.isfinite(b_deg):
+                b_deg = None
+            if b_deg is not None:
                 fg["last_bearing_deg"] = b_deg
                 fg["scan_dir"] = 1.0 if b_deg >= 0.0 else -1.0
 
@@ -6053,17 +6099,7 @@ class OnlineNavigator:
                     err_deg = b_deg
                 if err_deg is not None and abs(err_deg) > 12.0:
                     step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
-                    self._moving = True
-                    self._send_turn(step_deg)
-                    with self._nav_lock:
-                        self._last_step = {
-                            "state": "follow_facing",
-                            "reason": str(fg["tag"]),
-                            "forward": 0.0,
-                            "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
-                            "dist_m": fg["last_dist_m"],
-                        }
-                    return True
+                    return self._follow_turn(step_deg, str(fg["tag"]), dist_m=fg["last_dist_m"])
                 self._halt(soft=True)
                 if once:
                     fg["state"] = "arrived"
@@ -6122,65 +6158,37 @@ class OnlineNavigator:
                     err_deg = math.degrees(_wrap(math.atan2(pxy[1] - here[1], pxy[0] - here[0]) - theta))
                     if abs(err_deg) > 12.0:
                         step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
-                        self._moving = True
-                        self._send_turn(step_deg)
-                        with self._nav_lock:
-                            self._last_step = {
-                                "state": "follow_facing",
-                                "reason": f"{fg['tag']}:replan_wait",
-                                "forward": 0.0,
-                                "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
-                                "dist_m": fg["last_dist_m"],
-                            }
-                        return True
+                        return self._follow_turn(step_deg, f"{fg['tag']}:replan_wait", dist_m=fg["last_dist_m"])
                 self._halt()
                 return True
-            # 无双目 3D 点兜底：仅按 2D 方位角转向，正对且前方空旷时缓行半步
-            if b_deg is not None and abs(b_deg) > 15.0:
+            # 无双目 3D 点时，仅在方位有效、正对玩家且前方空旷时缓行。
+            if b_deg is None or not loc_ok:
+                self._halt()
+                return True
+            if abs(b_deg) > 15.0:
                 step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, b_deg))
-                self._moving = True
-                self._send_turn(step_deg)
+                return self._follow_turn(step_deg, f"{fg['tag']}:bbox_angle")
+            # 从三维追踪切到二维时也要更新刹停滞回，否则上一拍的急停可能一直无法解除。
+            with self._state_lock:
+                near, clr, drop = self._near, self._clearance, self._floor_safe[3]
+                defer_pivot = self._near_defer_pivot
+            self._update_avoid_stop(
+                tick, c, v_cur=float(np.hypot(*self.dr._v)) if c.local_avoid else 0.0,
+                cur_xy=here, clearance=clr, near=near, steep_drop=drop, defer_pivot=defer_pivot,
+            )
+            if self._send_safe_forward(0.35, follow_clearance=sd + 0.5):
                 with self._nav_lock:
-                    self._last_step = {
-                        "state": "follow_facing",
-                        "reason": f"{fg['tag']}:bbox_angle",
-                        "forward": 0.0,
-                        "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
-                    }
-                return True
-            dc = float(clr[0])
-            if dc >= sd + 0.5 and dc < 9.0:
-                self._moving = True
-                self._send_move(0.35, c.move_hold_ms)
-                with self._nav_lock:
-                    self._last_step = {
-                        "state": "follow_creep",
-                        "reason": f"{fg['tag']}:bbox_angle",
-                        "forward": 0.35,
-                        "turn_rate": 0.0,
-                    }
-                return True
-            self._halt()
+                    if self._follow_goal is fg:
+                        self._last_step = {
+                            "state": "follow_creep", "reason": f"{fg['tag']}:bbox_angle",
+                            "forward": 0.35, "turn_rate": 0.0,
+                        }
             return True
 
         # ---- 视野里暂时看不到目标：先追到最后已知 3D 点，再沿离屏方向扫视找回 ----
         lost_for = max(0.0, tick - float(fg.get("last_seen_at") or tick))
         if lost_for >= ml:
-            fg["state"] = "lost"
-            with self._nav_lock:
-                self.session.cancel()
-                self._last_step = {
-                    "state": "player_lost",
-                    "reason": "lost_timeout",
-                    "forward": 0.0,
-                    "turn_rate": 0.0,
-                }
-                self._follow_goal = None
-            self._halt()
-            self._emit_nav_event("player_lost", {
-                "target": fg["tag"], "reason": "lost_timeout", "lost_s": round(lost_for, 1),
-            })
-            return True
+            return self._finish_follow_lost(fg, "lost_timeout", lost_for)
 
         if st != "scanning" and last_xy is not None and here is not None:
             d_last = math.hypot(last_xy[0] - here[0], last_xy[1] - here[1])
@@ -6207,32 +6215,20 @@ class OnlineNavigator:
                 self.session.cancel()
         accum = float(fg.get("scan_accum_deg") or 0.0)
         if accum >= 360.0:
-            fg["state"] = "lost"
-            with self._nav_lock:
-                self._last_step = {
-                    "state": "player_lost",
-                    "reason": "scan_exhausted",
-                    "forward": 0.0,
-                    "turn_rate": 0.0,
-                }
-                self._follow_goal = None
-            self._halt()
-            self._emit_nav_event("player_lost", {
-                "target": fg["tag"], "reason": "scan_exhausted", "lost_s": round(lost_for, 1),
-            })
-            return True
+            return self._finish_follow_lost(fg, "scan_exhausted", lost_for)
         step_deg = float(fg.get("scan_dir") or 1.0) * (40.0 / c.control_hz)
         fg["scan_accum_deg"] = accum + abs(step_deg)
-        self._moving = True
-        self._send_turn(step_deg)
+        return self._follow_turn(step_deg, str(fg["tag"]), state="follow_scanning", lost_s=round(lost_for, 1))
+
+    def _finish_follow_lost(self, fg: dict[str, Any], reason: str, lost_for: float) -> bool:
         with self._nav_lock:
-            self._last_step = {
-                "state": "follow_scanning",
-                "reason": str(fg["tag"]),
-                "forward": 0.0,
-                "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
-                "lost_s": round(lost_for, 1),
-            }
+            fg["state"] = "lost"
+            if self.session.mode != "idle":
+                self.session.cancel()
+            self._last_step = {"state": "player_lost", "reason": reason, "forward": 0.0, "turn_rate": 0.0}
+            self._follow_goal = None
+        self._emit_nav_event("player_lost", {"target": fg["tag"], "reason": reason, "lost_s": round(lost_for, 1)})
+        self._halt()
         return True
 
     def resolve_som_mark(self, mark: str) -> dict[str, Any] | None:
@@ -7157,7 +7153,6 @@ class OnlineNavigator:
         est: Mapping[str, Any],
         near_eff: bool,
         steep_drop: bool,
-        clr: tuple[float, float, float],
         goal_err_rad: float | None,
         map_speed_cap_mps: float | None = None,
     ) -> NavLocomotionSnapshot:
@@ -7167,6 +7162,9 @@ class OnlineNavigator:
             pose_at = self._pose_at
             stereo_at = self._stereo_at
             near_raw = bool(self._near)
+            # 规划期间双目可能更新。时间戳、净空和陡降取自同一次读取，保留本拍已触发的急停。
+            clr = self._clearance
+            steep_drop = steep_drop or bool(self._floor_safe[3])
             falling = bool(self._fall_active)
             map_yaw_rev = int(self._map_yaw_rev)
             map_shift_rev = int(self._map_shift_rev)
