@@ -710,7 +710,7 @@ OSC 接收器保存每个 `VelocityX/Z` 样本的接收单调时间，光流处�
 2. **回退 `torch.compile`**（XPU 或已装 Triton 的 CUDA）：无 `.pt2`、元数据过期/失配、加载失败或设了 `NEKO_LAS_AOTI=0` 时走
    编译路径（XPU 热缓存约 126–292 s，需要 MSVC `cl` 等构建环境；`_las2_env()` 会自动找 vcvars64）。
    CUDA 缺少 Triton（Windows 为 `triton-windows`、Linux 为 `triton`）时会跳过 `torch.compile`，直接使用 **eager**。
-3. 编译失败退 **eager**（慢但结果相同）；缺少 `.venv_las`/XPU/权重或其它 LAS2 启动失败则**退回 SGBM**，
+3. 编译失败退 **eager**（慢但结果相同）；缺少 `.venv_las` 或权重、同时缺少可用 CUDA 与 XPU 设备，或其它 LAS2 启动失败则**退回 SGBM**，
    后端保持可用。
 
 **构建加速包（按需，约 10–15 分钟）**：在 `/navmesh` 页面点“编译加速包”，或调用
@@ -755,7 +755,7 @@ stereo_backend = "sgbm"     # 直接禁用 LAS2，走 CPU SGBM
 | CUDA 或 XPU 设备可用 | 同上 |
 | `las_ckpt/LAS2_M.pth` | 同上 |
 | 匹配的 `.pt2` 缓存 | 缺失/失配/加载失败 → XPU 或已装 Triton 的 CUDA 回退 `torch.compile` |
-| CUDA 环境下的 `triton`（Windows 为 `triton-windows`） | 跳过 `torch.compile`，直接使用 eager（慢但结果同） |
+| CUDA 环境下的 `triton`（Windows 为 `triton-windows`） | 无可用 `.pt2`、需回退 PyTorch 模型时跳过 `torch.compile`，直接使用 eager（慢但结果同）；命中 `.pt2` 仍优先运行 `.pt2` |
 | AOTI 构建所需的工具链（XPU：Windows 为 oneAPI，Linux 为 `icpx`/`g++`；CUDA：CUDA Toolkit + Windows 为 `clang-cl`/`triton-windows`，Linux 为 `g++`/`triton`） | 不能新编 `.pt2`；已有 `.pt2` 的运行时加载不需要它 |
 | `torch.compile` 所需的 MSVC `cl`（vcvars64） | compile 失败 → eager（慢但结果同）；`_las2_env()` 会自动找 vcvars64 |
 | `PYTHONUTF8=1` | `_las2_env()` 自动补，避免 inductor 用 gbk 解 cl 输出报 UnicodeDecodeError |
