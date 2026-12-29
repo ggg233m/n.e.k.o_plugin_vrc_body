@@ -416,8 +416,13 @@ class _MapObservation:
         budget = max(0.8, 2.0 * kf_dist_m)
         if not (math.isfinite(age) and math.isfinite(moved) and age > 0.6 and moved > budget):
             return None
-        # 把下一段同等延迟内的行程压回预算，保留缓行能力，决不抬高本来更低的速度。
-        return max(0.55, budget / age)
+        # 把下一段同等延迟内的行程压回预算，保留缓行能力，决不抬高本来更低的速度；
+        # 刚越过里程预算的前 0.18 m 线性斜坡切入，消除单拍关键帧边界上的巡航阶跃顿挫。
+        raw_cap = max(0.55, budget / age)
+        ramp_frac = min(1.0, (moved - budget) / 0.18)
+        if ramp_frac >= 1.0:
+            return raw_cap
+        return raw_cap + (1.0 - ramp_frac) * max(0.0, 1.25 - raw_cap)
 
 
 class KeyframePolicy:
@@ -2513,6 +2518,8 @@ class OnlineNavigator:
         self._self_occlusion_filtered_frames: int = 0
         self._self_whip_frames: int = 0
         self._self_whip_since: float | None = None
+        self._self_side_whip_frames: int = 0
+        self._self_side_whip_since: float | None = None
         self._floor_safe: tuple[bool, int, int, bool] = (False, 0, 0, False)
         self._stereo_pts_snap: tuple[float, np.ndarray, tuple[float, float, float, int, int]] | None = None
         self._person_bboxes_fn: Callable[[], list[tuple[float, float, float, float]]] | None = getattr(self, "_person_bboxes_fn", None)
@@ -7438,16 +7445,24 @@ class OnlineNavigator:
                     if forward > narrow_cap:
                         forward = max(walk_floor, narrow_cap)
                         step_info["avoid_narrow"] = True
-                # 2.0 m 内或窄通道内：用 EMA 平滑后的左右余隙差轻柔居中，避免深度噪声引发摆头
+                # 2.0 m 内或真正贴身（<0.62 m）窄侧距内：用较平缓的 EMA 居中，
+                # 避免单帧侧向毛刺（旧 0.45 权重 1 帧即冲过 0.30 触发急躲）或 0.7–0.95 m 远的路边家具引发无故左右闪避。
                 narrow = (dl < 1.2 and dr < 1.2)
                 side_min = min(dl, dr)
-                diff_thr = 0.22 if narrow else 0.30
-                if (dc < 2.0 or side_min < 0.95) and abs(dl - dr) > diff_thr:
-                    closeness = float(np.clip((2.0 - min(dc, side_min + 0.65)) / 1.35, 0.2, 1.0))
+                diff_thr = 0.24 if narrow else 0.35
+                front_open = (dc >= 2.0)
+                side_trigger_m = 0.62 if front_open else 0.95
+                if (dc < 2.0 or side_min < side_trigger_m) and abs(dl - dr) > diff_thr:
+                    if front_open:
+                        closeness = float(np.clip((side_trigger_m - side_min) / max(0.25, side_trigger_m - 0.18), 0.0, 0.85))
+                        bias_gain = 0.55
+                    else:
+                        closeness = float(np.clip((2.0 - min(dc, side_min + 0.65)) / 1.35, 0.2, 1.0))
+                        bias_gain = 0.75
                     raw_bias = float(np.clip((dl - dr) / 1.00, -1.0, 1.0)) * closeness
-                    self._avoid_bias_ema = 0.55 * self._avoid_bias_ema + 0.45 * raw_bias
-                    max_tr = math.radians(95.0)
-                    turn_rate = float(np.clip(turn_rate + self._avoid_bias_ema * 0.95, -max_tr, max_tr))
+                    self._avoid_bias_ema = 0.72 * self._avoid_bias_ema + 0.28 * raw_bias
+                    max_tr = math.radians(65.0)
+                    turn_rate = float(np.clip(turn_rate + self._avoid_bias_ema * bias_gain, -max_tr, max_tr))
                     step_info["avoid_turn"] = round(turn_rate, 3)
                 else:
                     self._avoid_bias_ema *= 0.5
@@ -10634,14 +10649,25 @@ class OnlineNavigator:
         """
         c = self.cfg
         dc_raw = float(raw_clr[0]) if len(raw_clr) > 0 else 9.9
+        dl_raw = float(raw_clr[1]) if len(raw_clr) > 1 else 9.9
+        dr_raw = float(raw_clr[2]) if len(raw_clr) > 2 else 9.9
         with self._state_lock:
             prev_near_pre = bool(self._near)
             prev_dc_pre = float(self._clearance[0]) if len(self._clearance) > 0 else 9.9
+            prev_dl_pre = float(self._clearance[1]) if len(self._clearance) > 1 else 9.9
+            prev_dr_pre = float(self._clearance[2]) if len(self._clearance) > 2 else 9.9
         # 自身贴镜穿模过滤（发丝/贝雷帽檐/底边衣领/转身甩发糊镜/极小高分噪点）：
         # 仅在 >=0.28 m 真实障碍区无足够实体点时触发，并按剔除贴镜自遮挡点后的剩余点云重新计算
         # near_obstacle 与 local_clearance——若发丝背后确有真墙/家具（如 0.55 m），仍 0 ms 照常急停。
         self_occ_reason: str | None = None
-        coords_full = _corridor_coords(pts_eff, r_ob, self._cam_h, scale) if (raw_near or dc_raw < 0.65) else None
+        side_occ_reasons: list[str] = []
+        img_h = int(left_img.shape[0]) if hasattr(left_img, "shape") and len(left_img.shape) >= 2 else 0
+        img_size = int(getattr(left_img, "size", 0) or 0)
+        info_i = self._sensor_info or {}
+        fx_i, cy_i = info_i.get("fx"), info_i.get("cy")
+        head_pitch_deg_f = math.degrees(math.asin(max(-1.0, min(1.0, float(r_ob[2, 0])))))
+        need_coords = bool(raw_near or dc_raw < 0.65 or min(dl_raw, dr_raw) < 0.50)
+        coords_full = _corridor_coords(pts_eff, r_ob, self._cam_h, scale) if need_coords else None
         hit_mask: np.ndarray | None = None
         if coords_full is not None and (raw_near or dc_raw < 0.65):
             along_f, across_f, h_f = coords_full
@@ -10657,47 +10683,82 @@ class OnlineNavigator:
                 za_f = along_f[hit_mask]
                 ha_f = h_f[hit_mask]
                 ca_f = across_f[hit_mask]
-                n_real_far = int(np.count_nonzero(za_f >= 0.28))
                 z_p05, z_p50, z_p95 = (float(v) for v in np.percentile(za_f, (5, 50, 95)))
                 h_p05, h_p50, h_p95 = (float(v) for v in np.percentile(ha_f, (5, 50, 95)))
                 c_p05, c_p50, c_p95 = (float(v) for v in np.percentile(ca_f, (5, 50, 95)))
-                h_span = h_p95 - h_p05
-                c_span = c_p95 - c_p05
-                img_h = int(left_img.shape[0]) if hasattr(left_img, "shape") and len(left_img.shape) >= 2 else 0
-                img_size = int(getattr(left_img, "size", 0) or 0)
-                info_i = self._sensor_info or {}
-                fx_i, cy_i = info_i.get("fx"), info_i.get("cy")
                 bottom_frac = 0.0
-                head_pitch_deg_f = math.degrees(math.asin(max(-1.0, min(1.0, float(r_ob[2, 0])))))
-                if (
-                    img_h >= 200
-                    and isinstance(fx_i, (int, float)) and isinstance(cy_i, (int, float))
-                    and math.isfinite(float(fx_i)) and math.isfinite(float(cy_i))
-                ):
-                    xyz_h = pts_eff[hit_mask]
-                    valid_x = xyz_h[:, 0] > 1e-4
-                    if np.any(valid_x):
-                        v_px = float(cy_i) - xyz_h[valid_x, 2] * (float(fx_i) / xyz_h[valid_x, 0])
-                        bottom_frac = float(np.mean(v_px >= (0.78 * float(img_h))))
-                if n_real_far < int(c.stop_min_pts):
-                    # 1) 脸侧眼平/帽檐薄条发丝（|across|>=0.13m 且水平窄条 <0.18m、垂直薄条 <0.24m；
-                    #    正前方居中 |across|<0.13m 仍保留给 eye_level_cluster 0 ms 急停）
-                    if z_p50 < 0.28 and abs(c_p50) >= 0.13 and c_span < 0.18 and (
-                        (h_span < 0.24 and h_p05 > float(self._cam_h) - 0.35)
-                        or (h_p50 > float(self._cam_h) - 0.08 and h_span < 0.28)
+                # 自身遮挡的几何只统计贴镜近簇（<0.40 m）；远于 0.40 m 的点必须保留给真墙/家具复检。
+                # 旧逻辑要求 >=0.28 m 的远点少于 40 才允许分类，衣服/头发一宽就绕过所有自遮挡规则。
+                hit_idx = np.flatnonzero(hit_mask)
+                near_idx = hit_idx[along_f[hit_idx] < 0.40]
+                n_near = int(len(near_idx))
+                if n_near > 0:
+                    za_n = along_f[near_idx]
+                    ha_n = h_f[near_idx]
+                    ca_n = across_f[near_idx]
+                    z_n50 = float(np.percentile(za_n, 50))
+                    z_n95 = float(np.percentile(za_n, 95))
+                    h_n05, h_n50, h_n95 = (float(v) for v in np.percentile(ha_n, (5, 50, 95)))
+                    c_n05, c_n50, c_n95 = (float(v) for v in np.percentile(ca_n, (5, 50, 95)))
+                    h_n_span = h_n95 - h_n05
+                    c_n_span = c_n95 - c_n05
+                    above_eye = ha_n >= (float(self._cam_h) + 0.02)
+                    n_above = int(np.count_nonzero(above_eye))
+                    wall_span_above = 0.0
+                    if n_above >= int(c.stop_min_pts):
+                        wall_span_above = float(np.percentile(ca_n[above_eye], 95) - np.percentile(ca_n[above_eye], 5))
+                    wall_above_broad = bool(n_above >= int(c.stop_min_pts) and wall_span_above >= 0.18)
+                    if (
+                        img_h >= 200
+                        and isinstance(fx_i, (int, float)) and isinstance(cy_i, (int, float))
+                        and math.isfinite(float(fx_i)) and math.isfinite(float(cy_i))
+                    ):
+                        xyz_h = pts_eff[near_idx]
+                        valid_x = xyz_h[:, 0] > 1e-4
+                        if np.any(valid_x):
+                            v_px = float(cy_i) - xyz_h[valid_x, 2] * (float(fx_i) / xyz_h[valid_x, 0])
+                            bottom_frac = float(np.mean(v_px >= (0.78 * float(img_h))))
+                    # 1) 自身头部附件：贴镜、围绕眼平、垂直/横向跨度有限的宽条也归为自遮挡。
+                    #    旧规则要求 |across_p50|>=0.13 且 c_span<0.18，居中的刘海/帽檐/长鬓发全部漏掉。
+                    if (
+                        n_near >= int(c.stop_min_pts)
+                        and z_n50 < 0.30
+                        and h_n_span < 0.32
+                        and c_n_span < 0.42
+                        and h_n05 > float(self._cam_h) - 0.35
+                        # 正中间 |across|<0.13m 只有在整簇高于眼平时才按帽檐/发丝剔除；
+                        # 眼平正中的真实遮挡仍保留 0ms 急停。
+                        and (abs(c_n50) >= 0.13 or h_n05 > float(self._cam_h) + 0.04)
                     ):
                         self_occ_reason = "self_hair_cluster"
-                    # 2) 平视时画面最底 22% 边缘衣领/领结/胸口条带（< 0.34 m 且严格低于眼平，低头俯视时不触发）
+                    # 2) 自己躯干/衣服/手臂残点：贴镜、低于眼平、竖向是人体局部高度而非通高墙，
+                    #    且本帧确实被自身手/臂/躯干胶囊剔过大量点；若近场眼平以上已有横向连续的
+                    #    真墙（wall_above_broad），绝不套用本规则。
                     elif (
-                        z_p50 < 0.34
+                        n_near >= max(120, int(c.stop_min_pts))
+                        and z_n50 < 0.34
+                        and h_n95 < float(self._cam_h) - 0.04
+                        and h_n_span < 0.78
+                        and bottom_frac >= 0.35
+                        # 自身被剔点数必须至少与残余近点同量级：手/臂/躯干胶囊已经证明画面主体是自身；
+                        # 只有少量手部剔除、其余全是真实矮桌/墙面时不能启用该分支。
+                        and int(self_culled) >= max(int(c.stop_min_pts), n_near)
+                        and not wall_above_broad
+                    ):
+                        self_occ_reason = "self_body_occlusion"
+                    # 3) 平视时画面最底衣领/领结/胸口条带（保留原更保守分支）。
+                    elif (
+                        z_n50 < 0.34
                         and head_pitch_deg_f > -18.0
                         and bottom_frac >= 0.85
-                        and h_p95 < float(self._cam_h) - 0.08
+                        and h_n95 < float(self._cam_h) - 0.08
+                        and c_n_span < 0.22
+                        and not wall_above_broad
                     ):
                         self_occ_reason = "self_bottom_collar"
-                    # 3) 转身中 PhysBones 甩发糊镜（< 0.22 m 贴眼，|yaw_rate|>=40°/s，上一帧开阔，封顶 <=4 帧/0.45 s）
+                    # 4) 转身中 PhysBones 甩发糊镜（< 0.22 m 贴眼，|yaw_rate|>=40°/s，上一帧开阔，封顶 <=4 帧/0.45 s）
                     elif (
-                        z_p50 < 0.22
+                        z_n50 < 0.22
                         and abs(float(self._last_yaw_rate_dps)) >= 40.0
                         and (
                             (self._self_whip_frames == 0 and not prev_near_pre and prev_dc_pre >= 0.85)
@@ -10710,7 +10771,7 @@ class OnlineNavigator:
                         )
                     ):
                         self_occ_reason = "self_turn_hair_whip"
-                    # 4) 高分双目极稀疏噪点（>=10 万像素画面内 <140 点且全在 <0.32 m 或前方净空 >=0.70 m）
+                    # 5) 高分双目极稀疏噪点（>=10 万像素画面内 <140 点且全在 <0.32 m 或前方净空 >=0.70 m）
                     elif img_size >= 100_000 and raw_pts < 140 and (dc_raw >= 0.70 or z_p95 < 0.32):
                         self_occ_reason = "sparse_near_speck"
         if self_occ_reason == "self_turn_hair_whip":
@@ -10721,28 +10782,169 @@ class OnlineNavigator:
             self._self_whip_frames = 0
             self._self_whip_since = None
 
+        pts_cur = pts_eff
+        coords_cur = coords_full
+        filtered_this_frame = False
         if self_occ_reason is not None and hit_mask is not None and coords_full is not None:
-            along_f, _, _ = coords_full
-            strip_mask = hit_mask if self_occ_reason == "sparse_near_speck" else (hit_mask & (along_f < 0.34))
-            pts_rem = pts_eff[~strip_mask]
+            along_f, across_f, h_f = coords_full
+            # 命中中前自遮挡时，同步剥离同一高度带、肩宽内（|across|<0.55 m）的贴镜侧向延伸残点，
+            # 防止只删了 ±0.26 m 却把发丝/肩袖残端留在 dl/dr（0.14–0.34 m）引发 local_avoid 猛向另一侧闪躲。
+            if self_occ_reason == "sparse_near_speck":
+                strip_mask = hit_mask
+            elif self_occ_reason == "self_hair_cluster":
+                strip_mask = (hit_mask & (along_f < 0.40)) | (
+                    (along_f > 0.0) & (along_f < 0.36) & (np.abs(across_f) < 0.55)
+                    & (h_f > float(self._cam_h) - 0.38) & (h_f < float(c.mapper.obst_top_m))
+                )
+            elif self_occ_reason in ("self_body_occlusion", "self_bottom_collar"):
+                strip_mask = (hit_mask & (along_f < 0.40)) | (
+                    (along_f > 0.0) & (along_f < 0.40) & (np.abs(across_f) < 0.55)
+                    & (h_f > float(c.mapper.ground_tol_m)) & (h_f < float(self._cam_h) - 0.04)
+                )
+            elif self_occ_reason == "self_turn_hair_whip":
+                strip_mask = (hit_mask & (along_f < 0.40)) | (
+                    (along_f > 0.0) & (along_f < 0.34) & (np.abs(across_f) < 0.55)
+                    & (h_f > float(c.mapper.ground_tol_m)) & (h_f < float(c.mapper.obst_top_m))
+                )
+            else:
+                strip_mask = hit_mask & (along_f < 0.40)
+            keep_m = ~strip_mask
+            pts_cur = pts_eff[keep_m]
+            coords_cur = (along_f[keep_m], across_f[keep_m], h_f[keep_m])
             raw_near, raw_pts = near_obstacle(
-                pts_rem, r_ob, cam_h=self._cam_h, scale=scale, ahead_m=float(c.stop_ahead_m),
+                pts_cur, r_ob, cam_h=self._cam_h, scale=scale, ahead_m=float(c.stop_ahead_m),
                 half_width_m=stop_hw, ground_tol_m=float(c.mapper.ground_tol_m),
                 top_m=float(c.mapper.obst_top_m), min_pts=int(c.stop_min_pts),
+                _coords=coords_cur,
             )
             raw_clr = local_clearance(
-                pts_rem, r_ob, cam_h=self._cam_h, scale=scale,
+                pts_cur, r_ob, cam_h=self._cam_h, scale=scale,
                 ground_tol_m=float(c.mapper.ground_tol_m), top_m=float(c.mapper.obst_top_m),
                 center_half_w_m=stop_hw,
             )
             dc_raw = float(raw_clr[0]) if len(raw_clr) > 0 else 9.9
+            dl_raw = float(raw_clr[1]) if len(raw_clr) > 1 else 9.9
+            dr_raw = float(raw_clr[2]) if len(raw_clr) > 2 else 9.9
+            filtered_this_frame = True
+
+        # 左右走廊独立贴镜自遮挡/飞噪过滤（仅修正 local_clearance 的 dl/dr，绝不改动中前 near_obstacle 急停）：
+        # 覆盖“正前 dc=2.8 m 开阔，但一缕侧发/衣领/摆臂/高分极稀疏飞噪扫入 |across|∈(0.22,0.55] 把 dl 或 dr 砸成 0.14 m”的场景。
+        side_whip_used = False
+        if coords_cur is not None and len(pts_cur) > 0 and min(dl_raw, dr_raw) < 0.50:
+            along_s, across_s, h_s = coords_cur
+            side_in = max(0.18, float(stop_hw) - 0.04)
+            side_strip_mask = np.zeros(len(pts_cur), dtype=bool)
+            for side_name, side_clr, prev_side_clr in (("left", dl_raw, prev_dl_pre), ("right", dr_raw, prev_dr_pre)):
+                if side_clr >= 0.50:
+                    continue
+                if side_name == "left":
+                    lat_m = (across_s > side_in) & (across_s <= 1.05)
+                else:
+                    lat_m = (across_s < -side_in) & (across_s >= -1.05)
+                side_near_m = (
+                    (along_s > 0.02)
+                    & (along_s < 0.42)
+                    & lat_m
+                    & (h_s > float(c.mapper.ground_tol_m))
+                    & (h_s < float(c.mapper.obst_top_m))
+                )
+                s_idx = np.flatnonzero(side_near_m)
+                n_s = int(len(s_idx))
+                if n_s == 0:
+                    continue
+                za_s = along_s[s_idx]
+                ha_s = h_s[s_idx]
+                ca_s = across_s[s_idx]
+                z_s50 = float(np.percentile(za_s, 50))
+                h_s05, h_s95 = (float(v) for v in np.percentile(ha_s, (5, 95)))
+                c_s05, c_s50, c_s95 = (float(v) for v in np.percentile(ca_s, (5, 50, 95)))
+                h_s_span = h_s95 - h_s05
+                c_s_span = c_s95 - c_s05
+                n_s_above = int(np.count_nonzero(ha_s >= (float(self._cam_h) + 0.02)))
+                n_s_below_chest = int(np.count_nonzero(ha_s <= (float(self._cam_h) - 0.50)))
+                side_full_wall = bool(n_s_above >= int(c.stop_min_pts) and n_s_below_chest >= 60)
+                side_bottom_frac = 0.0
+                if (
+                    img_h >= 200
+                    and isinstance(fx_i, (int, float)) and isinstance(cy_i, (int, float))
+                    and math.isfinite(float(fx_i)) and math.isfinite(float(cy_i))
+                ):
+                    xyz_s = pts_cur[s_idx]
+                    valid_sx = xyz_s[:, 0] > 1e-4
+                    if np.any(valid_sx):
+                        v_spx = float(cy_i) - xyz_s[valid_sx, 2] * (float(fx_i) / xyz_s[valid_sx, 0])
+                        side_bottom_frac = float(np.mean(v_spx >= (0.78 * float(img_h))))
+                s_reason: str | None = None
+                if img_size >= 100_000 and n_s < 180:
+                    s_reason = "side_sparse_speck"
+                elif not side_full_wall and abs(c_s50) < 0.55:
+                    if (
+                        z_s50 < 0.32
+                        and h_s_span < 0.36
+                        and c_s_span < 0.32
+                        and h_s05 > float(self._cam_h) - 0.35
+                        and n_s_below_chest < 60
+                    ):
+                        s_reason = "side_self_hair"
+                    elif (
+                        z_s50 < 0.36
+                        and h_s95 < float(self._cam_h) - 0.04
+                        and n_s_above < int(c.stop_min_pts)
+                        and (
+                            (head_pitch_deg_f > -18.0 and side_bottom_frac >= 0.72 and h_s_span < 0.45 and c_s_span < 0.32)
+                            or (int(self_culled) >= max(int(c.stop_min_pts), n_s // 2) and h_s_span < 0.78)
+                        )
+                    ):
+                        s_reason = "side_self_body"
+                    elif (
+                        z_s50 < 0.26
+                        and abs(float(self._last_yaw_rate_dps)) >= 40.0
+                        and (
+                            (self._self_side_whip_frames == 0 and prev_side_clr >= 0.85)
+                            or (
+                                self._self_side_whip_frames > 0
+                                and self._self_side_whip_frames < 4
+                                and self._self_side_whip_since is not None
+                                and (tick - self._self_side_whip_since) < 0.45
+                            )
+                        )
+                    ):
+                        s_reason = "side_turn_hair_whip"
+                        side_whip_used = True
+                if s_reason is not None:
+                    side_occ_reasons.append(f"{side_name}:{s_reason}")
+                    if s_reason == "side_sparse_speck":
+                        side_strip_mask |= side_near_m
+                    else:
+                        side_strip_mask |= (side_near_m & (np.abs(across_s) < 0.55))
+            if np.any(side_strip_mask):
+                pts_side_rem = pts_cur[~side_strip_mask]
+                side_clr_new = local_clearance(
+                    pts_side_rem, r_ob, cam_h=self._cam_h, scale=scale,
+                    ground_tol_m=float(c.mapper.ground_tol_m), top_m=float(c.mapper.obst_top_m),
+                    center_half_w_m=stop_hw,
+                )
+                # 仅更新左右侧净空，保留中前 dc_raw / raw_near 严格不变
+                raw_clr = (float(raw_clr[0]), float(side_clr_new[1]), float(side_clr_new[2]))
+                dl_raw, dr_raw = raw_clr[1], raw_clr[2]
+                filtered_this_frame = True
+
+        if side_whip_used:
+            if self._self_side_whip_frames == 0:
+                self._self_side_whip_since = tick
+            self._self_side_whip_frames += 1
+        elif min(dl_raw, dr_raw) >= 0.65:
+            self._self_side_whip_frames = 0
+            self._self_side_whip_since = None
+
+        if filtered_this_frame:
             with self._state_lock:
                 self._self_occlusion_filtered_frames += 1
 
         # 仅把集中在相机附近的近距点标成待确认，绝不据此丢点、放行平移或屏蔽陡降。
         # 新的一次遮挡立即采样，避免沿用前一次障碍的分类。
         start_near = raw_near and self._near_eye_since is None and not self._near
-        if (raw_near or dc_raw < 0.35 or self_occ_reason is not None) and (start_near or tick - self._near_diag_last_t >= 0.18):
+        if (raw_near or dc_raw < 0.35 or self_occ_reason is not None or bool(side_occ_reasons)) and (start_near or tick - self._near_diag_last_t >= 0.18):
             self._near_diag_last_t = tick
             try:
                 lg, rg = _gray_pair(left_img, right_img)
@@ -10756,12 +10958,14 @@ class OnlineNavigator:
                 "raw_clr": [round(float(v), 3) for v in raw_clr[:3]],
                 "lr_ok": bool(lr_ok),
                 "lr_ncc": round(float(lr_ncc), 3),
-                "head_pitch_deg": round(math.degrees(math.asin(max(-1.0, min(1.0, float(r_ob[2, 0]))))), 1),
+                "head_pitch_deg": round(head_pitch_deg_f, 1),
                 "yaw_rate_dps": round(float(self._last_yaw_rate_dps), 1),
                 "self_hand_culled_pts": int(self_culled),
             }
             if self_occ_reason is not None:
                 diag["self_occlusion_filtered"] = self_occ_reason
+            if side_occ_reasons:
+                diag["side_self_occlusion_filtered"] = side_occ_reasons
             coords = coords_full if coords_full is not None else _corridor_coords(pts_eff, r_ob, self._cam_h, scale)
             eye_level = False
             if coords is not None:

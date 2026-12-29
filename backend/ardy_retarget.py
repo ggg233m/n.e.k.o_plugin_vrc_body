@@ -629,7 +629,13 @@ def interpolate_frame_linear(a: FrameState, b: FrameState, alpha: float) -> Fram
             for k in ca.finger_bends
         }
         controllers[name] = ControllerState(finger_bends=bends)
-    return FrameState(devices=devices, controllers=controllers)
+    return FrameState(
+        devices=devices, controllers=controllers, in_place=b.in_place,
+        root_offset_xz=(
+            a.root_offset_xz[0] + (b.root_offset_xz[0] - a.root_offset_xz[0]) * t,
+            a.root_offset_xz[1] + (b.root_offset_xz[1] - a.root_offset_xz[1]) * t,
+        ),
+    )
 
 
 def crossfade_frames(prev: FrameState, curr: FrameState, progress: float) -> FrameState:
@@ -657,7 +663,11 @@ def rotate_frame_yaw(frame: FrameState, yaw_rad: float) -> FrameState:
         name: ControllerState(finger_bends=dict(ctrl.finger_bends))
         for name, ctrl in frame.controllers.items()
     }
-    return FrameState(devices=devices, controllers=controllers)
+    rx, rz = frame.root_offset_xz
+    return FrameState(
+        devices=devices, controllers=controllers, in_place=frame.in_place,
+        root_offset_xz=(rx * cos_y + rz * sin_y, rz * cos_y - rx * sin_y),
+    )
 
 
 def sample_chunk_at(frames: Sequence[FrameState], elapsed_s: float, fps: float = 20.0) -> FrameState:
@@ -838,6 +848,17 @@ class ArdyRetargeter:
             "left_foot": joints_27[_IDX_LEFT_FOOT],
             "right_foot": joints_27[_IDX_RIGHT_FOOT],
         }
+
+    def aligned_anchor(
+        self, heading: float, origin: tuple[float, float], yaw: float, shift: tuple[float, float],
+    ) -> tuple[float, tuple[float, float]]:
+        """将落脚时整副骨架的局部变换折回模型参考系。逐脚修正留在原段。"""
+        angle = heading - yaw
+        c, s = math.cos(angle), math.sin(angle)
+        x, z = shift
+        # 局部位置为 -R(-angle) (p - origin) * scale，反算平移要用骨架比例。
+        return angle, (origin[0] + (c*x + s*z) / self._scale,
+                       origin[1] + (c*z - s*x) / self._scale)
 
     def _clamp_position(self, pos: np.ndarray) -> Vec3:
         # 水平面采用旋转不变的圆形包络（sqrt(x^2 + z^2) <= max_abs），
@@ -1061,15 +1082,10 @@ class ArdyRetargeter:
             start_origin_xz = frame0_xz.copy()
         origin_err = frame0_xz - start_origin_xz
         origin_err_dist = math.hypot(float(origin_err[0]), float(origin_err[2]))
-        if navigation_settle and idle_roomscale:
-            # 待机落脚保留导航末帧已占用的局部空间（不主动拉回拖滑双脚），封顶在 _NAVIGATION_SETTLE_MAX_RADIUS_M。
+        if navigation_settle and (idle_roomscale or turning_roomscale):
+            # 保留已占用的局部空间，不能因为连续转身不断放宽总半径。
             recenter_thresh_m = math.inf
             roomscale_radius_m = max(origin_err_dist, _NAVIGATION_SETTLE_MAX_RADIUS_M)
-        elif navigation_settle and turning_roomscale:
-            # 原地转身保留入段偏心（0 mm 切入无拖脚），同时收紧转身外扩包络至 0.16 m（原 0.32 m），
-            # 配合 BodyScheduler 的 HMD 枢轴转向补偿，防止转身把偏心扩到 25–41 cm 甩飞。
-            recenter_thresh_m = math.inf
-            roomscale_radius_m = max(origin_err_dist, 0.16)
         if expressive_travel:
             roomscale_radius_m = max(roomscale_radius_m, origin_err_dist)
         if allow_roomscale_xz and origin_err_dist > recenter_thresh_m:
@@ -1277,14 +1293,28 @@ class ArdyRetargeter:
 
             if allow_roomscale_xz:
                 base_origin_t = start_origin_xz + origin_recenter * u
+                if turning_roomscale or idle_roomscale:
+                    # 入段已有的偏移留在局部坐标系里。反向旋转只作用于本段真实换重心和骨架。
+                    # 在限幅前移动原点，后续段从任何一帧分支都能直接继承同一坐标系。
+                    theta = align_theta - start_theta
+                    c, s = math.cos(theta), math.sin(theta)
+                    dx, dz = frame0_xz[0] - base_origin_t[0], frame0_xz[2] - base_origin_t[2]
+                    base_origin_t[0] = frame0_xz[0] - (c * dx + s * dz)
+                    base_origin_t[2] = frame0_xz[2] - (c * dz - s * dx)
+                    if turning_roomscale and navigation_settle:
+                        # 另限每段新增的平移，保留自然换脚，防止把过大的原地转身当作步行。
+                        sx, sz = root_positions[t, 0] - frame0_xz[0], root_positions[t, 2] - frame0_xz[2]
+                        shift = math.hypot(sx, sz)
+                        if shift > 0.16:
+                            base_origin_t[0] += sx * (1. - 0.16 / shift)
+                            base_origin_t[2] += sz * (1. - 0.16 / shift)
                 dx_w = float(root_positions[t, 0] - base_origin_t[0])
                 dz_w = float(root_positions[t, 2] - base_origin_t[2])
                 dist_w = math.hypot(dx_w, dz_w)
                 # 从大半径模式（如 expressive 0.75 m）切入小半径模式（idle 0.18 m）时，
                 # 包络半径随回中进度 u 平滑收敛，确保第 0 帧 0 mm 断崖。
                 eff_radius = max(
-                    roomscale_radius_m,
-                    origin_err_dist * (1.0 - u) + roomscale_radius_m * u,
+                    roomscale_radius_m, origin_err_dist * (1.0 - u) + roomscale_radius_m * u,
                 )
                 if dist_w > eff_radius and dist_w > 1e-9:
                     # 只分配越界部分，剩余位移留在身体坐标中。继承偏移不得产生额外速度。
@@ -1340,6 +1370,10 @@ class ArdyRetargeter:
             if out_anchors is not None:
                 out_anchors.append((align_theta, (float(root_xz_origin[0]), float(root_xz_origin[2]))))
             r_align = _r_align_matrix(align_theta)
+            root_play_pos = (r_align @ np.asarray((
+                float(root_positions[t, 0] - root_xz_origin[0]), 0.0,
+                float(root_positions[t, 2] - root_xz_origin[2]),
+            ), dtype=np.float64)) * self._scale
 
             anchors = self._extract_device_anchors_single(posed_joints[t], global_rots[t])
             for foot, offsets in support.items():
@@ -1390,6 +1424,7 @@ class ArdyRetargeter:
                         name: ControllerState(finger_bends=dict(bends_template))
                         for name in CONTROLLER_IDS
                     },
+                    root_offset_xz=(float(root_play_pos[0]), float(root_play_pos[2])),
                 )
             )
         return frames

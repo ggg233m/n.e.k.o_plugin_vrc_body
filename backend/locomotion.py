@@ -303,7 +303,20 @@ class NavLocomotionSnapshot:
         ]
         if not vals:
             return None
-        return max(0.0, min(vals)) if self.in_goal_tol else max(0.0, vals[0])
+        if self.in_goal_tol:
+            return max(0.0, min(vals))
+        # 路径末点被截短或横向偏离导致 remaining_path_m 提前归零（<0.20 m）但仍未进入 goal_tol_m 时，
+        # 按三角不等式回退到直距，防止停距帽提前归零引发永久 clamp_brake 锁死（原地干走）。
+        if (
+            self.remaining_path_m is not None
+            and self.direct_goal_dist_m is not None
+            and math.isfinite(float(self.remaining_path_m))
+            and math.isfinite(float(self.direct_goal_dist_m))
+            and float(self.remaining_path_m) < 0.20
+            and float(self.direct_goal_dist_m) > self.goal_tol_m
+        ):
+            return max(0.0, float(self.direct_goal_dist_m))
+        return max(0.0, vals[0])
 
 
 @dataclass(frozen=True)
@@ -856,8 +869,9 @@ class TurnProgressMonitor:
             if ardy.chunk_valid and ardy.regime == "turning":
                 same_dir_deg = max(0.0, math.degrees(ardy.yaw_delta_rad) * self.req_sign)
                 if same_dir_deg >= 0.6:
-                    step_mag = min(abs_err_deg, 11.5, same_dir_deg)
-                    spd = max(12.0, min(120.0, step_mag / 0.10))
+                    # 限幅单拍 8.0°（80°/s），防止 ARDY 转向尾段偶发 110°/s 突刺甩头，同时完整跟住 65-75°/s 正常转身。
+                    step_mag = min(abs_err_deg, 8.0, same_dir_deg)
+                    spd = max(12.0, min(80.0, step_mag / 0.10))
                     return self._compose_turn_command(
                         abs_err_deg=abs_err_deg,
                         desired_from_now_deg=step_mag,
@@ -1371,9 +1385,13 @@ class LocomotionController:
         self._last_axes: tuple[float, float] = (0.0, 0.0)
         self._last_approved_vel: tuple[float, float] = (0.0, 0.0)
         self._brake_started_at_s: float | None = None
+        self._clr_cap_mps: float | None = None
         self._short_step_started: bool = False
+        self._short_step_path_id: int = 0
         self._short_step_budget_m: float = 0.0
         self._short_step_consumed_m: float = 0.0
+        self._zero_clamp_since_s: float | None = None
+        self._zero_clamp_active: bool = False
         self._sustained_clamp_s: float = 0.0
         self._clamped_speed_ema: float = 0.0
         self._walk_yaw_drift_s: float = 0.0
@@ -1395,6 +1413,11 @@ class LocomotionController:
     @property
     def last_axes(self) -> tuple[float, float]:
         return self._last_axes
+
+    @property
+    def translation_clamped_zero(self) -> bool:
+        """控制器因停距/净空/等图/短步拦截持续把平移压成 0 时为 True（不含等待 ARDY 启动/转弯）。"""
+        return bool(self._zero_clamp_active)
 
     def set_vrc_max_speeds(self, fwd_max_mps: float, right_max_mps: float) -> None:
         if math.isfinite(fwd_max_mps) and fwd_max_mps > 0.2:
@@ -1430,9 +1453,13 @@ class LocomotionController:
         self._last_axes = (0.0, 0.0)
         self._last_approved_vel = (0.0, 0.0)
         self._brake_started_at_s = None
+        self._clr_cap_mps = None
         self._short_step_started = False
+        self._short_step_path_id = 0
         self._short_step_budget_m = 0.0
         self._short_step_consumed_m = 0.0
+        self._zero_clamp_since_s = None
+        self._zero_clamp_active = False
         self._sustained_clamp_s = 0.0
         self._clamped_speed_ema = 0.0
         self._walk_yaw_drift_s = 0.0
@@ -1525,7 +1552,21 @@ class LocomotionController:
             ),
         }
 
-    def _finish(self, decision: LocomotionDecision) -> LocomotionDecision:
+    def _finish(
+        self,
+        decision: LocomotionDecision,
+        *,
+        dt_s: float = 0.02,
+        blocked_at_zero: bool = False,
+    ) -> LocomotionDecision:
+        if blocked_at_zero:
+            if self._zero_clamp_since_s is None:
+                self._zero_clamp_since_s = decision.now_s
+            # 放宽到 0.40 s 真实连续时长再触发 ARDY 原地收脚停步，避免短暂擦障（0.15-0.25 s）反复诱发 idle->walk 重启顿挫。
+            self._zero_clamp_active = (decision.now_s - self._zero_clamp_since_s) >= 0.40 - 1e-6
+        else:
+            self._zero_clamp_since_s = None
+            self._zero_clamp_active = False
         self._last_axes = (decision.axis_vertical, decision.axis_horizontal)
         self._last_approved_vel = (decision.approved_v_fwd_mps, decision.approved_v_right_mps)
         self._last_decision = decision
@@ -1873,7 +1914,9 @@ class LocomotionController:
                     halt_turn=False,
                     intervention="turn_wait_ardy" if self.turn_monitor.active else "stop",
                     reasons=(nav.reason or "wait_map",),
-                )
+                ),
+                dt_s=dt,
+                blocked_at_zero=(not self.turn_monitor.active),
             )
 
         # 3) In-place turn check & continuous turn-progress guard (50 deg enter / 22 deg exit)
@@ -1957,7 +2000,9 @@ class LocomotionController:
                     axis_ttl_s=0.0,
                     intervention="stop",
                     reasons=(nav.stop_reason or "translation_not_allowed",),
-                )
+                ),
+                dt_s=dt,
+                blocked_at_zero=True,
             )
 
         rem_m = nav.effective_remaining_m()
@@ -1972,6 +2017,17 @@ class LocomotionController:
             and nav.goal_tol_m < dist_for_short <= 0.65
             and not nav.path_waypoints_usable
         )
+        # 离开短步区、切换新路径（含 explore 换新 frontier）或剩余距离重新拉远时，立刻清零短步预算，
+        # 杜绝旧短步预算归零后跨 frontier 永久把新目标锁死在 clamp_brake（原地干走路不前进）。
+        if self._short_step_started and (
+            not is_short_step_zone
+            or (nav.path_id > 0 and self._short_step_path_id > 0 and nav.path_id != self._short_step_path_id)
+            or (rem_m is not None and rem_m > 0.75)
+        ):
+            self._short_step_started = False
+            self._short_step_path_id = 0
+            self._short_step_budget_m = 0.0
+            self._short_step_consumed_m = 0.0
         if is_short_step_zone:
             if not nav.short_step_allowed:
                 return self._finish(
@@ -1991,10 +2047,13 @@ class LocomotionController:
                             or "short_path_unverified",
                         ),
                         remaining_budget_m=dist_for_short,
-                    )
+                    ),
+                    dt_s=dt,
+                    blocked_at_zero=True,
                 )
             if not self._short_step_started:
                 self._short_step_started = True
+                self._short_step_path_id = int(nav.path_id)
                 # Allow entering tolerance with bounded overshoot margin, no need to hit exact center
                 self._short_step_budget_m = max(0.0, float(rem_m if rem_m is not None else dist_for_short))
                 self._short_step_consumed_m = 0.0
@@ -2113,6 +2172,7 @@ class LocomotionController:
             budgets.append((clr_budget, "front_clearance"))
 
         tightest_budget: float | None = None
+        budget_zeroed = False
         if budgets:
             tightest_budget, budget_reason = min(budgets, key=lambda x: x[0])
             # Conservative physical stopping speed cap using calibrated L & a
@@ -2130,9 +2190,39 @@ class LocomotionController:
 
             # Check actual measured speed: if measured speed already needs entire budget to stop, brake now!
             meas_stop_d = stopping_distance_m(meas_spd, lat_eff, dec_eff, self.stop_model.safety_margin_m)
-            if meas_stop_d >= tightest_budget and tightest_budget < 1.2:
-                v_max_safe = 0.0
+            if budget_reason == "front_clearance":
+                # 前方净空减速采用比例平滑 + 瞬时下压/平滑抬升限幅（1.6 m/s²），
+                # 消除 dc=0.83..1.08 m 处因 0 迟滞阶跃导致的 10 Hz 0.00<->0.26 刹车抖动；
+                # 当 dc<=0.80 m（预算<=0.10 m）或实测停距超预算>=0.14 m 时仍立即归零硬刹。
+                excess_d = meas_stop_d - tightest_budget
+                if tightest_budget <= 0.10 or (excess_d >= 0.14 and tightest_budget < 1.2):
+                    v_max_safe = 0.0
+                elif excess_d > 0.0 and tightest_budget < 1.2:
+                    brake_frac = max(0.0, 1.0 - excess_d / 0.14)
+                    v_max_safe = min(v_max_safe, v_stop_cap * brake_frac)
+                if math.isfinite(dc) and dc < 1.40:
+                    if self._clr_cap_mps is None or v_max_safe <= self._clr_cap_mps:
+                        self._clr_cap_mps = v_max_safe
+                    else:
+                        # 净空放开后若当前限速为 0 且安全帽 >= 0.16 m/s，直接跨出 VRChat 0.05 m/s 摇杆死区再平滑抬升。
+                        step_up = self._clr_cap_mps + 1.6 * dt
+                        if self._clr_cap_mps < 0.05 and v_max_safe >= 0.16:
+                            step_up = max(step_up, 0.16)
+                        self._clr_cap_mps = min(v_max_safe, step_up)
+                    v_max_safe = self._clr_cap_mps
+                else:
+                    self._clr_cap_mps = None
+            else:
+                if meas_stop_d >= tightest_budget and tightest_budget < 1.2:
+                    v_max_safe = 0.0
+                if math.isfinite(dc) and dc < 1.40 and self._clr_cap_mps is not None:
+                    self._clr_cap_mps = min(v_max_safe, self._clr_cap_mps + 1.6 * dt)
+                    v_max_safe = min(v_max_safe, self._clr_cap_mps)
+                else:
+                    self._clr_cap_mps = None
 
+            if v_max_safe <= 0.02:
+                budget_zeroed = True
             tot_spd = math.hypot(out_fwd, out_right)
             if tot_spd > v_max_safe + 1e-4:
                 scale = 0.0 if tot_spd <= 1e-6 else max(0.0, v_max_safe / tot_spd)
@@ -2143,10 +2233,18 @@ class LocomotionController:
                     self._brake_started_at_s = now
                 intervention = "clamp_clearance" if budget_reason == "front_clearance" else "clamp_brake"
                 reasons.append(budget_reason)
+        else:
+            self._clr_cap_mps = None
 
         # (c) Upper speed sanity cap (preserve natural ARDY stride bursts up to 1.35x cruise, never boost clamped axes)
         if nav.desired_speed_mps > 0.05:
-            cruise_cap = max(nav.desired_speed_mps * 1.35, 1.80 if ardy.path_chase_active else nav.desired_speed_mps * 1.28)
+            # 保底 >=0.85 m/s，防止非 path_chase 段因单拍瞬时 desired_speed_mps 跌落被砸成 av=0.12 顿挫；
+            # 真实安全限速仍严格由上方 front_clearance / goal_stop_distance 与下方 map_lag 负责。
+            cruise_cap = max(
+                0.85,
+                nav.desired_speed_mps * 1.35,
+                1.80 if ardy.path_chase_active else nav.desired_speed_mps * 1.28,
+            )
             if out_fwd > cruise_cap:
                 out_fwd = cruise_cap
                 clamped = True
@@ -2159,7 +2257,18 @@ class LocomotionController:
             self.stats.clamp_map_lag_ticks += 1
             if intervention == "adopt_ardy":
                 intervention = "clamp_map_lag"
-        if abs(out_right) > 1.40:
+        nav_crab_clipped = False
+        if nav.is_unified_nav():
+            # 统一导航（goto/explore）巡航只走前向+偏航，绝不向 VRChat MoveHorizontal 透传大幅螃蟹横移；
+            # 仅终点抵近收步（goal_approach_active）保留 <= 0.30 m/s 轻量微调，避免最后十几厘米落点偏位或横滑。
+            lat_limit = 0.30 if ardy.goal_approach_active else 0.0
+            if abs(out_right) > lat_limit + 1e-4:
+                out_right = math.copysign(lat_limit, out_right) if lat_limit > 0.0 else 0.0
+                nav_crab_clipped = True
+                if intervention == "adopt_ardy":
+                    intervention = "clamp_lateral"
+                reasons.append("lateral_crab_cap")
+        elif abs(out_right) > 1.40:
             out_right = math.copysign(1.40, out_right)
             clamped = True
             reasons.append("lateral_speed_cap")
@@ -2169,7 +2278,9 @@ class LocomotionController:
             self._short_step_consumed_m += math.hypot(out_fwd, out_right) * dt
 
         # Track sustained clamping so next ARDY chunk can re-plan waypoints at achievable speed
-        prop_tot = math.hypot(prop_fwd, prop_right)
+        # 纯横向防螃蟹裁剪（未触发前向/停距/净空限幅）不拉低前向 approved_vel_scale，也不误触发巡航降速。
+        eff_prop_right = out_right if (nav_crab_clipped and not clamped) else prop_right
+        prop_tot = math.hypot(prop_fwd, eff_prop_right)
         out_tot = math.hypot(out_fwd, out_right)
         cur_vel_scale = 1.0 if prop_tot <= 0.05 else max(0.0, min(1.0, out_tot / prop_tot))
         cur_yaw_scale = (
@@ -2293,5 +2404,7 @@ class LocomotionController:
                 remaining_budget_m=tightest_budget,
                 approved_vel_scale=round(cur_vel_scale, 3),
                 approved_yaw_scale=round(cur_yaw_scale, 3),
-            )
+            ),
+            dt_s=dt,
+            blocked_at_zero=bool(budget_zeroed and ax_v == 0.0 and ax_h == 0.0),
         )

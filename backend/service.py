@@ -4909,7 +4909,16 @@ class BackendService:
                 self._release_unified_navigation_locked()
                 return False
             ctrl.set_vrc_max_speeds(self._vrc_fwd_max_mps, self._vrc_right_max_mps)
+            prev_dec = ctrl._last_decision
+            prev_clamped_zero = ctrl.translation_clamped_zero
             decision = ctrl.step(live_snap, ardy_sample, fb_sample, sched_sample, now_s=now_p)
+            cur_clamped_zero = ctrl.translation_clamped_zero
+            wake_ardy_turn_exit = bool(
+                prev_dec is not None
+                and prev_dec.phase in ("turning_in_place", "recovery_turn")
+                and decision.phase == "hold_stop"
+                and "ardy_not_ready:turning" in decision.reasons
+            )
             last_axes = self._vel_drive_last_axes
             if osc is not None:
                 if decision.axis_vertical != 0.0 or decision.axis_horizontal != 0.0:
@@ -5021,6 +5030,27 @@ class BackendService:
                             hard_fn(clear_style=False)
                         except TypeError:
                             hard_fn()
+            elif (
+                cur_clamped_zero
+                and not prev_clamped_zero
+                and ardy_sample.active
+                and ardy_sample.regime == "walking"
+                and decision.phase not in ("turning_in_place", "recovery_turn")
+                and self.ardy is not None
+            ):
+                # 50 Hz 控制器因停距/净空/等图持续将平移摇杆压成 0 时，原地刹住旧 walking 段的双腿，
+                # 保留同目标步态风格（clear_style=False），杜绝“干走路不前进”。
+                self._notify_ardy_walk_stopped(clear_style=False, axes_zeroed=True)
+            elif (
+                prev_clamped_zero
+                and not cur_clamped_zero
+                and decision.phase in ("cruise", "approach", "short_step")
+                and self.ardy is not None
+            ):
+                # 临时停滞解除时立即恢复原步态，避免与 ARDY 刹停状态互相干等。
+                resume_fn = getattr(self.ardy, "notify_locomotion_resumed", None)
+                if callable(resume_fn):
+                    resume_fn()
             if decision.arrival_confirmed or decision.arrival_unconfirmed or decision.turn_no_progress:
                 self._unified_nav_snapshot = None
                 self._unified_in_hard_stop = False
@@ -5028,6 +5058,10 @@ class BackendService:
                 ctrl.reset_goal_state()
                 self._notify_ardy_walk_stopped(clear_style=True, axes_zeroed=True)
 
+        if wake_ardy_turn_exit and self.ardy is not None:
+            # 50 Hz 转向监护刚刚退出原地转向进入 ardy_not_ready:turning 等待时，立即唤醒 ARDY 生成 walking 段，
+            # 不多等最多 100 ms 的生产者休眠或下一次 10 Hz 快照推送。
+            self.ardy.notify_context_changed()
         if accepted_t is not None:
             self._record_turn_submission("locomotion_unified", turn_corr, accepted_t)
             if self.action_timeline is not None:
@@ -6224,6 +6258,7 @@ class BackendService:
         walk_pre_stopping = False
         intent_active = False
         unified_turning = False
+        turn_remaining_deg: float | None = None
         sent_mv_axis = 0.0
         sent_mh_axis = 0.0
         vel_drive_pushing_s = 0.0
@@ -6263,6 +6298,12 @@ class BackendService:
                         cmd_fwd = 0.0
                         cmd_right = 0.0
                         unified_turning = True
+                        if (
+                            not recovery_yaw
+                            and unified_snap.lookahead_err_rad is not None
+                            and math.isfinite(unified_snap.lookahead_err_rad)
+                        ):
+                            turn_remaining_deg = abs(math.degrees(float(unified_snap.lookahead_err_rad)))
                         if recovery_yaw:
                             cmd_yaw = recovery_yaw
                         elif abs(unified_snap.requested_turn_rate_rps) >= 0.30:
@@ -6272,10 +6313,14 @@ class BackendService:
                             and abs(unified_snap.lookahead_err_rad) > math.radians(22.0)
                         ):
                             cmd_yaw = math.copysign(1.0, float(unified_snap.lookahead_err_rad))
-                    elif unified_snap.can_translate() and (
-                        unified_snap.path_waypoints_usable
-                        or unified_snap.short_step_allowed
-                        or (unified_snap.effective_remaining_m() is None or unified_snap.effective_remaining_m() > 0.65)
+                    elif (
+                        unified_snap.can_translate()
+                        and not self._locomotion_controller.translation_clamped_zero
+                        and (
+                            unified_snap.path_waypoints_usable
+                            or unified_snap.short_step_allowed
+                            or (unified_snap.effective_remaining_m() is None or unified_snap.effective_remaining_m() > 0.65)
+                        )
                     ):
                         intent_active = True
                         rec_spd = (
@@ -6598,6 +6643,20 @@ class BackendService:
                 path_target = dict(path_target)
                 path_target["approved_vel_scale"] = vel_sc
                 path_target["approved_yaw_scale"] = yaw_sc
+        recenter_xz = (0.0, 0.0)
+        recenter_pivot = (0.0, 0.0)
+        diag_fn = getattr(self.scheduler, "offset_diagnostics", None)
+        if callable(diag_fn):
+            try:
+                diag = diag_fn()
+                r = diag.get("recenter_local_xz") if isinstance(diag, Mapping) else None
+                p = diag.get("pivot_local_xz") if isinstance(diag, Mapping) else None
+                if isinstance(r, (list, tuple)) and len(r) >= 2:
+                    recenter_xz = (float(r[0]), float(r[1]))
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    recenter_pivot = (float(p[0]), float(p[1]))
+            except Exception:
+                pass
         return MotionContext(
             v_fwd_mps=v_fwd,
             v_right_mps=v_right,
@@ -6606,6 +6665,9 @@ class BackendService:
             mood=mood_tag,
             navigation=is_nav_motion,
             path_target=path_target,
+            recenter_offset_local_xz=recenter_xz,
+            recenter_pivot_local_xz=recenter_pivot,
+            turn_remaining_deg=(turn_remaining_deg if nav_mode == "turning" else None),
         )
 
     def _record_ardy_prompt_event(

@@ -275,8 +275,38 @@ class PathFollower:
         s_end = min(self.length_m, prog + max(0.5, float(horizon_m)))
         step = max(0.08, float(sample_step_m))
         pts_local: list[tuple[float, float]] = [(0.0, 0.0)]
-        # 首点跳过过近投影点（>= 0.25 m 或终点），避免轻微偏线时在 t=0 产生突兀横拉。
-        s_first = min(s_end, prog + max(0.25, step))
+        # 当角色因避障或重规划横向偏离 A* 中心线时，按横向偏距拉长并线距离并用三次 Hermite 曲线
+        # 沿当前前向切线平滑并回路径，避免在 0.25 m 内形成 55°–70° 急折横拉诱发 ARDY 螃蟹步侧扑；
+        # 临近终点（<= 0.85 m）保持紧凑采点以确保到点精度。
+        p0_local = _to_local(self._point_at(prog))
+        lat_err = abs(p0_local[1])
+        rem_from_prog = max(0.0, self.length_m - prog)
+        if lat_err > 0.10 and rem_from_prog > 0.85:
+            rejoin_m = max(max(0.25, step), min(1.35, rem_from_prog - 0.30, 2.4 * lat_err))
+        else:
+            rejoin_m = max(0.25, step)
+        s_first = min(s_end, prog + rejoin_m)
+        if s_first > prog + 0.45:
+            p_join = _to_local(self._point_at(s_first))
+            p_next = _to_local(self._point_at(min(s_end, s_first + 0.25)))
+            tdx, tdy = p_next[0] - p_join[0], p_next[1] - p_join[1]
+            tn = math.hypot(tdx, tdy)
+            if p_join[0] > 0.30 and tn > 1e-4:
+                chord = math.hypot(p_join[0], p_join[1])
+                m0_x, m0_y = chord, 0.0
+                m1_x, m1_y = (tdx / tn) * chord, (tdy / tn) * chord
+                n_seg = max(2, int(round(chord / max(0.18, step))))
+                for k in range(1, n_seg):
+                    u = k / n_seg
+                    u2 = u * u
+                    u3 = u2 * u
+                    h10 = u3 - 2.0 * u2 + u
+                    h01 = -2.0 * u3 + 3.0 * u2
+                    h11 = u3 - u2
+                    hx = h10 * m0_x + h01 * p_join[0] + h11 * m1_x
+                    hy = h10 * m0_y + h01 * p_join[1] + h11 * m1_y
+                    if math.hypot(hx - pts_local[-1][0], hy - pts_local[-1][1]) >= 0.04:
+                        pts_local.append((float(hx), float(hy)))
         s_cur = s_first
         while s_cur < s_end - 1e-6:
             pt = _to_local(self._point_at(s_cur))
@@ -295,6 +325,34 @@ class PathFollower:
             for a, b in zip(pts_local, pts_local[1:])
         )
         remaining_m = poly_len + max(0.0, self.length_m - s_end)
+        # 扫描未来已知路径 1.40 m 内的急弯折点（>=85°），供 ARDY 提前避免在折点前浪费 GPU 预取多余行走段。
+        sharp_turn_dist_m: float | None = None
+        sharp_turn_rad = 0.0
+        if len(pts_local) >= 3:
+            cum_l = [0.0]
+            dirs_l: list[float] = []
+            for a_l, b_l in zip(pts_local, pts_local[1:]):
+                df_l, dr_l = b_l[0] - a_l[0], b_l[1] - a_l[1]
+                dl = math.hypot(df_l, dr_l)
+                cum_l.append(cum_l[-1] + dl)
+                dirs_l.append(math.atan2(-dr_l, df_l) if dl > 1e-6 else 0.0)
+            def _dir_at(s_q: float) -> float:
+                sc = max(0.0, min(cum_l[-1], s_q))
+                for idx_l in range(len(dirs_l)):
+                    if sc <= cum_l[idx_l + 1] + 1e-9 or idx_l == len(dirs_l) - 1:
+                        return dirs_l[idx_l]
+                return dirs_l[-1]
+            s_probe = 0.15
+            max_probe = min(cum_l[-1], 1.40)
+            while s_probe <= max_probe + 1e-6:
+                d_before = _dir_at(max(0.0, s_probe - 0.30))
+                d_after = _dir_at(min(cum_l[-1], s_probe + 0.30))
+                d_ang = wrap(d_after - d_before)
+                if abs(d_ang) >= math.radians(85.0):
+                    sharp_turn_dist_m = float(s_probe)
+                    sharp_turn_rad = float(d_ang)
+                    break
+                s_probe += 0.10
         la_target = self._point_at(prog + self.cfg.lookahead_m)
         lookahead_err_rad = wrap(math.atan2(la_target[1] - p[1], la_target[0] - p[0]) - float(theta))
         return {
@@ -306,6 +364,8 @@ class PathFollower:
             "reaches_goal": reaches_goal,
             "lookahead_err_rad": float(lookahead_err_rad),
             "turning_in_place": bool(self._turning_in_place),
+            "sharp_turn_dist_m": sharp_turn_dist_m,
+            "sharp_turn_rad": sharp_turn_rad,
         }
 
     def step(self, est: dict[str, Any], *, local_stop: bool = False) -> dict[str, Any]:

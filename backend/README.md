@@ -194,6 +194,19 @@ default_prompt = "A person stands calmly with relaxed arms."  # ≤320 字符
 - 运行控制：`GET /ardy/status`；`POST /ardy/mode`（`{"enabled": true|false}`）；`POST /ardy/prompt`
   （临时英文动作提示；`prompt: ""` 清除）；`POST /ardy/reset`。`GET /snapshot` 的 `ardy` 与
   `idle_relay` 字段显示 `enabled`、`service_ready`、`active_source`（`ardy`/`vmc`/`none`）和错误原因。
+- 发生推理进程故障或连接中断时，`service_ready` 变为 `false`。`retry_after_s` 显示剩余等待秒数，
+  `last_error` 保留到新的推理结果成功转为六点姿态。频繁移动指令不会提前触发重试。
+  独立服务只更换推理子进程时继续使用主进程内的历史帧。重新探测时若发现服务 `instance` 变化，
+  会放弃旧预取和旧分支，从新的历史开始生成。旧动作过期后仍按原策略回退。
+- 原地转身继承落脚位置，局部姿态保留模型的换重心和抬脚动作。转身与普通待机的坐标变换
+  不作为平移速度发送。
+ - 枢轴补偿总平移有绝对中心包络（`_PIVOT_TOTAL_LIMIT_M`），不再在行走中靠整体平移回中。
+   到达站稳后若重定向根偏移/枢轴平移仍超过阈值，ARDY 会用稀疏 `waypoints_local` 根目标和
+   `joint_targets` 脚踝/脚尖约束生成一小段自然回中步态（`recenter`），不发送世界移动速度；
+   失败或超限时保留小残余，不强行拖脚。
+ - `GET /snapshot` 的 `body.offset_diagnostics` 分层显示 `pivot_translation`、
+   `retarget_root_offset`、`recenter_local`、输出偏移；`ardy.recenter` 显示回中待处理/播放/尝试次数/
+   最近距离与残余。
 - 启用 ARDY 且服务就绪时，`body_express(..., motion_prompt="...")` 优先使用 ARDY 生成；否则仍走
   原有动作目录或程序化表达。完整启用步骤、依赖/健康检查、VMC 回退和偏航所有权说明见
   [`ARDY 接入与 VMC 回退（现行）`](../Docs/ARDY接入与VMC回退（现行）.md)。

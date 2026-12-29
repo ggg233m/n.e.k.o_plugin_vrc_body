@@ -302,6 +302,101 @@ def plan_inplace_stop_joint_targets(
     return waypoints_local, joint_targets, f_land
 
 
+def plan_recenter_targets(
+    start_frame: FrameState,
+    model: ArdyRetargeter,
+    delta_local_xz: tuple[float, float],
+    *,
+    frames: int = 40,
+    fps: float = 20.0,
+    include_root_y: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """把一小步“回到追踪中心”编译为 ARDY 原生稀疏路点 + 落地脚关节约束。
+
+    ``delta_local_xz`` 是输出局部系（+X 右、-Z 前、追踪米）中希望根节点移动的位移。
+    根节点用稀疏 waypoints_local 约束；脚踝/脚尖只在落地与站稳帧给相对目标根节点的
+    关节目标，不给逐帧轨迹，保留 ARDY 自己生成的抬脚、摆动与收势。"""
+    scale = max(0.5, float(getattr(model, "_scale", model.profile.height_m / 1.806)))
+    inv_scale = 1.0 / scale
+    delta_h = quat_yaw_rad(start_frame.devices["hip"].rotation)
+    cos_h, sin_h = math.cos(delta_h), math.sin(delta_h)
+
+    def _to_ardy(dx_a: float, dz_a: float) -> tuple[float, float]:
+        fwd_a = -dz_a
+        right_a = dx_a
+        return (
+            (fwd_a * cos_h - right_a * sin_h) * inv_scale,
+            (fwd_a * sin_h + right_a * cos_h) * inv_scale,
+        )
+
+    target_forward, target_right = _to_ardy(float(delta_local_xz[0]), float(delta_local_xz[1]))
+    target_forward = max(-2.0, min(2.0, target_forward))
+    target_right = max(-2.0, min(2.0, target_right))
+    frames = max(20, int(frames))
+    last_frame = frames - 1
+    land_frame = max(8, min(frames - 14, 16))
+    mid_frame = max(land_frame + 4, (land_frame + last_frame) // 2)
+    pre_frame = max(4, land_frame // 2)
+    progress = {pre_frame: 0.45, land_frame: 1.0, mid_frame: 1.0, last_frame: 1.0}
+
+    hip_joint = _point(start_frame.devices["hip"], model.hip_joint_offset)
+    standing_root_y = max(0.88, min(0.98, float(hip_joint[1]) * inv_scale))
+    waypoints_local: list[dict[str, Any]] = []
+    for frame in sorted(progress):
+        u = float(progress[frame])
+        wp: dict[str, Any] = {
+            "frame": int(frame),
+            "forward": round(target_forward * u, 4),
+            "right": round(target_right * u, 4),
+            "heading_delta": 0.0,
+        }
+        if include_root_y:
+            wp["root_y"] = round(standing_root_y, 4)
+        waypoints_local.append(wp)
+
+    mount_offsets = getattr(model, "_fbt_mount_offsets", {})
+    foot_specs: list[tuple[str, float, float, float]] = []
+    for dev_name, ankle_joint, toe_joint in (
+        ("left_foot", "LeftFoot", "LeftToeBase"),
+        ("right_foot", "RightFoot", "RightToeBase"),
+    ):
+        foot = start_frame.devices[dev_name]
+        raw_mount = mount_offsets.get(dev_name)
+        ankle_off: Vec3 = (
+            (float(-raw_mount[0]), float(-raw_mount[1]), float(-raw_mount[2]))
+            if raw_mount is not None else (0.0, 0.0, 0.0)
+        )
+        ankle_pos = _point(foot, ankle_off)
+        toe_pos = _point(foot, model.sole_offsets[dev_name][1])
+        af, ar = _to_ardy(ankle_pos[0] - hip_joint[0], ankle_pos[2] - hip_joint[2])
+        tf, tr = _to_ardy(toe_pos[0] - hip_joint[0], toe_pos[2] - hip_joint[2])
+        foot_specs.append((
+            ankle_joint,
+            max(-1.2, min(1.2, ar)),
+            max(0.03, min(0.12, float(ankle_pos[1]) * inv_scale)),
+            max(-1.2, min(1.2, af)),
+        ))
+        foot_specs.append((
+            toe_joint,
+            max(-1.2, min(1.2, tr)),
+            max(-0.02, min(0.06, float(toe_pos[1]) * inv_scale)),
+            max(-1.2, min(1.2, tf)),
+        ))
+    joint_frames = sorted({land_frame, mid_frame, last_frame})
+    joint_targets = [
+        {
+            "frame": int(frame),
+            "joint": joint,
+            "right": round(r, 4),
+            "height": round(h, 4),
+            "forward": round(fwd, 4),
+        }
+        for frame in joint_frames
+        for joint, r, h, fwd in foot_specs
+    ]
+    return waypoints_local, joint_targets
+
+
 @dataclass(frozen=True)
 class StanceAlignment:
     """连续待机共享一次坐标变换。每脚的局部修正在该脚首次离地时释放。"""
@@ -320,6 +415,7 @@ class StanceAlignment:
             out = rotate_frame_yaw(frame, self.yaw)
             for dev in out.devices.values():
                 _shift(dev, *self.shift)
+            out.root_offset_xz = (out.root_offset_xz[0] + self.shift[0], out.root_offset_xz[1] + self.shift[1])
             for name, (sx, sz, angle) in self.foot_offsets.items():
                 if weights[name] <= 0.:
                     continue

@@ -129,6 +129,24 @@ def _distance(a: tuple[float, float, float], b: tuple[float, float, float]) -> f
     return math.sqrt(sum((left - right) ** 2 for left, right in zip(a, b)))
 
 
+def _yaw_xz(x: float, z: float, yaw: float) -> tuple[float, float]:
+    c, s = math.cos(yaw), math.sin(yaw)
+    return x * c + z * s, z * c - x * s
+
+
+# 整体偏航补偿的绝对中心包络：T 是加在六设备上的总平移，不再允许 origin 段绕过该上限。
+_PIVOT_TOTAL_LIMIT_M = 0.22
+
+
+def _limit_pivot_translation(position: float, shift: float, limit: float) -> float:
+    """只缩小额外平移，原始越界仍交给安全检查处理。"""
+    if abs(position) > limit:
+        return 0.
+    if abs(position + shift) > limit:
+        return math.copysign(limit, shift) - position
+    return shift
+
+
 def _quat_angle_deg(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
     dot = abs(sum(left * right for left, right in zip(a, b)))
     dot = min(1.0, max(-1.0, dot))
@@ -233,10 +251,8 @@ class BodyScheduler:
         self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
         self._yaw_smooth_profile = False
         self._yaw_ramp_elapsed = 0.0
-        # 骨盆枢轴补偿：调度器主动转向（_advance_yaw）时把当前局部 hip XZ 钉在原地旋转，
-        # 避免偏心 0.25-0.40 m 的角色绕 playspace 原点 (0, 0) 画弧甩动。
+        # 枢轴补偿只保留一个总平移向量（追踪/输出空间 XZ，米）。有绝对中心包络，不做步态内回中。
         self._yaw_pivot_offset_xz: tuple[float, float] = (0.0, 0.0)
-        self._prev_local_feet_xz: Optional[tuple[tuple[float, float], tuple[float, float]]] = None
         self._behavior = BehaviorStateMachine(
             history_size=self.config.behavior.transition_history_size
         )
@@ -916,14 +932,17 @@ class BodyScheduler:
 
     def _reset_yaw_pivot(self) -> None:
         self._yaw_pivot_offset_xz = (0.0, 0.0)
-        self._prev_local_feet_xz = None
+
+    def _yaw_translation(self) -> tuple[float, float]:
+        """返回叠加在整副骨架上、且始终受绝对中心包络约束的总平移。"""
+        return self._yaw_pivot_offset_xz
 
     def _update_yaw_pivot_for_step(self, old_yaw: float, new_yaw: float) -> None:
-        """调度器主动步进偏航时以当前局部 HMD XZ 为旋转枢轴，抵消偏心杠杆臂绕 (0, 0) 甩动。
+        """调度器主动步进偏航时用当前局部 HMD XZ 作瞬时枢轴，并对**总平移**做软上限。
 
-        中立姿态下 HMD 恰好位于 (0, y, 0)，枢轴偏移恒为 (0, 0)（整副骨架绕 Y 轴正常转动）；
-        当 ARDY 落脚或卡障使 HMD 偏离原点 20–40 cm 时，枢轴补偿把 1P 双目镜头与身体钉在原地自转，
-        避免整个人绕 playspace 原点画 60–80 cm 大圆甩撞障碍。
+        旧实现只限制 offset，另行保存的 origin 项仍可随 yaw 产生最多约 1.7m 的平移；且补偿在
+        行走/待机中很少衰减，会跨转向和跨目标累积。现在只有这一个总向量，绝对幅度被软限制在
+        _PIVOT_TOTAL_LIMIT_M 以内；在极端偏心时 HMD 不再完全钉死，但骨架整体不会越转越远。
         """
         if abs(new_yaw - old_yaw) <= 1e-9 or not self._enabled:
             return
@@ -931,51 +950,49 @@ class BodyScheduler:
         if pivot is None:
             return
         px, _, pz = pivot.position
-        if math.hypot(px, pz) <= 1e-6:
-            return
-        c0, s0 = math.cos(old_yaw), math.sin(old_yaw)
-        c1, s1 = math.cos(new_yaw), math.sin(new_yaw)
-        old_x = px * c0 + pz * s0
-        old_z = -px * s0 + pz * c0
-        new_x = px * c1 + pz * s1
-        new_z = -px * s1 + pz * c1
+        old_x, old_z = _yaw_xz(px, pz, old_yaw)
+        new_x, new_z = _yaw_xz(px, pz, new_yaw)
         ox, oz = self._yaw_pivot_offset_xz
         nx = ox + (old_x - new_x)
         nz = oz + (old_z - new_z)
         rad = math.hypot(nx, nz)
-        max_off = 0.85
-        if rad > max_off and rad > 1e-9:
-            scale = max_off / rad
-            nx *= scale
-            nz *= scale
+        if rad > 1e-9:
+            # C1 径向软限幅：小偏移近似 1:1 保留，大偏移渐近收敛，不会出现边界处硬截断跳变。
+            lim = _PIVOT_TOTAL_LIMIT_M
+            limited = lim * math.tanh(rad / lim)
+            scale = limited / rad
+            if scale < 1.0:
+                nx *= scale
+                nz *= scale
         self._yaw_pivot_offset_xz = (nx, nz)
 
-    def _decay_yaw_pivot_while_walking(self, dt: float) -> None:
-        """仅在双脚明显迈步（行走中）时极缓慢回中枢轴补偿，站立静止时严格为 0 防止滑脚。"""
-        lf = self._output_frame.devices.get("left_foot")
-        rf = self._output_frame.devices.get("right_foot")
-        cur_feet = (
-            ((float(lf.position[0]), float(lf.position[2])), (float(rf.position[0]), float(rf.position[2])))
-            if (lf is not None and rf is not None)
-            else None
-        )
-        prev_feet = self._prev_local_feet_xz
-        self._prev_local_feet_xz = cur_feet
-        ox, oz = self._yaw_pivot_offset_xz
-        dist = math.hypot(ox, oz)
-        if dist <= 1e-6 or not self._enabled or cur_feet is None or prev_feet is None:
-            return
-        if dt <= 1e-4 or dt > 0.10:
-            return
-        max_foot_spd = max(
-            math.hypot(cur_feet[0][0] - prev_feet[0][0], cur_feet[0][1] - prev_feet[0][1]),
-            math.hypot(cur_feet[1][0] - prev_feet[1][0], cur_feet[1][1] - prev_feet[1][1]),
-        ) / dt
-        if max_foot_spd < 0.45:
-            return
-        step = min(dist, 0.10 * dt)
-        keep = (dist - step) / dist
-        self._yaw_pivot_offset_xz = (ox * keep, oz * keep)
+    def _recenter_offset_local_xz(self) -> tuple[float, float]:
+        """返回把当前输出整体拉回追踪原点所需的**输入局部系**位移（追踪米）。
+
+        输出 = R(yaw) * retarget_local + T。逆旋转回局部系后，残余 = retarget_root_offset
+        + R(-yaw) * T；它的相反数就是 ARDY 回中步态应产生的局部根位移。"""
+        rx, rz = getattr(self._frame, "root_offset_xz", (0.0, 0.0))
+        tx, tz = self._yaw_translation()
+        lx, lz = _yaw_xz(tx, tz, -self._yaw_rad)
+        return float(rx) + lx, float(rz) + lz
+
+    def offset_diagnostics(self) -> dict[str, float]:
+        """供 body.snapshot 与 ARDY 回中控制使用的只读分层偏移诊断。"""
+        rx, rz = getattr(self._frame, "root_offset_xz", (0.0, 0.0))
+        tx, tz = self._yaw_translation()
+        lx, lz = _yaw_xz(tx, tz, -self._yaw_rad)
+        out_x, out_z = _yaw_xz(float(rx), float(rz), self._yaw_rad)
+        return {
+            "pivot_translation_xz": [float(tx), float(tz)],
+            "pivot_translation_norm_m": float(math.hypot(tx, tz)),
+            "pivot_limit_m": float(_PIVOT_TOTAL_LIMIT_M),
+            "retarget_root_offset_xz": [float(rx), float(rz)],
+            "pivot_local_xz": [float(lx), float(lz)],
+            "recenter_local_xz": [float(rx) + float(lx), float(rz) + float(lz)],
+            "output_root_offset_xz": [float(out_x) + float(tx), float(out_z) + float(tz)],
+            "output_root_offset_norm_m": float(math.hypot(float(out_x) + float(tx), float(out_z) + float(tz))),
+            "recenter_local_norm_m": float(math.hypot(float(rx) + float(lx), float(rz) + float(lz))),
+        }
 
     def _advance_yaw(self, now: float) -> None:
         previous = self._yaw_last_tick
@@ -991,7 +1008,6 @@ class BodyScheduler:
                 self._yaw_speed_dps = float(self.config.safety.max_angular_speed_dps)
                 self._yaw_smooth_profile = False
                 self._yaw_ramp_elapsed = 0.0
-                self._decay_yaw_pivot_while_walking(dt)
             return
         eff_speed_dps = self._yaw_speed_dps
         if self._yaw_smooth_profile:
@@ -1012,22 +1028,11 @@ class BodyScheduler:
         else:
             self._yaw_rad += math.copysign(step, remaining)
         self._update_yaw_pivot_for_step(old_yaw, self._yaw_rad)
-        lf = self._output_frame.devices.get("left_foot")
-        rf = self._output_frame.devices.get("right_foot")
-        self._prev_local_feet_xz = (
-            ((float(lf.position[0]), float(lf.position[2])), (float(rf.position[0]), float(rf.position[2])))
-            if (lf is not None and rf is not None)
-            else None
-        )
 
     def _apply_play_space_yaw(self) -> None:
-        """把 yaw 与骨盆枢轴补偿作为变换叠在输出帧上，整个 play space 一起转。
-
-        当局部骨盆偏离原点时，_advance_yaw 同步维护 _yaw_pivot_offset_xz 使旋转绕角色自身骨盆进行，
-        避免卡住转身时绕 play space 原点 (0, 0) 画大圆甩动。
-        """
+        """把偏航和绕站位自转的平移一次性应用到所有设备。"""
         yaw = self._yaw_rad
-        ox, oz = self._yaw_pivot_offset_xz
+        ox, oz = self._yaw_translation()
         has_yaw = abs(yaw) >= 1e-9
         has_off = abs(ox) >= 1e-9 or abs(oz) >= 1e-9
         if not has_yaw and not has_off:
@@ -1035,16 +1040,22 @@ class BodyScheduler:
         rotation = (0.0, math.sin(yaw / 2.0), 0.0, math.cos(yaw / 2.0)) if has_yaw else None
         cos_y = math.cos(yaw) if has_yaw else 1.0
         sin_y = math.sin(yaw) if has_yaw else 0.0
+        limit = self.config.safety.max_position_abs_m - 1e-6
         for device in self._output_frame.devices.values():
             x, y, z = device.position
             if has_yaw:
                 x, z = x * cos_y + z * sin_y, -x * sin_y + z * cos_y
             if has_off:
-                x += ox
-                z += oz
+                # 六个设备取共同余量，不能逐个夹紧手脚。
+                ox = _limit_pivot_translation(x, ox, limit)
+                oz = _limit_pivot_translation(z, oz, limit)
             device.position = (x, y, z)
             if rotation is not None:
                 device.rotation = quat_multiply(rotation, device.rotation)
+        if has_off:
+            for device in self._output_frame.devices.values():
+                x, y, z = device.position
+                device.position = (x + ox, y, z + oz)
 
     def controller_input_snapshot(self) -> dict[str, Any]:
         """Return a cheap, JSON-safe view of the scheduler-owned input state."""
@@ -1980,6 +1991,7 @@ class BodyScheduler:
             "error_count": self._error_count,
             "concurrent_sender_detection": "unsupported",
             "controller_input": self.controller_input_snapshot(),
+            "offset_diagnostics": self.offset_diagnostics(),
         }
         with self._snapshot_lock:
             self._snapshot = snapshot
