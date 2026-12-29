@@ -207,6 +207,47 @@ class AotiPerDeviceTest(unittest.TestCase):
         self.assertEqual(seen[0], ("xpu", "xpu-python"))
         self.assertEqual(res["reason"], "oneapi_toolchain_missing")
 
+    def test_bare_interpreter_name_resolved_via_path_before_device_probe(self) -> None:
+        # 只传命令名时必须先按 PATH 解析成绝对路径，再探测 torch 版本与工具链（且不解开符号链接）。
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td) / "venv" / ("Scripts" if os.name == "nt" else "bin")
+            bin_dir.mkdir(parents=True)
+            sp_dir = Path(td) / "venv" / ("Lib" if os.name == "nt" else "lib/python3.12") / "site-packages" / "torch"
+            sp_dir.mkdir(parents=True)
+            (sp_dir / "version.py").write_text(
+                "__version__ = '2.14.1+xpu'\ncuda = None\nxpu = '20260100'\n", encoding="utf-8"
+            )
+            bare = "xpu-python.cmd" if os.name == "nt" else "xpu-python"
+            exe = bin_dir / bare
+            exe.write_text("", encoding="utf-8")
+            if os.name != "nt":
+                exe.chmod(0o755)
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            seen_device_exe: list[str | None] = []
+            seen_missing: list[tuple[str | None, str | None]] = []
+            real_installed = las2_aoti.installed_device_type
+
+            def spy_installed(py: str | None = None) -> str:
+                seen_device_exe.append(py)
+                return real_installed(py)
+
+            def spy_missing(kind: str | None = None, py: str | None = None) -> list[str]:
+                seen_missing.append((kind, py))
+                return ["x"]
+
+            with env(
+                NEKO_LAS_AOTI_DIR=td, NEKO_LAS_DISABLE="0", NEKO_LAS_DEVICE=None,
+                PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+            ), mock.patch.object(las2_aoti, "installed_device_type", side_effect=spy_installed), \
+                    mock.patch.object(las2_aoti, "aoti_toolchain_missing", side_effect=spy_missing):
+                res = las2_aoti.las2_aoti_build_start((64, 64), ckpt_path=str(ckpt), python_exe=bare)
+            expected = os.path.abspath(str(exe))
+            self.assertEqual(os.path.normcase(seen_device_exe[0] or ""), os.path.normcase(expected))
+            self.assertEqual(seen_missing[0][0], "xpu")
+            self.assertEqual(os.path.normcase(seen_missing[0][1] or ""), os.path.normcase(expected))
+            self.assertEqual(res["reason"], "oneapi_toolchain_missing")
+
     def test_status_describes_the_requested_interpreter(self) -> None:
         # 默认 CUDA、点名 XPU，且只有 XPU 包：响应里的 already_ready 与 aoti 必须说的是同一个包。
         def flavor(exe: str | None = None) -> str:
@@ -331,15 +372,31 @@ class AotiPerDeviceTest(unittest.TestCase):
                 self.assertEqual(torch_accel.cuda_device_arch(), "sm_86")
             with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES="1"):
                 self.assertIsNone(torch_accel.cuda_device_arch())
-            for unmappable in ("", "GPU-1234", "0,-1", "0,5", "0,0"):
+            for unmappable in ("", "GPU-1234", "0,-1", "0,5", "0,0", "²"):
                 with self.subTest(cvd=unmappable), env(
                     NEKO_LAS_DEVICE="cuda:0", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES=unmappable
                 ):
                     self.assertIsNone(torch_accel.cuda_device_arch())
+            with env(NEKO_LAS_DEVICE="cuda:²", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES=None):
+                with self.assertRaises(ValueError):
+                    torch_accel.requested_device()
             with env(NEKO_LAS_DEVICE="cuda:1", CUDA_DEVICE_ORDER="FASTEST_FIRST", CUDA_VISIBLE_DEVICES=None):
                 self.assertIsNone(torch_accel.cuda_device_arch())
             with env(NEKO_LAS_DEVICE="xpu", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES=None):
                 self.assertIsNone(torch_accel.cuda_device_arch())
+
+    def test_probe_cuda_caps_preserves_index_for_unparseable_lines(self) -> None:
+        import subprocess as _sp
+        fake = _sp.CompletedProcess(args=[], returncode=0, stdout="[N/A]\n8.9\n", stderr="")
+        with mock.patch.object(torch_accel, "_CUDA_CAPS_PROBED", False), \
+                mock.patch.object(torch_accel, "_CUDA_CAPS_CACHE", ()), \
+                mock.patch.object(torch_accel.shutil, "which", return_value="nvidia-smi"), \
+                mock.patch.object(torch_accel, "nvidia_present", return_value=True), \
+                mock.patch.object(_sp, "run", return_value=fake), \
+                env(CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES=None):
+            self.assertEqual(torch_accel._probe_cuda_caps(), ("", "sm_89"))
+            self.assertIsNone(torch_accel.cuda_device_arch(0))
+            self.assertEqual(torch_accel.cuda_device_arch(1), "sm_89")
 
     def test_compile_threads_follow_the_requested_interpreter(self) -> None:
         with mock.patch.object(las2_aoti, "installed_device_type",

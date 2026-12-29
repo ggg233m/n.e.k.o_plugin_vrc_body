@@ -63,7 +63,7 @@ def requested_device() -> AccelDevice | None:
     if raw in ("", "auto"):
         return None
     kind, sep, idx = raw.partition(":")
-    if kind not in DEVICE_TYPES or (sep and not idx.isdigit()) or (kind == "cpu" and sep):
+    if kind not in DEVICE_TYPES or (sep and not (idx.isascii() and idx.isdigit())) or (kind == "cpu" and sep):
         raise ValueError(
             f"NEKO_LAS_DEVICE={raw!r} 无效（可选 auto / cuda / cuda:N / xpu / xpu:N / cpu）")
     return AccelDevice(kind, int(idx) if sep else 0)
@@ -171,8 +171,11 @@ def _probe_cuda_caps() -> tuple[str, ...]:
             if proc.returncode == 0:
                 for line in proc.stdout.splitlines():
                     parts = line.strip().split(".")
-                    if len(parts) == 2 and all(p.isdigit() for p in parts):
+                    if len(parts) == 2 and all(p.isascii() and p.isdigit() for p in parts):
                         caps.append(f"sm_{int(parts[0])}{int(parts[1])}")
+                    else:
+                        # 保留占位，避免 [N/A] 等不可解析行导致后续物理 GPU 序号错位。
+                        caps.append("")
         except Exception:  # noqa: BLE001 - 探测失败不影响状态查询
             pass
     res = tuple(caps)
@@ -196,10 +199,13 @@ def _visible_cuda_physical_index(logical_idx: int, total: int) -> int | None:
     seen: set[int] = set()
     for part in raw.split(","):
         tok = part.strip()
-        if not tok.isdigit():
+        if not (tok.isascii() and tok.isdigit()):
             # 含 UUID / MIG / 负数 / 非法项时不猜测物理序号，交由运行时 torch 实测架构。
             return None
-        pid = int(tok)
+        try:
+            pid = int(tok)
+        except ValueError:
+            return None
         if not (0 <= pid < total) or pid in seen:
             return None
         seen.add(pid)
@@ -224,7 +230,8 @@ def cuda_device_arch(index: int | None = None) -> str | None:
         idx = int(index)
     caps = _probe_cuda_caps()
     phys = _visible_cuda_physical_index(idx, len(caps))
-    return caps[phys] if phys is not None else None
+    arch = caps[phys] if phys is not None and phys < len(caps) else ""
+    return arch or None
 
 
 def installed_device_type(python_exe: str | None = None) -> str:

@@ -707,8 +707,9 @@ OSC 接收器保存每个 `VelocityX/Z` 样本的接收单调时间，光流处�
    PyTorch 版本与格式 `aoti_spv_v1` 查找匹配缓存；命中时直接用 `AOTIModelPackageLoader` 加载，
    **不需要编译器，也不拉起 16 进程编译池**。`run_single_threaded=True` 是并发稳定的前提（否则
    XPU AOTI 在 VRChat/ARDY 并发下会随机 `DEVICE_LOST`）。实机数据与根因排查见下方专题文档。
-2. **回退 `torch.compile`**：无 `.pt2`、元数据过期/失配、加载失败或设了 `NEKO_LAS_AOTI=0` 时走
-   16 线程编译路径（热缓存约 126–292 s，需要 MSVC `cl` 等构建环境；`_las2_env()` 会自动找 vcvars64）。
+2. **回退 `torch.compile`**（XPU 或已装 Triton 的 CUDA）：无 `.pt2`、元数据过期/失配、加载失败或设了 `NEKO_LAS_AOTI=0` 时走
+   编译路径（XPU 热缓存约 126–292 s，需要 MSVC `cl` 等构建环境；`_las2_env()` 会自动找 vcvars64）。
+   CUDA 缺少 Triton（Windows 为 `triton-windows`、Linux 为 `triton`）时会跳过 `torch.compile`，直接使用 **eager**。
 3. 编译失败退 **eager**（慢但结果相同）；缺少 `.venv_las`/XPU/权重或其它 LAS2 启动失败则**退回 SGBM**，
    后端保持可用。
 
@@ -716,7 +717,7 @@ OSC 接收器保存每个 `VelocityX/Z` 样本的接收单调时间，光流处�
 `POST /worldmodel/navmesh/las2/aoti/build`（JSON `{"force": true}` 可强编），后台低优先级子进程先写临时
 文件并用结构化双目做 `mae < 0.5 px` 自检，通过后原子替换 `.pt2` 和 `.json`。默认缓存在
 `_tc_inductor_314/aoti`（`NEKO_LAS_AOTI_DIR` 可覆盖；`TORCHINDUCTOR_CACHE_DIR` 会改变其根目录）。
-XPU 编译需要 Intel oneAPI 工具链（`setvars.bat`/`icx-cl`）；CUDA 需要 CUDA Toolkit + `clang-cl` + triton-windows（实验）。
+XPU 编译需要 Intel oneAPI 工具链（`setvars.bat`/`icx-cl`）；CUDA 编译需要 CUDA Toolkit（Windows 另需 `clang-cl` + `triton-windows`，Linux 需 `g++` + `triton`，实验）。
 N 卡的安装、选卡与环境变量见 [NVIDIA CUDA 移植（2026-12-24）](../Docs/NVIDIA-CUDA移植（2026-12-24）.md)。
 
 **重新拉起**：页面“重新拉起 LAS2”或 `POST /worldmodel/navmesh/las2/restart`；导航运行中会先由 SGBM 兜底，
@@ -753,8 +754,9 @@ stereo_backend = "sgbm"     # 直接禁用 LAS2，走 CPU SGBM
 | `.venv_las` 里有 torch（CUDA / XPU 版）+ timm | 启动失败 → 退回 SGBM |
 | CUDA 或 XPU 设备可用 | 同上 |
 | `las_ckpt/LAS2_M.pth` | 同上 |
-| 匹配的 `.pt2` 缓存 | 缺失/失配/加载失败 → 回退 `torch.compile` |
-| AOTI 构建所需的工具链（XPU：oneAPI；CUDA：CUDA Toolkit + `clang-cl`） | 不能新编 `.pt2`；已有 `.pt2` 的运行时加载不需要它 |
+| 匹配的 `.pt2` 缓存 | 缺失/失配/加载失败 → XPU 或已装 Triton 的 CUDA 回退 `torch.compile` |
+| CUDA 环境下的 `triton`（Windows 为 `triton-windows`） | 跳过 `torch.compile`，直接使用 eager（慢但结果同） |
+| AOTI 构建所需的工具链（XPU：Windows 为 oneAPI，Linux 为 `icpx`/`g++`；CUDA：CUDA Toolkit + Windows 为 `clang-cl`/`triton-windows`，Linux 为 `g++`/`triton`） | 不能新编 `.pt2`；已有 `.pt2` 的运行时加载不需要它 |
 | `torch.compile` 所需的 MSVC `cl`（vcvars64） | compile 失败 → eager（慢但结果同）；`_las2_env()` 会自动找 vcvars64 |
 | `PYTHONUTF8=1` | `_las2_env()` 自动补，避免 inductor 用 gbk 解 cl 输出报 UnicodeDecodeError |
 

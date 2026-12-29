@@ -1211,6 +1211,37 @@ class LocalPerceptionTests(unittest.TestCase):
                     self.assertEqual(st["device_fallbacks"], [])
                     self.assertIn("No module named 'onnxruntime'", st["onnxruntime"]["cuda_error"])
 
+        # 7) 核显编译失败时，延迟的 CUDA 诊断必须按实际尝试顺序排在核显失败之前（CUDA → 核显 → CPU）。
+        class _FailingIgpuCore(_Core):
+            def compile_model(self, _model, device, config=None):
+                self.compile_calls.append(device)
+                if device == "GPU":
+                    raise RuntimeError("igpu boom")
+                return _Compiled()
+
+        fake_cpu_ort = types.SimpleNamespace(
+            get_available_providers=lambda: ["CPUExecutionProvider"],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "model.onnx"
+            model.write_bytes(b"fake")
+            core = _FailingIgpuCore(["CPU", "GPU"], {"GPU": "Type.INTEGRATED"})
+            with patch.dict(sys.modules, {"onnxruntime": fake_cpu_ort}), \
+                    patch.dict(_lp._ORT_IMPORT, clear=True):
+                det = OpenVinoLocalDetector(
+                    model_path=str(model),
+                    openvino_core=core,
+                    device="AUTO",
+                    onnxruntime_cuda="auto",
+                    intra_op_threads=0,
+                )
+        st = det.status()
+        self.assertEqual(st["runtime"], "openvino")
+        self.assertEqual(st["resolved_device"], "CPU")
+        self.assertEqual(len(st["device_fallbacks"]), 2)
+        self.assertIn("CUDA", st["device_fallbacks"][0])
+        self.assertTrue(st["device_fallbacks"][1].startswith("GPU:"))
+
     def test_config_exposes_explicit_model_and_degraded_fallback_options(self) -> None:
         config = PluginConfig.from_mapping({
             "vision": {

@@ -639,6 +639,16 @@ def _inspect_for(shape_hw: tuple[int, int], *, ckpt_path: str | None, python_exe
     )
 
 
+def _resolve_python_exe(python_exe: str | None = None) -> str:
+    """解析待执行的解释器路径；无目录名时按 PATH 解析为绝对路径，不解开 venv 符号链接。"""
+    py = python_exe or las2_python()
+    if not os.path.dirname(py):
+        found = shutil.which(py)
+        if found:
+            return os.path.abspath(found)
+    return py
+
+
 def _same_python(a: str, b: str) -> bool:
     """同一个解释器可能有不同写法（大小写、分隔符、相对路径）；只用于比较，不改实际执行的路径。"""
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
@@ -652,7 +662,7 @@ def _build_view_locked(
     最近一次构建若是用别的解释器做的，进度、报错和日志都不混进来；要看那次构建，就点名那个解释器。
     """
     target = shape_hw or tuple(_BUILD_STATE["shape"] or (606, 1080))
-    py = python_exe or las2_python()
+    py = _resolve_python_exe(python_exe)
     built_by = _BUILD_STATE.get("python_exe")
     st = str(_BUILD_STATE["state"] or "idle") if built_by is None or _same_python(built_by, py) else "idle"
     kind = installed_device_type(py)
@@ -717,7 +727,7 @@ def las2_aoti_build_start(
     hp, wp = padded_shape((h, w))
     ckpt = os.path.abspath(ckpt_path or LAS2_CKPT)
     # 设备类型、工具链与返回的状态都按**真正执行编包的解释器**判断：调用方可以显式指定另一个 venv。
-    py = python_exe or las2_python()
+    py = _resolve_python_exe(python_exe)
 
     if os.environ.get("NEKO_LAS_DISABLE") == "1":
         st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=py)

@@ -710,6 +710,7 @@ class OpenVinoLocalDetector:
         # 调用方。若后面还有 OpenVINO 核显候选，且本机只是未装 GPU 版 ORT（并非
         # CUDA/cuDNN 故障），则先暂存原因，核显成功后不再污染面板降级链。
         deferred_cuda_fallback: str | None = None
+        cuda_fallback_pos = len(self._device_fallbacks)
         if is_onnx and self._onnx_cuda_mode == "auto" and auto_device:
             deferred_cuda_fallback = self._initialize_onnxruntime(
                 path,
@@ -726,7 +727,12 @@ class OpenVinoLocalDetector:
                 return
 
         if deferred_cuda_fallback and deferred_cuda_fallback not in self._device_fallbacks:
-            self._device_fallbacks = (*self._device_fallbacks, deferred_cuda_fallback)
+            pos = min(cuda_fallback_pos, len(self._device_fallbacks))
+            self._device_fallbacks = (
+                *self._device_fallbacks[:pos],
+                deferred_cuda_fallback,
+                *self._device_fallbacks[pos:],
+            )
 
         if model is not None and remaining_candidates:
             if self._compile_openvino(core, model, remaining_candidates):
