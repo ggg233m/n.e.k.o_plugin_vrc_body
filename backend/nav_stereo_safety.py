@@ -1,9 +1,105 @@
-"""双目走廊投影、近障、左右净空和地面判定。"""
+"""双目图像校验、走廊投影、近障、左右净空和地面判定。"""
 from __future__ import annotations
 
 import math
+import zlib
+from typing import Any
 
+import cv2
 import numpy as np
+
+
+# 关键帧左右目一致性门控（4 竖条 top-2 归一化互相关，仅拦截关键帧入图，不阻断近距避障与 _stereo_at）。
+_LR_CONSIST_MIN_NCC = 0.55
+
+
+def stereo_lr_consistent(
+    left: Any,
+    right: Any,
+    *,
+    min_ncc: float = _LR_CONSIST_MIN_NCC,
+) -> tuple[bool, float]:
+    """快速检测左右灰度目是否属于同一物理帧（返回 ``(ok, top2_ncc)``）。
+
+    在 ``160×90`` 缩略图上取 4 条竖向条带，沿极线物理视差范围 ``d ∈ [-2, +20]``（步长 2，
+    对应 ``1080×606`` 约 ``[-13.5, +135]`` px）计算归一化互相关，取第 2 高分 ``top2_ncc``。
+    - 既能拦截镜像撕裂/残留眼（如首帧偏角 ~40°）与整眼完全遮挡（``top2_ncc ≈ 0``），
+    - 也能放过单眼 30%–50% 局部遮挡（至少 2 条未遮挡竖条仍高相关）。
+    - 小于 ``120×64`` 的单测桩或双眼同时纯平/全黑帧默认放行，避免误杀。
+    """
+    if left is None or right is None:
+        return False, 0.0
+    l_arr = np.asarray(left)
+    r_arr = np.asarray(right)
+    if l_arr.ndim != 2 or r_arr.ndim != 2 or l_arr.shape != r_arr.shape:
+        return False, 0.0
+    if l_arr.dtype.kind == "f" and not np.all(np.isfinite(l_arr)):
+        return False, 0.0
+    if r_arr.dtype.kind == "f" and not np.all(np.isfinite(r_arr)):
+        return False, 0.0
+    h, w = int(l_arr.shape[0]), int(l_arr.shape[1])
+    if h < 64 or w < 120:
+        return True, 1.0
+    s_l = cv2.resize(l_arr, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32, copy=False)
+    s_r = cv2.resize(r_arr, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32, copy=False)
+    if not (np.all(np.isfinite(s_l)) and np.all(np.isfinite(s_r))):
+        return False, 0.0
+    if float(s_l.std()) < 6.0 and float(s_r.std()) < 6.0:
+        return True, 1.0
+    scores: list[float] = []
+    for qi in range(4):
+        x0 = 22 + qi * 30
+        x1 = x0 + 28
+        q_l = s_l[10:80, x0:x1]
+        z_l = q_l - float(q_l.mean())
+        n_l = float(np.linalg.norm(z_l))
+        if n_l < 1e-3:
+            scores.append(0.0)
+            continue
+        best = -1.0
+        for d in range(-2, 21, 2):
+            q_r = s_r[10:80, x0 - d : x1 - d]
+            z_r = q_r - float(q_r.mean())
+            n_r = float(np.linalg.norm(z_r))
+            v = 0.0 if n_r < 1e-3 else float(np.sum(z_l * z_r)) / (n_l * n_r)
+            if v > best:
+                best = v
+        scores.append(max(-1.0, min(1.0, best)))
+    scores.sort(reverse=True)
+    top2 = float(scores[1])
+    return (top2 >= float(min_ncc)), top2
+
+
+StereoFingerprint = tuple[tuple[int, int], int, int]
+
+
+def stereo_frame_fingerprint(left: Any, right: Any) -> StereoFingerprint | None:
+    """轻量双目灰度帧指纹 ``(shape, crc_left, crc_right)``；单测小图或纯平帧返回 ``None``（不做冻帧去重）。
+
+    用于拦截 SteamVR 异步重投影期间镜像纹理连续返回字节完全一致的冻帧（如 20261219_022103
+    中 ``kf 492==493==494`` 在 ``ft_ts`` 仍递增时被贴到相距 1.36 m 的三个位姿上）。
+    """
+    if left is None or right is None:
+        return None
+    l_arr = np.asarray(left)
+    r_arr = np.asarray(right)
+    if l_arr.ndim != 2 or r_arr.ndim != 2 or l_arr.shape != r_arr.shape:
+        return None
+    h, w = int(l_arr.shape[0]), int(l_arr.shape[1])
+    if h < 64 or w < 120:
+        return None
+    sl = np.ascontiguousarray(l_arr[::2, ::2])
+    sr = np.ascontiguousarray(r_arr[::2, ::2])
+    if float(sl.std()) < 6.0 and float(sr.std()) < 6.0:
+        return None
+    return ((h, w), zlib.crc32(sl) & 0xFFFFFFFF, zlib.crc32(sr) & 0xFFFFFFFF)
+
+
+def gray_pair(left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """SGBM、关键帧校验和特征提取需要灰度，LAS2 普通帧直接保留 RGB。"""
+    if left.ndim == 2:
+        return left, right
+    return cv2.cvtColor(left, cv2.COLOR_RGB2GRAY), cv2.cvtColor(right, cv2.COLOR_RGB2GRAY)
 
 
 CorridorCoords = tuple[np.ndarray, np.ndarray, np.ndarray]

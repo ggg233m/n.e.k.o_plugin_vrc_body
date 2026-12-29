@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import cv2
 import numpy as np
 import pytest
 
@@ -25,6 +26,57 @@ def nav():
     navigator._est = lambda: {"state": "localized", "xy": (3.0, 3.0), "theta": 0.0}
     navigator._kf_poses_snap = {1: (2.0, 3.0, 0.0), 2: (5.0, 4.0, 0.0)}
     return navigator
+
+
+def test_som_only_publishes_marks_for_successfully_encoded_images(nav, monkeypatch):
+    img = np.zeros((240, 320, 3), np.uint8)
+    landmark = {"entity_id": "chair", "label": "Chair", "center_map_world": [5.0, 3.0, 0.0]}
+    nav._semantic = SimpleNamespace(list_landmarks=lambda **_: [landmark])
+    first = nav.annotate_first_person_som(img)
+    assert first["ok"] and first["marks"][0]["entity_id"] == "chair"
+    landmark["entity_id"] = "table"
+    with monkeypatch.context() as patch:
+        patch.setattr(cv2, "imencode", lambda *_: (False, None))
+        assert nav.annotate_first_person_som(img)["reason"] == "jpeg_encode_failed"
+    assert nav.resolve_som_mark("#1")["entity_id"] == "chair"
+    assert nav.annotate_first_person_som(img)["ok"]
+    assert nav.resolve_som_mark("#1")["entity_id"] == "table"
+    # 成功返回没有标记的画面时，不能继续沿用上次的标记。
+    nav._semantic = None
+    assert nav.annotate_first_person_som(img)["marks"] == []
+    assert nav.resolve_som_mark("#1") is None
+    assert not img.any()
+
+
+def test_som_discards_image_if_session_changes_during_encoding(nav, monkeypatch):
+    encode = cv2.imencode
+
+    def restart_during_encoding(*args):
+        with nav._state_lock:
+            nav._gen += 1
+        nav._som_marks = {"#1": {"entity_id": "new"}}
+        return encode(*args)
+
+    monkeypatch.setattr(cv2, "imencode", restart_during_encoding)
+    result = nav.annotate_first_person_som(np.zeros((240, 320, 3), np.uint8))
+    assert result == {"ok": False, "available": False, "reason": "session_changed"}
+    assert nav.resolve_som_mark("#1")["entity_id"] == "new"
+
+
+def test_recovery_uses_corrected_anchors_and_ignores_too_close_zones(nav):
+    nav._clearance = (0.2, 2.0, 0.9)
+    nav._zone_choices = {"Z1": {"goal_xy_m": (3.5, 3.0)}, "Z2": {"goal_xy_m": (3.0, 4.0)}}
+    nav._frontier_choices = {
+        "F2": {"goal_xy_m": (3.2, 3.0), "anchor_kf": 2, "anchor_local": (0.0, 0.0)},
+        "F1": {"goal_xy_m": (4.0, 3.0)},
+    }
+    move, zone, frontier = nav.recovery_options()
+    assert (move["direction"], move["dist_m"]) == ("left", 1.5)
+    assert (zone["zone"], zone["dist_m"]) == ("Z2", 1.0)
+    assert (frontier["frontier"], frontier["dist_m"]) == ("F1", 1.0)
+    nav._est = lambda: {"state": "unknown"}
+    nav._clearance = (9.9, 9.9, 9.9)
+    assert nav.recovery_options() == [{"action": "explore", "reason": "resume_frontier_exploration"}]
 
 
 @pytest.mark.parametrize("found", [True, False])

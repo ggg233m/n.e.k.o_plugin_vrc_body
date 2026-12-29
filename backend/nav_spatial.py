@@ -6,7 +6,9 @@ import math
 import re
 import zlib
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
+
+import numpy as np
 
 from .nav_mapping import major_frontiers, open_zones
 
@@ -74,6 +76,90 @@ def bearing_label(here: tuple[float, float], theta: float | None,
     return sectors[idx], deg
 
 
+def _bbox_stereo_offset(
+    bounds: tuple[float, float, float, float], points: np.ndarray,
+    intrinsics: tuple[float, float, float, int, int], world_scale: float,
+) -> tuple[float, float] | None:
+    """只取框内中央区域的有效点，前向取 35 分位以降低背景穿透，横向取中位数。"""
+    fx, cx, cy, w_i, h_i = intrinsics
+    if len(points) < 12 or w_i <= 0 or h_i <= 0 or not (fx > 1.0):
+        return None
+    x1, y1, x2, y2 = bounds
+    bw, bh = x2 - x1, y2 - y1
+    pts_w = np.asarray(points, dtype=np.float32) * world_scale
+    x_f = pts_w[:, 0]
+    sub = pts_w[(x_f >= 0.35) & (x_f <= 12.0)]
+    if len(sub) < 12:
+        return None
+    u = fx * (-sub[:, 1] / sub[:, 0]) + cx
+    v = fx * (-sub[:, 2] / sub[:, 0]) + cy
+    u_lo, u_hi = (x1 + 0.20 * bw) * w_i, (x2 - 0.20 * bw) * w_i
+    v_lo, v_hi = (y1 + 0.15 * bh) * h_i, (y2 - 0.15 * bh) * h_i
+    in_b = (u >= u_lo) & (u <= u_hi) & (v >= v_lo) & (v <= v_hi)
+    if np.count_nonzero(in_b) < 12:
+        return None
+    sel = sub[in_b]
+    return float(np.percentile(sel[:, 0], 35.0)), float(np.median(sel[:, 1]))
+
+
+def estimate_bbox_world(
+    bbox_norm: Sequence[float], *, est: dict[str, Any],
+    stereo: tuple[float, np.ndarray, tuple[float, float, float, int, int]] | None,
+    world_scale: float, fov_h_deg: float,
+) -> dict[str, Any] | None:
+    """用新鲜的双目快照定位；没有可靠深度时只返回框中心对应的方位。"""
+    if not isinstance(bbox_norm, (list, tuple)) or len(bbox_norm) < 4:
+        return None
+    try:
+        x1, y1, x2, y2 = (float(bbox_norm[i]) for i in range(4))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        return None
+    x1, x2 = max(0.0, min(1.0, min(x1, x2))), max(0.0, min(1.0, max(x1, x2)))
+    y1, y2 = max(0.0, min(1.0, min(y1, y2))), max(0.0, min(1.0, max(y1, y2)))
+    bw, bh = x2 - x1, y2 - y1
+    if bw <= 1e-4 or bh <= 1e-4:
+        return None
+    if stereo is not None:
+        _, points, intrinsics = stereo
+        offset = _bbox_stereo_offset((x1, y1, x2, y2), points, intrinsics, world_scale)
+        if offset is not None:
+            dx_c, dy_c = offset
+            loc_ok = est.get("state") == "localized" and est.get("xy") is not None
+            here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
+            th_raw = est.get("theta") if loc_ok else None
+            theta = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
+            dist_m = math.hypot(dx_c, dy_c)
+            b_deg = int(round(math.degrees(math.atan2(dy_c, dx_c))))
+            d_lbl = bearing_label((0.0, 0.0), 0.0, (dx_c, dy_c))[0]
+            xy_w: list[float] | None = None
+            if here is not None and theta is not None:
+                ct, st_v = math.cos(theta), math.sin(theta)
+                wx = here[0] + ct * dx_c - st_v * dy_c
+                wy = here[1] + st_v * dx_c + ct * dy_c
+                xy_w = [round(wx, 2), round(wy, 2)]
+            return {
+                "dist_m": round(dist_m, 2),
+                "dir": d_lbl,
+                "bearing_deg": b_deg,
+                "xy_m": xy_w,
+                "range_source": "stereo_3d",
+            }
+    # 兜底：无有效双目点时按归一化水平中心角给方位
+    cx_n = 0.5 * (x1 + x2)
+    b_deg = int(round((0.5 - cx_n) * float(fov_h_deg)))
+    b_rad = math.radians(b_deg)
+    d_lbl = bearing_label((0.0, 0.0), 0.0, (math.cos(b_rad), math.sin(b_rad)))[0]
+    return {
+        "dist_m": None,
+        "dir": d_lbl,
+        "bearing_deg": b_deg,
+        "xy_m": None,
+        "range_source": "bbox_angle",
+    }
+
+
 def _pick_frontier_thumb_kf(gx: float, gy: float,
                             kf_poses: dict[int, tuple[float, float, float]],
                             thumb_kfs: frozenset[int],
@@ -130,6 +216,63 @@ def resolve_kf_anchor(
         ck, sk = math.cos(kyaw), math.sin(kyaw)
         return kx + ck * lx - sk * ly, ky + sk * lx + ck * ly
     return gx, gy
+
+
+def _choice_distances(
+    here: tuple[float, float], choices: Choices, poses: Poses,
+) -> Iterator[tuple[float, str, tuple[float, float]]]:
+    """按当前关键帧位姿还原候选点，避免回环后沿用旧距离。"""
+    for key, choice in choices.items():
+        xy = resolve_kf_anchor(choice, poses)
+        yield math.hypot(xy[0] - here[0], xy[1] - here[1]), key, xy
+
+
+def nearest_frontier_hint(
+    here: tuple[float, float] | None, theta: float | None, frontiers: Choices, poses: Poses,
+) -> str | None:
+    """第一人称底栏的最近前沿，同距时保留列表中靠前的候选。"""
+    if here is None or theta is None:
+        return None
+    candidates = (entry for entry in _choice_distances(here, frontiers, poses) if entry[0] < 999.0)
+    best = min(candidates, key=lambda item: item[0], default=None)
+    if best is None:
+        return None
+    distance, fid, xy = best
+    label, degrees = bearing_label(here, theta, xy)
+    return f"{fid}:{distance:.1f}m {label or ''}({degrees}d)"
+
+
+def recovery_options(
+    clearance: tuple[float, float, float], here: tuple[float, float] | None, *,
+    zones: Choices, frontiers: Choices, poses: Poses,
+) -> list[dict[str, Any]]:
+    """按净空、区域和前沿给出可执行建议，距离相同时按编号选取。"""
+    dc, dl, dr = clearance
+    opts: list[dict[str, Any]] = []
+    # 优先沿双目测得的最空旷方向短步脱离。
+    if dc < 9.0:
+        best_dir, best_c = max((("front", dc), ("left", dl), ("right", dr)), key=lambda it: it[1])
+        if best_c >= 1.1:
+            opts.append({
+                "action": "goto",
+                "direction": best_dir,
+                "dist_m": round(min(2.0, max(0.8, best_c - 0.5)), 1),
+                "reason": f"clear_{best_dir}_{best_c:.1f}m",
+            })
+    if here is not None:
+        for kind, choices in (("zone", zones), ("frontier", frontiers)):
+            candidates = _choice_distances(here, choices, poses)
+            best = min((c for c in candidates if kind == "frontier" or c[0] >= 1.0), default=None)
+            if best is None:
+                continue
+            distance, key, _ = best
+            reason = "nearest_frontier"
+            if kind == "zone":
+                reason = f"nearest_zone:{choices[key].get('room_zone') or key}"
+            opts.append({"action": "goto", kind: key, "dist_m": round(distance, 1), "reason": reason})
+    if not opts:
+        opts.append({"action": "explore", "reason": "resume_frontier_exploration"})
+    return opts
 
 
 def normalize_zone_id(zone_id: str) -> str:

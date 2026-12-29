@@ -49,6 +49,18 @@ class RateMeterTest(unittest.TestCase):
     实际步长 0.126 s = 7.94 Hz，比配置低 21%。此前没有任何字段报过这件事。
     """
 
+    def test_navigation_and_pacer_use_same_gap_median(self) -> None:
+        from neko_anyadance_body.backend import pacing
+
+        for meter in (RateMeter(), pacing.RateMeter()):
+            for stamp in (0.0, 0.05, 0.20):
+                meter.mark(stamp)
+            # 两个间隔时取中间两项的平均值，不能只取较大的 150 ms。
+            self.assertAlmostEqual(meter.gap_p50_s(), 0.10)
+            meter.mark(0.23)
+            self.assertAlmostEqual(meter.gap_p50_s(), 0.05)
+        self.assertIs(RateMeter, pacing.RateMeter)
+
     def test_hz_and_gap_from_regular_marks(self) -> None:
         m = RateMeter(16)
         for i in range(16):

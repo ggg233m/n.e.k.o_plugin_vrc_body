@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""绘制导航栅格图层与标注，图像使用 BGR，图例使用 RGB。"""
+"""绘制导航栅格和第一人称标注，图像使用 BGR，图例使用 RGB。"""
 from __future__ import annotations
 
 import base64
@@ -10,7 +10,8 @@ from typing import Any, Sequence
 import cv2
 import numpy as np
 
-from .nav_grid import FREE, OCC
+from .nav_grid import FREE, OCC, NavGrid
+from .nav_obb import PinholeIntrinsics
 from .nav_prior import L_FREE, L_OCC
 
 # ---- 栅格底图图层 ----
@@ -405,3 +406,194 @@ def encode_grid_view(
         out_view["zones"] = annotations.zones
         out_view["zone_revision"] = annotations.zone_revision
     return out_view
+
+
+def draw_first_person_landmarks(
+    bgr_img: np.ndarray, landmarks: Sequence[dict[str, Any]], *,
+    intrinsics: tuple[float, float, float, int, int] | None, max_width: int,
+    here: tuple[float, float] | None, theta: float | None, cam_z_w: float, ng_snap: NavGrid | None,
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    """在底图副本上投影未被墙遮挡的地标，按距离和可交互性排布互不重叠的编号。"""
+    h0, w0 = int(bgr_img.shape[0]), int(bgr_img.shape[1])
+    mw = max(240, min(1280, int(max_width)))
+    if w0 > mw:
+        scale = mw / float(w0)
+        img = cv2.resize(bgr_img, (mw, max(32, int(round(h0 * scale)))), interpolation=cv2.INTER_AREA)
+    else:
+        img = bgr_img.copy()
+    H, W = int(img.shape[0]), int(img.shape[1])
+    marks: list[dict[str, Any]] = []
+    if here is None or theta is None or not landmarks:
+        return img, marks
+    if intrinsics is not None and intrinsics[3] > 0 and intrinsics[4] > 0 and intrinsics[0] > 1.0:
+        fx0, cx0, cy0, ws0, hs0 = intrinsics
+        camera = PinholeIntrinsics(ws0, hs0, fx0, fx0, cx0, cy0).scaled(W, H)
+        fx, fy, cx, cy = camera.fx, camera.fy, camera.cx, camera.cy
+    else:
+        fx = (W * 0.5) / math.tan(math.radians(102.45 * 0.5))
+        fy = fx
+        cx, cy = W * 0.5, H * 0.5
+
+    def _los_clear(origin_xy: tuple[float, float], target_xy: tuple[float, float], dist_m: float) -> bool:
+        if ng_snap is None or not hasattr(ng_snap, "grid") or not hasattr(ng_snap, "to_cell") or not hasattr(ng_snap, "inside"):
+            return True
+        end_d = dist_m - 0.55
+        if end_d <= 0.40:
+            return True
+        g_arr = ng_snap.grid
+        ux = (target_xy[0] - origin_xy[0]) / max(dist_m, 1e-6)
+        uy = (target_xy[1] - origin_xy[1]) / max(dist_m, 1e-6)
+        occ_run = 0
+        d = 0.35
+        while d <= end_d:
+            rc = ng_snap.to_cell((origin_xy[0] + ux * d, origin_xy[1] + uy * d))
+            if ng_snap.inside(rc) and int(g_arr[rc[0], rc[1]]) == OCC:
+                occ_run += 1
+                if occ_run >= 2:
+                    return False
+            else:
+                occ_run = 0
+            d += 0.15
+        return True
+
+    ct, st_v = math.cos(theta), math.sin(theta)
+    proj_cands: list[tuple[float, int, int, float, dict[str, Any]]] = []
+    for e in landmarks:
+        cw = e.get("center_map_world")
+        if not cw or len(cw) < 2:
+            continue
+        ex, ey = float(cw[0]), float(cw[1])
+        ez = float(cw[2]) if len(cw) >= 3 else -0.3
+        dx_w, dy_w = ex - here[0], ey - here[1]
+        xc = ct * dx_w + st_v * dy_w
+        yc = -st_v * dx_w + ct * dy_w
+        zc = ez - cam_z_w
+        if xc < 0.45 or xc > 7.5:
+            continue
+        dist_m = math.hypot(dx_w, dy_w)
+        if not _los_clear(here, (ex, ey), dist_m):
+            continue
+        u = int(round(fx * (-yc / xc) + cx))
+        v = int(round(fy * (-zc / xc) + cy))
+        if 16 <= u <= (W - 16) and 18 <= v <= (H - 34):
+            has_aff = 1 if (e.get("affordances") or ()) else 0
+            score = dist_m - 1.2 * has_aff
+            proj_cands.append((score, u, v, dist_m, e))
+    proj_cands.sort(key=lambda it: (it[0], str(it[4].get("entity_id") or "")))
+    placed_anchors: list[tuple[int, int]] = []
+    placed_pills: list[tuple[int, int, int, int]] = []
+
+    def _pill_hits(rect: tuple[int, int, int, int]) -> bool:
+        rx1, ry1, rx2, ry2 = rect
+        for px1, py1, px2, py2 in placed_pills:
+            if rx1 < px2 + 3 and rx2 + 3 > px1 and ry1 < py2 + 3 and ry2 + 3 > py1:
+                return True
+        return False
+
+    for _sc, u, v, dist_m, e in proj_cands:
+        if len(marks) >= 10:
+            break
+        if any(abs(u - pu) < 14 and abs(v - pv) < 14 for pu, pv in placed_anchors):
+            continue
+        mid = f"#{len(marks) + 1}"
+        affs = [str(a) for a in (e.get("affordances") or ())][:2]
+        lbl = " ".join(str(e.get("label") or "?").split())[:18]
+        aff_s = f"({','.join(affs)})" if affs else ""
+        tag_txt = f"{mid} {lbl} {dist_m:.1f}m{aff_s}"
+        (tw, th_t), _ = cv2.getTextSize(tag_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+        pw, ph = tw + 6, th_t + 6
+        bx1 = max(2, min(W - pw - 2, u - pw // 2))
+        cand_ys = (v - ph - 8, v + 8, v - 2 * ph - 14, v + ph + 14)
+        chosen_rect: tuple[int, int, int, int] | None = None
+        for cy1 in cand_ys:
+            if cy1 < 2 or (cy1 + ph) > (H - 30):
+                continue
+            rect = (bx1, cy1, bx1 + pw, cy1 + ph)
+            if not _pill_hits(rect):
+                chosen_rect = rect
+                break
+        if chosen_rect is None:
+            continue
+        placed_anchors.append((u, v))
+        placed_pills.append(chosen_rect)
+        bx1, by1, bx2, by2 = chosen_rect
+        rec_m = {
+            "mark": mid,
+            "entity_id": str(e.get("entity_id") or ""),
+            "label": lbl,
+            "dist_m": round(dist_m, 1),
+            "affordances": affs,
+            "px": [u, v],
+            "pill_box": [bx1, by1, bx2, by2],
+        }
+        marks.append(rec_m)
+        col = (245, 220, 60) if affs else (70, 200, 255)  # BGR: cyan-ish / amber
+        if by2 < v - 10 or by1 > v + 10:
+            anchor_edge_y = by2 if by2 < v else by1
+            cv2.line(img, (u, v), (max(bx1 + 4, min(bx2 - 4, u)), anchor_edge_y), col, 1, cv2.LINE_AA)
+        cv2.circle(img, (u, v), 5, (15, 15, 15), -1, cv2.LINE_AA)
+        cv2.circle(img, (u, v), 3, col, -1, cv2.LINE_AA)
+        cv2.rectangle(img, (bx1, by1), (bx2, by2), (20, 20, 20), -1)
+        cv2.rectangle(img, (bx1, by1), (bx2, by2), col, 1)
+        cv2.putText(img, tag_txt, (bx1 + 3, by1 + th_t + 3),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
+    return img, marks
+
+
+def encode_first_person_view(
+    img: np.ndarray, marks: list[dict[str, Any]], *, players: Sequence[dict[str, Any]],
+    clearance: tuple[float, float, float], mode: str, frontier_hint: str | None, jpeg_quality: int,
+) -> dict[str, Any]:
+    """在地标图上画玩家框和底栏，编码成功后才返回对应的编号列表。"""
+    H, W = img.shape[:2]
+    # 叠加可见真人框（绿框）
+    vis_p_out: list[dict[str, Any]] = []
+    for idx_p, p in enumerate(players or (), 1):
+        if not isinstance(p, dict):
+            continue
+        bx = p.get("bbox")
+        if isinstance(bx, (list, tuple)) and len(bx) >= 4:
+            x1 = max(0, min(W - 1, int(round(float(bx[0]) * W))))
+            y1 = max(0, min(H - 1, int(round(float(bx[1]) * H))))
+            x2 = max(x1 + 1, min(W - 1, int(round(float(bx[2]) * W))))
+            y2 = max(y1 + 1, min(H - 1, int(round(float(bx[3]) * H))))
+            cv2.rectangle(img, (x1, y1), (x2, y2), (80, 235, 110), 2)
+            d_s = f" {p['dist_m']:.1f}m" if isinstance(p.get("dist_m"), (int, float)) else ""
+            ptxt = f"P{idx_p} {str(p.get('tag') or 'player')[:14]}{d_s}"
+            (tw, th_t), _ = cv2.getTextSize(ptxt, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+            ty1 = max(2, y1 - th_t - 6)
+            cv2.rectangle(img, (x1, ty1), (min(W - 1, x1 + tw + 6), ty1 + th_t + 5), (20, 45, 25), -1)
+            cv2.putText(img, ptxt, (x1 + 3, ty1 + th_t + 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (120, 255, 140), 1, cv2.LINE_AA)
+        vis_p_out.append({k: v for k, v in p.items() if k != "bbox"})
+
+    # 底栏 26px 3D 余隙与最近前沿方向 HUD
+    bar_h = 26
+    cv2.rectangle(img, (0, H - bar_h), (W, H), (18, 20, 24), -1)
+    dc, dl, dr = (float(clearance[0]), float(clearance[1]), float(clearance[2]))
+    c_txt = f"L:{dl:.1f}m  C:{dc:.1f}m  R:{dr:.1f}m" if dc < 9.0 else "L:?  C:?  R:?"
+    c_col = (90, 230, 120) if dc >= 1.4 else ((80, 200, 255) if dc >= 0.85 else (80, 95, 255))
+    cv2.putText(img, c_txt, (8, H - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.44, c_col, 1, cv2.LINE_AA)
+    r_txt = f"mode={mode}"
+    if frontier_hint:
+        r_txt += f" | {frontier_hint}"
+    (rw, _), _ = cv2.getTextSize(r_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+    cv2.putText(img, r_txt, (max(190, W - rw - 8), H - 8),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (215, 220, 230), 1, cv2.LINE_AA)
+
+    quality = max(50, min(95, int(jpeg_quality)))
+    try:
+        ok_enc, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    except cv2.error:
+        return {"ok": False, "available": False, "reason": "jpeg_encode_failed"}
+    if not ok_enc:
+        return {"ok": False, "available": False, "reason": "jpeg_encode_failed"}
+    return {
+        "ok": True,
+        "available": True,
+        "image_size": [W, H],
+        "jpeg_bytes": buf.tobytes(),
+        "marks": marks,
+        "players": vis_p_out,
+        "clearance_m": [round(dc, 2), round(dl, 2), round(dr, 2)] if dc < 9.0 else None,
+    }

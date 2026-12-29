@@ -250,3 +250,70 @@ def ray_hits_mirror(
             if best is None or t < best[1]:
                 best = (m, float(t))
     return best
+
+
+def is_mirror_reflection(
+    mirrors: Sequence[dict[str, Any]], est: dict[str, Any],
+    intrinsics: tuple[float, float, float, int, int] | None, *,
+    xy_m: Sequence[float] | None, bbox_norm: Sequence[float] | None,
+    bearing_deg: float | None, range_source: str | None, fov_h_deg: float,
+) -> bool:
+    """已知三维位置时依据镜面前后关系判断，否则用视线和投影框复核。"""
+    if est.get("state") != "localized" or est.get("xy") is None:
+        return False
+    here = (float(est["xy"][0]), float(est["xy"][1]))
+    if isinstance(xy_m, (list, tuple)) and len(xy_m) >= 2:
+        try:
+            tx, ty = float(xy_m[0]), float(xy_m[1])
+        except (TypeError, ValueError):
+            return False
+        if math.isfinite(tx) and math.isfinite(ty):
+            return point_behind_mirror(here, (tx, ty), mirrors)
+    # 无 3D 坐标（通常因为镜后虚像点已被裁剪而回落到 bbox_angle）：检查视线是否命中镜面且框落在镜面投影内
+    th_raw = est.get("theta")
+    if th_raw is None or not math.isfinite(float(th_raw)):
+        return False
+    theta = float(th_raw)
+    b_deg: float | None = None
+    if isinstance(bearing_deg, (int, float)) and math.isfinite(float(bearing_deg)):
+        b_deg = float(bearing_deg)
+    elif isinstance(bbox_norm, (list, tuple)) and len(bbox_norm) >= 4:
+        cx_n = 0.5 * (float(bbox_norm[0]) + float(bbox_norm[2]))
+        b_deg = (0.5 - cx_n) * float(fov_h_deg)
+    if b_deg is None:
+        return False
+    hit = ray_hits_mirror(here, theta + math.radians(b_deg), mirrors, max_range_m=6.5)
+    if hit is None:
+        return False
+    m, d_hit = hit
+    # 若可投影镜面 3D 角点到当前画面，进一步核对人物框中心是否真落在镜面矩形内
+    c8 = m.get("corners_8")
+    if (
+        isinstance(bbox_norm, (list, tuple)) and len(bbox_norm) >= 4
+        and isinstance(c8, list) and len(c8) >= 4
+        and intrinsics is not None
+    ):
+        fx, cx_i, cy_i, w_i, h_i = intrinsics
+        if w_i > 0 and h_i > 0 and fx > 1.0:
+            ct, st_v = math.cos(theta), math.sin(theta)
+            us_n: list[float] = []
+            vs_n: list[float] = []
+            for pt3 in c8:
+                if len(pt3) < 3:
+                    continue
+                dx_w = float(pt3[0]) - here[0]
+                dy_w = float(pt3[1]) - here[1]
+                xc = ct * dx_w + st_v * dy_w
+                if xc <= 0.15:
+                    continue
+                yc = -st_v * dx_w + ct * dy_w
+                zc = float(pt3[2])
+                us_n.append((fx * (-yc / xc) + cx_i) / float(w_i))
+                vs_n.append((fx * (-zc / xc) + cy_i) / float(h_i))
+            if len(us_n) >= 2:
+                bcx = 0.5 * (float(bbox_norm[0]) + float(bbox_norm[2]))
+                bcy = 0.5 * (float(bbox_norm[1]) + float(bbox_norm[3]))
+                in_u = (min(us_n) - 0.05) <= bcx <= (max(us_n) + 0.05)
+                in_v = (min(vs_n) - 0.06) <= bcy <= (max(vs_n) + 0.06)
+                return bool(in_u and in_v)
+    return bool(d_hit <= 6.0 and range_source in (None, "bbox_angle"))

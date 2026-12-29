@@ -26,7 +26,6 @@ import re
 import sys
 import threading
 import time
-import zlib
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
@@ -49,10 +48,11 @@ from .nav_follow import wrap as _wrap
 from .nav_keyframes import (
     KeyframePolicy, MappingProgress, PendingKeyframe, finite_float_or_none, max_loop_correction,
 )
-from .nav_grid import FREE, OCC, UNK
+from .nav_grid import FREE, OCC as OCC, UNK
 from .nav_mirrors import (
     clip_points_behind_mirrors, mirror_corridor_clearance, mirror_view_coverage,
-    point_behind_mirror, ray_hits_mirror,
+    is_mirror_reflection as _is_mirror_reflection,
+    point_behind_mirror as point_behind_mirror, ray_hits_mirror as ray_hits_mirror,
 )
 from .nav_odometry import DeadReckoner, HeadingTrack
 from .nav_recording import SessionRecorder
@@ -87,11 +87,14 @@ from .nav_occlusion import SIDE_OCCLUSION_M, OcclusionFrame, TurnOcclusionWindow
 from .nav_stereo_safety import (
     CorridorCoords as _CorridorCoords, apply_mirror_limits, corridor_coords as _corridor_coords,
     forward_floor_safe, local_clearance, near_obstacle, sampled_corridor as _sampled_corridor,
+    StereoFingerprint as _StereoFingerprint, gray_pair as _gray_pair,
+    stereo_frame_fingerprint, stereo_lr_consistent,
 )
 from .nav_prior import PriorConfig, PriorConsumer
 # 保留原有图层和图例导入入口，供 UI 契约测试和离线工具使用。
 from .nav_visualization import (
     GridAnnotations, encode_grid_view, render_grid_layer,
+    draw_first_person_landmarks, encode_first_person_view,
     _BAND_COLORS as _BAND_COLORS, _BAND_COLORS_RGB as _BAND_COLORS_RGB,
     _GRID_LAYERS as _GRID_LAYERS, _PRIOR_COLORS as _PRIOR_COLORS, _ramp_layer as _ramp_layer,
 )
@@ -102,7 +105,7 @@ from .nav_mapping import (
     KeyframeGridMapper, MapperConfig, NavSession,
     frontiers, stereo_points,
 )
-from .pacing import Gate, Pacer, sleep_until
+from .pacing import Gate, Pacer, RateMeter, sleep_until
 from .stereo_backend import (StereoBusy, StereoWorkerError, close_las2, las2_aoti_build_start,
                              las2_aoti_status, las2_prewarm, las2_prewarm_status, las2_restart,
                              las2_worker_status, make_stereo_backend, stop_las2_aoti_build,
@@ -363,51 +366,6 @@ def avatar_scale_factor(snapshot: dict[str, Any], ref_eye_m: float) -> tuple[flo
     return 1.0, "none"
 
 
-class RateMeter:
-    """最近 N 次事件的**实际**频率。用来把「配置的频率」和「跑出来的频率」分开报。
-
-    为什么必须外显：`stereo_period_s = 0.1` 意图 10 Hz，但门写的是
-    `if tick >= next_stereo: next_stereo = tick + stereo_period_s`，而 `tick` 是
-    **位姿循环的实际节拍**。位姿循环跑不满 `pose_hz` 时，这个门会被**向上量化到整数个
-    tick** —— 0.1 s / 0.063 s = 1.59 ⇒ 只能等到第 2 个 tick，实际步长变成 2 tick =
-    0.126 s = 7.94 Hz，比配置低 21%，而**此前没有任何字段报过这件事**。
-
-    🔴 与 `baseline_m` 同类：声明值（配置/驱动）不等于生效值。凡是「按周期推进」的量，
-    都要有一个实测频率跟它并排，否则缺口只能靠事后从日志反推。
-
-    ⚠️ 读数只在**最近 N 次**上算，长会话里换速度档后它会跟着变；`samples` 说明窗口多满。
-    """
-
-    __slots__ = ("_t",)
-
-    def __init__(self, n: int = 64) -> None:
-        self._t: deque[float] = deque(maxlen=n)      # maxlen 就是窗口大小
-
-    def mark(self, t: float) -> None:
-        self._t.append(t)
-
-    def hz(self) -> float | None:
-        """窗口内 (n−1)/跨度。样本 < 2 时返回 None（不是 0 —— 那会被读成卡死）。"""
-        t = self._t
-        if len(t) < 2:
-            return None
-        span = t[-1] - t[0]
-        return None if span <= 0.0 else (len(t) - 1) / span
-
-    def gap_p50_s(self) -> float | None:
-        """间隔中位。**这个数才看得出「量化台阶」**：它应当等于整数个位姿 tick。"""
-        try:
-            vals = list(self._t)
-        except RuntimeError:          # 另一线程正在改写 deque
-            return None
-        if len(vals) < 3:
-            return None
-        return float(np.median(np.diff(vals)))
-
-    def samples(self) -> int:
-        return len(self._t)
-
-
 def _rnd(v: float | None, nd: int = 3) -> float | None:
     """四舍五入，但 None 保持 None（别把「还没测到」写成 0）。"""
     return None if v is None else round(float(v), nd)
@@ -419,9 +377,6 @@ _FT_MAX_ANGLE_DEG = 45.0
 # 将 fast_turn 屏蔽特征/回环的角速度阈值放宽到 _FT_FAST_TURN_DPS（KeyframePolicy.decide 仍按 kf_defer_dps 推迟）；
 # 回退 hmd_rotation() 时维持 cfg.kf_defer_dps（默认 45°/s）。
 _FT_FAST_TURN_DPS = 180.0
-# 关键帧左右目一致性门控（4 竖条 top-2 归一化互相关，仅拦截关键帧入图，不阻断近距避障与 _stereo_at）。
-_LR_CONSIST_MIN_NCC = 0.55
-
 # ST-4 / OR-9：停机预算（需严格小于 service.py 的 _STOP_NAVMESH_SHUTDOWN_BUDGET_S = 3.0）。
 _SHUTDOWN_BUDGET_S = 2.5
 _SHUTDOWN_PREWARM_MAX_S = 2.0
@@ -463,95 +418,6 @@ def _same_dir(a: Any, b: Any) -> bool:
         return os.path.normcase(os.path.abspath(sa)) == os.path.normcase(os.path.abspath(sb))
     except (OSError, ValueError, TypeError):
         return False
-
-
-def stereo_lr_consistent(
-    left: Any,
-    right: Any,
-    *,
-    min_ncc: float = _LR_CONSIST_MIN_NCC,
-) -> tuple[bool, float]:
-    """快速检测左右灰度目是否属于同一物理帧（返回 ``(ok, top2_ncc)``）。
-
-    在 ``160×90`` 缩略图上取 4 条竖向条带，沿极线物理视差范围 ``d ∈ [-2, +20]``（步长 2，
-    对应 ``1080×606`` 约 ``[-13.5, +135]`` px）计算归一化互相关，取第 2 高分 ``top2_ncc``。
-    - 既能拦截镜像撕裂/残留眼（如首帧偏角 ~40°）与整眼完全遮挡（``top2_ncc ≈ 0``），
-    - 也能放过单眼 30%–50% 局部遮挡（至少 2 条未遮挡竖条仍高相关）。
-    - 小于 ``120×64`` 的单测桩或双眼同时纯平/全黑帧默认放行，避免误杀。
-    """
-    if left is None or right is None:
-        return False, 0.0
-    l_arr = np.asarray(left)
-    r_arr = np.asarray(right)
-    if l_arr.ndim != 2 or r_arr.ndim != 2 or l_arr.shape != r_arr.shape:
-        return False, 0.0
-    if l_arr.dtype.kind == "f" and not np.all(np.isfinite(l_arr)):
-        return False, 0.0
-    if r_arr.dtype.kind == "f" and not np.all(np.isfinite(r_arr)):
-        return False, 0.0
-    h, w = int(l_arr.shape[0]), int(l_arr.shape[1])
-    if h < 64 or w < 120:
-        return True, 1.0
-    s_l = cv2.resize(l_arr, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32, copy=False)
-    s_r = cv2.resize(r_arr, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32, copy=False)
-    if not (np.all(np.isfinite(s_l)) and np.all(np.isfinite(s_r))):
-        return False, 0.0
-    if float(s_l.std()) < 6.0 and float(s_r.std()) < 6.0:
-        return True, 1.0
-    scores: list[float] = []
-    for qi in range(4):
-        x0 = 22 + qi * 30
-        x1 = x0 + 28
-        q_l = s_l[10:80, x0:x1]
-        z_l = q_l - float(q_l.mean())
-        n_l = float(np.linalg.norm(z_l))
-        if n_l < 1e-3:
-            scores.append(0.0)
-            continue
-        best = -1.0
-        for d in range(-2, 21, 2):
-            q_r = s_r[10:80, x0 - d : x1 - d]
-            z_r = q_r - float(q_r.mean())
-            n_r = float(np.linalg.norm(z_r))
-            v = 0.0 if n_r < 1e-3 else float(np.sum(z_l * z_r)) / (n_l * n_r)
-            if v > best:
-                best = v
-        scores.append(max(-1.0, min(1.0, best)))
-    scores.sort(reverse=True)
-    top2 = float(scores[1])
-    return (top2 >= float(min_ncc)), top2
-
-
-_StereoFingerprint = tuple[tuple[int, int], int, int]
-
-
-def stereo_frame_fingerprint(left: Any, right: Any) -> _StereoFingerprint | None:
-    """轻量双目灰度帧指纹 ``(shape, crc_left, crc_right)``；单测小图或纯平帧返回 ``None``（不做冻帧去重）。
-
-    用于拦截 SteamVR 异步重投影期间镜像纹理连续返回字节完全一致的冻帧（如 20261219_022103
-    中 ``kf 492==493==494`` 在 ``ft_ts`` 仍递增时被贴到相距 1.36 m 的三个位姿上）。
-    """
-    if left is None or right is None:
-        return None
-    l_arr = np.asarray(left)
-    r_arr = np.asarray(right)
-    if l_arr.ndim != 2 or r_arr.ndim != 2 or l_arr.shape != r_arr.shape:
-        return None
-    h, w = int(l_arr.shape[0]), int(l_arr.shape[1])
-    if h < 64 or w < 120:
-        return None
-    sl = np.ascontiguousarray(l_arr[::2, ::2])
-    sr = np.ascontiguousarray(r_arr[::2, ::2])
-    if float(sl.std()) < 6.0 and float(sr.std()) < 6.0:
-        return None
-    return ((h, w), zlib.crc32(sl) & 0xFFFFFFFF, zlib.crc32(sr) & 0xFFFFFFFF)
-
-
-def _gray_pair(left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """SGBM、关键帧校验和特征提取需要灰度，LAS2 普通帧直接保留 RGB。"""
-    if left.ndim == 2:
-        return left, right
-    return cv2.cvtColor(left, cv2.COLOR_RGB2GRAY), cv2.cvtColor(right, cv2.COLOR_RGB2GRAY)
 
 
 def _stereo_safety(
@@ -2155,66 +2021,12 @@ class OnlineNavigator:
         if not mirrors:
             return False
         est = self._est()
-        if est.get("state") != "localized" or est.get("xy") is None:
-            return False
-        here = (float(est["xy"][0]), float(est["xy"][1]))
-        if isinstance(xy_m, (list, tuple)) and len(xy_m) >= 2:
-            try:
-                tx, ty = float(xy_m[0]), float(xy_m[1])
-            except (TypeError, ValueError):
-                return False
-            if math.isfinite(tx) and math.isfinite(ty):
-                return point_behind_mirror(here, (tx, ty), mirrors)
-        # 无 3D 坐标（通常因为镜后虚像点已被裁剪而回落到 bbox_angle）：检查视线是否命中镜面且框落在镜面投影内
-        th_raw = est.get("theta")
-        if th_raw is None or not math.isfinite(float(th_raw)):
-            return False
-        theta = float(th_raw)
-        b_deg: float | None = None
-        if isinstance(bearing_deg, (int, float)) and math.isfinite(float(bearing_deg)):
-            b_deg = float(bearing_deg)
-        elif isinstance(bbox_norm, (list, tuple)) and len(bbox_norm) >= 4:
-            cx_n = 0.5 * (float(bbox_norm[0]) + float(bbox_norm[2]))
-            b_deg = (0.5 - cx_n) * float(fov_h_deg)
-        if b_deg is None:
-            return False
-        hit = ray_hits_mirror(here, theta + math.radians(b_deg), mirrors, max_range_m=6.5)
-        if hit is None:
-            return False
-        m, d_hit = hit
-        # 若可投影镜面 3D 角点到当前画面，进一步核对人物框中心是否真落在镜面矩形内
         with self._state_lock:
-            snap = self._stereo_pts_snap
-        c8 = m.get("corners_8")
-        if (
-            isinstance(bbox_norm, (list, tuple)) and len(bbox_norm) >= 4
-            and isinstance(c8, list) and len(c8) >= 4
-            and snap is not None
-        ):
-            fx, cx_i, cy_i, w_i, h_i = snap[2]
-            if w_i > 0 and h_i > 0 and fx > 1.0:
-                ct, st_v = math.cos(theta), math.sin(theta)
-                us_n: list[float] = []
-                vs_n: list[float] = []
-                for pt3 in c8:
-                    if len(pt3) < 3:
-                        continue
-                    dx_w = float(pt3[0]) - here[0]
-                    dy_w = float(pt3[1]) - here[1]
-                    xc = ct * dx_w + st_v * dy_w
-                    if xc <= 0.15:
-                        continue
-                    yc = -st_v * dx_w + ct * dy_w
-                    zc = float(pt3[2])
-                    us_n.append((fx * (-yc / xc) + cx_i) / float(w_i))
-                    vs_n.append((fx * (-zc / xc) + cy_i) / float(h_i))
-                if len(us_n) >= 2:
-                    bcx = 0.5 * (float(bbox_norm[0]) + float(bbox_norm[2]))
-                    bcy = 0.5 * (float(bbox_norm[1]) + float(bbox_norm[3]))
-                    in_u = (min(us_n) - 0.05) <= bcx <= (max(us_n) + 0.05)
-                    in_v = (min(vs_n) - 0.06) <= bcy <= (max(vs_n) + 0.06)
-                    return bool(in_u and in_v)
-        return bool(d_hit <= 6.0 and range_source in (None, "bbox_angle"))
+            intr = self._stereo_pts_snap[2] if self._stereo_pts_snap is not None else None
+        return _is_mirror_reflection(
+            mirrors, est, intr, xy_m=xy_m, bbox_norm=bbox_norm, bearing_deg=bearing_deg,
+            range_source=range_source, fov_h_deg=fov_h_deg,
+        )
 
     def _pick_landmark_goal(
         self,
@@ -6444,220 +6256,50 @@ class OnlineNavigator:
         """将视野内 3D 主地标、可见玩家与三向走廊余隙以 Set-of-Mark（``#1..#k``）叠加到第一人称画面。"""
         if bgr_img is None or bgr_img.ndim != 3 or bgr_img.shape[0] < 32 or bgr_img.shape[1] < 32:
             return {"ok": False, "available": False, "reason": "invalid_image"}
-        h0, w0 = int(bgr_img.shape[0]), int(bgr_img.shape[1])
-        mw = max(240, min(1280, int(max_width)))
-        if w0 > mw:
-            scale = mw / float(w0)
-            img = cv2.resize(bgr_img, (mw, max(32, int(round(h0 * scale)))), interpolation=cv2.INTER_AREA)
-        else:
-            img = bgr_img.copy()
-        H, W = int(img.shape[0]), int(img.shape[1])
-
         with self._state_lock:
+            gen = self._gen
             snap = self._stereo_pts_snap
+            intr = snap[2] if snap is not None and len(snap) >= 3 else None
             clr = self._clearance
-            pose_snap = None if self._pose is None else self._pose.copy()
-        if snap is not None and len(snap) >= 3 and snap[2][3] > 0 and snap[2][4] > 0 and snap[2][0] > 1.0:
-            fx0, cx0, cy0, ws0, hs0 = snap[2]
-            fx = float(fx0) * (W / float(ws0))
-            fy = float(fx0) * (H / float(hs0))
-            cx = float(cx0) * (W / float(ws0))
-            cy = float(cy0) * (H / float(hs0))
-        else:
-            fx = (W * 0.5) / math.tan(math.radians(102.45 * 0.5))
-            fy = fx
-            cx, cy = W * 0.5, H * 0.5
-
+            # 地标以眼高为零点，只扣本次会话内的竖直位移。
+            pose = self._pose
+            cam_z_w = 0.0
+            if pose is not None and pose.shape == (4, 4) and math.isfinite(float(pose[2, 3])):
+                cam_z_w = float(pose[2, 3]) * float(self.cfg.world_scale)
         est = self._est()
         loc_ok = est.get("state") == "localized" and est.get("xy") is not None and est.get("theta") is not None
         here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
         theta = float(est["theta"]) if loc_ok else None
-        # center_map_world[2] 已处于眼高为 0 的世界米系（地面约 -1.0..-1.2 m），不再重复减去 cam_h；
-        # 仅在启用了竖直追踪位移时扣减当前相机相对会话起点的 Z 偏移。
-        cam_z_w = 0.0
-        if pose_snap is not None and pose_snap.shape == (4, 4) and math.isfinite(float(pose_snap[2, 3])):
-            cam_z_w = float(pose_snap[2, 3]) * float(self.cfg.world_scale)
 
         with self._nav_lock:
             ng_snap = self.session.ng
-
-        def _los_clear(origin_xy: tuple[float, float], target_xy: tuple[float, float], dist_m: float) -> bool:
-            if ng_snap is None or not hasattr(ng_snap, "grid") or not hasattr(ng_snap, "to_cell") or not hasattr(ng_snap, "inside"):
-                return True
-            end_d = dist_m - 0.55
-            if end_d <= 0.40:
-                return True
-            g_arr = ng_snap.grid
-            ux = (target_xy[0] - origin_xy[0]) / max(dist_m, 1e-6)
-            uy = (target_xy[1] - origin_xy[1]) / max(dist_m, 1e-6)
-            occ_run = 0
-            d = 0.35
-            while d <= end_d:
-                rc = ng_snap.to_cell((origin_xy[0] + ux * d, origin_xy[1] + uy * d))
-                if ng_snap.inside(rc) and int(g_arr[rc[0], rc[1]]) == OCC:
-                    occ_run += 1
-                    if occ_run >= 2:
-                        return False
-                else:
-                    occ_run = 0
-                d += 0.15
-            return True
-
-        marks: list[dict[str, Any]] = []
-        marks_cache: dict[str, dict[str, Any]] = {}
-        sm = self._semantic
-        if sm is not None and here is not None and theta is not None:
-            try:
-                ents = list(sm.list_landmarks(include_props=False, include_neighbors=False, include_overhead=False) or ())
-            except Exception:  # noqa: BLE001
-                ents = []
-            ct, st_v = math.cos(theta), math.sin(theta)
-            proj_cands: list[tuple[float, int, int, float, dict[str, Any]]] = []
-            for e in ents:
-                cw = e.get("center_map_world")
-                if not cw or len(cw) < 2:
-                    continue
-                ex, ey = float(cw[0]), float(cw[1])
-                ez = float(cw[2]) if len(cw) >= 3 else -0.3
-                dx_w, dy_w = ex - here[0], ey - here[1]
-                xc = ct * dx_w + st_v * dy_w
-                yc = -st_v * dx_w + ct * dy_w
-                zc = ez - cam_z_w
-                if xc < 0.45 or xc > 7.5:
-                    continue
-                dist_m = math.hypot(dx_w, dy_w)
-                if not _los_clear(here, (ex, ey), dist_m):
-                    continue
-                u = int(round(fx * (-yc / xc) + cx))
-                v = int(round(fy * (-zc / xc) + cy))
-                if 16 <= u <= (W - 16) and 18 <= v <= (H - 34):
-                    has_aff = 1 if (e.get("affordances") or ()) else 0
-                    score = dist_m - 1.2 * has_aff
-                    proj_cands.append((score, u, v, dist_m, e))
-            proj_cands.sort(key=lambda it: (it[0], str(it[4].get("entity_id") or "")))
-            placed_anchors: list[tuple[int, int]] = []
-            placed_pills: list[tuple[int, int, int, int]] = []
-
-            def _pill_hits(rect: tuple[int, int, int, int]) -> bool:
-                rx1, ry1, rx2, ry2 = rect
-                for px1, py1, px2, py2 in placed_pills:
-                    if rx1 < px2 + 3 and rx2 + 3 > px1 and ry1 < py2 + 3 and ry2 + 3 > py1:
-                        return True
-                return False
-
-            for _sc, u, v, dist_m, e in proj_cands:
-                if len(marks) >= 10:
-                    break
-                if any(abs(u - pu) < 14 and abs(v - pv) < 14 for pu, pv in placed_anchors):
-                    continue
-                mid = f"#{len(marks) + 1}"
-                affs = [str(a) for a in (e.get("affordances") or ())][:2]
-                lbl = " ".join(str(e.get("label") or "?").split())[:18]
-                aff_s = f"({','.join(affs)})" if affs else ""
-                tag_txt = f"{mid} {lbl} {dist_m:.1f}m{aff_s}"
-                (tw, th_t), _ = cv2.getTextSize(tag_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
-                pw, ph = tw + 6, th_t + 6
-                bx1 = max(2, min(W - pw - 2, u - pw // 2))
-                cand_ys = (v - ph - 8, v + 8, v - 2 * ph - 14, v + ph + 14)
-                chosen_rect: tuple[int, int, int, int] | None = None
-                for cy1 in cand_ys:
-                    if cy1 < 2 or (cy1 + ph) > (H - 30):
-                        continue
-                    rect = (bx1, cy1, bx1 + pw, cy1 + ph)
-                    if not _pill_hits(rect):
-                        chosen_rect = rect
-                        break
-                if chosen_rect is None:
-                    continue
-                placed_anchors.append((u, v))
-                placed_pills.append(chosen_rect)
-                bx1, by1, bx2, by2 = chosen_rect
-                rec_m = {
-                    "mark": mid,
-                    "entity_id": str(e.get("entity_id") or ""),
-                    "label": lbl,
-                    "dist_m": round(dist_m, 1),
-                    "affordances": affs,
-                    "px": [u, v],
-                    "pill_box": [bx1, by1, bx2, by2],
-                }
-                marks.append(rec_m)
-                marks_cache[mid] = rec_m
-                col = (245, 220, 60) if affs else (70, 200, 255)  # BGR: cyan-ish / amber
-                if by2 < v - 10 or by1 > v + 10:
-                    anchor_edge_y = by2 if by2 < v else by1
-                    cv2.line(img, (u, v), (max(bx1 + 4, min(bx2 - 4, u)), anchor_edge_y), col, 1, cv2.LINE_AA)
-                cv2.circle(img, (u, v), 5, (15, 15, 15), -1, cv2.LINE_AA)
-                cv2.circle(img, (u, v), 3, col, -1, cv2.LINE_AA)
-                cv2.rectangle(img, (bx1, by1), (bx2, by2), (20, 20, 20), -1)
-                cv2.rectangle(img, (bx1, by1), (bx2, by2), col, 1)
-                cv2.putText(img, tag_txt, (bx1 + 3, by1 + th_t + 3),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
-
-        with self._nav_lock:
-            self._som_marks = marks_cache
             f_choices = dict(self._frontier_choices)
             kf_poses = self._kf_poses_snap
             mode_s = str(self.session.mode)
 
-        # 叠加可见真人框（绿框）
-        vis_p_out: list[dict[str, Any]] = []
-        for idx_p, p in enumerate(players or (), 1):
-            if not isinstance(p, dict):
-                continue
-            bx = p.get("bbox")
-            if isinstance(bx, (list, tuple)) and len(bx) >= 4:
-                x1 = max(0, min(W - 1, int(round(float(bx[0]) * W))))
-                y1 = max(0, min(H - 1, int(round(float(bx[1]) * H))))
-                x2 = max(x1 + 1, min(W - 1, int(round(float(bx[2]) * W))))
-                y2 = max(y1 + 1, min(H - 1, int(round(float(bx[3]) * H))))
-                cv2.rectangle(img, (x1, y1), (x2, y2), (80, 235, 110), 2)
-                d_s = f" {p['dist_m']:.1f}m" if isinstance(p.get("dist_m"), (int, float)) else ""
-                ptxt = f"P{idx_p} {str(p.get('tag') or 'player')[:14]}{d_s}"
-                (tw, th_t), _ = cv2.getTextSize(ptxt, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
-                ty1 = max(2, y1 - th_t - 6)
-                cv2.rectangle(img, (x1, ty1), (min(W - 1, x1 + tw + 6), ty1 + th_t + 5), (20, 45, 25), -1)
-                cv2.putText(img, ptxt, (x1 + 3, ty1 + th_t + 2),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (120, 255, 140), 1, cv2.LINE_AA)
-            vis_p_out.append({k: v for k, v in p.items() if k != "bbox"})
-
-        # 底栏 26px 3D 余隙与最近前沿方向 HUD
-        bar_h = 26
-        cv2.rectangle(img, (0, H - bar_h), (W, H), (18, 20, 24), -1)
-        dc, dl, dr = (float(clr[0]), float(clr[1]), float(clr[2]))
-        c_txt = f"L:{dl:.1f}m  C:{dc:.1f}m  R:{dr:.1f}m" if dc < 9.0 else "L:?  C:?  R:?"
-        c_col = (90, 230, 120) if dc >= 1.4 else ((80, 200, 255) if dc >= 0.85 else (80, 95, 255))
-        cv2.putText(img, c_txt, (8, H - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.44, c_col, 1, cv2.LINE_AA)
-        right_parts = [f"mode={mode_s}"]
-        if here is not None and theta is not None and f_choices:
-            best_f = None
-            best_d = 999.0
-            for fid, fr in f_choices.items():
-                gx, gy = nav_spatial.resolve_kf_anchor(fr, kf_poses)
-                dd = math.hypot(gx - here[0], gy - here[1])
-                if dd < best_d:
-                    best_d = dd
-                    d_lbl, b_deg = nav_spatial.bearing_label(here, theta, (gx, gy))
-                    best_f = f"{fid}:{dd:.1f}m {d_lbl or ''}({b_deg}d)"
-            if best_f:
-                right_parts.append(best_f)
-        r_txt = " | ".join(right_parts)
-        (rw, _), _ = cv2.getTextSize(r_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
-        cv2.putText(img, r_txt, (max(190, W - rw - 8), H - 8),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (215, 220, 230), 1, cv2.LINE_AA)
-
-        ok_enc, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), max(50, min(95, int(jpeg_quality)))])
-        if not ok_enc:
-            return {"ok": False, "available": False, "reason": "jpeg_encode_failed"}
-        return {
-            "ok": True,
-            "available": True,
-            "image_size": [W, H],
-            "jpeg_bytes": buf.tobytes(),
-            "marks": marks,
-            "players": vis_p_out,
-            "clearance_m": [round(dc, 2), round(dl, 2), round(dr, 2)] if dc < 9.0 else None,
-        }
+        # 地标查询、投影和编码都在锁外完成。渲染器不读写导航器状态。
+        ents = []
+        sm = self._semantic
+        if sm is not None and here is not None and theta is not None:
+            try:
+                ents = list(sm.list_landmarks(include_props=False, include_neighbors=False, include_overhead=False) or ())
+            except Exception:  # noqa: BLE001 - 语义不可用时仍展示玩家与净空
+                pass
+        img, marks = draw_first_person_landmarks(
+            bgr_img, ents, intrinsics=intr, max_width=max_width,
+            here=here, theta=theta, cam_z_w=cam_z_w, ng_snap=ng_snap,
+        )
+        out = encode_first_person_view(
+            img, marks, players=players, clearance=clr, mode=mode_s, jpeg_quality=jpeg_quality,
+            frontier_hint=nav_spatial.nearest_frontier_hint(here, theta, f_choices, kf_poses),
+        )
+        if out["ok"]:
+            # 失败帧不能覆盖上次可见的编号，也不能让旧会话的图片写入新会话。
+            with self._nav_lock, self._state_lock:
+                if gen != self._gen:
+                    return {"ok": False, "available": False, "reason": "session_changed"}
+                self._som_marks = {mark["mark"]: mark for mark in marks}
+        return out
 
     @staticmethod
     def _entity_seq_num(entity_id: Any) -> int:
@@ -6699,50 +6341,16 @@ class OnlineNavigator:
         }
 
     def recovery_options(self) -> list[dict[str, Any]]:
-        """生成 2–4 条可直接执行的脱困/备选动作建议（卡住/失败时随回执附带，省去 LLM 再查一轮）。"""
+        """生成卡住或失败时随回执附带的备选动作。"""
         with self._state_lock:
-            dc, dl, dr = self._clearance
+            clearance = self._clearance
         with self._nav_lock:
             z_choices = dict(self._zone_choices)
             f_choices = dict(self._frontier_choices)
             kf_poses = self._kf_poses_snap
-        est = self._est()
-        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
-        opts: list[dict[str, Any]] = []
-        # 1) 双目实时最空旷方向短步脱离
-        if dc < 9.0:
-            best_dir, best_c = max((("front", dc), ("left", dl), ("right", dr)), key=lambda it: it[1])
-            if best_c >= 1.1:
-                opts.append({
-                    "action": "goto",
-                    "direction": best_dir,
-                    "dist_m": round(min(2.0, max(0.8, best_c - 0.5)), 1),
-                    "reason": f"clear_{best_dir}_{best_c:.1f}m",
-                })
-        # 2) 最近已探安全区 Z# / origin
-        if here is not None and z_choices:
-            z_list = []
-            for zid, z in z_choices.items():
-                gx, gy = nav_spatial.resolve_kf_anchor(z, kf_poses)
-                dd = math.hypot(gx - here[0], gy - here[1])
-                if dd >= 1.0:
-                    z_list.append((dd, zid, z.get("room_zone")))
-            if z_list:
-                z_list.sort()
-                dd, zid, rz = z_list[0]
-                opts.append({"action": "goto", "zone": zid, "dist_m": round(dd, 1), "reason": f"nearest_zone:{rz or zid}"})
-        # 3) 最近前沿 F#
-        if here is not None and f_choices:
-            f_list = []
-            for fid, fr in f_choices.items():
-                gx, gy = nav_spatial.resolve_kf_anchor(fr, kf_poses)
-                f_list.append((math.hypot(gx - here[0], gy - here[1]), fid))
-            if f_list:
-                f_list.sort()
-                opts.append({"action": "goto", "frontier": f_list[0][1], "dist_m": round(f_list[0][0], 1), "reason": "nearest_frontier"})
-        if not opts:
-            opts.append({"action": "explore", "reason": "resume_frontier_exploration"})
-        return opts[:4]
+        return nav_spatial.recovery_options(
+            clearance, self._localized_xy(), zones=z_choices, frontiers=f_choices, poses=kf_poses,
+        )
 
     def _build_frontier_list(
         self, ng: Any, here: tuple[float, float], theta: float | None, *,
@@ -6803,78 +6411,15 @@ class OnlineNavigator:
         max_age_s: float = 2.0,
         fov_h_deg: float = 102.45,
     ) -> dict[str, Any] | None:
-        """结合最新双目点云与当前位姿，为归一化 2D 框（``[x1, y1, x2, y2] ∈ 0..1``）估计 3D 距离、方位与地图系坐标。
-
-        双目不可用或框内有效点不足时，优雅回退为仅水平方位角（``range_source="bbox_angle"``）。
-        """
-        if not isinstance(bbox_norm, (list, tuple)) or len(bbox_norm) < 4:
-            return None
-        try:
-            x1, y1, x2, y2 = (float(bbox_norm[i]) for i in range(4))
-        except (TypeError, ValueError):
-            return None
-        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
-            return None
-        x1, x2 = max(0.0, min(1.0, min(x1, x2))), max(0.0, min(1.0, max(x1, x2)))
-        y1, y2 = max(0.0, min(1.0, min(y1, y2))), max(0.0, min(1.0, max(y1, y2)))
-        bw, bh = x2 - x1, y2 - y1
-        if bw <= 1e-4 or bh <= 1e-4:
-            return None
+        """从本次读取的位姿和双目点云估计目标位置，过期点云只允许返回方位。"""
         with self._state_lock:
             snap = self._stereo_pts_snap
         est = self._est()
-        loc_ok = est.get("state") == "localized" and est.get("xy") is not None
-        here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
-        th_raw = est.get("theta") if loc_ok else None
-        theta = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
-
-        now = self._clock()
-        if snap is not None and (now - snap[0]) <= float(max_age_s):
-            _ts, pts_tr, (fx, cx, cy, w_i, h_i) = snap
-            if len(pts_tr) >= 12 and w_i > 0 and h_i > 0 and fx > 1.0:
-                pts_w = np.asarray(pts_tr, dtype=np.float32) * float(self.cfg.world_scale)
-                x_f = pts_w[:, 0]
-                ok_d = (x_f >= 0.35) & (x_f <= 12.0)
-                if np.any(ok_d):
-                    sub = pts_w[ok_d]
-                    u = fx * (-sub[:, 1] / sub[:, 0]) + cx
-                    v = fx * (-sub[:, 2] / sub[:, 0]) + cy
-                    u_lo, u_hi = (x1 + 0.20 * bw) * w_i, (x2 - 0.20 * bw) * w_i
-                    v_lo, v_hi = (y1 + 0.15 * bh) * h_i, (y2 - 0.15 * bh) * h_i
-                    in_b = (u >= u_lo) & (u <= u_hi) & (v >= v_lo) & (v <= v_hi)
-                    if int(np.count_nonzero(in_b)) >= 12:
-                        sel = sub[in_b]
-                        # 35 分位前向距离抗人物肩后背景穿透，中位横向偏移稳方位
-                        dx_c = float(np.percentile(sel[:, 0], 35.0))
-                        dy_c = float(np.median(sel[:, 1]))
-                        dist_m = math.hypot(dx_c, dy_c)
-                        b_deg = int(round(math.degrees(math.atan2(dy_c, dx_c))))
-                        d_lbl = nav_spatial.bearing_label((0.0, 0.0), 0.0, (dx_c, dy_c))[0]
-                        xy_w: list[float] | None = None
-                        if here is not None and theta is not None:
-                            ct, st_v = math.cos(theta), math.sin(theta)
-                            wx = here[0] + ct * dx_c - st_v * dy_c
-                            wy = here[1] + st_v * dx_c + ct * dy_c
-                            xy_w = [round(wx, 2), round(wy, 2)]
-                        return {
-                            "dist_m": round(dist_m, 2),
-                            "dir": d_lbl,
-                            "bearing_deg": b_deg,
-                            "xy_m": xy_w,
-                            "range_source": "stereo_3d",
-                        }
-        # 兜底：无有效双目点时按归一化水平中心角给方位
-        cx_n = 0.5 * (x1 + x2)
-        b_deg = int(round((0.5 - cx_n) * float(fov_h_deg)))
-        b_rad = math.radians(b_deg)
-        d_lbl = nav_spatial.bearing_label((0.0, 0.0), 0.0, (math.cos(b_rad), math.sin(b_rad)))[0]
-        return {
-            "dist_m": None,
-            "dir": d_lbl,
-            "bearing_deg": b_deg,
-            "xy_m": None,
-            "range_source": "bbox_angle",
-        }
+        fresh = snap is not None and self._clock() - snap[0] <= float(max_age_s)
+        return nav_spatial.estimate_bbox_world(
+            bbox_norm, est=est, stereo=snap if fresh else None,
+            world_scale=float(self.cfg.world_scale), fov_h_deg=fov_h_deg,
+        )
 
     def _build_zone_list(
         self, ng: Any, here: tuple[float, float], theta: float | None, *,
