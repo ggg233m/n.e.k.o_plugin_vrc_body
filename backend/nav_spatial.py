@@ -24,6 +24,14 @@ class SpatialSnapshot:
     here: tuple[float, float] | None
     memory_status: dict[str, Any]
     semantic: Any
+    memory: Any
+    thumb_kfs: frozenset[int]
+    semantic_reason: str | None
+
+    def query_landmarks(self, query: str) -> list[dict[str, Any]]:
+        return list(self.semantic.query_landmark(
+            query, ref_xy_world=self.here, include_neighbors=False, include_overhead=True,
+        ) or ())
 
 
 def thumbnail_ids(mem: Any, published: frozenset[int]) -> tuple[frozenset[int], bool]:
@@ -290,8 +298,8 @@ def build_zones(
 
 
 def recall_keyframes(
-    snapshot: SpatialSnapshot, *, thumb_kfs: frozenset[int], thumb_auth: bool,
-    semantic_reason: str | None, load_zones: Callable[[], Choices],
+    snapshot: SpatialSnapshot, *, load_zones: Callable[[], Choices] | None = None,
+    matches: list[dict[str, Any]] | None = None,
     entity_id: str | None = None,
     query: str | None = None,
     frontier_id: str | None = None,
@@ -306,7 +314,8 @@ def recall_keyframes(
     """按帧、语义、候选点或世界坐标召回关键帧。只在请求区域且缓存为空时加载区域。"""
     import urllib.parse as _up
 
-    kf_poses, here = snapshot.poses, snapshot.here
+    kf_poses = snapshot.poses
+    thumb_kfs, thumb_auth = thumbnail_ids(snapshot.memory, snapshot.thumb_kfs)
     mem_st = snapshot.memory_status
     world_id = mem_st.get("world_id") or mem_st.get("world_key")
     session_id = mem_st.get("session_id")
@@ -426,7 +435,7 @@ def recall_keyframes(
         sm = snapshot.semantic
         if sm is None:
             return {
-                "ok": False, "mode": "landmark", "reason": f"semantic_inactive:{semantic_reason}",
+                "ok": False, "mode": "landmark", "reason": f"semantic_inactive:{snapshot.semantic_reason}",
                 "world_id": world_id, "session_id": session_id, "keyframes": [],
             }
         if entity_id:
@@ -436,9 +445,7 @@ def recall_keyframes(
             target_info: dict[str, Any] = {"entity_id": eid_s}
         else:
             q_s = str(query).strip()
-            matched = list(sm.query_landmark(
-                q_s, ref_xy_world=here, include_neighbors=False, include_overhead=True,
-            ) or ())
+            matched = snapshot.query_landmarks(q_s) if matches is None else matches
             target_info = {"query": q_s}
         if not matched:
             return {
@@ -477,7 +484,9 @@ def recall_keyframes(
     elif zone_id and str(zone_id).strip():
         mode = "zone"
         target_id = normalize_zone_id(zone_id)
-        choices = snapshot.zones or load_zones()
+        choices = snapshot.zones
+        if not choices and load_zones is not None:
+            choices = load_zones()
     else:
         mode = None
 
@@ -677,7 +686,7 @@ def build_context(
     snapshot: SpatialSnapshot, *, mode: str, last_plan: dict[str, Any],
     active_lm: dict[str, Any] | None, follow_g: dict[str, Any] | None,
     theta: float | None, available: bool, running: bool,
-    recall: Callable[..., dict[str, Any]], query: str | None,
+    query: str | None,
     near_m: float, near_limit: int, zone_limit: int, frontier_limit: int,
     past_labels: Sequence[str],
 ) -> dict[str, Any]:
@@ -770,7 +779,7 @@ def build_context(
     q_s = str(query or "").strip()
     if q_s and sm is not None:
         try:
-            hits = list(sm.query_landmark(q_s, ref_xy_world=here, include_neighbors=False, include_overhead=True) or ())
+            hits = snapshot.query_landmarks(q_s)
             for e in hits[:3]:
                 cw = e.get("center_map_world") or []
                 d_m = None
@@ -785,8 +794,9 @@ def build_context(
                     "note": _clean_lbl(e.get("note"), 48) or None,
                     "dist_m": d_m, "dir": d_lbl, "best_kf": e.get("best_kf_id"),
                 })
-            rc = recall(query=q_s, limit=3)
-            matched_kf = list(rc.get("keyframes") or ())
+            if hits:
+                # 文本取前三个实体，关键帧仍从同一批命中的前六个实体中排序。
+                matched_kf = recall_keyframes(snapshot, query=q_s, matches=hits)["keyframes"]
         except Exception:  # noqa: BLE001
             pass
     if matched_lm:

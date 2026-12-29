@@ -2313,6 +2313,17 @@ def _job(kf_kind: str | None, seq: int = 0) -> tuple:
 
 
 class StereoKeyframeTest(unittest.TestCase):
+    def test_stereo_job_legacy_defaults_and_named_fields(self) -> None:
+        old = _job("new", 17)
+        job = nav_online._StereoJob.from_item(old)
+        self.assertEqual((job.seq, job.kf_kind), (17, "new"))
+        self.assertIsNone(job.yaw_rate_dps)
+        self.assertEqual(job.hand_caps, ())
+        self.assertEqual(job[:len(old)], old)
+        full = job._replace(yaw_rate_dps=32.0, rot_src="frame_timing", jump_seq=8, ft_ts=4.25)
+        self.assertIs(nav_online._StereoJob.from_item(full), full)
+        self.assertEqual(nav_online._StereoJob.from_item(tuple(full)), full)
+
     def test_relocation_publishes_frame_without_semantics(self) -> None:
         nav = Harness().nav
         nav._semantic = None

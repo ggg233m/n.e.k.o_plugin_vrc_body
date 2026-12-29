@@ -5628,7 +5628,9 @@ def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) ->
         cov_calls[0] += 1
         return orig_cov(res)
     monkeypatch.setattr(nav, "_update_coverage", _spy_cov)
-    monkeypatch.setattr(nav.mapper, "surface_grid", mock.Mock(side_effect=AssertionError("should skip sd_h")))
+    # 在线快照允许走建图器的轻量路径，不能为显示额外计算标准差。
+    surface = mock.Mock(wraps=nav.mapper.surface_grid)
+    monkeypatch.setattr(nav.mapper, "surface_grid", surface)
     def _wait_until(pred, timeout_s: float = 3.0) -> None:
         dl = time.monotonic() + timeout_s
         while not pred() and time.monotonic() < dl:
@@ -5660,6 +5662,7 @@ def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) ->
             th.join(timeout=3.0)
         assert len(rec_trails) == 4
         assert spy_at.call_count == 2  # 0.00 与 0.05，中间 2 条 <2cm 被跳过
+        assert surface.call_args_list == [mock.call(mean_only=True)] * 2
         assert nav._layer_snap is not None
         assert nav._layer_snap["surface"]["mean_h"].flags.writeable is False
         assert nav._layer_snap["bands"].flags.writeable is False

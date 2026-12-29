@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from .nav_follow import wrap as _wrap
+from .nav_stereo_safety import SIDE_OUTER_M, side_corridor_mask
 
 
 def _mirror_segments(
@@ -92,7 +93,7 @@ def mirror_corridor_clearance(
     *,
     max_range_m: float = 2.8,
     center_half_w_m: float = 0.35,
-    side_outer_w_m: float = 1.05,
+    side_outer_w_m: float = SIDE_OUTER_M,
 ) -> tuple[float, float, float]:
     """把已知镜面玻璃线段按 ``local_clearance`` 同口径投影到前向中/左/右三条走廊，防止面向镜子贴脸撞玻璃。"""
     hi = float(max_range_m)
@@ -102,7 +103,6 @@ def mirror_corridor_clearance(
     if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(yaw_rad)):
         return hi, hi, hi
     fx, fy = math.cos(yaw_rad), math.sin(yaw_rad)
-    side_in = max(0.18, float(center_half_w_m) - 0.04)
     dc, dl, dr = hi, hi, hi
     for m, ax, ay, bx, by in _mirror_segments(mirrors):
         seg_len = math.hypot(bx - ax, by - ay)
@@ -124,10 +124,10 @@ def mirror_corridor_clearance(
         cm = np.abs(cv_a) <= center_half_w_m
         if bool(cm.any()):
             dc = min(dc, float(av[cm].min()))
-        lm = (cv_a > side_in) & (cv_a <= side_outer_w_m)
+        lm = side_corridor_mask(cv_a, center_half_w_m, left=True, outer_m=side_outer_w_m)
         if bool(lm.any()):
             dl = min(dl, float(av[lm].min()))
-        rm = (cv_a < -side_in) & (cv_a >= -side_outer_w_m)
+        rm = side_corridor_mask(cv_a, center_half_w_m, left=False, outer_m=side_outer_w_m)
         if bool(rm.any()):
             dr = min(dr, float(av[rm].min()))
     return dc, dl, dr

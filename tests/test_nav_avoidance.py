@@ -5,8 +5,7 @@ import numpy as np
 import pytest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.backend.nav_avoidance import adjust_cruise, can_clear_after_pivot
-from neko_anyadance_body.backend.nav_escape import EscapeWait
+from neko_anyadance_body.backend.nav_avoidance import EscapeWait, adjust_cruise, can_clear_after_pivot
 from neko_anyadance_body.backend.nav_grid import FREE, OCC, GridMeta, NavGrid
 
 

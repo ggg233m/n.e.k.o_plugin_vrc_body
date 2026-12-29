@@ -57,6 +57,20 @@ class MapperTests(unittest.TestCase):
             m.add_keyframe(i, observe(self.scene, T), T)
         return m
 
+    def test_world_pose_snapshot_uses_scale_and_excludes_unusable_frames(self) -> None:
+        m = KeyframeGridMapper(MapperConfig(world_scale=2.0))
+        for k in range(3):
+            t = pose(1.0, -2.0, yaw=0.5)
+            m.add_keyframe(k, observe(self.scene, t), t)
+        m._outlier_keys.add(1)
+        m._pose[2][0, 3] = np.nan
+        snap = m.keyframe_poses_world()
+        self.assertEqual(set(snap), {0})
+        np.testing.assert_allclose(snap[0], (2.0, -4.0, 0.5))
+        m.update_poses({0: pose(2.0, 3.0)})
+        self.assertEqual(snap[0][:2], (2.0, -4.0))
+        self.assertEqual(m.keyframe_poses_world()[0][:2], (4.0, 6.0))
+
     def test_duplicate_keyframe_id_rejected(self) -> None:
         # 与 LoopCloser.add_keyframe 同口径的廉价防御：重复 id 会静默覆盖点云与位姿。
         m = KeyframeGridMapper(MapperConfig(res_m=0.10))
@@ -1619,6 +1633,11 @@ class HeightBandTests(unittest.TestCase):
             m.add_keyframe(0, scene.astype(np.float32), pose(0, 0))
             m.rasterize()
             sg = m.surface_grid()
+            with mock.patch.object(np, "sqrt", side_effect=AssertionError("轻量快照不应计算标准差")):
+                light = m.surface_grid(mean_only=True)
+            self.assertEqual(set(light), {"mean_h", "n"})
+            for key in light:
+                np.testing.assert_array_equal(light[key], sg[key])
             vals = [v for v in sg["mean_h"].ravel() if np.isfinite(v) and 0 < v < 12]
             self.assertTrue(vals, f"target={target}: 没抓到任何头顶点")
             self.assertAlmostEqual(float(np.median(vals)), target, delta=0.12)

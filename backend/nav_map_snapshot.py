@@ -15,6 +15,7 @@ import numpy as np
 
 from .nav_follow import wrap as _wrap
 from .nav_grid import FREE, OCC, UNK
+from .nav_mapping import KeyframeGridMapper
 
 
 @dataclass(frozen=True)
@@ -79,27 +80,16 @@ def needs_height_refresh(
 
 
 def annotation_data(
-    mapper: Any, thumb_kfs: Iterable[int],
+    mapper: KeyframeGridMapper, thumb_kfs: Iterable[int],
 ) -> tuple[tuple[np.ndarray, ...], dict[int, tuple[float, float, float]], frozenset[int]]:
     """排除离群和不可用位姿，将关键帧平移换算为世界米。"""
     try:
-        walked_snap = tuple(mapper.walked())
-        ws_snap = float(mapper.cfg.world_scale)
-        kf_poses_snap = {
-            int(k_id): (
-                float(T_k[0, 3]) * ws_snap,
-                float(T_k[1, 3]) * ws_snap,
-                math.atan2(float(T_k[1, 0]), float(T_k[0, 0])),
-            )
-            for k_id, T_k in mapper._pose.items()
-            if k_id not in mapper._outlier_keys and mapper._pose_usable(k_id)
-        }
-        return walked_snap, kf_poses_snap, frozenset(thumb_kfs)
+        return tuple(mapper.walked()), mapper.keyframe_poses_world(), frozenset(thumb_kfs)
     except Exception:  # noqa: BLE001 - 标注快照失败不阻断主图发布
         return (), {}, frozenset()
 
 
-def snapshot_height_layers(mapper: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+def snapshot_height_layers(mapper: KeyframeGridMapper) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """建图线程内（compute 之后、_nav_lock 之外）构建不可变高度分带/表面层快照。
 
     HTTP 侧（``status`` / ``grid_view``）仅读发布后的快照引用，绝不碰活 ``mapper``。
@@ -124,28 +114,10 @@ def snapshot_height_layers(mapper: Any) -> tuple[dict[str, Any] | None, dict[str
             "bands": bands,
             "obst_top_m": obst_top_m,
         }
-    surface_entry: dict[str, np.ndarray] | None = None
-    sc_fn = getattr(mapper, "surface_counts", None)
-    cut_fn = getattr(mapper, "_cut_acc", None)
-    if callable(sc_fn) and callable(cut_fn):
-        sc = sc_fn()
-        if sc is not None:
-            # 仅裁 n / sum_h 并算 mean_h，跳过 surface_grid 多余的 sum_h2 与 sd_h sqrt 及额外拷贝。
-            n = cut_fn(sc["n"])
-            sum_h = cut_fn(sc["sum_h"])
-            nz = n > 0.5
-            mean_h = np.where(nz, sum_h / np.where(nz, n, 1.0), np.nan)
-            mean_h.setflags(write=False)
-            n.setflags(write=False)
-            surface_entry = {"mean_h": mean_h, "n": n}
-    else:
-        sg = mapper.surface_grid()
-        if sg is not None:
-            mean_h = np.array(sg["mean_h"], copy=True)
-            n = np.array(sg["n"], copy=True)
-            mean_h.setflags(write=False)
-            n.setflags(write=False)
-            surface_entry = {"mean_h": mean_h, "n": n}
+    surface_entry = mapper.surface_grid(mean_only=True)
+    if surface_entry is not None:
+        for array in surface_entry.values():
+            array.setflags(write=False)
     bg = mapper.band_grid()
     bands_arr: np.ndarray | None = None
     if bg is not None:

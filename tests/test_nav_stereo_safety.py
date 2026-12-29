@@ -61,11 +61,27 @@ def test_side_filter_keeps_mirror_clearance_without_front_stop(nav, sign):
     assert result.clearance == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("width,inside", [(0.31, False), (0.311, True), (1.049, True), (1.05, True), (1.051, False)])
+def test_point_and_mirror_side_boundaries_match(sign, width, inside):
+    y = width * sign
+    wall = np.tile(np.array([0.42, y, -0.65], np.float32), (40, 1))
+    points = nav_online.local_clearance(wall, np.eye(3), cam_h=1.6, scale=1.0, ground_tol_m=0.1, top_m=2.0)
+    mirror = nav_online.mirror_corridor_clearance(
+        (0.0, 0.0), 0.0, [{"a_xy": (0.42, y), "b_xy": (0.8, y)}],
+    )
+    expected = 0.42 if inside else 2.8
+    side = 1 if sign > 0 else 2
+    assert points[side] == pytest.approx(expected)
+    assert mirror[side] == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("n", [360, 4100])
 def test_near_obstacle_reuses_frame_projection_for_diagnostics(nav, n):
     wall = np.tile(np.array([0.53, 0.0, -0.65], np.float32), (n, 1))
     project = Mock(wraps=nav_online._corridor_coords)
-    with patch.object(nav_online, "_corridor_coords", project), patch.object(nav_stereo_safety, "corridor_coords", project):
+    with (patch.object(nav_online, "_corridor_coords", project),
+          patch.object(nav_stereo_safety, "corridor_coords", project)):
         result = evaluate(nav, wall)
     assert result.near and result.count == n
     assert nav._near_obstacle_diag[-1]["z_p05_p50_p95"] == [0.53] * 3

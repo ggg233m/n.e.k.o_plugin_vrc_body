@@ -31,7 +31,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 import cv2
 import numpy as np
@@ -42,7 +42,7 @@ import numpy as np
 # Pacer 用绝对截止点 + time.sleep（高精度 waitable timer，不受 tick 影响）+ 1.5 ms
 # 自旋收尾，实测 |err|p99 = 0.014 ms、spin_frac 2.32%。详见 backend/pacing.py。
 from . import nav_avoidance, nav_landmarks, nav_map_snapshot, nav_semantic_bridge, nav_spatial, nav_targets
-from .nav_escape import EscapeStep, EscapeWait, obstacle_path
+from .nav_avoidance import EscapeStep, EscapeWait
 from .nav_map_snapshot import MapObservation as _MapObservation
 from .nav_dashboard import DashboardAutoClose
 from .nav_follow import wrap as _wrap
@@ -83,7 +83,7 @@ from policy_modes import (decide_localization,  # noqa: E402
 from .nav_loop import KeyframeFeatures, LoopCloser, LoopConfig, extract_features
 from .nav_memory import NavMemoryStore, SessionWriter, make_thumbnail
 from .nav_obb import PinholeIntrinsics
-from .nav_occlusion import OcclusionFrame, TurnOcclusionWindow
+from .nav_occlusion import SIDE_OCCLUSION_M, OcclusionFrame, TurnOcclusionWindow
 from .nav_stereo_safety import (
     CorridorCoords as _CorridorCoords, apply_mirror_limits, corridor_coords as _corridor_coords,
     forward_floor_safe, local_clearance, near_obstacle, sampled_corridor as _sampled_corridor,
@@ -578,6 +578,36 @@ def _stereo_safety(
     return near, n, clr, fsafe
 
 
+class _StereoJob(NamedTuple):
+    """采集线程交给双目线程的同一拍数据。旧回放从 14 个字段起，扩展字段只追加。"""
+
+    seq: int
+    tick: float
+    left: np.ndarray
+    right: np.ndarray
+    left_gray: np.ndarray | None  # 旧版灰度槽，现由后端按需转换。
+    rgb: tuple[np.ndarray, np.ndarray] | None
+    r_ob: np.ndarray
+    fx: float
+    cx: float
+    cy: float
+    baseline_m: float
+    kf_kind: str | None
+    pose: np.ndarray
+    dist_m: float
+    yaw_rate_dps: float | None = None
+    rot_src: str = "hmd"
+    pose_trust: tuple[float | None, bool] | None = None
+    jump_seq: int = 0
+    img_age_s: float | None = None
+    ft_ts: float | None = None
+    hand_caps: tuple[_SelfCapsule, ...] = ()
+
+    @classmethod
+    def from_item(cls, item: tuple) -> _StereoJob:
+        return item if isinstance(item, cls) else cls(*item[:len(cls._fields)])
+
+
 @dataclass(slots=True)
 class _StereoFrame:
     """单帧图像、视差和标定。只在处理该帧的线程使用，不复制像素。"""
@@ -824,8 +854,8 @@ class OnlineNavigator:
         self._avoid_bias_ema = 0.0
         self._avoid_reset_gen = 0
         self._avoid_seen_gen = 0
-        # 解耦双目：交接槽（maxsize=1，满则丢最新，绝不阻塞位姿线程）。
-        self._stereo_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+        # 单槽优先保住关键帧，普通帧取最新，不阻塞位姿线程。
+        self._stereo_q: queue.Queue[_StereoJob] = queue.Queue(maxsize=1)
         # 帧序号（仅用于日志/调试）与关键帧编号。解耦线程与位姿线程共享这些计数器，所以取号要在
         # _state_lock 下（否则两边都能分到同一个 kf_id）。
         self._stereo_seq = 0
@@ -3201,12 +3231,14 @@ class OnlineNavigator:
                                 self._stereo_seq += 1
                                 # 交给实际使用灰度的后端按需转换，丢弃的帧不做转换。
                                 # 末尾附带采集时刻的 yaw_rate_dps，避免异步消费时读到 ~80 ms 后的新值。
-                                job = (self._stereo_seq, tick, pair[0], pair[1],
-                                       None,
-                                       rgb, r_img, sensors.fx, sensors.cx, sensors.cy,
-                                       sensors.baseline_m, kf_kind, T_img, dist_snap,
-                                       float(rate), rot_src, pose_trust_snap, jump_seq_snap,
-                                       img_age_snap, ft_ts_snap, hand_caps)
+                                job = _StereoJob(
+                                    seq=self._stereo_seq, tick=tick, left=pair[0], right=pair[1],
+                                    left_gray=None, rgb=rgb, r_ob=r_img, fx=sensors.fx, cx=sensors.cx,
+                                    cy=sensors.cy, baseline_m=sensors.baseline_m, kf_kind=kf_kind,
+                                    pose=T_img, dist_m=dist_snap, yaw_rate_dps=float(rate), rot_src=rot_src,
+                                    pose_trust=pose_trust_snap, jump_seq=jump_seq_snap, img_age_s=img_age_snap,
+                                    ft_ts=ft_ts_snap, hand_caps=hand_caps,
+                                )
                                 if self._is_stale(gen, stop_ev):
                                     break
                                 if self._offer_stereo(job, kf_kind is not None, stereo_q=stereo_q):
@@ -3639,7 +3671,7 @@ class OnlineNavigator:
         except queue.Empty:                       # 双目线程刚好取走了
             q.put_nowait(job)
             return True
-        if held[11] is not None:                  # 槽里是关键帧：放回去，这一帧丢
+        if _StereoJob.from_item(held).kf_kind is not None:  # 槽里是关键帧，放回去并丢弃新帧
             q.put_nowait(held)
             self._stereo_drops["kf" if is_keyframe else "frame"] += 1
             return False
@@ -3680,21 +3712,15 @@ class OnlineNavigator:
                 continue
             if self._is_stale(gen, stop_ev):
                 return
-            (seq, tick, left, right, _left_gray, rgb, r_ob,
-             fx, cx, cy, baseline_m, kf_kind, T, dist_m) = job[:14]
-            job_yaw_rate = float(job[14]) if len(job) > 14 else self._last_yaw_rate_dps
-            job_rot_src = str(job[15]) if len(job) > 15 else "hmd"
-            job_pose_trust = job[16] if len(job) > 16 else None
-            job_jump_seq = int(job[17]) if len(job) > 17 else 0
-            job_img_age = job[18] if len(job) > 18 else None
-            job_ft_ts = job[19] if len(job) > 19 else None
-            job_hand_caps = job[20] if len(job) > 20 else ()
+            job = _StereoJob.from_item(job)
+            tick, kf_kind, fx = job.tick, job.kf_kind, job.fx
+            job_yaw_rate = self._last_yaw_rate_dps if job.yaw_rate_dps is None else job.yaw_rate_dps
             t0 = time.perf_counter()
             c0 = time.thread_time()
             kf_failed = False
             try:
                 fx_key = float(fx) if math.isfinite(float(fx)) else None
-                cur_shape = (int(left.shape[0]), int(left.shape[1]))
+                cur_shape = (int(job.left.shape[0]), int(job.left.shape[1]))
                 cur_key = (fx_key, cur_shape)
                 if self._last_stereo_shape != cur_shape or self._last_stereo_fx != fx_key:
                     with self._state_lock:
@@ -3741,15 +3767,15 @@ class OnlineNavigator:
                     if self._is_stale(gen, stop_ev):
                         return
                 frame = _StereoFrame.compute(
-                    matcher, (left, right), rgb, fx=fx, cx=cx, cy=cy, baseline_m=baseline_m,
+                    matcher, (job.left, job.right), job.rgb, fx=fx, cx=job.cx, cy=job.cy, baseline_m=job.baseline_m,
                 )
                 t1, c1 = time.perf_counter(), time.thread_time()
                 if self._is_stale(gen, stop_ev):
                     return                        # 编译/计算期间会话已停或已换：这一帧不属于新会话
-                pts, self_culled = frame.point_cloud(c, job_hand_caps)
+                pts, self_culled = frame.point_cloud(c, job.hand_caps)
                 t2, c2 = time.perf_counter(), time.thread_time()
                 safety = self._evaluate_stereo_safety(
-                    frame, pts, T, r_ob, c, tick=tick, self_culled=self_culled,
+                    frame, pts, job.pose, job.r_ob, c, tick=tick, self_culled=self_culled,
                 )
                 t3, c3 = time.perf_counter(), time.thread_time()
                 stage = {"disp": t1 - t0, "points": t2 - t1, "near": t3 - t2, "total": t3 - t0,
@@ -3767,7 +3793,7 @@ class OnlineNavigator:
                         return
                     self._publish_stereo_frame_locked(
                         safety, tick, intr, elapsed_ms=(t3 - t0) * 1000.0,
-                        self_culled=self_culled, hand_count=len(job_hand_caps),
+                        self_culled=self_culled, hand_count=len(job.hand_caps),
                     )
                     self._stereo_stages.append(stage)
                 if kf_kind is None:
@@ -3794,15 +3820,15 @@ class OnlineNavigator:
                     if frame_fp is not None:
                         self._last_kf_stereo_fp = frame_fp
                     mem_ref = self._mem
-                self._commit_keyframe(kid, pts, T, feat, tick, kf_kind, mem_ref,
-                                      rgb[0] if rgb is not None else None, rgb, frame.pair, intr=intr,
+                self._commit_keyframe(kid, pts, job.pose, feat, tick, kf_kind, mem_ref,
+                                      job.rgb[0] if job.rgb is not None else None, job.rgb, frame.pair, intr=intr,
                                       yaw_rate_dps=job_yaw_rate,
-                                      dist_m=float(dist_m),
-                                      rot_src=job_rot_src,
-                                      pose_trust=job_pose_trust,
-                                      yaw_jump_seq=job_jump_seq,
-                                      img_age_s=job_img_age,
-                                      ft_ts=job_ft_ts,
+                                      dist_m=job.dist_m,
+                                      rot_src=job.rot_src,
+                                      pose_trust=job.pose_trust,
+                                      yaw_jump_seq=job.jump_seq,
+                                      img_age_s=job.img_age_s,
+                                      ft_ts=job.ft_ts,
                                       gen=gen, stop_ev=stop_ev, map_ev=map_ev)
             except StereoBusy:
                 # 子进程还在载入/编译，或上一帧没回来。这是**预期状态**：编译期每 ~100 ms
@@ -3844,7 +3870,7 @@ class OnlineNavigator:
                 if kf_failed and kf_kind is not None:
                     with self._state_lock:
                         if not self._is_stale(gen, stop_ev):
-                            self._policy_undo_seq = seq
+                            self._policy_undo_seq = job.seq
                 if not self._is_stale(gen, stop_ev):
                     # 这个 worker 的两端本来就用 perf_counter；旧写法 Event.wait(20 ms) 实测 30.95 ms
                     # （向上取整到 2 个 15.625 ms tick）。sleep_until 不受 tick 影响。
@@ -4899,11 +4925,12 @@ class OnlineNavigator:
 
     def _tick_blind_exit(
         self, tick: float, xy: tuple[float, float], theta: float | None, *,
-        clearance: tuple[float, float, float], near: bool, floor_ok: bool, drop_n: int, steep_drop: bool,
+        clearance: tuple[float, float, float], near: bool, floor: tuple[bool, int, int, bool],
     ) -> EscapeStep | None:
         """探索起点未知时先确认地面，满足安全条件才允许一次短距离缓行。"""
         if self._blind_exit_scan_since == -math.inf:
             self._blind_exit_scan_since = tick
+        floor_ok, _, drop_n, steep_drop = floor
         dc, dl, dr = clearance
         clear = not near and dc >= 1.5 and min(dl, dr) >= 0.45 and not steep_drop
         fallback = False
@@ -4949,13 +4976,10 @@ class OnlineNavigator:
         return point
 
     def _tick_obstacle_escape(
-        self, tick: float, xy: tuple[float, float], theta: float, grid: Any, *,
-        reason: str, clearance: tuple[float, float, float], near: bool, floor_ok: bool,
-        drop_n: int, steep_drop: bool, bump_detect: bool,
+        self, tick: float, xy: tuple[float, float], theta: float, path: nav_avoidance.ObstaclePath, *,
+        reason: str, clearance: tuple[float, float, float],
     ) -> EscapeStep | None:
         """从障碍边缘或窄道起步。沿中心方向缓行，并在位移不足时上报碰撞。"""
-        path = obstacle_path(grid, xy, theta, clearance=clearance, near=near, floor_ok=floor_ok,
-                             drop_n=drop_n, steep_drop=steep_drop, started=self._obs_esc_origin is not None)
         if self._obs_esc_scan_since == -math.inf:
             self._obs_esc_scan_since = tick
             if path.yaw is not None:
@@ -4980,7 +5004,7 @@ class OnlineNavigator:
                     self._request_map_update()
                 kind = "start_too_narrow" if "narrow" in reason else "start_obstacle"
                 return EscapeStep.create("obstacle_escape", kind, 0.30, turn, escape_moved_m=round(moved, 2))
-            if stalled and bump_detect:
+            if stalled and self.cfg.bump_barrier_detect:
                 point = self._note_bump(xy, theta)
                 self._emit_nav_event("bump_barrier", {"xy_m": point, "source": "obstacle_escape"})
         elif not path.reached_center:
@@ -4994,11 +5018,13 @@ class OnlineNavigator:
         return None
 
     def _tick_escape(
-        self, tick: float, c: OnlineNavConfig, *, mode: str, state: str, reason: str | None,
+        self, tick: float, *, mode: str, out: Mapping[str, Any],
         xy: tuple[float, float] | None, theta: float | None, grid: Any,
-        clearance: tuple[float, float, float], near: bool, floor_ok: bool, drop_n: int, steep_drop: bool,
+        clearance: tuple[float, float, float], near: bool, floor: tuple[bool, int, int, bool],
     ) -> EscapeStep | None:
         """脱盲与障碍脱困互斥。普通跟随恢复后才允许再次尝试，等待发布时始终停住。"""
+        c = self.cfg
+        state, reason = out.get("state"), out.get("reason")
         unknown = reason in ("start_unknown", "stall_start_unknown")
         obstacle = reason in ("start_obstacle", "stall_start_obstacle", "start_too_narrow", "stall_start_too_narrow")
         if not unknown:
@@ -5014,8 +5040,7 @@ class OnlineNavigator:
         if unknown and mode == "explore":
             if (c.cold_start_exit and not self._blind_exit_used and not self._is_airborne(tick)
                     and self._vert_grounded is not False and xy is not None):
-                step = self._tick_blind_exit(tick, xy, theta, clearance=clearance, near=near,
-                                             floor_ok=floor_ok, drop_n=drop_n, steep_drop=steep_drop)
+                step = self._tick_blind_exit(tick, xy, theta, clearance=clearance, near=near, floor=floor)
                 if step is not None:
                     return step
             if self._blind_exit_wait is not None:
@@ -5027,10 +5052,11 @@ class OnlineNavigator:
         elif obstacle and mode in ("goto", "explore"):
             if (c.obstacle_escape and not self._obs_esc_used and not self._is_airborne(tick)
                     and self._vert_grounded is not False and xy is not None and theta is not None):
-                step = self._tick_obstacle_escape(
-                    tick, xy, theta, grid, reason=str(reason), clearance=clearance, near=near,
-                    floor_ok=floor_ok, drop_n=drop_n, steep_drop=steep_drop, bump_detect=c.bump_barrier_detect,
+                path = nav_avoidance.obstacle_path(
+                    grid, xy, theta, clearance=clearance, near=near, floor=floor,
+                    started=self._obs_esc_origin is not None,
                 )
+                step = self._tick_obstacle_escape(tick, xy, theta, path, reason=str(reason), clearance=clearance)
                 if step is not None:
                     return step
             if self._obs_esc_wait is not None:
@@ -5103,7 +5129,7 @@ class OnlineNavigator:
             self._halt()
             return
         dc, dl, dr = clr
-        floor_ok, _floor_n, drop_n, steep_drop = fsafe
+        steep_drop = fsafe[3]
         cur_xy = (float(est["xy"][0]), float(est["xy"][1])) if est.get("xy") is not None else None
         _th_raw = est.get("theta")
         th_cur = float(_th_raw) if (_th_raw is not None and math.isfinite(float(_th_raw))) else None
@@ -5200,8 +5226,8 @@ class OnlineNavigator:
         if steep_drop:
             step_info["drop_stop"] = True
         escape = self._tick_escape(
-            tick, c, mode=mode, state=st_out, reason=out.get("reason"), xy=cur_xy, theta=th_cur,
-            grid=ng_cur, clearance=clr, near=near_eff, floor_ok=floor_ok, drop_n=drop_n, steep_drop=steep_drop,
+            tick, mode=mode, out=out, xy=cur_xy, theta=th_cur, grid=ng_cur,
+            clearance=clr, near=near_eff, floor=fsafe,
         )
         if escape is not None:
             forward, turn_rate, step_info = escape.forward, escape.turn_rate, escape.info
@@ -6959,7 +6985,6 @@ class OnlineNavigator:
             choices = self._frontier_choices
             z_choices = self._zone_choices
         mem = self._mem
-        thumb_kfs, thumb_auth = nav_spatial.thumbnail_ids(mem, thumb_kfs)
         mem_st = mem.status() if mem is not None else {}
         est = self._est()
         here = (
@@ -6975,11 +7000,11 @@ class OnlineNavigator:
 
         snapshot = nav_spatial.SpatialSnapshot(
             poses=kf_poses, frontiers=choices, zones=z_choices, here=here,
-            memory_status=mem_st, semantic=self._semantic,
+            memory_status=mem_st, semantic=self._semantic, memory=mem, thumb_kfs=thumb_kfs,
+            semantic_reason=self._semantic_reason,
         )
         return nav_spatial.recall_keyframes(
-            snapshot, thumb_kfs=thumb_kfs, thumb_auth=thumb_auth,
-            semantic_reason=self._semantic_reason, load_zones=load_zones,
+            snapshot, load_zones=load_zones,
             entity_id=entity_id, query=query, frontier_id=frontier_id, zone_id=zone_id,
             x=x, y=y, kf_id=kf_id, radius_m=radius_m, limit=limit, require_thumb=require_thumb,
         )
@@ -7005,6 +7030,7 @@ class OnlineNavigator:
             mode = str(self.session.mode)
             last_plan = dict(self.session.last) if isinstance(self.session.last, dict) else {}
             kf_poses = self._kf_poses_snap
+            thumb_kfs = self._thumb_kfs_snap
             f_choices = dict(self._frontier_choices)
             z_choices = dict(self._zone_choices)
             active_lm = dict(self._active_landmark) if isinstance(self._active_landmark, dict) else None
@@ -7036,12 +7062,13 @@ class OnlineNavigator:
 
         snapshot = nav_spatial.SpatialSnapshot(
             poses=kf_poses, frontiers=f_choices, zones=z_choices, here=here,
-            memory_status=mem_st, semantic=self._semantic,
+            memory_status=mem_st, semantic=self._semantic, memory=mem, thumb_kfs=thumb_kfs,
+            semantic_reason=self._semantic_reason,
         )
         return nav_spatial.build_context(
             snapshot, mode=mode, last_plan=last_plan, active_lm=active_lm, follow_g=follow_g,
             theta=theta, available=ng is not None and loc_ok, running=bool(self.running),
-            recall=self.recall_keyframes, query=query, near_m=near_m, near_limit=near_limit,
+            query=query, near_m=near_m, near_limit=near_limit,
             zone_limit=zone_limit, frontier_limit=frontier_limit, past_labels=past_labels,
         )
 
@@ -7335,7 +7362,7 @@ class OnlineNavigator:
         hit_mask = None
         side_whip_used = False
         filtered_this_frame = False
-        if raw_near or dc_raw < 0.65 or min(dl_raw, dr_raw) < 0.50:
+        if raw_near or dc_raw < 0.65 or min(dl_raw, dr_raw) < SIDE_OCCLUSION_M:
             head_pitch_deg_f = math.degrees(math.asin(max(-1.0, min(1.0, float(r_ob[2, 0])))))
             frame = OcclusionFrame(
                 cfg=c, cam_h=cam_h, stop_hw=stop_hw, tick=tick, pitch_deg=head_pitch_deg_f,
@@ -7368,7 +7395,7 @@ class OnlineNavigator:
                     )
                     dl_raw, dr_raw = float(raw_clr[1]), float(raw_clr[2])
                     filtered_this_frame = True
-            if coords_cur is not None and len(pts_cur) and min(dl_raw, dr_raw) < 0.50:
+            if coords_cur is not None and len(pts_cur) and min(dl_raw, dr_raw) < SIDE_OCCLUSION_M:
                 side_mask, side_occ_reasons, side_whip_used = frame.side_mask(
                     pts_cur, coords_cur, left=dl_raw, right=dr_raw, prev_left=prev_dl_pre,
                     prev_right=prev_dr_pre, whip=self._side_whip,

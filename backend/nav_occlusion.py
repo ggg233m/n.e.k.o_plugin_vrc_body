@@ -7,10 +7,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .nav_stereo_safety import CorridorCoords, front_hits
+from .nav_stereo_safety import CorridorCoords, front_hits, side_corridor_mask
 
 if TYPE_CHECKING:
     from .nav_online import OnlineNavConfig
+
+
+SIDE_OCCLUSION_M = 0.50
 
 
 @dataclass(slots=True)
@@ -177,15 +180,11 @@ class OcclusionFrame:
         side_occ_reasons: list[str] = []
         side_whip_used = False
         along_s, across_s, h_s = coords_cur
-        side_in = max(0.18, self.stop_hw - 0.04)
         side_strip_mask = np.zeros(len(pts_cur), dtype=bool)
         for side_name, side_clr, prev_side_clr in (("left", left, prev_left), ("right", right, prev_right)):
-            if side_clr >= 0.50:
+            if side_clr >= SIDE_OCCLUSION_M:
                 continue
-            if side_name == "left":
-                lat_m = (across_s > side_in) & (across_s <= 1.05)
-            else:
-                lat_m = (across_s < -side_in) & (across_s >= -1.05)
+            lat_m = side_corridor_mask(across_s, self.stop_hw, left=side_name == "left")
             side_near_m = (
                 (along_s > 0.02)
                 & (along_s < 0.42)

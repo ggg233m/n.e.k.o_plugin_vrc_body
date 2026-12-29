@@ -27,6 +27,30 @@ def nav():
     return navigator
 
 
+@pytest.mark.parametrize("found", [True, False])
+def test_context_reuses_one_landmark_query_for_text_and_keyframes(nav, found):
+    # 若第二次查时地图刚好更新，文字与关键帧就会指向两个不同的实体。
+    def landmark(k):
+        return {"entity_id": str(k), "label": "chair", "best_kf_id": k, "kf_ids": [k],
+                "center_map_world": [float(k + 1), 3.0, 0.0]}
+
+    nav._est = Mock(wraps=nav._est)
+    nav._mem = Mock()
+    nav._mem.status.return_value = {"world_id": "world", "session_id": "session"}
+    nav._mem.thumb_ids.return_value = frozenset({1, 2})
+    nav._semantic = Mock()
+    nav._semantic.list_landmarks.return_value = []
+    nav._semantic.keyframe_summaries.return_value = {}
+    nav._semantic.query_landmark.side_effect = [[landmark(1)] if found else [], [landmark(2)]]
+    result = nav.spatial_context(query="chair")
+    expected = ["1"] if found else []
+    assert [e["id"] for e in result["matched_landmarks"]] == expected
+    assert [f["entity_id"] for f in result["matched_keyframes"]] == expected
+    nav._semantic.query_landmark.assert_called_once()
+    nav._mem.status.assert_called_once()
+    nav._est.assert_called_once()
+
+
 def test_zone_recall_refreshes_only_when_selected_and_cache_is_empty(nav):
     nav.list_zones = Mock(wraps=nav.list_zones)
     # 多个选择条件同时存在时，帧号和前沿优先，不能顺便刷新区域版本。

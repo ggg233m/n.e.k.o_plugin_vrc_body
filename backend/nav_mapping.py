@@ -1824,6 +1824,19 @@ class KeyframeGridMapper:
         T = self._pose.get(int(node_id))
         return None if T is None else np.array(T, np.float64, copy=True)
 
+    def _usable_pose_ids(self) -> list[int]:
+        return [k for k in self._pose if k not in self._outlier_keys and self._pose_usable(k)]
+
+    def keyframe_poses_world(self) -> dict[int, tuple[float, float, float]]:
+        """导出与锚点选择口径一致的有效位姿，平移用世界米，朝向用弧度。"""
+        scale = float(self.cfg.world_scale)
+        poses = {}
+        for k in self._usable_pose_ids():
+            t = self._pose[k]
+            poses[int(k)] = (float(t[0, 3]) * scale, float(t[1, 3]) * scale,
+                             math.atan2(float(t[1, 0]), float(t[0, 0])))
+        return poses
+
     def anchor(self, xy_track: tuple[float, float]) -> tuple[int, tuple[float, float]] | None:
         """把地图系一点挂到最近的关键帧上（该关键帧水平系下的偏移）。回环后地图系会动，
         目标用 ``resolve`` 跟着关键帧走，而不是钉死在旧坐标上。"""
@@ -1832,7 +1845,7 @@ class KeyframeGridMapper:
         p = np.asarray(xy_track, float)
         if not bool(np.all(np.isfinite(p))):
             return None
-        cands = [i for i in self._pose if i not in self._outlier_keys and self._pose_usable(i)]
+        cands = self._usable_pose_ids()
         if not cands:
             return None
         px, py = float(p[0]), float(p[1])
@@ -1893,7 +1906,7 @@ class KeyframeGridMapper:
             elif self._grid_dims(*seen_box, pad_override=0.0) is not None:
                 cur = seen_box
                 pad_override = 0.0
-        pose_keys = [k for k in self._pose if k not in self._outlier_keys and self._pose_usable(k)]
+        pose_keys = self._usable_pose_ids()
         if pose_keys:
             if cur is None:
                 ref = self._anchor_ref(pose_keys, self._acc_box(), None)
@@ -2201,15 +2214,18 @@ class KeyframeGridMapper:
                 "lo_xy": self._acc_lo, "res_m": float(self.cfg.res_m),
                 "above_m": float(self.cfg.obst_top_m)}
 
-    def surface_grid(self) -> dict[str, np.ndarray] | None:
-        """``surface_counts`` 的矩按 NavGrid 布局裁好，另给出 mean_h / sd_h（追踪米）。"""
+    def surface_grid(self, *, mean_only: bool = False) -> dict[str, np.ndarray] | None:
+        """按 NavGrid 布局裁出独立数组。显示快照只需权重和平均高度，跳过二阶矩和标准差。"""
         sc = self.surface_counts()
         if sc is None:
             return None
-        out = {k: self._cut_acc(sc[k]) for k in ("n", "sum_h", "sum_h2")}
+        keys = ("n", "sum_h") if mean_only else ("n", "sum_h", "sum_h2")
+        out = {k: self._cut_acc(sc[k]) for k in keys}
         nz = out["n"] > 0.5
         n = np.where(nz, out["n"], 1.0)
         out["mean_h"] = np.where(nz, out["sum_h"] / n, np.nan)
+        if mean_only:
+            return {"n": out["n"], "mean_h": out["mean_h"]}
         out["sd_h"] = np.where(nz, np.sqrt(np.maximum(out["sum_h2"] / n - out["mean_h"] ** 2, 0.0)),
                                np.nan)
         return out

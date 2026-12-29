@@ -7,6 +7,16 @@ import numpy as np
 
 
 CorridorCoords = tuple[np.ndarray, np.ndarray, np.ndarray]
+SIDE_OUTER_M = 1.05
+
+
+def side_corridor_mask(across: np.ndarray, center_half_w_m: float, *, left: bool,
+                       outer_m: float = SIDE_OUTER_M) -> np.ndarray:
+    """侧廊与中路重叠 4 厘米，内边界开、外边界闭，横向距离左正右负。"""
+    inner = max(0.18, float(center_half_w_m) - 0.04)
+    if left:
+        return (across > inner) & (across <= outer_m)
+    return (across < -inner) & (across >= -outer_m)
 
 
 def corridor_coords(points_base: np.ndarray, r_ob: np.ndarray, cam_h: float,
@@ -67,7 +77,7 @@ def local_clearance(
     top_m: float,
     max_range_m: float = 2.8,
     center_half_w_m: float = 0.35,
-    side_outer_w_m: float = 1.05,
+    side_outer_w_m: float = SIDE_OUTER_M,
     min_pts: int = 12,
     _coords: CorridorCoords | None = None,
 ) -> tuple[float, float, float]:
@@ -82,17 +92,16 @@ def local_clearance(
     if coords is None:
         return hi, hi, hi
     along, across, h = coords
-    valid = (along > 0.02) & (along < hi) & (np.abs(across) < side_outer_w_m) & (h > ground_tol_m) & (h < top_m)
+    valid = (along > 0.02) & (along < hi) & (np.abs(across) <= side_outer_w_m) & (h > ground_tol_m) & (h < top_m)
     if np.count_nonzero(valid) < min_pts:
         return hi, hi, hi
     av = along[valid]
     cv_a = across[valid]
     # 抽稀后用下限阈值 5..min_pts 过滤单点飞噪
     req = max(5, min_pts // 2)
-    side_in = max(0.18, float(center_half_w_m) - 0.04)
     c_pts = av[np.abs(cv_a) <= center_half_w_m]
-    l_pts = av[(cv_a > side_in) & (cv_a <= side_outer_w_m)]
-    r_pts = av[(cv_a < -side_in) & (cv_a >= -side_outer_w_m)]
+    l_pts = av[side_corridor_mask(cv_a, center_half_w_m, left=True, outer_m=side_outer_w_m)]
+    r_pts = av[side_corridor_mask(cv_a, center_half_w_m, left=False, outer_m=side_outer_w_m)]
     dc = float(np.percentile(c_pts, 8.0)) if len(c_pts) >= req else hi
     dl = float(np.percentile(l_pts, 8.0)) if len(l_pts) >= req else hi
     dr = float(np.percentile(r_pts, 8.0)) if len(r_pts) >= req else hi
