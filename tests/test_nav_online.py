@@ -433,6 +433,19 @@ class KeyframePolicyTest(unittest.TestCase):
 
 
 class NearObstacleTest(unittest.TestCase):
+    def test_mirror_intersections_preserve_distance_and_endpoint_padding(self) -> None:
+        # 射线用米，镜后判定用起点至目标的比例，二者不能混用。
+        near = {"a_xy": [2, -1], "b_xy": [2, 1]}
+        far = {"a_xy": (4, -1), "b_xy": (4, 1)}
+        mirrors = [{}, {"a_xy": [1], "b_xy": [1, 0]}, far, near]
+        origin = (0.0, 0.0)
+        self.assertEqual(nav_online.ray_hits_mirror(origin, 0.0, mirrors), (near, 2.0))
+        self.assertIsNone(nav_online.ray_hits_mirror(origin, 0.0, mirrors, max_range_m=1.99))
+        self.assertTrue(nav_online.point_behind_mirror(origin, (6.0, 0.0), mirrors))
+        self.assertFalse(nav_online.point_behind_mirror(origin, (2.04, 0.0), mirrors))
+        self.assertIsNotNone(nav_online.ray_hits_mirror((0.0, 1.07), 0.0, mirrors))
+        self.assertIsNone(nav_online.ray_hits_mirror((0.0, 1.09), 0.0, mirrors))
+
     def test_safety_reuses_projection_without_changing_sampling(self) -> None:
         cfg = nav_online.OnlineNavConfig()
         rng = np.random.default_rng(17)
@@ -605,6 +618,24 @@ class Harness:
 
 
 class ControlTickTest(unittest.TestCase):
+    def test_turn_no_progress_stops_and_reports_current_goal_once(self) -> None:
+        h = Harness()
+        nav = h.nav
+        nav._nav_goal_id = 7
+        nav._moving = True
+        before = nav.event_seq()
+
+        # 旧回调不能停掉新目标，也不能提前消耗当前目标的事件。
+        self.assertFalse(nav.report_turn_no_progress(6))
+        self.assertEqual((h.stops, nav._nav_goal_id, nav.event_seq()), (0, 7, before))
+        self.assertTrue(nav.report_turn_no_progress(7, {"elapsed_s": 1.5}))
+        self.assertFalse(nav.report_turn_no_progress(7))
+        self.assertEqual((h.stops, nav._nav_goal_id), (1, 0))
+        events = nav.wait_events(since=before)["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["kind"], "turn_no_progress")
+        self.assertEqual(events[0]["elapsed_s"], 1.5)
+
     def test_wander_requires_fresh_unobscured_stereo(self) -> None:
         nav = Harness().nav
         self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
@@ -2233,6 +2264,46 @@ class XSessionAlignTest(unittest.TestCase):
 def _job(kf_kind: str | None, seq: int = 0) -> tuple:
     """_stereo_q 的任务元组，只有 [0] seq 和 [11] kf_kind 对交接槽有意义。"""
     return (seq, 0.0, None, None, None, None, None, 0.0, 0.0, 0.0, 0.0, kf_kind, None, 0.0)
+
+
+class StereoKeyframeTest(unittest.TestCase):
+    def test_relocation_probes_and_rejected_poses_do_not_advance_policy(self) -> None:
+        nav = Harness().nav
+        policy = KeyframePolicy(nav.cfg)
+
+        def select(tick: float, extreme: bool = False) -> tuple[str | None, float]:
+            return nav._select_keyframe(
+                policy, tick, np.zeros(2), 0.0, 0.0, extreme_pose=extreme, reloc_probe_at=0.0,
+            )
+
+        nav._respawn_reloc_pending = True
+        nav._fall_active = True
+        self.assertEqual(select(1.0), (None, 0.0))
+        nav._fall_active = False
+        self.assertEqual(select(0.44), (None, 0.0))
+        self.assertEqual(select(0.45), ("new", 0.45))
+        nav._respawn_reloc_pending = False
+        nav._respawn_reloc_failed = True
+        self.assertEqual(select(1.49), (None, 0.0))
+        self.assertEqual(select(1.5), ("new", 1.5))
+        self.assertIsNone(policy.xy)
+
+        nav._respawn_reloc_failed = False
+        self.assertEqual(select(2.0, extreme=True), (None, 0.0))
+        self.assertIsNone(policy.xy)
+        self.assertEqual(select(2.1), ("new", 0.0))
+
+    def test_frozen_frame_allows_refresh_and_ignores_stale_session(self) -> None:
+        nav = Harness().nav
+        left = np.random.default_rng(7).integers(0, 256, (90, 160), dtype=np.uint8)
+        frame = nav_online._StereoFrame((left, left), np.zeros_like(left), 100, 80, 45, 0.126)
+        fp = nav_online.stereo_frame_fingerprint(left, left)
+        self.assertIsNotNone(fp)
+        nav._last_kf_stereo_fp = fp
+        self.assertEqual(nav._validate_keyframe(frame, "new", nav._gen, nav._stop), (False, None))
+        self.assertEqual(nav._validate_keyframe(frame, "refresh", nav._gen, nav._stop), (True, fp))
+        self.assertIsNone(nav._validate_keyframe(frame, "new", nav._gen - 1, nav._stop))
+        self.assertEqual(nav._kf_frozen_frame_skipped, 1)
 
 
 class StereoHandoffTest(unittest.TestCase):

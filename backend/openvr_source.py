@@ -39,7 +39,7 @@ class _LeftEye:
 
     def open(self) -> None:
         import openvr
-        from .nav_online import _steamvr_preflight
+        from .nav_sensors import _steamvr_preflight
         from .openvr_mirror import MirrorEye, create_device
 
         reason = _steamvr_preflight(openvr)

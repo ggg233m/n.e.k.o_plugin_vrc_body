@@ -627,7 +627,7 @@ def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
     nav._clearance = (1.50, 2.20, 0.90)
     nav._control_tick(1.2)
     assert nav._avoid_stopped is False and len(moves) == 1 and moves[0][0] >= 0.35 and turns == []
-    # 4d) 过完 1.0 s 脱困窗且进入窄通道（side_max=1.05 ∈ [0.8, 1.5)）-> 线性限速并向空旷右侧微调
+    # 4d) 脱困窗结束后窄道仍限速，前方开阔且侧距未小于 0.62 m 时不偏转。
     moves.clear(); turns.clear()
     nav._stereo_at = 2.5
     nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 1.0, "turn_rate": 0.0}  # type: ignore[method-assign]
@@ -635,7 +635,13 @@ def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
     nav._control_tick(2.5)
     expected_cap = 0.45 + (1.0 - 0.45) * (1.05 - 0.8) / (1.5 - 0.8)
     assert len(moves) == 1 and math.isclose(moves[0][0], expected_cap, rel_tol=1e-6)
-    assert nav._last_step.get("avoid_narrow") is True and turns[-1] < 0.0
+    assert nav._last_step.get("avoid_narrow") is True and turns == []
+    nav._clearance = (2.50, 0.62, 1.05)
+    nav._control_tick(2.6)
+    assert turns == []
+    nav._clearance = (2.50, 0.61, 1.05)
+    nav._control_tick(2.7)
+    assert len(turns) == 1 and turns[0] < 0.0
     # 4e) 8 s 内原地连续触发 3 次 stopped -> 进入 10 s 拉锯冷却期，停止 pivot
     nav._reset_avoid()
     nav._est = lambda: {"state": "localized", "xy": (1.0, 1.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
@@ -661,7 +667,7 @@ def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
 
 
 def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
-    """Batch 5A 避障平滑 3 项微调：avoid_pivot 门控、avoid_turn 0.95 权重、窄通道线性限速。"""
+    """验证原地转向门控、前方有障碍时的侧向平滑和窄通道线性限速。"""
     from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
 
     assert OnlineNavConfig().stop_ahead_m == pytest.approx(0.70)
@@ -746,25 +752,24 @@ def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
         nav._control_tick(t_s)
         assert nav._avoid_stopped is exp_stop
 
-    # (b) avoid_turn 偏置权重 0.95（非旧 0.65）并保留 0.55/0.45 EMA 平滑
+    # (b) 前方 2 m 内有障碍时用 0.75 增益，连续两拍按 0.72 / 0.28 平滑。
     nav, moves, turns = _make_nav()
     nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 1.0, "turn_rate": 0.0}  # type: ignore[method-assign]
     dc, dl, dr = 1.35, 2.00, 1.20
     closeness = (2.0 - dc) / 1.35
     raw_bias = (dl - dr) * closeness
-    ema1 = 0.45 * raw_bias
-    ema2 = 0.55 * ema1 + 0.45 * raw_bias
+    ema1 = 0.28 * raw_bias
+    ema2 = 0.72 * ema1 + 0.28 * raw_bias
     nav._stereo_at = 2.0
     nav._clearance = (dc, dl, dr)
     nav._control_tick(2.0)
     assert nav._avoid_bias_ema == pytest.approx(ema1)
-    assert turns[0] == pytest.approx(math.degrees(ema1 * 0.95) / 10.0)
-    assert not math.isclose(turns[0], math.degrees(ema1 * 0.65) / 10.0, rel_tol=0.05)
+    assert turns[0] == pytest.approx(math.degrees(ema1 * 0.75) / 10.0)
     nav._stereo_at = 2.1
     nav._control_tick(2.1)
     assert nav._avoid_bias_ema == pytest.approx(ema2)
-    assert turns[1] == pytest.approx(math.degrees(ema2 * 0.95) / 10.0)
-    assert nav._last_step["avoid_turn"] == pytest.approx(round(ema2 * 0.95, 3))
+    assert turns[1] == pytest.approx(math.degrees(ema2 * 0.75) / 10.0)
+    assert nav._last_step["avoid_turn"] == pytest.approx(round(ema2 * 0.75, 3))
 
     # (c) 窄通道线性限速（1.5 -> 0.8 m 过渡到 0.45），非对称与 NaN 不误限速
     cases = [
@@ -5718,6 +5723,9 @@ def test_no_landmark_zones_goto_relative_and_clamp(tmp_path: Path, capsys: pytes
     )
     lz = nav.list_zones(limit=6)
     assert lz["available"] is True and lz["zones"][0]["id"] == "origin"
+    assert nav._zone_choices["origin"]["anchor_kf"] == 5
+    assert any(z["anchor_kf"] == 10 for z in nav._zone_choices.values())
+    assert all("anchor_kf" not in z and "anchor_local" not in z for z in lz["zones"])
     assert all(z["thumb_kf"] is None for z in lz["zones"])  # 权威空集不回退伪造 thumb_kf
     # 切到有缩略图的 mem，再验证 grid_view(annotate=True) 带 zones
     nav._mem = SimpleNamespace(
