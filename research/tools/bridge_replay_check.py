@@ -13,7 +13,7 @@
 
 用法：
   # 回放自检（不需要 VRChat）
-  python tools/bridge_replay_check.py --replay 20
+  python research/tools/bridge_replay_check.py --replay 20
 
 前置：
   ; 服务端 llama-server 需在 localhost:18100 运行（-np 1）
@@ -28,7 +28,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "research" / "tools"))
 
 import numpy as np

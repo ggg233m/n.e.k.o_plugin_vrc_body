@@ -27,7 +27,7 @@ import time
 import types
 from typing import Any, Mapping
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 if "neko_anyadance_body" not in sys.modules:
     _pkg = types.ModuleType("neko_anyadance_body")
     _pkg.__path__ = [str(_REPO_ROOT)]  # type: ignore[attr-defined]

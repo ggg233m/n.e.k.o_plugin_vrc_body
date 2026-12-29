@@ -364,7 +364,7 @@
 |---|---|---|
 | 旧 VLA 策略头 | **已退役**：`9db1696`（2026-12-21）移除 `backend/policy_backend.py`、`policy_head.py`、`policy_worker.py` 与 `/policy/*` 路由/UI；当前后端没有生产 VLA 策略头入口 | `git show --stat 9db1696`；`backend/process.py`、`backend/service.py` 当前路由 |
 | 0.8B SFT 路线 | G6（2026-12-16）定案：停止在 `GameScaling-0.8B-S3` + 现有 10 段漫游数据上继续 SFT 或提示词微调；训练集内世界的离线指标仍不足以上线 | `Docs/G6-VLA端到端小脑实测定案与路线转折（2026-12-16）.md` §5.1 |
-| 推荐主路线 | 本地 2B–4B 预训练 VLM 零样本 2D 点/框指路 + 60Hz 确定性控制器（不训练，不把云端高层 LLM 放入控制环）；仍是研究候选，**未接入插件/后端发行面** | G6 文档 §5.2；`research/tools/g5_*`、`research/tools/nav_v1/`、`tools/vla2b_probe_eval.py` |
+| 推荐主路线 | 本地 2B–4B 预训练 VLM 零样本 2D 点/框指路 + 60Hz 确定性控制器（不训练，不把云端高层 LLM 放入控制环）；仍是研究候选，**未接入插件/后端发行面** | G6 文档 §5.2；`research/tools/g5_*`、`research/tools/nav_v1/`、`research/tools/vla2b_probe_eval.py` |
 | Qwen3.5 选型（12-17） | 2B 为研究上机候选（严格 `PROMPT_BBOX_2D` + stop + logprobs，约 367.7ms / 2.72Hz，峰值 +4.25GiB）；4B 不进实时环（约 672.5ms / 1.49Hz，+8.73GiB），留给离线标注或非实时复核；二者均为零样本研究验证，非生产默认 | `Docs/Qwen3.5-2B与4B截停-置信度-镜像与显存实测（2026-12-17）.md` §0 |
 | G5 路线现状 | G5-v5/G5-v7/G6 运行时与测试 UI 位于 `research/tools/`（`g5_runtime.py`、`g5_output_bridge.py`、`g5_test_ui.py`、`g5_protocol.py`），依赖外置 `serverz.exe` 与非版本化权重/日志；**不在 0.13.30 发行包，也不接高层 LLM** | `Docs/G5v5实时推理运行时与测试UI（2026-12-14）.md`；G6 文档 §1.2；`research/tools/g5_runtime.py` |
 | 旧 VLA 结论处置 | §八 的 B3 checkpoint、wp 泄漏 5 折、stop_recall、性能、`policy_runtime`/`policy_executor` 等保留为历史证据，不得当“当前部署/在线能力”引用；11-20 ω、11-23 XPU/16档、11-26 视觉贡献、12-06 GOTO/dropout 等日期化报告只作各自日期快照 | §八；`Docs/VLA当前路线与G5运行时（2026-12-22）.md` |

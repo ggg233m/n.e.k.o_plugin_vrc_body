@@ -25,7 +25,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 DATASET = Path(r'G:\vrc_recording\vrc_model\dataset\m0_policy_448_v11rpos_v2')
 SERVER = 'http://127.0.0.1:18110'
 

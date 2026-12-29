@@ -74,7 +74,13 @@ class ResearchIsolationTest(unittest.TestCase):
         self.assertIn("research", cfg["tool"]["neko"]["build"]["exclude_dirs"])
 
     def test_no_research_code_left_at_old_locations(self):
-        for old in ("tools", "slam", "audit"):
+        # tools/ 仅允许本机 gitignore 的外部运行时/权重目录（inferzero/llama.cpp），不得再放脚本。
+        tools_dir = ROOT / "tools"
+        if tools_dir.exists():
+            allowed_local_assets = {"inferzero", "llama.cpp", "__pycache__"}
+            leftovers = sorted(p.name for p in tools_dir.iterdir() if p.name not in allowed_local_assets)
+            self.assertEqual(leftovers, [], f"tools/ 应已并入 research/tools/，发现残留：{leftovers}")
+        for old in ("slam", "audit"):
             self.assertFalse((ROOT / old).exists(), f"{old}/ 应已并入 research/")
 
 

@@ -6,7 +6,7 @@
 完成后按块号顺序合并成最终文件并校验字节数。
 
 用法：
-  python tools/download_gguf_ranges.py --url <url> --out <path> --size <bytes> [--workers 16] [--chunk-mb 8]
+  python research/tools/download_gguf_ranges.py --url <url> --out <path> --size <bytes> [--workers 16] [--chunk-mb 8]
 """
 from __future__ import annotations
 
