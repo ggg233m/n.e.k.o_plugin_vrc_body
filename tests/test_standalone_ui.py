@@ -215,6 +215,33 @@ class StandaloneHttpUiTests(unittest.TestCase):
         self.assertEqual(calls[0], ("request", "semantic-request:test:1"))
         self.assertEqual(calls[1], ("commit", "semantic-request:test:2", 42, []))
 
+    def test_navmesh_dashboard_auto_close_requires_token_and_bool(self) -> None:
+        from neko_anyadance_body.backend.nav_dashboard import DashboardAutoClose
+        from neko_anyadance_body.backend.service import BackendService
+
+        switch = DashboardAutoClose()
+        service = types.SimpleNamespace(navmesh=types.SimpleNamespace(dashboard_auto_close=switch))
+        service.navmesh_set_dashboard_auto_close = types.MethodType(BackendService.navmesh_set_dashboard_auto_close, service)
+        service.record_control_dispatch = lambda *_: 0.1
+        self.server.service = service
+        endpoint = self.base + "/worldmodel/navmesh/dashboard/auto-close"
+
+        def post(enabled, token="test-token"):
+            request = Request(endpoint, data=json.dumps({"enabled": enabled}).encode(),
+                              headers={"X-Neko-Backend-Token": token, "Content-Type": "application/json"})
+            with urlopen(request, timeout=2) as response:
+                return json.load(response)
+
+        with self.assertRaises(HTTPError) as unauthorized:
+            post(True, "wrong")
+        self.assertEqual(unauthorized.exception.code, 401)
+        with self.assertRaises(HTTPError) as invalid:
+            post("false")
+        self.assertEqual(invalid.exception.code, 400)
+        self.assertFalse(switch.status()["enabled"])
+        self.assertTrue(post(True)["enabled"])
+        self.assertFalse(post(False)["enabled"])
+
     def test_navmesh_coverage_endpoint_requires_token_and_assets_served(self) -> None:
         class Service:
             def navmesh_coverage(self):
@@ -322,9 +349,13 @@ class UiAssetSyntaxTests(unittest.TestCase):
         ui = Path(__file__).resolve().parents[1] / "backend" / "standalone_ui"
         html = (ui / "navmesh.html").read_text(encoding="utf-8")
         js = (ui / "navmesh.js").read_text(encoding="utf-8")
-        for el_id in ("xsession", "prior"):
+        for el_id in ("xsession", "prior", "dashboardHint", "dashboardAction", "autoCloseDashboard"):
             self.assertIn(f'id="{el_id}"', html, f"navmesh.html 少了 {el_id} 行")
             self.assertIn(f'$("{el_id}")', js, f"navmesh.js 没有渲染 {el_id}")
+        self.assertIn("s.dashboard_visible", js)
+        self.assertIn("s.dashboard_auto_close", js)
+        self.assertIn("/worldmodel/navmesh/dashboard/auto-close", js)
+        self.assertIn("SteamVR 仪表盘已打开", html)
         # 未启用时甩内部码（world_unknown…）等于没说；world_unknown 与 memory_not_configured
         # 要人做的事不同（设世界身份 / 配记忆存储），必须译成人话。
         self.assertIn("world_unknown", js)

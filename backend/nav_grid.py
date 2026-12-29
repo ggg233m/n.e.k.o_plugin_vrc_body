@@ -152,6 +152,34 @@ def build_grid_csr_topology(
     return rr, cc, idx_pad, indptr, indices, w_base
 
 
+def pack_walked_xy(walked: Iterable[np.ndarray], *,
+                   cell_limit: tuple[float, int] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """合并轨迹点以批量投影，保留各段的切分位置。异常点所在的整段不可参与画线。
+
+    射线清障额外传入（每米格数，格坐标上限），在转整数前排除极端坐标。
+    """
+    parts = []
+    for poly in walked:
+        q = np.asarray(poly, float)
+        if q.ndim == 2 and len(q) >= 2 and q.shape[1] >= 2:
+            parts.append(q[:, :2])
+    if not parts:
+        return np.empty((0, 2)), np.empty(0, np.intp)
+    xy = np.concatenate(parts)
+    ends = np.cumsum([len(q) for q in parts])
+    valid = np.isfinite(xy).all(axis=1)
+    if cell_limit is not None:
+        scale, limit = cell_limit
+        with np.errstate(over="ignore"):
+            valid &= np.max(np.abs(xy), axis=1) * abs(scale) <= limit
+    if not valid.all():
+        keep = np.logical_and.reduceat(valid, np.r_[0, ends[:-1]])
+        lengths = np.diff(ends, prepend=0)
+        xy = xy[np.repeat(keep, lengths)]
+        ends = np.cumsum(lengths[keep])
+    return xy, ends[:-1]
+
+
 class NavGrid:
     def __init__(self, grid: np.ndarray, meta: GridMeta) -> None:
         g = np.asarray(grid, np.uint8)
@@ -294,17 +322,12 @@ class NavGrid:
         """将世界米折线列表向量化为 OpenCV 像素坐标（与逐点 ``to_cell`` 逐位等价）。"""
         m, s, h = self.meta, self.meta.world_scale, self.grid.shape[0]
         ox, oy, res = m.origin_xy_m[0], m.origin_xy_m[1], m.resolution_m
-        polys: list[np.ndarray] = []
-        for poly in walked:
-            qa = np.asarray(poly, float)
-            if qa.ndim != 2 or len(qa) < 2 or qa.shape[1] < 2:
-                continue
-            if not bool(np.all(np.isfinite(qa[:, :2]))):
-                continue
-            c = np.floor((qa[:, 0] / s - ox) / res).astype(np.int32)
-            r = (h - 1) - np.floor((qa[:, 1] / s - oy) / res).astype(np.int32)
-            polys.append(np.column_stack((c, r)).reshape(-1, 1, 2))
-        return polys
+        xy, cuts = pack_walked_xy(walked)
+        if not len(xy):
+            return []
+        c = np.floor((xy[:, 0] / s - ox) / res).astype(np.int32)
+        r = (h - 1) - np.floor((xy[:, 1] / s - oy) / res).astype(np.int32)
+        return np.split(np.column_stack((c, r)).reshape(-1, 1, 2), cuts)
 
     def walked_mask(self, walked: Iterable[np.ndarray], half_m: float = 0.20) -> np.ndarray:
         """走过走廊的**格掩码**（``walked``：导航系世界米折线，与 ``build`` 同口径加粗）。

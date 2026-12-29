@@ -1013,13 +1013,13 @@ class WorldStateStore:
             self._persist_locked()
             self._changed.notify_all()
 
-    def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+    def snapshot(self, *, now: float | None = None, for_autonomy: bool = False) -> dict[str, Any]:
+        """自主控制仅需可用性、事件类型、不确定性和修订状态，两种读法共用过期判据。"""
         timestamp = self._clock() if now is None else now
         with self._lock:
             visible = [item for item in self._entities.values() if not item.expired(timestamp)]
-            visible.sort(key=lambda item: (item.confidence, item.observed_at), reverse=True)
             recent_events = [
-                item.to_dict(now=timestamp)
+                {"type": item.kind} if for_autonomy else item.to_dict(now=timestamp)
                 for item in self._events
                 if timestamp - item.observed_at <= max(5.0, self.default_ttl_s * 4.0)
             ]
@@ -1028,21 +1028,32 @@ class WorldStateStore:
                 if self._last_observation_at is None
                 else round(max(0.0, timestamp - self._last_observation_at) * 1000.0, 1)
             )
+            available = bool(visible or recent_events)
+            uncertainties = list(self._uncertainties) if self._uncertainties else (
+                [] if visible else ["no_recent_visual_observation"]
+            )
+            status = {
+                "entity_count": len(visible),
+                "event_count": len(recent_events),
+                "last_observation_age_ms": age_ms,
+                "observation_count": self._observation_count,
+                "revision": self._revision,
+                "lifecycle_watermark_count": (
+                    len(self._delete_watermarks) + len(self._source_reset_watermarks)
+                ),
+            }
+            if for_autonomy:
+                return {
+                    "available": available, "events": recent_events,
+                    "uncertainties": uncertainties, "status": status,
+                }
+            visible.sort(key=lambda item: (item.confidence, item.observed_at), reverse=True)
             return {
-                "available": bool(visible or recent_events),
+                "available": available,
                 "entities": [item.to_dict(now=timestamp) for item in visible],
                 "events": recent_events,
-                "uncertainties": list(self._uncertainties) if self._uncertainties else ([] if visible else ["no_recent_visual_observation"]),
-                "status": {
-                    "entity_count": len(visible),
-                    "event_count": len(recent_events),
-                    "last_observation_age_ms": age_ms,
-                    "observation_count": self._observation_count,
-                    "revision": self._revision,
-                    "lifecycle_watermark_count": (
-                        len(self._delete_watermarks) + len(self._source_reset_watermarks)
-                    ),
-                },
+                "uncertainties": uncertainties,
+                "status": status,
                 "backends": {key: dict(value) for key, value in self._backend.items()},
                 "memory": {
                     "persist_world": self._persist_world,

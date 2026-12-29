@@ -71,7 +71,7 @@ def find_window(title: str) -> int | None:
 
 
 def capture(hwnd: int, count: int) -> list[Any]:
-    from backend.wgc_capture import WgcSession, wgc_supported
+    from research.tools.wgc_capture import WgcSession, wgc_supported
 
     if not wgc_supported():
         raise RuntimeError("本机不支持 Windows.Graphics.Capture")

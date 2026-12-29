@@ -525,11 +525,41 @@ class LAS2LifecycleGuardsTest(unittest.TestCase):
         m_cl.close()
         self.assertEqual(m_cl.prewarm_state()["state"], "exited")
 
+    def test_poll_prewarm_accepts_slow_aoti_first_frame(self) -> None:
+        # 首帧原生调用阻塞心跳 89 秒后正常返回，后台轮询应等到就绪。
+        m = _make_fake_adapter(phase=stereo_backend.PHASE_COMPILING)
+        self.addCleanup(m.close)
+        with mock.patch.object(stereo_backend, "time") as clock, \
+                mock.patch.object(stereo_backend, "_prewarm_set"), \
+                mock.patch.object(stereo_backend._closing, "wait", return_value=False), \
+                mock.patch.object(type(m), "prewarm_state", side_effect=[
+                    {"state": "compiling"}, {"state": "ready"}]):
+            clock.monotonic.side_effect = [0.0, 89.0]
+            stereo_backend._poll_prewarm(m, 8, 12)
+        self.assertFalse(m._closed)
+
+    def test_compute_prewarm_stall_depends_on_phase(self) -> None:
+        # 采集线程也必须按当前阶段判定停跳。
+        img = np.zeros((8, 12, 3), np.uint8)
+        for phase, limit in ((stereo_backend.PHASE_LOADING, 60), (stereo_backend.PHASE_COMPILING, 180)):
+            with self.subTest(phase=phase):
+                m = _make_fake_adapter(phase=phase)
+                self.addCleanup(m.close)
+                if phase == stereo_backend.PHASE_COMPILING:
+                    m._last_hb_at = time.monotonic() - 89
+                    with self.assertRaises(stereo_backend.StereoBusy):
+                        m.compute(img, img)
+                    self.assertFalse(m._closed)
+                m._last_hb_at = time.monotonic() - limit - 1
+                with self.assertRaisesRegex(stereo_backend.StereoWorkerError, f"心跳停了 {limit}s"):
+                    m.compute(img, img)
+                self.assertTrue(m._closed)
+
     def test_st1_poll_prewarm_bounds_stall_hard_timeout_closing_and_dead(self) -> None:
         # 1) 心跳停跳
         m = _make_fake_adapter(phase=stereo_backend.PHASE_COMPILING)
         self.addCleanup(m.close)
-        with mock.patch.object(stereo_backend, "HANDSHAKE_STALL_S", 0.06), \
+        with mock.patch.object(stereo_backend, "COMPILE_STALL_S", 0.06), \
                 mock.patch.object(stereo_backend, "HANDSHAKE_HARD_TIMEOUT_S", 5.0):
             t0 = time.monotonic()
             with self.assertRaises(stereo_backend.StereoWorkerError):
@@ -550,7 +580,7 @@ class LAS2LifecycleGuardsTest(unittest.TestCase):
             return ticks[0]
 
         m2._ctrl[stereo_backend.HEARTBEAT] = 1.0
-        with mock.patch.object(stereo_backend, "HANDSHAKE_STALL_S", 5.0), \
+        with mock.patch.object(stereo_backend, "COMPILE_STALL_S", 5.0), \
                 mock.patch.object(stereo_backend, "HANDSHAKE_HARD_TIMEOUT_S", 0.08), \
                 mock.patch.object(stereo_backend, "_read_heartbeat", side_effect=lambda _m: bump()):
             t0 = time.monotonic()
@@ -720,7 +750,7 @@ class LAS2LifecycleGuardsTest(unittest.TestCase):
         self.addCleanup(m.close)
         img = np.zeros((8, 12, 3), np.uint8)
         with mock.patch.object(stereo_backend, "COMPILE_DWELL_TIMEOUT_S", 0.06), \
-                mock.patch.object(stereo_backend, "HANDSHAKE_STALL_S", 5.0):
+                mock.patch.object(stereo_backend, "COMPILE_STALL_S", 5.0):
             with self.assertRaises(stereo_backend.StereoBusy):
                 m.compute(img, img)
             time.sleep(0.08)

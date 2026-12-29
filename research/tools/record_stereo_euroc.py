@@ -177,7 +177,7 @@ def main() -> int:
     import cv2
     import openvr
 
-    from backend.wgc_capture import _release
+    from backend.d3d11 import _release
     from research.tools.openvr_mirror_probe import MirrorEye, create_device, read_stereo
 
     out = Path(args.out)

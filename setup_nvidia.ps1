@@ -99,7 +99,7 @@ New-Item -ItemType Directory -Force (Join-Path $Root "build") | Out-Null
 $MainPy = Join-Path $Root ".venv\Scripts\python.exe"
 Backup-Env $MainPy "venv"
 if (-not (Test-Path $MainPy)) { Run "uv" @("venv", "--python", $PythonVersion, ".venv") }
-# 依赖以 pyproject.toml 为准，uv.lock 只用来约束版本：lock 里锁的还是旧的 opencv-python-headless，不能直接照装。
+# 依赖以 pyproject.toml 为准，uv.lock 只用来约束版本（按 pyproject.toml 安装，避免遗漏平台条件依赖或 extras）。
 $Lock = Join-Path $Root "build\nvidia-constraints.txt"
 Run "uv" @("export", "--quiet", "--frozen", "--no-dev", "--no-emit-project", "--no-hashes", "--format", "requirements-txt", "--output-file", $Lock)
 # 旧环境若装过 opencv-python-headless，卸掉并按模块完整性强制重装 contrib 版（两者共用 cv2 目录，见 pyproject.toml）。

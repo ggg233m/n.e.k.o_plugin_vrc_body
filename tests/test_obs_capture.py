@@ -8,7 +8,7 @@ import time
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.backend.obs_capture import (
+from research.tools.obs_capture import (
     ObsVirtualCameraFrameSource,
     ObsWebSocketFrameSource,
 )

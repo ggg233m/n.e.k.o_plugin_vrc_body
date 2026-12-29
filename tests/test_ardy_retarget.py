@@ -91,7 +91,9 @@ def test_rest_tpose_anatomical_positions_and_index_hand_basis():
     for fbt_dev in ("hip", "left_foot", "right_foot"):
         assert np.allclose(f0.devices[fbt_dev].position, nf.devices[fbt_dev].position, atol=1e-4), fbt_dev
     assert abs(f0.devices["left_controller"].position[0] + f0.devices["right_controller"].position[0]) < 1e-6
-    assert f0.devices["right_controller"].position[0] > 0.75
+    # 动作臂展随 1.22 倍肩掌距离计算，校准姿势仍为 136 cm。
+    assert f0.devices["right_controller"].position[0] == pytest.approx(.74391, abs=.0001)
+    assert nf.devices["right_controller"].position[0] == pytest.approx(.68)
     assert 1.12 <= f0.devices["right_controller"].position[1] <= 1.22  # level with anime avatar shoulders (~1.16 m)
     assert abs(f0.devices["right_controller"].position[2]) < 0.03  # zero artificial forward bias
 
@@ -125,6 +127,22 @@ def test_rest_tpose_anatomical_positions_and_index_hand_basis():
     mrd = _quat_to_mat(fd.devices["right_controller"].rotation)
     assert np.allclose(mld @ np.asarray(_vmd_bake._NEUTRAL_INDEX_LEFT), [0.0, -1.0, 0.0], atol=1e-4)
     assert np.allclose(mrd @ np.asarray(_vmd_bake._NEUTRAL_INDEX_RIGHT), [0.0, -1.0, 0.0], atol=1e-4)
+
+
+@pytest.mark.parametrize("side,wrist", [("left", 16), ("right", 10)])
+def test_palm_follows_wrist_in_rotated_forearm_space(side, wrist):
+    target = ArdyRetargeter(BodyProfile(height_m=1.50))
+    rots, roots, headings = _rest_pose(frames=2, heading_deg=42.)
+    rots[:, wrist - 1] = _ry(35.)
+    rots[1, wrist] = _rz(60.)
+    frames = target.retarget_arrays(rots, roots, headings, stabilize_mode="off")
+    dev = side + "_controller"
+    shift = np.subtract(frames[1].devices[dev].position, frames[0].devices[dev].position)
+    forearm = CORE27_NEUTRAL_JOINTS[wrist] - CORE27_NEUTRAL_JOINTS[wrist - 1]
+    expected = _ry(180.) @ _ry(35.) @ (_rz(60.) - np.eye(3)) @ forearm
+    assert np.allclose(shift, expected * .21 * 1.22 * target._scale)
+    for other in set(DEVICE_IDS) - {dev}:
+        assert frames[0].devices[other].position == pytest.approx(frames[1].devices[other].position)
 
 
 def test_preserve_relative_yaw_allows_in_place_spin_without_owl_neck():
@@ -215,6 +233,85 @@ def test_root_lock_invariance_under_world_translation_and_heading():
     for dev in DEVICE_IDS:
         assert np.allclose(f0.devices[dev].position, f1.devices[dev].position, atol=1e-5), dev
         assert _quat_angle_deg(f0.devices[dev].rotation, f1.devices[dev].rotation) < 1e-3, dev
+
+
+@pytest.mark.parametrize("course,with_heading", [(0., True), (179., True), (-68., False)])
+def test_straight_walk_keeps_sway_and_twist_out_of_velocity(course, with_heading):
+    from neko_anyadance_body.backend.ardy_retarget import compute_local_root_velocities
+
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    rots, roots, headings = _rest_pose(5, course, (12., 6.))
+    twist = [0., 6., 0., -6., 0.]
+    rots[:, 0] = [_ry(course + a) for a in twist]
+    headings = (headings + np.radians(twist) + math.pi) % (2 * math.pi) - math.pi
+    progress = [0., .06, .14, .27, .42]
+    sway = [0., .03, 0., -.03, 0.]
+    roots += np.column_stack((sway, np.zeros(5), progress)) @ _ry(course).T
+    anchors = []
+    frames = target.retarget_arrays(
+        rots, roots, headings if with_heading else None, stabilize_mode="walking", out_anchors=anchors,
+    )
+    velocities = np.array(compute_local_root_velocities(anchors, scale=target._scale))
+    assert np.allclose(velocities[:, 1], 0.)
+    assert velocities[[0, -1], 0] == pytest.approx(np.array([.06, .15]) * 20 * target._scale)
+    for i, frame in enumerate(frames):
+        assert np.allclose(_quat_to_mat(frame.devices["hip"].rotation), _ry(twist[i]))
+        assert np.allclose(anchors[i][1], roots[0, [0, 2]] + _ry(course)[[0, 2], 2] * progress[i])
+    assert frames[1].devices["hip"].position[0] < -.015
+    assert frames[3].devices["hip"].position[0] > .015
+
+
+def test_straight_walk_branch_preserves_subcentimeter_sway_and_small_course_change():
+    from neko_anyadance_body.backend.ardy_retarget import rotate_frame_yaw
+
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    rots, roots, headings = _rest_pose(12, heading_deg=6.)
+    roots[:, 2] = np.linspace(0., .9, 12)
+    roots[5, 0] = .003
+    anchors = []
+    frames = target.retarget_arrays(rots, roots, headings, stabilize_mode="walking", out_anchors=anchors)
+    # 预取从第 5 帧分支。新段首帧保持原姿态，行进方向仅偏转 0.7°。
+    heading, origin = anchors[5]
+    roots2 = roots[5] + np.linspace(0., .9, 12)[:, None] * _ry(.7)[:, 2]
+    handoff, next_anchors = [], []
+    continued = target.retarget_arrays(
+        rots, roots2, headings, stabilize_mode="walking",
+        anchor_heading_rad=heading, anchor_origin_xz=origin,
+        out_yaw_handoff=handoff, out_anchors=next_anchors,
+    )
+    assert handoff == pytest.approx([math.radians(.7)])
+    start = rotate_frame_yaw(continued[0], handoff[0])
+    for dev in DEVICE_IDS:
+        assert np.allclose(start.devices[dev].position, frames[5].devices[dev].position, atol=1e-5)
+        assert _quat_angle_deg(start.devices[dev].rotation, frames[5].devices[dev].rotation) < 1e-3
+    assert np.allclose(next_anchors[-1][1], roots2[-1, [0, 2]])
+
+
+@pytest.mark.parametrize("case", ["side", "back", "bend", "reverse", "turn", "short", "explicit", "brake"])
+def test_only_ordinary_straight_walk_uses_path_projection(case):
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    rots, roots, headings = _rest_pose(5)
+    roots[:, 2] = np.linspace(0., .8, 5)
+    roots[2, 0] = .02
+    if case == "side":
+        roots[:, [0, 2]] = roots[:, [2, 0]]
+    elif case == "back":
+        roots[:, 2] *= -1
+    elif case == "bend":
+        roots[2, 0] = .18
+    elif case == "reverse":
+        roots[2, 2] = .05
+    elif case == "turn":
+        headings[-1] = math.radians(35.)
+    elif case == "short":
+        roots[:, 2] *= .2
+    anchors = []
+    target.retarget_arrays(
+        rots, roots, headings, stabilize_mode="walking", out_anchors=anchors,
+        preserve_gait=case != "explicit", is_braking=case == "brake",
+    )
+    assert np.allclose([origin for _, origin in anchors], roots[:, [0, 2]])
+    assert np.allclose([angle for angle, _ in anchors], headings)
 
 
 def test_head_rotation_axis_signs_match_anyadance():
@@ -347,6 +444,19 @@ def test_assess_chunk_health_accepts_calm_and_rejects_twitch_or_crouch():
     crouch = retargeter.retarget_arrays(rots_c, roots_c, headings_c, stabilize_mode="idle")
     ok_c, reason_c, _ = assess_chunk_health(crouch, fps=20.0, mode="idle", profile=retargeter.profile)
     assert ok_c is False and reason_c is not None and "crouch" in reason_c
+
+    # Walking/turning face-plant collapse (hips drop to floor) -> rejected in walking/turning,
+    # still permitted in expressive mode (e.g. intentional lying/rising performance).
+    rots_f, roots_f, headings_f = _rest_pose(frames=10)
+    for t in range(10):
+        roots_f[t, 1] -= 0.70 * (t / 9.0)
+    fall = retargeter.retarget_arrays(rots_f, roots_f, headings_f, stabilize_mode="walking")
+    ok_fw, reason_fw, _ = assess_chunk_health(fall, fps=20.0, mode="walking", profile=retargeter.profile)
+    assert ok_fw is False and reason_fw is not None and "collapse" in reason_fw
+    ok_ft, reason_ft, _ = assess_chunk_health(fall, fps=20.0, mode="turning", profile=retargeter.profile)
+    assert ok_ft is False and reason_ft is not None and "collapse" in reason_ft
+    ok_fe, reason_fe, _ = assess_chunk_health(fall, fps=20.0, mode="expressive", profile=retargeter.profile)
+    assert ok_fe is True and reason_fe is None
 
 
 def test_turning_roomscale_preserves_zero_slip_pivot_arc():
@@ -683,6 +793,80 @@ def test_lying_flat_zero_turntable_spin_and_atomic_yaw_handoff_invariance():
             assert _quat_angle_deg(world_after.devices["hip"].rotation, world_end.devices["hip"].rotation) < 1e-3
 
 
+@pytest.mark.parametrize("distance", [.14, .15, .18, .22, .30])
+def test_navigation_idle_preserves_planted_feet_across_chunks(distance):
+    """双脚没有移动时，继承位置不应触发回中或半径收缩。"""
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    pose = _rest_pose(frames=40)
+    origin = (0., -distance)
+    for _ in range(3):
+        anchors = []
+        frames = target.retarget_arrays(
+            *pose, navigation_settle=True, anchor_origin_xz=origin, out_anchors=anchors,
+        )
+        for foot in ("left_foot", "right_foot"):
+            pos = frames[0].devices[foot].position
+            assert all(math.dist(f.devices[foot].position, pos) < 1e-8 for f in frames)
+        assert all(a[1] == pytest.approx(origin) for a in anchors)
+        origin = anchors[-1][1]
+    # 新起步仍能把偏移随行走接走，原本的普通待机规则也不变。
+    walking = []
+    target.retarget_arrays(*pose, stabilize_mode="walking", anchor_origin_xz=origin, out_anchors=walking)
+    assert walking[-1][1] == pytest.approx((0., 0.))
+    if distance > .14:
+        ordinary = target.retarget_arrays(*pose, anchor_origin_xz=origin)
+        assert math.dist(ordinary[0].devices["hip"].position, ordinary[-1].devices["hip"].position) > .1
+
+
+@pytest.mark.parametrize("contacts", [True, False])
+def test_navigation_brake_waits_through_gait_valley(contacts):
+    """骨盆短暂停顿后还有最后一步，落地后的小幅重心变化留在局部空间。"""
+    target = ArdyRetargeter(BodyProfile(height_m=1.5))
+    rots, roots, hdgs = _rest_pose(frames=26)
+    roots[:, 2] = np.interp(np.arange(26), [0, 3, 8, 14, 25], [0., .15, .15, .45, .485])
+    weights = np.ones((26, 4)) if contacts else None
+    if contacts:
+        weights[8:14, 2:] = 0.
+    anchors = []
+    frames = target.retarget_arrays(
+        rots, roots, hdgs, is_braking=True, navigation_settle=True,
+        foot_contacts=weights, out_anchors=anchors,
+    )
+    assert anchors[14][1] == pytest.approx((0., .45))
+    assert all(a[1] == pytest.approx(anchors[14][1]) for a in anchors[14:])
+    assert math.dist(frames[14].devices["hip"].position, frames[-1].devices["hip"].position) > .02
+
+
+def test_navigation_plant_requires_both_support_and_low_foot_speed():
+    from neko_anyadance_body.backend.ardy_retarget import _navigation_plant_frame
+
+    rots, roots, _ = _rest_pose(frames=24)
+    _, joints = fk_core27(rots, roots)
+    weights = np.ones((24, 4))
+    # 先单脚着地，后右脚虽报告接触仍在动。最后只有右脚前掌是稳定支撑点。
+    weights[:8, 2:] = 0.
+    weights[8:, 2] = 0.
+    joints[8:15, 22, 2] += np.arange(7) * .014
+    joints[15:, 22, 2] += .084
+    assert _navigation_plant_frame(joints, roots, weights, .83, 20.) == 14
+    weights[:, 2:] = 0.
+    assert _navigation_plant_frame(joints, roots, weights, .83, 20.) is None
+    weights[:] = 1.
+    weights[14:18, 2:] = 0.
+    assert _navigation_plant_frame(joints, roots, weights, .83, 20.) == 18
+
+
+def test_navigation_idle_room_for_sway_without_moving_floor():
+    target = ArdyRetargeter()
+    rots, roots, hdgs = _rest_pose(frames=40)
+    roots[:, 2] = .03 * np.sin(np.linspace(0., math.pi, len(roots)))
+    anchors = []
+    target.retarget_arrays(
+        rots, roots, hdgs, anchor_origin_xz=(0., -.18), navigation_settle=True, out_anchors=anchors,
+    )
+    assert all(a[1] == pytest.approx((0., -.18)) for a in anchors)
+
+
 def test_braking_hybrid_anchor_freezes_floor_once_feet_plant():
     """刹停段前半程（高速收脚）Root-Lock 把速度送给 vel_drive；一旦双脚踩实（<=0.22 m/s），
     锚点立刻冻结在落脚点，后半程骨盆微晃只动骨盆、不再倒拖支撑脚且 root_vels 归零。"""
@@ -713,4 +897,419 @@ def test_braking_hybrid_anchor_freezes_floor_once_feet_plant():
     # 同时后半段骨盆的自然微晃在 playspace 中得以保留（不再倒拖支撑脚）
     hip_settle = abs(frames[-1].devices["hip"].position[2] - frames[11].devices["hip"].position[2])
     assert hip_settle > 0.02
+
+
+@pytest.mark.parametrize(
+    "is_braking,entry_m",
+    [
+        (False, 0.0), (False, 0.18), (False, 0.22), (False, 0.25), (False, 0.45),
+        (True, 0.0), (True, 0.17), (True, 0.18), (True, 0.25), (True, 0.45),
+    ],
+)
+def test_navigation_settle_ankle_lean_produces_zero_foot_slide(is_braking, entry_m):
+    """回归 walk/two 停步后脚底同步平移：双脚踩实原位、骨盆前倾 9 cm 时，无论是否经过刹停段都不应撞墙滑脚。"""
+    from neko_anyadance_body.backend import ardy_retarget as ar
+
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50))
+    rots, roots, hdgs = _rest_pose(frames=40)
+    length = float(ar.CORE27_NEUTRAL_JOINTS[19, 1] - ar.CORE27_NEUTRAL_JOINTS[21, 1])
+    for i in range(len(roots)):
+        z = 0.09 * float(np.clip((i - 5) / 16.0, 0.0, 1.0))
+        angle = math.degrees(math.asin(z / length))
+        rots[i, 19] = rots[i, 23] = _rx(angle)
+        rots[i, 21] = rots[i, 25] = _rx(-angle)
+        roots[i, 2] = z
+        roots[i, 1] += math.sqrt(length ** 2 - z ** 2) - length
+    contacts = np.ones((40, 4))
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    frames = rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        anchor_origin_xz=(0.0, -entry_m),
+        out_anchors=anchors,
+        foot_contacts=contacts,
+        navigation_settle=True,
+        is_braking=is_braking,
+        stabilize_mode="idle",
+    )
+    for foot in ("left_foot", "right_foot"):
+        diff = math.dist(frames[-1].devices[foot].position, frames[0].devices[foot].position)
+        assert diff < 1e-6, (is_braking, entry_m, foot, diff)
+    assert math.dist(anchors[-1][1], anchors[0][1]) < 1e-9
+
+
+def test_navigation_settle_radius_is_bounded_across_drifting_chunks():
+    """连续多段向外漂移时，导航落脚活动半径仍应受封顶上限约束，不会无限累积外逃。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50))
+    origin = (0.0, 0.0)
+    z_cursor = 0.0
+    for _ in range(12):
+        rots, roots, hdgs = _rest_pose(frames=20)
+        roots[:, 2] = np.linspace(z_cursor, z_cursor + 0.12, 20)
+        anchors: list[tuple[float, tuple[float, float]]] = []
+        rt.retarget_arrays(
+            rots, roots, hdgs, anchor_origin_xz=origin, navigation_settle=True, out_anchors=anchors,
+        )
+        origin = anchors[-1][1]
+        z_cursor = float(roots[-1, 2])
+    # 12 * 0.12 = 1.44 m 累计漂移，但局部偏移被封顶在 1.00 m 以内
+    assert abs(z_cursor - origin[1]) <= 1.01
+
+
+def test_navigation_brake_weight_transfer_over_front_foot_does_not_hit_radius_wall():
+    """回归实测 clip3 c=392：刹停冻地时 plant_err=0.15 m、随后骨盆向已踩实前脚前移 0.28 m 完成收步，不应撞 0.30 m 墙倒拖双脚。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50))
+    rots, roots, hdgs = _rest_pose(frames=40)
+    # 帧 0..7 静止准备冻地，帧 8..39 骨盆平缓前移 0.28 m（速度 ~0.17 m/s <= 0.20 m/s），模拟收步重心转移至前脚上方
+    roots[:, 2] = np.interp(np.arange(40), [0, 7, 39], [0.0, 0.0, 0.28])
+    contacts = np.ones((40, 4))
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        anchor_origin_xz=(0.0, -0.15),
+        out_anchors=anchors,
+        foot_contacts=contacts,
+        navigation_settle=True,
+        is_braking=True,
+        stabilize_mode="idle",
+    )
+    # 全程锚点纹丝不动（0.15 + 0.28 = 0.43 m <= brake_plant_radius 0.50 m），双脚 0 cm 拖滑
+    assert all(a[1] == pytest.approx((0.0, -0.15), abs=1e-6) for a in anchors)
+
+
+def test_navigation_brake_sub_cutoff_tail_freezes_without_entry_glide_drag():
+    """回归 two 首次停步：刹停段速度永久降到 vel_drive 截止线（0.20 m/s）以下后，即便有轻微调脚也不应倒拖支撑脚。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50))
+    rots, roots, hdgs = _rest_pose(frames=30)
+    # 帧 0..7 快速减速（>0.5 m/s）；帧 8..29 慢速微挪 0.12 m（~0.11 m/s <= 0.20 m/s）并伴随第 16..18 帧短暂抬脚调站姿
+    roots[:, 2] = np.interp(np.arange(30), [0, 7, 29], [0.0, 0.35, 0.47])
+    contacts = np.ones((30, 4))
+    contacts[16:19, 2:] = 0.0
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        anchor_origin_xz=(0.0, -0.15),
+        out_anchors=anchors,
+        foot_contacts=contacts,
+        navigation_settle=True,
+        is_braking=True,
+        stabilize_mode="idle",
+    )
+    # 帧 7 以后速度永久 <= 0.30 m/s、剩余位移 <= 0.35 m 且不超 0.75 m 封顶：锚点原地冻结，不倒拖双脚
+    assert anchors[7][1] == pytest.approx((0.0, 0.20), abs=1e-6)
+    assert all(a[1] == pytest.approx(anchors[7][1], abs=1e-6) for a in anchors[7:])
+
+
+@pytest.mark.parametrize("entry_m,step_m", [(0.062, 0.42), (0.418, 0.28)])
+def test_navigation_settle_post_brake_step_from_small_or_mid_offset_does_not_hit_artificial_wall(entry_m, step_m):
+    """回归实测 Round 2 clip1 c=378 (0.418 -> 0.618 墙) 与 clip3 c=406 (0.062 -> 0.380 墙)：
+    导航停稳续段只要总偏心仍在 0.75 m 安全封顶内，不得被人造子半径墙卡死倒拖双脚。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50))
+    rots, roots, hdgs = _rest_pose(frames=30)
+    roots[:, 2] = np.linspace(0.0, step_m, 30)
+    contacts = np.ones((30, 4))
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        anchor_origin_xz=(0.0, -entry_m),
+        out_anchors=anchors,
+        foot_contacts=contacts,
+        navigation_settle=True,
+        stabilize_mode="idle",
+    )
+    assert all(a[1] == pytest.approx((0.0, -entry_m), abs=1e-6) for a in anchors)
+
+
+def test_navigation_brake_low_speed_shuffle_freezes_before_vel_drive_dropout():
+    """回归实测 Round 2 clip3 Stop #4 (c=405)：刹车段进入 0.15..0.24 m/s 慢收脚（单脚慢抬、累计 ~0.20 m）时，
+    vel_drive 已在 0.20 m/s 下松杆归零，本地必须同步冻地避免原地太空步；但偏心已近 0.75 m 封顶时不得误冻撞墙。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50))
+    rots, roots, hdgs = _rest_pose(frames=30)
+    # 帧 0..4 高速减速（>0.5 m/s）；帧 5..29 以 ~0.22 m/s 慢收脚累计 0.24 m（缩放后 0.20 m）且单脚离地
+    roots[:, 2] = np.interp(np.arange(30), [0, 4, 29], [0.0, 0.20, 0.44])
+    contacts = np.ones((30, 4))
+    contacts[5:, :2] = 0.0  # 左脚慢抬收步，右脚支撑
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        anchor_origin_xz=(0.0, -0.062),
+        out_anchors=anchors,
+        foot_contacts=contacts,
+        navigation_settle=True,
+        is_braking=True,
+        stabilize_mode="idle",
+    )
+    # 帧 4 之后无真迈步（<=0.30 m/s），且 0.062 + 0.24 = 0.302 <= 0.75 m：立刻冻地，支撑右脚 0 cm 滑移
+    assert all(a[1] == pytest.approx(anchors[4][1], abs=1e-6) for a in anchors[4:])
+
+    # 若入段已偏心 0.85 m，再叠加 0.24 m 会超 1.00 m 封顶，则不提前用 sub_idx 强冻
+    anchors_far: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        anchor_origin_xz=(0.0, -0.85),
+        out_anchors=anchors_far,
+        foot_contacts=contacts,
+        navigation_settle=True,
+        is_braking=True,
+        stabilize_mode="idle",
+    )
+    assert math.dist(anchors_far[-1][1], anchors_far[4][1]) > 0.10
+
+
+def test_navigation_settle_corner_stop_at_085m_does_not_hit_radius_wall():
+    """回归实测 Round 3 clip3 Stop #3 (c=474 turning -> c=475 idle)：
+    高速转弯入目标落到 0.75 m 后，续段最后 10 cm 重心收稳（总偏心 0.85 m <= 1.00 m）不得撞墙倒拖双脚。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50))
+    rots, roots, hdgs = _rest_pose(frames=30)
+    roots[:, 2] = np.linspace(0.0, 0.10, 30)
+    contacts = np.ones((30, 4))
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        anchor_origin_xz=(0.0, -0.75),
+        out_anchors=anchors,
+        foot_contacts=contacts,
+        navigation_settle=True,
+        stabilize_mode="idle",
+    )
+    assert all(a[1] == pytest.approx((0.0, -0.75), abs=1e-6) for a in anchors)
+
+
+def test_navigation_brake_post_plant_hip_yaw_twist_does_not_rotate_planted_feet():
+    """回归 free 刹停尾段保护：双脚落稳冻地后即使骨盆自然微转 12°，地板参考偏航也必须同步冻结，
+    防止绕偏移原点旋转 playspace 把双脚扫出弧线滑步。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50))
+    rots, roots, hdgs = _rest_pose(frames=30)
+    # 帧 0..5 减速落地，帧 6..29 停稳在偏移处但 root_heading 自然偏转 12°
+    roots[:, 2] = np.interp(np.arange(30), [0, 5, 29], [0.0, 0.30, 0.30])
+    hdgs[6:] = np.linspace(0.0, math.radians(12.0), 24)
+    contacts = np.ones((30, 4))
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        anchor_origin_xz=(0.0, -0.15),
+        out_anchors=anchors,
+        foot_contacts=contacts,
+        navigation_settle=True,
+        is_braking=True,
+        stabilize_mode="idle",
+    )
+    # 落稳帧起，anchor 的 heading 与 origin 均完全冻结
+    assert all(a[0] == pytest.approx(anchors[6][0], abs=1e-6) for a in anchors[6:])
+    assert all(a[1] == pytest.approx(anchors[6][1], abs=1e-6) for a in anchors[6:])
+
+
+def test_idle_roomscale_preserves_small_sway_and_caps_pathological_unwind():
+    """回归 Round 5 clip1 (c=834/c=840)：平静待机 <=18° 自然转髋 1:1 保留且 t=0 零跳变，
+    若异常回弹 -115° 则软封顶在 ±30° 保护 NavMesh 朝向；显式表演仍保留完整自由转体。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=3)
+    # 帧 0: 0°；帧 1: +15°（<=18° 线性区）；帧 2: -115°（异常大回弹）
+    rots[1, 0] = _ry(15.0)
+    hdgs[1] = math.radians(15.0)
+    rots[2, 0] = _ry(-115.0)
+    hdgs[2] = math.radians(-115.0)
+
+    idle_frames = rt.retarget_arrays(rots, roots, hdgs, stabilize_mode="idle", preserve_relative_yaw=False)
+    hip_yaw_1, _, _ = rotmat_to_yxz_euler_deg(_quat_to_mat(idle_frames[1].devices["hip"].rotation))
+    hip_yaw_2, _, _ = rotmat_to_yxz_euler_deg(_quat_to_mat(idle_frames[2].devices["hip"].rotation))
+    assert abs(hip_yaw_1 - 15.0) < 0.5
+    assert abs(hip_yaw_2) <= 30.5
+
+    expr_frames = rt.retarget_arrays(rots, roots, hdgs, stabilize_mode="expressive", preserve_relative_yaw=True)
+    expr_yaw_2, _, _ = rotmat_to_yxz_euler_deg(_quat_to_mat(expr_frames[2].devices["hip"].rotation))
+    assert abs(expr_yaw_2 - (-115.0)) < 1.0
+
+
+def test_braking_fixed_yaw_eliminates_offcenter_lever_arm_foot_sweep():
+    """回归 offline_verify_87 clip3 Stop #4：偏心 0.56 m 刹停期间骨盆自然微摆 14° 时，
+    参考航向必须锁定 start_theta，绝不把偏心杠杆臂（r × Δθ ≈ 14 cm）横扫到地面支撑脚上。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=20)
+    # 帧 0..19 骨盆前移 0.40 m 且自然偏航微摆 14°，同时左脚与骨盆同步（模拟世界静止支撑，只检查侧向横扫）
+    for t in range(20):
+        u = t / 19.0
+        roots[t, 2] = 0.40 * u
+        yaw_deg = 14.0 * math.sin(u * math.pi)
+        rots[t, 0] = _ry(yaw_deg)
+        hdgs[t] = math.radians(yaw_deg)
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    frames = rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        stabilize_mode="idle",
+        is_braking=True,
+        navigation_settle=True,
+        anchor_origin_xz=(0.0, -0.56),
+        out_anchors=anchors,
+    )
+    # 全程参考航向恒定为 0.0 rad（0° 杠杆臂横扫）
+    assert all(abs(a[0]) < 1e-6 for a in anchors)
+    # 骨盆局部 X 只有 5 cm 安装偏置随 14° 旋转的 1.2 cm，绝不会因 0.56 m * sin(14°) 被甩出 ~11 cm 杠杆臂横扫
+    max_hip_x = max(abs(f.devices["hip"].position[0]) for f in frames)
+    assert max_hip_x < 0.02
+
+
+def test_forward_walk_glide_return_progress_weighted_and_caps_lateral_slip():
+    """回归 offline_verify_87 clip3 Leg 3/4：带大偏心起走时：
+    1) 纵向回中按真实行走进度调制，起步 0 速段绝不把 root_vels 拉成负值，巡航段落在 vel_drive 驱动包络内；
+    2) 直走无横向摇杆，大侧向偏心（0.30 m）单段回中严格限幅 <= 4 cm，避免横向冰滑。"""
+    from neko_anyadance_body.backend.ardy_retarget import compute_local_root_velocities
+
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=40)
+    # 模拟带起步加速斜坡的 2.4 m 直线行走：前 4 帧几乎静止，随后加速到 ~1.35 m/s
+    z = np.zeros(40, dtype=np.float64)
+    for t in range(1, 40):
+        u_r = min(1.0, t / 8.0)
+        ramp = u_r * u_r * (3.0 - 2.0 * u_r)
+        z[t] = z[t - 1] + 0.072 * ramp
+    roots[:, 2] = z
+    # 入段时角色在 playspace 后方 0.30 m、侧向 0.30 m（即 anchor_origin_xz = (-0.30, +0.30) -> entry_off = (+0.30, -0.30)）
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        stabilize_mode="walking",
+        anchor_origin_xz=(-0.30, 0.30),
+        out_anchors=anchors,
+    )
+    vels = compute_local_root_velocities(anchors, fps=20.0, scale=rt._scale)
+    # 1) 起步低速帧绝不能因为反向回中把前向速度拉负
+    assert min(v[0] for v in vels) >= -1e-4
+    # 2) 横向回中严格限幅在 0.04 m 内（原点 X 只从 -0.30 温和移到 -0.26，不强拖 30 cm 横滑）
+    dx_origin = abs(anchors[-1][1][0] - anchors[0][1][0])
+    assert dx_origin <= 0.041
+    # 3) 纵向偏心（-0.30 m <= 0.14 * 2.48 m）完整、平滑地融入步进速度中消化掉
+    end_z_err = abs((roots[-1, 2] - anchors[-1][1][1]))
+    assert end_z_err < 0.01
+
+
+def test_goal_plant_tracks_curved_approach_then_freezes_planted_feet():
+    """目标追随带自带停步（goal_plant=True）：前段过弯完整剥离弧线位移与偏航，
+    双脚在终点落稳后冻结 root_xz_origin 与 align_theta，后段微晃绝不产生滑步或偏航飘移。"""
+    from neko_anyadance_body.backend.ardy_retarget import compute_local_root_velocities
+
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=40)
+    # 帧 0..22 沿左弯走 1.1 m 并转向 +35°；帧 23..39 停稳（仅留 1.5 cm 轻微重心晃动与 4° 髋微摆）
+    x_cur, z_cur = 0.0, 0.0
+    for t in range(40):
+        if t <= 22:
+            u = t / 22.0
+            yaw_deg = 35.0 * u
+            spd = 0.065 * math.sin(u * math.pi)
+            h = math.radians(yaw_deg)
+            if t > 0:
+                x_cur += spd * math.sin(h)
+                z_cur += spd * math.cos(h)
+            roots[t, 0] = x_cur
+            roots[t, 2] = z_cur
+            rots[t, 0] = _ry(yaw_deg)
+            hdgs[t] = h
+        else:
+            u_idle = (t - 22) / 17.0
+            roots[t, 0] = x_cur + 0.012 * math.sin(u_idle * math.pi)
+            roots[t, 2] = z_cur + 0.010 * math.sin(u_idle * math.pi)
+            yaw_deg = 35.0 + 4.0 * math.sin(u_idle * math.pi)
+            rots[t, 0] = _ry(yaw_deg)
+            hdgs[t] = math.radians(yaw_deg)
+
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        stabilize_mode="walking",
+        goal_plant=True,
+        navigation_settle=True,
+        preserve_gait=False,
+        out_anchors=anchors,
+    )
+    vels = compute_local_root_velocities(anchors, fps=20.0, scale=rt._scale)
+    # 1) 前段弯道行走完整剥离出向前速度与弯道转向角（末速跌破 0.30 m/s 时在第 20 帧 ≈31.8° 处自然冻结落脚）
+    assert max(v[0] for v in vels[:20]) > 0.85
+    assert 30.0 < math.degrees(anchors[20][0]) <= 35.5
+    # 2) 末段站稳后（帧 22..39）地板原点与参考偏航完全冻结，零速度零偏航滑移
+    tail_origin = anchors[22][1]
+    tail_yaw = anchors[22][0]
+    for a in anchors[22:]:
+        assert abs(a[0] - tail_yaw) < 1e-6
+        assert math.hypot(a[1][0] - tail_origin[0], a[1][1] - tail_origin[1]) < 1e-6
+    assert max(math.hypot(v[0], v[1]) for v in vels[24:]) < 1e-6
+
+
+def test_goal_plant_glides_entry_offset_during_walk_then_freezes_and_bounds_turning():
+    """回归多跳偏心累积导致转弯绕原点甩飞/回弹：
+    1) goal_plant=True 入段带 0.35 m 偏心行走 1.2 m 后停步：行走阶段平滑把偏心消化回原点，
+       落稳后（t >= brake_plant_idx）地板严格冻结 0 cm 滑移，偏心绝不越滚越大；
+    2) turning_roomscale 在 navigation_settle=True 下不再允许偏心从 0.10 m 一路外漂到 1.00 m。"""
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    rots, roots, hdgs = _rest_pose(frames=40)
+    z_cur = 0.0
+    for t in range(40):
+        if t <= 22:
+            u = t / 22.0
+            spd = 0.085 * math.sin(u * math.pi)
+            if t > 0:
+                z_cur += spd
+            roots[t, 2] = z_cur
+        else:
+            roots[t, 2] = z_cur
+
+    anchors: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots,
+        roots,
+        hdgs,
+        stabilize_mode="walking",
+        goal_plant=True,
+        navigation_settle=True,
+        preserve_gait=False,
+        anchor_origin_xz=(0.0, -0.35),  # 入段偏心 +0.35 m
+        out_anchors=anchors,
+    )
+    # 停稳后相对偏移显著收缩（不再维持或累加 0.35 m -> 0.70 m -> 1.00 m）
+    end_err_m = math.hypot(roots[-1, 0] - anchors[-1][1][0], roots[-1, 2] - anchors[-1][1][1])
+    assert end_err_m < 0.16
+    # 落稳段（帧 22..39）锚点纹丝不动（0 cm 滑移）
+    for a in anchors[22:]:
+        assert math.hypot(a[1][0] - anchors[22][1][0], a[1][1] - anchors[22][1][1]) < 1e-6
+
+    # turning_roomscale 从 0.10 m 偏心向外狂飘 0.75 m 时被 0.32 m 包络拦住，绝不扩成 0.85 m 甩飞杠杆臂
+    rots_t, roots_t, hdgs_t = _rest_pose(frames=30)
+    roots_t[:, 2] = np.linspace(0.0, 0.75, 30)
+    anchors_t: list[tuple[float, tuple[float, float]]] = []
+    rt.retarget_arrays(
+        rots_t,
+        roots_t,
+        hdgs_t,
+        stabilize_mode="turning",
+        navigation_settle=True,
+        anchor_origin_xz=(0.0, -0.10),
+        out_anchors=anchors_t,
+    )
+    end_turn_err = math.hypot(roots_t[-1, 0] - anchors_t[-1][1][0], roots_t[-1, 2] - anchors_t[-1][1][1])
+    assert end_turn_err <= 0.33
+
+
+
+
 

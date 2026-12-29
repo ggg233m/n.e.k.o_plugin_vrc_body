@@ -583,7 +583,7 @@ function populateConfig() {
   const autonomy = cfg.autonomy || {};
   const memory = cfg.world_memory || {};
   byId("cfgVisionEnabled").checked = Boolean(vision.enabled);
-  byId("cfgCapture").value = vision.capture || "desktop_mirror";
+  byId("cfgCapture").value = vision.capture === "wgc" ? "openvr" : (vision.capture || "openvr");
   byId("cfgWindowTitle").value = vision.window_title || "";
   byId("cfgDevice").value = vision.device || "AUTO";
   byId("cfgModelPath").value = vision.model_path || "";
@@ -641,7 +641,6 @@ function collectConfig() {
       enabled: byId("cfgVisionEnabled").checked,
       source: "none",
       capture: value("cfgCapture", "desktop_mirror"),
-      local_backend: "openvino",
       window_title: value("cfgWindowTitle"),
       device: value("cfgDevice", "AUTO"),
       model_path: value("cfgModelPath") || null,

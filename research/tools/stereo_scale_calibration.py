@@ -208,7 +208,7 @@ def record(args: argparse.Namespace) -> int:
     import openvr
 
     from research.tools.openvr_mirror_probe import MirrorEye, create_device, read_stereo
-    from backend.wgc_capture import _release
+    from backend.d3d11 import _release
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

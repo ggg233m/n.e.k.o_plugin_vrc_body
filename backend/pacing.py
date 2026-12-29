@@ -266,7 +266,7 @@ traversability 同步）。⚠️ 下面这张表记录的是**改之前**的事
 每个 ``Pacer`` 实例自带全部可变状态（``_n`` / ``_t0`` / ``_late`` / ``_rate``），
 **没有模块级可变状态、没有全局锁、不调 timeBeginPeriod、不装信号处理器**。
 一条线程一个实例即可并发；实例之间零共享。
-``RateMeter`` 里那把锁只保护自己的 ``deque``，不跨实例，也不会被 ``status()`` 长时间持有。
+``RateMeter`` 每个实例独立维护一个 ``deque``，读取间隔时先复制窗口，再计算中位数。
 
 ⚠️ 一个 ``Pacer`` 实例**只能被一条线程用**（它是有状态的迭代器）。要 N 条线程就建 N 个。
 
@@ -351,6 +351,7 @@ import math
 import threading
 import time
 from collections import deque
+from statistics import median
 from typing import Callable, Iterator, NamedTuple
 
 __all__ = [
@@ -445,8 +446,7 @@ class RateMeter:
     ⚠️ 这个类**故意**只做加减，不做补偿：``Pacer`` 的绝对网格已经把频率钉死了，
     meter 只负责**证伪**（如果它报出来的不是 20.00，那就是真出事了，而不是被"修正"掉了）。
 
-    线程安全：``deque.append`` 在 CPython 下是原子的；``hz()`` 快照一次再做算术，
-    最多拿到略微撕裂的窗口，不会抛异常（与 ``nav_online.RateMeter`` 同一取舍）。
+    导航与节拍器共用这套统计。窗口至少容纳两个时间戳，样本不足时返回 None。
     """
 
     __slots__ = ("_t",)
@@ -472,15 +472,14 @@ class RateMeter:
         return None if span <= 0.0 else (len(t) - 1) / span
 
     def gap_p50_s(self) -> float | None:
-        """间隔中位。**这个数才看得出量化台阶**：它应当 ≈ period，不应是整数个 tick。"""
+        """相邻事件间隔中位数。间隔数为偶数时取中间两项的平均值。"""
         try:
             vals = list(self._t)
         except RuntimeError:           # 另一线程正在改写 deque
             return None
         if len(vals) < 3:
             return None
-        gaps = sorted(vals[i + 1] - vals[i] for i in range(len(vals) - 1))
-        return gaps[len(gaps) // 2]
+        return float(median(vals[i] - vals[i - 1] for i in range(1, len(vals))))
 
 
 class Pacer:

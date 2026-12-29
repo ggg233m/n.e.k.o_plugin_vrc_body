@@ -49,6 +49,18 @@ class RateMeterTest(unittest.TestCase):
     实际步长 0.126 s = 7.94 Hz，比配置低 21%。此前没有任何字段报过这件事。
     """
 
+    def test_navigation_and_pacer_use_same_gap_median(self) -> None:
+        from neko_anyadance_body.backend import pacing
+
+        for meter in (RateMeter(), pacing.RateMeter()):
+            for stamp in (0.0, 0.05, 0.20):
+                meter.mark(stamp)
+            # 两个间隔时取中间两项的平均值，不能只取较大的 150 ms。
+            self.assertAlmostEqual(meter.gap_p50_s(), 0.10)
+            meter.mark(0.23)
+            self.assertAlmostEqual(meter.gap_p50_s(), 0.05)
+        self.assertIs(RateMeter, pacing.RateMeter)
+
     def test_hz_and_gap_from_regular_marks(self) -> None:
         m = RateMeter(16)
         for i in range(16):
@@ -433,6 +445,63 @@ class KeyframePolicyTest(unittest.TestCase):
 
 
 class NearObstacleTest(unittest.TestCase):
+    def test_mirror_intersections_preserve_distance_and_endpoint_padding(self) -> None:
+        # 射线用米，镜后判定用起点至目标的比例，二者不能混用。
+        near = {"a_xy": [2, -1], "b_xy": [2, 1]}
+        far = {"a_xy": (4, -1), "b_xy": (4, 1)}
+        mirrors = [{}, {"a_xy": [1], "b_xy": [1, 0]}, far, near]
+        origin = (0.0, 0.0)
+        self.assertEqual(nav_online.ray_hits_mirror(origin, 0.0, mirrors), (near, 2.0))
+        self.assertIsNone(nav_online.ray_hits_mirror(origin, 0.0, mirrors, max_range_m=1.99))
+        self.assertTrue(nav_online.point_behind_mirror(origin, (6.0, 0.0), mirrors))
+        self.assertFalse(nav_online.point_behind_mirror(origin, (2.04, 0.0), mirrors))
+        self.assertIsNotNone(nav_online.ray_hits_mirror((0.0, 1.07), 0.0, mirrors))
+        self.assertIsNone(nav_online.ray_hits_mirror((0.0, 1.09), 0.0, mirrors))
+
+    def test_safety_reuses_projection_without_changing_sampling(self) -> None:
+        cfg = nav_online.OnlineNavConfig()
+        rng = np.random.default_rng(17)
+        r = cv2.Rodrigues(np.array([0.12, -0.21, 0.15]))[0]
+        common = dict(cam_h=CAM_H, scale=S, ground_tol_m=cfg.mapper.ground_tol_m)
+        for n in (0, 11, 4000, 4001, 8711):
+            points = rng.uniform((-1, -1.5, -3), (4, 1.5, 0), (n, 3))
+            for dtype in (np.float32, np.float64):
+                with self.subTest(n=n, dtype=dtype):
+                    pts = points.astype(dtype)
+                    near, count = near_obstacle(
+                        pts, r, **common, ahead_m=cfg.stop_ahead_m, half_width_m=0.26,
+                        top_m=cfg.mapper.obst_top_m, min_pts=cfg.stop_min_pts)
+                    clr = nav_online.local_clearance(
+                        pts, r, **common, top_m=cfg.mapper.obst_top_m, center_half_w_m=0.26)
+                    floor = nav_online.forward_floor_safe(pts, r, **common)
+                    with mock.patch.object(nav_online, "_corridor_coords",
+                                           wraps=nav_online._corridor_coords) as project:
+                        actual = nav_online._stereo_safety(
+                            pts, r, cfg, cam_h=CAM_H, scale=S, stop_hw=0.26, mirror_clearance=None)
+                    self.assertEqual(actual, (near, count, clr, floor))
+                    if dtype == np.float32 and n:
+                        self.assertEqual(project.call_count, 1)
+
+    def test_safety_keeps_full_resolution_stop_and_mirror_override(self) -> None:
+        cfg = nav_online.OnlineNavConfig()
+        pts = np.tile(np.array([1.1, 0, -2.7], np.float32), (4001, 1))
+        # 只有抽稀会跳过的点是近障，抽中的点全是陡降。
+        pts[1::4] = [0.2, 0, -0.7]
+        kw = dict(cam_h=1.6, scale=1.0, stop_hw=0.26)
+        near, count, clr, floor = nav_online._stereo_safety(
+            pts, np.eye(3), cfg, **kw, mirror_clearance=None)
+        self.assertTrue(near)
+        self.assertEqual(count, 1000)
+        self.assertEqual(clr, (2.8, 2.8, 2.8))
+        self.assertEqual(floor, (False, 0, 1001, True))
+        mirror = (0.1, 1.1, 1.2)
+        near, count, clr, floor = nav_online._stereo_safety(
+            pts[:0], np.eye(3), cfg, **kw, mirror_clearance=mirror)
+        self.assertTrue(near)
+        self.assertEqual(count, cfg.stop_min_pts)
+        self.assertEqual(clr, mirror)
+        self.assertEqual(floor, (False, 0, 0, False))
+
     def kw(self) -> dict:
         return dict(cam_h=CAM_H, scale=S, ahead_m=0.7, half_width_m=0.25, ground_tol_m=0.3,
                     top_m=2.0, min_pts=40)
@@ -561,6 +630,192 @@ class Harness:
 
 
 class ControlTickTest(unittest.TestCase):
+    def _follow_nav(self):
+        h = Harness()
+        self.prime(h)
+        nav = h.nav
+        nav._has_alive_threads = lambda: True
+        nav._clearance = (2.8, 2.8, 2.8)
+        player = {"id": "p", "tag": "Alice", "bearing_deg": 0.0}
+        nav._players_provider = lambda: {"visible": [player]}
+        self.assertTrue(nav.follow_player(target="Alice")["ok"])
+        return h, player
+
+    def test_cancel_during_initial_player_lookup(self) -> None:
+        h, player = self._follow_nav()
+        nav = h.nav
+
+        def provider():
+            nav.cancel()
+            return {"visible": [player]}
+
+        nav._players_provider = provider
+        self.assertEqual(nav.follow_player(target="Alice"), {"ok": False, "reason": "goal_changed"})
+        self.assertIsNone(nav._follow_goal)
+
+    def test_follow_discards_observation_after_cancel_or_retarget(self) -> None:
+        for change in ("cancel", "goto", "follow"):
+            with self.subTest(change=change):
+                h, player = self._follow_nav()
+                nav = h.nav
+                nav.mapper.add_keyframe(0, np.array([[2., 0., -1.2]], np.float32), np.eye(4))
+                changes = []
+
+                def provider():
+                    # 读取玩家信息尚未返回时，另一条请求已完成目标切换。
+                    if change == "cancel":
+                        changes.append(nav.cancel())
+                    elif change == "goto":
+                        changes.append(nav.goto(4., 0.))
+                        player["dist_m"] = 1.
+                    else:
+                        nav._players_provider = lambda: {"visible": []}
+                        changes.append(nav.follow_player(target="Bob"))
+                        player["bearing_deg"] = 40.
+                    return {"visible": [player]}
+
+                nav._players_provider = provider
+                before = nav.event_seq()
+                nav._control_tick(nav._clock())
+                self.assertTrue(changes[0]["ok"])
+                self.assertEqual((h.moves, h.turns), ([], []))
+                events = nav.wait_events(since=before, wait_s=0.)["events"]
+                self.assertNotIn("player_reached", [e["kind"] for e in events])
+                if change == "goto":
+                    self.assertEqual(nav.session.goal_xy(), (4., 0.))
+                elif change == "follow":
+                    self.assertEqual(nav._follow_goal["target"], "Bob")
+                else:
+                    self.assertIsNone(nav._follow_goal)
+
+    def test_follow_creep_requires_fresh_safe_path_and_bearing(self) -> None:
+        for case in ("clear", "near", "drop", "stale", "closer", "unknown", "nan"):
+            with self.subTest(case=case):
+                h, player = self._follow_nav()
+                nav = h.nav
+
+                def provider():
+                    if case == "near":
+                        nav._near = True
+                    elif case == "drop":
+                        nav._floor_safe = (False, 0, 0, True)
+                    elif case == "stale":
+                        nav._pose_at -= 5.
+                    elif case == "closer":
+                        nav._clearance = (1.8, 2.8, 2.8)
+                    elif case == "unknown":
+                        player.pop("bearing_deg")
+                    elif case == "nan":
+                        player["bearing_deg"] = math.nan
+                    return {"visible": [player]}
+
+                nav._players_provider = provider
+                nav._moving = True
+                nav._control_tick(nav._clock())
+                self.assertEqual(h.moves, [(0.35, 400)] if case == "clear" else [])
+                self.assertEqual(h.stops, int(case != "clear"))
+
+    def test_follow_checks_before_and_after_player_lookup(self) -> None:
+        h, player = self._follow_nav()
+        nav = h.nav
+        nav._players_provider = mock.Mock(return_value={"visible": [player]})
+        nav._dashboard_visible = True
+        nav._control_tick(nav._clock())
+        nav._players_provider.assert_not_called()
+        nav._dashboard_visible = False
+
+        def provider():
+            nav._dashboard_visible = True
+            return {"visible": [dict(player, bearing_deg=40.)]}
+
+        nav._players_provider = provider
+        nav._control_tick(nav._clock())
+        self.assertEqual((h.moves, h.turns), ([], []))
+        self.assertEqual(nav._drive_block, "dashboard_visible")
+
+    def test_follow_creep_resumes_after_clearance_then_stops_before_turn(self) -> None:
+        h, player = self._follow_nav()
+        nav = h.nav
+        nav._near = True
+        nav._control_tick(nav._clock())
+        self.assertTrue(nav._avoid_stopped)
+        self.assertEqual(h.moves, [])
+        nav._near = False
+        nav._control_tick(nav._clock())
+        self.assertEqual(h.moves, [(0.35, 400)])
+        player["bearing_deg"] = 40.
+        nav._control_tick(nav._clock())
+        self.assertEqual((len(h.moves), h.stops, len(h.turns)), (1, 1, 1))
+
+    def test_legacy_rechecks_after_planning_and_handover(self) -> None:
+        for case in ("near", "drop", "narrow", "cancel", "cancel_on_turn"):
+            with self.subTest(case=case):
+                h = Harness()
+                self.prime(h)
+                nav = h.nav
+                nav._has_alive_threads = lambda: True
+                nav.session.explore()
+                nav._moving = True
+                nav._clearance = (2.8, 2.8, 2.8)
+
+                def step(est, local_stop=False):
+                    if case == "near":
+                        nav._near = True
+                    elif case == "drop":
+                        nav._floor_safe = (False, 0, 0, True)
+                    elif case == "narrow":
+                        nav._clearance = (0.45, 2., 2.)
+                    return {"state": "following", "forward": 0.4,
+                            "turn_rate": 0.2 if case.startswith("cancel") else 0.}
+
+                nav.session.step = step
+                if case == "cancel":
+                    nav._unified_control_cb = lambda snap: nav.cancel() and False
+                if case == "cancel_on_turn":
+                    nav._send_turn = lambda deg: nav.cancel()
+                nav._control_tick(nav._clock())
+                self.assertEqual((h.moves, h.turns, h.stops), ([], [], 1))
+                if not case.startswith("cancel"):
+                    snap = nav._locomotion_snapshot
+                    self.assertFalse(snap.translation_allowed)
+                    self.assertEqual(snap.stop_reason, nav.motion_safety_snapshot()["stop_reason"])
+                    self.assertEqual(nav._last_step["forward"], 0.)
+
+    def test_turn_no_progress_stops_and_reports_current_goal_once(self) -> None:
+        h = Harness()
+        nav = h.nav
+        nav._nav_goal_id = 7
+        nav._moving = True
+        before = nav.event_seq()
+
+        # 旧回调不能停掉新目标，也不能提前消耗当前目标的事件。
+        self.assertFalse(nav.report_turn_no_progress(6))
+        self.assertEqual((h.stops, nav._nav_goal_id, nav.event_seq()), (0, 7, before))
+        self.assertTrue(nav.report_turn_no_progress(7, {"elapsed_s": 1.5}))
+        self.assertFalse(nav.report_turn_no_progress(7))
+        self.assertEqual((h.stops, nav._nav_goal_id), (1, 0))
+        events = nav.wait_events(since=before)["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["kind"], "turn_no_progress")
+        self.assertEqual(events[0]["elapsed_s"], 1.5)
+
+    def test_wander_requires_fresh_unobscured_stereo(self) -> None:
+        nav = Harness().nav
+        self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+        with mock.patch.object(nav, "_has_alive_threads", return_value=True):
+            self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+            nav._stereo_at = nav._clock() - nav.cfg.stereo_stale_s - 1
+            self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+            nav._stereo_at = nav._clock()
+            self.assertIsNone(nav.wander_block_reason())
+            nav._near = True
+            self.assertEqual(nav.wander_block_reason(), "stereo_obstacle")
+            nav._dashboard_visible = True
+            self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+            nav._dashboard_visible = False
+            nav._stop.set()
+            self.assertEqual(nav.wander_block_reason(), "stereo_unavailable")
+
     def prime(self, h: Harness, stereo_age: float = 0.0) -> None:
         now = time.monotonic()
         h.nav._pose, h.nav._pose_at = np.eye(4), now
@@ -591,6 +846,32 @@ class ControlTickTest(unittest.TestCase):
         self.assertEqual(h.nav._drive_block, "stereo_stale")
         self.assertEqual(h.moves, [])
 
+    def test_stereo_block_priority_across_control_modes(self) -> None:
+        # 双目已过期时，先保留外部禁行原因，其次报告遮挡。持续禁行只停车一次。
+        for mode in ("explore", "follow", "respawn"):
+            for armed, dashboard, expected in (
+                (False, True, "autonomy_not_armed"),
+                (True, True, "dashboard_visible"),
+                (True, False, "stereo_stale"),
+            ):
+                with self.subTest(mode=mode, reason=expected):
+                    h = Harness(armed=armed)
+                    self.prime(h, stereo_age=5.0)
+                    nav = h.nav
+                    nav._moving = True
+                    nav._dashboard_visible = dashboard
+                    if mode == "respawn":
+                        nav._respawn_reloc_pending = True
+                        nav._respawn_reloc_since = nav._pose_at
+                    elif mode == "follow":
+                        nav._follow_goal = {"state": "following"}
+                    else:
+                        nav.session.explore()
+                    nav._control_tick(nav._pose_at)
+                    nav._control_tick(nav._pose_at + 0.05)
+                    self.assertEqual(nav._drive_block, expected)
+                    self.assertEqual((h.moves, h.turns, h.stops), ([], [], 1))
+
     def test_stale_pose_blocks(self) -> None:
         h = Harness()
         self.prime(h)
@@ -602,6 +883,7 @@ class ControlTickTest(unittest.TestCase):
     def test_follower_output_mapped_to_commands(self) -> None:
         h = Harness()
         self.prime(h)
+        h.nav._has_alive_threads = lambda: True
         h.nav.session.explore()
         with mock.patch.object(h.nav.session, "step",
                                return_value={"state": "following", "forward": 0.6, "turn_rate": math.radians(30)}):
@@ -626,7 +908,7 @@ class ControlTickTest(unittest.TestCase):
         self.assertFalse(step.called)
         self.assertEqual(h.moves, [])
         self.assertEqual(h.turns, [])
-        self.assertFalse(h.nav.policy_hold)
+        self.assertNotIn("policy_hold", h.nav.status())
         self.assertEqual(h.nav._last_step["state"], "external_policy")
 
     def test_drive_disabled_does_not_hold_policy_on_astar_turn(self) -> None:
@@ -641,7 +923,7 @@ class ControlTickTest(unittest.TestCase):
             h.nav._control_tick(time.monotonic())
         self.assertEqual(h.moves, [])
         self.assertEqual(h.turns, [])
-        self.assertFalse(h.nav.policy_hold)
+        self.assertNotIn("policy_hold", h.nav.status())
 
     def test_drive_disabled_zero_turn_sends_nothing(self) -> None:
         h = Harness()
@@ -653,7 +935,7 @@ class ControlTickTest(unittest.TestCase):
                                              "turn_rate": 0.0}):
             h.nav._control_tick(time.monotonic())
         self.assertEqual((h.moves, h.turns), ([], []))
-        self.assertFalse(h.nav.policy_hold)
+        self.assertNotIn("policy_hold", h.nav.status())
 
     def test_policy_waypoint_none_without_path(self) -> None:
         h = Harness()
@@ -903,6 +1185,72 @@ class SnapshotDevicesTest(unittest.TestCase):
             OnlineNavConfig.map_max_kf_per_batch, 4,
             "每批吃太多帧会让单次 rasterize 退化成全量重投（实测 418 帧 21.9 s）")
 
+
+    def test_adaptive_map_interval_uses_motion_only_during_navigation(self) -> None:
+        nav = Batch0OnlineFixesTest._make_nav(cfg=OnlineNavConfig(loop_closure=False))
+        obs = nav_online._MapObservation
+        nav._map_observation = obs(3, 10.0, 2.0, math.radians(179))
+        fast = obs(4, 10.2, 2.4, math.radians(-179))
+        self.assertEqual(nav._map_interval(fast), 0.3)
+        nav.session.mode = "goto"
+        self.assertAlmostEqual(nav._map_interval(fast), 0.1)
+        self.assertAlmostEqual(nav._map_interval(obs(4, 10.4, 2.4, math.pi)), 0.2)
+        self.assertEqual(nav._map_interval(obs(4, 13.0, 2.0, math.pi)), 0.3)
+        nav.session.mode = "explore"
+        self.assertEqual(nav._map_interval(obs(4, 10.1, 2.0, 0.0)), 0.0)
+        nav._last_step = {"state": "obstacle_escape"}
+        self.assertEqual(nav._map_interval(fast), 0.0)
+        nav._last_step = {}
+        nav._near = True
+        self.assertEqual(nav._map_interval(fast), 0.0)
+        self.assertEqual(nav._map_interval(None), 0.3)
+        nav.drive_enabled = False
+        self.assertEqual(nav._map_interval(fast), 0.3)
+        nav.drive_enabled = True
+        nav.cfg.map_adaptive_refresh = False
+        self.assertEqual(nav._map_interval(fast), 0.3)
+
+    def test_map_freshness_advances_on_publication_only(self) -> None:
+        # 同一段时序：第二帧等够 100 ms 就发布，再用旧观测重规划，观测时间不得被改写。
+        now = [10.0]
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(loop_closure=False, stereo_backend="sgbm"), clock=lambda: now[0])
+        pts = ground_and_wall(None)
+        nav.session.mode = "goto"
+        steps = iter(range(5))
+        waits = []
+
+        class Events(threading.Event):
+            def wait(self, timeout=None):
+                i = next(steps)
+                waits.append((timeout, nav._map_published_kf))
+                if i < 2:
+                    now[0] = 10.0 + i * 0.05
+                    # 第 0 帧耗时 200 ms，故第 1 帧只比上次发布晚 50 ms。
+                    nav._commit_keyframe(i, pts, Batch0OnlineFixesTest._pose(i * 0.5),
+                                         None, 9.8 + i * 0.2, "new", None, None, None, None,
+                                         dist_m=i * 0.4, map_ev=self)
+                elif i == 2:
+                    now[0] = 10.11
+                elif i == 3:
+                    now[0] = 11.0
+                    nav._request_map_update()
+                else:
+                    nav._stop.set()
+                return True
+
+        nav._mapping_loop(nav._gen, nav._stop, Events())
+        self.assertEqual(nav._errors, [])
+        self.assertEqual([kf for _, kf in waits], [-1, 0, 0, 1, 1])
+        self.assertAlmostEqual(waits[2][0], 0.05)
+        self.assertEqual(nav._map_updates, 3)
+        nav.dr.dist_m = 1.1
+        info = nav.status()["map_freshness"]
+        self.assertEqual(info["accelerated_updates"], 1)
+        self.assertEqual(info["publish_latency_ms"], 110.0)
+        self.assertEqual((info["age_s"], info["travel_m"]), (1.0, 0.7))
+        nav._reset()
+        self.assertIsNone(nav.status()["map_freshness"]["age_s"])
 
     def test_backlog_skips_map_throttle(self) -> None:
         """OR-4：积压时跳过 map_min_interval_s 节流且计数递增；非积压仍节流且不空转。"""
@@ -1585,10 +1933,12 @@ class ConfigSurfaceTest(unittest.TestCase):
     def test_overrides_and_validation(self) -> None:
         nav = config.PluginConfig.from_mapping({"navmesh": {
             "world_scale": 0.8, "kf_dist_m": 0.5, "stop_min_pts": 20, "loop_closure": False,
+            "map_adaptive_refresh": False,
             "mapper": {"range_m": 4.0, "ray_clear": False}, "loop": {"min_inliers": 40},
             "prior": {"min_constraints": 12, "max_pos_med_m": 0.25}}}).navmesh
         c = OnlineNavConfig.from_plugin(nav)
         self.assertEqual((c.world_scale, c.kf_dist_m, c.stop_min_pts, c.loop_closure), (0.8, 0.5, 20, False))
+        self.assertFalse(c.map_adaptive_refresh)
         self.assertEqual((c.mapper.range_m, c.mapper.ray_clear, c.mapper.world_scale), (4.0, False, 0.8))
         self.assertEqual((c.loop.min_inliers, c.loop.world_scale), (40, 0.8))
         self.assertEqual((c.prior.min_constraints, c.prior.max_pos_med_m), (12, 0.25))
@@ -1956,6 +2306,26 @@ class CoverageViewTest(unittest.TestCase):
         self.assertIsNone(h.nav.coverage_view())
         self.assertIsNone(h.nav.grid_view())          # 既有行为不受影响
 
+    def test_coverage_png_does_not_mutate_published_grid(self) -> None:
+        nav = Harness().nav
+        nav._cov = {"seq": 1, "grid": {"rows": 3}, "img": np.zeros((3, 4, 3), np.uint8)}
+        with mock.patch.object(cv2, "imencode", wraps=cv2.imencode) as encode:
+            first = nav.coverage_view()
+            second = nav.coverage_view()
+            self.assertEqual(first, second)
+            self.assertEqual(encode.call_count, 1)
+        self.assertEqual(nav._cov["grid"], {"rows": 3})
+        self.assertIsNot(first["grid"], second["grid"])
+
+    def test_coverage_png_reused_sequence_after_restart(self) -> None:
+        nav = Harness().nav
+        # 上一会话仍在编码时，新会话可以从同一序号开始发布不同图像。
+        nav._cov = {"seq": 1, "grid": {}, "img": np.zeros((3, 4, 3), np.uint8)}
+        first = nav.coverage_view()
+        nav._cov = {"seq": 1, "grid": {}, "img": np.full((3, 4, 3), 255, np.uint8)}
+        second = nav.coverage_view()
+        self.assertNotEqual(first["grid"]["png_base64"], second["grid"]["png_base64"])
+
     def test_coverage_metrics(self) -> None:
         h = Harness(armed=False, vz=0.5)
         self.assertTrue(self.run_nav(h, lambda n: n.status()["map_updates"] >= 2))
@@ -2104,6 +2474,101 @@ class XSessionAlignTest(unittest.TestCase):
 def _job(kf_kind: str | None, seq: int = 0) -> tuple:
     """_stereo_q 的任务元组，只有 [0] seq 和 [11] kf_kind 对交接槽有意义。"""
     return (seq, 0.0, None, None, None, None, None, 0.0, 0.0, 0.0, 0.0, kf_kind, None, 0.0)
+
+
+class StereoKeyframeTest(unittest.TestCase):
+    def test_stereo_job_legacy_defaults_and_named_fields(self) -> None:
+        old = _job("new", 17)
+        job = nav_online._StereoJob.from_item(old)
+        self.assertEqual((job.seq, job.kf_kind), (17, "new"))
+        self.assertIsNone(job.yaw_rate_dps)
+        self.assertEqual(job.hand_caps, ())
+        self.assertEqual(job[:len(old)], old)
+        full = job._replace(yaw_rate_dps=32.0, rot_src="frame_timing", jump_seq=8, ft_ts=4.25)
+        self.assertIs(nav_online._StereoJob.from_item(full), full)
+        self.assertEqual(nav_online._StereoJob.from_item(tuple(full)), full)
+
+    def test_relocation_publishes_frame_without_semantics(self) -> None:
+        nav = Harness().nav
+        nav._semantic = None
+        nav._respawn_reloc_pending = True
+        nav._respawn_reloc_since = 9.0
+        nav._stop.clear()
+        pose = np.eye(4)
+        offset = np.array([0.2, 0.0, 0.0])
+        loops = mock.Mock()
+        loops.relocalize.return_value = {"a": 0, "inliers": 36, "yaw_offset_rad": 0.3}
+        loops.attach_relocalized.return_value = True
+        loops.pose.return_value = pose
+        loops.poses.return_value = {1: pose}
+        loops.offset.return_value = offset
+        loops.status.return_value = {}
+        nav.loops = loops
+        nav.mapper = mock.MagicMock()
+        nav.mapper.__len__.return_value = 1
+        nav.mapper.update_poses.return_value = 0.0
+        nav.mapper.cam_h = 1.6
+        # 旧格式只有前九个字段，复位成功后也必须走正常发布，不能只更新重生状态。
+        frame = (1, np.zeros((2, 3)), pose, 2.5, object(), 10.0, False, None, None)
+        nav._pending.append(("kf", frame))
+        event = mock.Mock()
+
+        def wait_once(timeout=None):
+            if event.wait.call_count > 1:
+                nav._stop.set()
+            return True
+
+        event.wait.side_effect = wait_once
+        with mock.patch.object(nav.session, "compute", return_value={"info": {}}), \
+             mock.patch.object(nav.session, "apply") as apply, \
+             mock.patch.object(nav, "_est", return_value={"state": "unknown"}), \
+             mock.patch.object(nav, "_snapshot_height_layers", return_value=(None, None)), \
+             mock.patch.object(nav, "_update_coverage"):
+            nav._mapping_loop(gen=nav._gen, stop_ev=nav._stop, map_ev=event)
+        self.assertFalse(nav._errors, nav._errors)
+        apply.assert_called_once()
+        self.assertEqual(nav._last_respawn["last_reason"], "ok")
+        self.assertEqual(nav._map_published_kf, 1)
+        self.assertAlmostEqual(nav._map_observation.yaw, 0.3)
+        np.testing.assert_allclose(nav._offset, offset)
+
+    def test_relocation_probes_and_rejected_poses_do_not_advance_policy(self) -> None:
+        nav = Harness().nav
+        policy = KeyframePolicy(nav.cfg)
+
+        def select(tick: float, extreme: bool = False) -> tuple[str | None, float]:
+            return nav._select_keyframe(
+                policy, tick, np.zeros(2), 0.0, 0.0, extreme_pose=extreme, reloc_probe_at=0.0,
+            )
+
+        nav._respawn_reloc_pending = True
+        nav._fall_active = True
+        self.assertEqual(select(1.0), (None, 0.0))
+        nav._fall_active = False
+        self.assertEqual(select(0.44), (None, 0.0))
+        self.assertEqual(select(0.45), ("new", 0.45))
+        nav._respawn_reloc_pending = False
+        nav._respawn_reloc_failed = True
+        self.assertEqual(select(1.49), (None, 0.0))
+        self.assertEqual(select(1.5), ("new", 1.5))
+        self.assertIsNone(policy.xy)
+
+        nav._respawn_reloc_failed = False
+        self.assertEqual(select(2.0, extreme=True), (None, 0.0))
+        self.assertIsNone(policy.xy)
+        self.assertEqual(select(2.1), ("new", 0.0))
+
+    def test_frozen_frame_allows_refresh_and_ignores_stale_session(self) -> None:
+        nav = Harness().nav
+        left = np.random.default_rng(7).integers(0, 256, (90, 160), dtype=np.uint8)
+        frame = nav_online._StereoFrame((left, left), np.zeros_like(left), 100, 80, 45, 0.126)
+        fp = nav_online.stereo_frame_fingerprint(left, left)
+        self.assertIsNotNone(fp)
+        nav._last_kf_stereo_fp = fp
+        self.assertEqual(nav._validate_keyframe(frame, "new", nav._gen, nav._stop), (False, None))
+        self.assertEqual(nav._validate_keyframe(frame, "refresh", nav._gen, nav._stop), (True, fp))
+        self.assertIsNone(nav._validate_keyframe(frame, "new", nav._gen - 1, nav._stop))
+        self.assertEqual(nav._kf_frozen_frame_skipped, 1)
 
 
 class StereoHandoffTest(unittest.TestCase):
@@ -2574,6 +3039,74 @@ class Batch0OnlineFixesTest(unittest.TestCase):
         nav.drive_enabled = False
         nav._control_tick(1.2)
         self.assertFalse(nav._avoid_stopped)
+
+    def test_bump_barrier_pauses_while_ardy_awaiting_walk_start(self) -> None:
+        nav = self._make_nav()
+        awaiting = [True]
+        bumps = []
+        nav._awaiting_walk_start_fn = lambda: awaiting[0]
+        nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+        nav._clearance = (3.0, 3.0, 3.0)
+        nav.session.mode = "goto"
+        nav.session.ng = object()  # type: ignore[assignment]
+        nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 0.36, "turn_rate": 0.0}  # type: ignore[method-assign]
+        nav.session.note_physical_bump = lambda x, y, **kw: bumps.append((x, y))  # type: ignore[method-assign]
+
+        # 等待 ARDY 生成首段 walking 期间（3.0 s 未推杆）：绝不误打假 bump_barrier
+        t = 10.0
+        for _ in range(15):
+            nav._stereo_at = t
+            nav._control_tick(t)
+            t += 0.2
+        self.assertEqual(bumps, [])
+        self.assertEqual(nav._push_stall_s, 0.0)
+
+        # 开始真实推杆（awaiting=False）后若仍持续零位移 >= 1.8 s：照常触发空气墙碰壁检测
+        awaiting[0] = False
+        for _ in range(12):
+            nav._stereo_at = t
+            nav._control_tick(t)
+            t += 0.2
+        self.assertGreaterEqual(len(bumps), 1)
+
+    def test_ardy_path_target_gates_on_safety_and_returns_live_path(self) -> None:
+        from neko_anyadance_body.backend.nav_follow import PathFollower
+
+        now = [50.0]
+        nav = self._make_nav(clock=lambda: now[0])
+        nav._has_alive_threads = lambda: True  # type: ignore[method-assign]
+        nav._pose_at = 50.0
+        nav._est = lambda: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
+        nav.session.mode = "goto"
+        nav.session.follower = PathFollower([[0.0, 0.0], [1.2, 0.0], [1.2, 1.0]])
+        nav._last_step = {"state": "following"}
+
+        snap = nav.ardy_path_target(cruise_speed_mps=1.30)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertTrue(snap["reaches_goal"])
+        self.assertAlmostEqual(snap["cruise_speed_mps"], 1.30, places=4)
+        self.assertAlmostEqual(snap["goal_local"][0], 1.2, places=4)
+        self.assertAlmostEqual(snap["goal_local"][1], -1.0, places=4)
+
+        # 安全门：近障停、强避障偏航、avoid_clear、原地转向或位姿过期必须返回 None
+        nav._avoid_stopped = True
+        self.assertIsNone(nav.ardy_path_target())
+        nav._avoid_stopped = False
+
+        nav._avoid_bias_ema = 0.50
+        self.assertIsNone(nav.ardy_path_target())
+        nav._avoid_bias_ema = 0.0
+
+        nav._last_step = {"state": "following", "avoid_clear": True}
+        self.assertIsNone(nav.ardy_path_target())
+
+        nav._last_step = {"state": "turning"}
+        self.assertIsNone(nav.ardy_path_target())
+
+        nav._last_step = {"state": "following"}
+        now[0] = 60.0  # pose stale
+        self.assertIsNone(nav.ardy_path_target())
 
     def test_or16_semantic_reproj_busy_and_accum(self) -> None:
         now = [100.0]
@@ -3178,6 +3711,44 @@ class Batch1LifecycleTests(unittest.TestCase):
 
 class Batch2OnlineFixesTest(unittest.TestCase):
     """OR-5 / OR-7 / OR-8 / ST-7 / FD-5 / FD-6 回归测试。"""
+
+    def test_stereo_safety_precedes_features_in_both_paths(self) -> None:
+        pts = np.tile(np.array([0.53, 0., -0.65], np.float32), (360, 1))
+        for decoupled in (False, True):
+            for outcome in ("ok", "rejected", "error"):
+                with self.subTest(decoupled=decoupled, outcome=outcome):
+                    nav = Batch0OnlineFixesTest._make_nav(
+                        cfg=OnlineNavConfig(stereo_backend="sgbm", decoupled=decoupled, stereo_period_s=0.01,
+                                            stereo_min_period_s=0., stereo_prewarm=False, loop_closure=False),
+                        clock=lambda: 0.9,
+                    )
+                    nav.loops = mock.Mock()
+                    nav._make_matcher = mock.Mock(return_value=_FakeMatcher())
+                    nav._select_keyframe = mock.Mock(return_value=("new", -math.inf))
+                    nav._validate_keyframe = mock.Mock(return_value=(outcome != "rejected", None))
+                    nav._keyframe_features = mock.Mock(
+                        return_value=(None, None), side_effect=RuntimeError("ORB error") if outcome == "error" else None,
+                    )
+                    with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([1.])), \
+                         mock.patch.object(nav_online._StereoFrame, "point_cloud", return_value=(pts, 0)):
+                        nav._perception_loop()
+                        if decoupled:
+                            # 手动消费唯一的采集帧，下一次取帧时结束，不启动真实线程。
+                            def get_job(timeout):
+                                if nav._stereo_q.empty():
+                                    nav._stop.set()
+                                    return None
+                                return nav._stereo_q.get_nowait()
+
+                            nav._stereo_worker_loop(stereo_q=mock.Mock(get=get_job))
+                    self.assertTrue(nav._near)
+                    self.assertEqual(nav._stereo_at, 1.)
+                    self.assertEqual(nav._keyframe_features.call_count, int(outcome != "rejected"))
+                    self.assertEqual(nav._kf_next_id, int(outcome == "ok"))
+                    self.assertEqual(nav._last_committed_kf, 0 if outcome == "ok" else -1)
+                    self.assertEqual([item[0] for kind, item in nav._pending if kind == "kf"],
+                                     [0] if outcome == "ok" else [])
+                    self.assertEqual(bool(nav._errors), outcome == "error")
 
     def test_or5_commit_keyframe_uses_captured_dist_m(self) -> None:
         z = np.zeros((4, 4), np.uint8)
@@ -3861,7 +4432,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
 
     def test_st5_openvr_sensors_errors_and_rebuild_eyes(self) -> None:
         from types import SimpleNamespace
-        from neko_anyadance_body.backend import openvr_mirror, wgc_capture
+        from neko_anyadance_body.backend import openvr_mirror, d3d11
 
         DevRemoved = openvr_mirror.D3D11DeviceRemovedError
         DescChanged = openvr_mirror.MirrorDescChangedError
@@ -3971,7 +4542,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
              mock.patch.object(openvr_mirror, "create_device", side_effect=_create_dev), \
              mock.patch.object(openvr_mirror, "projection_intrinsics",
                                side_effect=lambda *a: (state["fx"], state["fx"], 10.0, 20.0)), \
-             mock.patch.object(wgc_capture, "_release", side_effect=lambda p: events.append("release")):
+             mock.patch.object(d3d11, "_release", side_effect=lambda p: events.append("release")):
             # recreate_device=False
             self.assertTrue(sens.rebuild_eyes(recreate_device=False))
             self.assertTrue(old_l.closed and old_r.closed)
@@ -4162,6 +4733,27 @@ class Batch3OnlineFixesTest(unittest.TestCase):
         self.assertEqual(nav_s.status()["stereo_none_streak"], 0)
         self.assertEqual(nav_s.status()["errors"], [])
 
+    def test_st5_stop_during_rebuild_discards_new_calibration(self) -> None:
+        class _StopOnRebuild(FakeSensors):
+            def read_stereo(self):
+                return None
+
+            def rebuild_eyes(self, *, recreate_device: bool = False) -> bool:
+                self.baseline_m = 0.9
+                nav._stop.set()
+                return True
+
+        sensors = _StopOnRebuild()
+        nav = Batch0OnlineFixesTest._make_nav(sensors_factory=lambda: sensors, clock=lambda: 0.9)
+        with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([1.0, 1.1])), \
+             mock.patch.object(nav_online, "_STEREO_NONE_REBUILD_THRESHOLD", 1):
+            nav._perception_loop()
+        self.assertTrue(nav._stop.is_set())
+        self.assertEqual(sensors.baseline_m, 0.9)
+        self.assertEqual(nav._sensor_info, {"size": [720, 405]})
+        self.assertEqual(nav.status()["stereo_rebuilds"], 0)
+        self.assertEqual(nav.status()["errors"], [])
+
     def test_st5_stereo_worker_recreates_matcher_on_shape_or_fx_change(self) -> None:
         import queue
 
@@ -4198,7 +4790,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
     def test_st5_null_device_guard_and_device_recreate_retry(self) -> None:
         import ctypes
         from types import SimpleNamespace
-        from neko_anyadance_body.backend import openvr_mirror, wgc_capture
+        from neko_anyadance_body.backend import openvr_mirror, d3d11
 
         DevRemoved = openvr_mirror.D3D11DeviceRemovedError
         DescChanged = openvr_mirror.MirrorDescChangedError
@@ -4223,7 +4815,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
         released: list[object] = []
         with mock.patch.object(openvr_mirror, "MirrorEye", side_effect=_forbid_mirror), \
              mock.patch.object(openvr_mirror, "create_device", side_effect=RuntimeError("tdr busy")), \
-             mock.patch.object(wgc_capture, "_release", side_effect=lambda p: released.append(p)):
+             mock.patch.object(d3d11, "_release", side_effect=lambda p: released.append(p)):
             self.assertFalse(sens.rebuild_eyes(recreate_device=True))
             self.assertIsNone(sens._device)
             self.assertIsNone(sens._context)
@@ -4247,7 +4839,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
         half_dev = ctypes.c_void_p(0x300)
         with mock.patch.object(openvr_mirror, "MirrorEye", side_effect=_forbid_mirror), \
              mock.patch.object(openvr_mirror, "create_device", return_value=(half_dev, ctypes.c_void_p(0))), \
-             mock.patch.object(wgc_capture, "_release", side_effect=lambda p: released.append(p)):
+             mock.patch.object(d3d11, "_release", side_effect=lambda p: released.append(p)):
             self.assertFalse(sens.rebuild_eyes(recreate_device=True))
         self.assertIn(half_dev, released)
         self.assertIsNone(sens._device)
@@ -4343,7 +4935,7 @@ class Batch3OnlineFixesTest(unittest.TestCase):
                  mock.patch.object(openvr_mirror, "create_device", side_effect=_create_device), \
                  mock.patch.object(openvr_mirror, "projection_intrinsics",
                                    return_value=(210.0, 210.0, 2.0, 2.0)), \
-                 mock.patch.object(wgc_capture, "_release"), \
+                 mock.patch.object(d3d11, "_release"), \
                  mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer(ticks)), \
                  mock.patch.object(nav_online, "_STEREO_NONE_REBUILD_THRESHOLD", 2), \
                  mock.patch.object(nav_online, "_STEREO_MAX_DEVICE_REBUILDS", 2), \
@@ -5586,7 +6178,7 @@ class Batch5BOnlineFixesTest(unittest.TestCase):
     def test_st8_openvr_sensors_validates_eye_pair_in_open_and_rebuild(self) -> None:
         import ctypes
         from types import SimpleNamespace
-        from neko_anyadance_body.backend import openvr_mirror, wgc_capture
+        from neko_anyadance_body.backend import openvr_mirror, d3d11
 
         class _Sys:
             def getEyeToHeadTransform(self, eye: int):
@@ -5632,7 +6224,7 @@ class Batch5BOnlineFixesTest(unittest.TestCase):
                 with mock.patch.object(openvr_mirror, "MirrorEye", _eye_factory(specs, created)), \
                      mock.patch.object(openvr_mirror, "create_device", return_value=(ctypes.c_void_p(1), ctypes.c_void_p(2))), \
                      mock.patch.object(openvr_mirror, "projection_intrinsics", return_value=(300.0, 300.0, 160.0, 90.0)), \
-                     mock.patch.object(wgc_capture, "_release", side_effect=released.append):
+                     mock.patch.object(d3d11, "_release", side_effect=released.append):
                     # 若 openvr_mirror 尚未导出 validate_stereo_eyes，测 fallback；若已导出，测其契约。
                     with self.assertRaisesRegex(RuntimeError, pat, msg=label):
                         sens.open()

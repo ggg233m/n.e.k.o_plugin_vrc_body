@@ -70,9 +70,10 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_SHAPE = (606, 1080)       # 现行驱动 1440×810 + capture_width=1080 ⇒ mip1
 DEFAULT_TIMEOUT_S = 0.5           # 单帧等子进程的上限；10 Hz 的预算是 100 ms，留足余量
 # 握手：判「卡死」用的是心跳，不是总耗时 —— 载入 79 s、冷编译 70–330 s 都超过任何固定超时。
-# STALL = 心跳多久不动就判死（心跳 100 ms 一跳，5 s 不动 = 真的卡住了）。
-# HARD = 绝对上限，防止某种情况下心跳还在动但永远进不了下一相位。
 HANDSHAKE_STALL_S = 60.0
+# A770 上 AOTI 首帧 boxed_run 实测可阻塞 Python 心跳约 89 秒，仅首帧放宽停跳阈值。
+COMPILE_STALL_S = 180.0
+# 即使心跳一直推进，也限制预热总时长。
 HANDSHAKE_HARD_TIMEOUT_S = 600.0
 # 编译相位（loading/compiling）驻留上限：冷编译 70–330 s，超此判定挂死并关闭 worker 降级 SGBM。
 COMPILE_DWELL_TIMEOUT_S = HANDSHAKE_HARD_TIMEOUT_S
@@ -495,6 +496,10 @@ def _read_heartbeat(m: Any) -> float | None:
         return None
 
 
+def _prewarm_stall_s(state: str) -> float:
+    return COMPILE_STALL_S if state == "compiling" else HANDSHAKE_STALL_S
+
+
 def _poll_prewarm(m: Any, h: int, w: int, *, gen: int | None = None) -> None:
     """等子进程把 PHASE 走到终态；期间把 loading/compiling 同步进 `_warm` 给 status 看。
 
@@ -520,15 +525,16 @@ def _poll_prewarm(m: Any, h: int, w: int, *, gen: int | None = None) -> None:
         now = time.monotonic()
         beat = _read_heartbeat(m)
         if beat is not None:
+            stall_s = _prewarm_stall_s(state)
             if last_beat is None or beat > last_beat:
                 last_beat, last_beat_at = beat, now
-            elif now - last_beat_at > HANDSHAKE_STALL_S:
+            elif now - last_beat_at > stall_s:
                 close_fn = getattr(m, "close", None)
                 if callable(close_fn):
                     with contextlib.suppress(Exception):
                         close_fn()
                 raise StereoWorkerError(
-                    f"LAS2 worker 预热期间心跳停了 {HANDSHAKE_STALL_S:.0f}s（判定卡死，state={state}）")
+                    f"LAS2 worker 预热期间心跳停了 {stall_s:.0f}s（判定卡死，state={state}）")
         if now > hard_deadline:
             close_fn = getattr(m, "close", None)
             if callable(close_fn):
@@ -1097,11 +1103,12 @@ class _LAS2SubprocessAdapter:
                 self._compile_since = now
             hb = self._heartbeat()
             if hb is not None:
+                stall_s = _prewarm_stall_s(st["state"])
                 if self._last_hb is None or hb > self._last_hb:
                     self._last_hb, self._last_hb_at = hb, now
-                elif now - self._last_hb_at > HANDSHAKE_STALL_S:
+                elif now - self._last_hb_at > stall_s:
                     self._fail_and_close(
-                        f"LAS2 worker {st['state']} 期间心跳停了 {HANDSHAKE_STALL_S:.0f}s")
+                        f"LAS2 worker {st['state']} 期间心跳停了 {stall_s:.0f}s")
             if now - self._compile_since > COMPILE_DWELL_TIMEOUT_S:
                 self._fail_and_close(
                     f"LAS2 worker 停留在 {st['state']} 超过 {COMPILE_DWELL_TIMEOUT_S:.0f}s")

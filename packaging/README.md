@@ -30,3 +30,18 @@ uv pip install --python <Python3.11路径> --target vendor --require-hashes --on
 
 `-I -S` 禁用用户目录和系统 site-packages；脚本随后只追加 `--host-site-packages` 指定的宿主目录。验证要求 numpy/PIL/cv2/dxcam/websocket/winrt 来自包内 `vendor/`，而 `onnxruntime` 必须来自宿主且不能出现在 vendor 中（两份 DLL 同时加载会冲突）。
 该验证不启动屏幕捕获，不输出设备控制指令；完成后停止测试后端。
+
+## 轻量插件外壳（thin-shell，2026-12-23 新增）
+
+`packaging/sync_shell.py` 导出并打包**完全解耦的纯插件外壳**：只含插件入口、工具定义与 `backend/client.py` IPC 客户端（零 `backend/service`、零 `models`、零 `vendor`），通过 HTTP 直连独立后端并自动重连。
+
+```powershell
+# 导出到独立目录
+python packaging/sync_shell.py --dest build/neko_anyadance_body_shell
+# 用 N.E.K.O 官方打包器生成轻量安装包
+python packaging/sync_shell.py --build --host <N.E.K.O源码根目录>
+# 覆盖独立后端地址/令牌（写入导出外壳的 plugin.toml [backend]）
+python packaging/sync_shell.py --dest build/neko_anyadance_body_shell --url http://127.0.0.1:48912 --token dev
+```
+
+产出 `dist/neko_anyadance_body-<版本>-thin-shell.neko-plugin`（<100 KB；当前仓库为 `0.13.30` 的 thin-shell 包）。外壳只负责插件侧交互与工具面，完整后端仍按上文单独部署与启动。

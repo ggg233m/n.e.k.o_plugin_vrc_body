@@ -8,7 +8,7 @@
 - [独立后端](backend/README.md)：后端进程、控制台页面、采集与在线建图接口。插件侧与后端侧的**职责分工**见正文同名小节。
 - [发行包重建](packaging/README.md)：vendor 同步、profile-safe 打包与装后验证。
 
-> ⚠️ **当前发行包尚未追上源码（2026-12-22）**：`dist/neko_anyadance_body-0.13.30-windows-x64-py311-profile-safe.neko-plugin` 构建于 **2026-09-18**，不包含 11–12 月新增的 ARDY、LAS2 AOTI、在线 3D 语义 OBB 与 `vrc_nav_brief` / `vrc_nav_act` 等能力。需要按 [发行包重建](packaging/README.md) 重新构建并升级版本后，安装版才具备这些能力。
+> ⚠️ **发行包状态（2026-12-30 复核）**：全量包 `dist/neko_anyadance_body-0.13.30-windows-x64-py311-profile-safe.neko-plugin` 仍构建于 **2026-09-18**，不包含 11–12 月新增的 ARDY、LAS2 AOTI、在线 3D 语义 OBB 与统一运动控制器等能力；`2026-12-23` 另有 `dist/neko_anyadance_body-0.13.30-thin-shell.neko-plugin`（纯插件外壳，直连独立后端，见 [发行包重建](packaging/README.md)）。全量包需按 [发行包重建](packaging/README.md) 重新构建并升级版本后才具备这些能力。
 
 # N.E.K.O VRC Body
 
@@ -30,7 +30,7 @@
 - 把 N.E.K.O 对话里**角色说出口的那句**自动转发到 VRChat 聊天框（`[chatbox_relay]`，默认开启）。只转 `proactive_reply`，不转承载用户原话的 `proactive_instruction`。
 - 用 `body_status(include=["autonomy"])`、`vrc_autonomy_goal`、`vrc_wander_step`、`body_stop(scope="navigation")` 管理当前实例内的自主目标；授权必须从调试面板或 `/autonomy/arm` 手动启用。
 - 向 N.E.K.O 后台 Agent 暴露正式的“观察当前 VRChat 世界”和“寻找或走向 VRChat 目标”入口；自然语言里的“找 NPC / 走过去 / 跟着它”会进入同一个安全导航接口，而不是被误判成仅有身体姿态能力。唯一语义目标可自动绑定稳定 ID，多个候选仍必须交回主 LLM 选择。
-- 在线 NavMesh 建图运行中，用 `vrc_nav_brief` 一跳读取全局简报、地标/历史记忆及可选的 3D 语义标号图（3D SoM），再用 `vrc_nav_act` 执行 `goto`、`find_and_goto`、`follow`、`approach_player`、`explore`、`cancel`；具体门禁见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)。
+- 在线 NavMesh 建图运行中，主模型用 `body_goal(intent=…)` 把寻路/探索/跟随交给后台中层大脑（底层调后端 `GET /worldmodel/navmesh/brief` 与 `POST /worldmodel/navmesh/act`，支持 `goto`、`find_and_goto`、`follow`、`approach_player`、`explore`、`cancel` 及 3D SoM 标号图），用 `body_look` 看当前画面；2026-12-23 收口后 `vrc_nav_brief` / `vrc_nav_act` 方法体仍在但不再注册给主模型/调试枚举。具体门禁见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)。
 - 用 `body_turn(degrees=360, wait_complete=true)` 执行并校验一次 360° 原地转向；它只证明转向完成，不会把沿途未送入 VLM 的画面伪装成“已经检查”。普通 Agent 的拒绝结果会提升为 failed run，避免 `accepted=false` 被宿主误说成动作完成。
 - 监听 VRChat 的 Avatar 切换和参数回传，把白名单动作状态加入 `body_status`。
 - 在 `idle` 状态，默认监听 N.E.K.O VMC 2.0 OSC，完成 Humanoid FK 后中转头、双手、髋和双脚六点姿态；启用 ARDY 时优先使用 ARDY 动作帧，ARDY 未就绪或断流时自动回退 VMC。
@@ -198,9 +198,9 @@ API key 只从环境变量读取。完整说明见 [独立后端](backend/README
 - **位姿**：OSC `VelocityX/Z` 零阶保持积分 × HMD 朝向（航位推算 20 Hz），再由 `nav_loop.LoopCloser` 做回环（ORB + 双目 PnP，**只修平移**；朝向始终来自 HMD）。两次回环之间是纯航位推算，实测漂移约 2.8% 路程。
 - **双目/深度**：开发与独立后端的在线视差后端默认优先 **LAS2**（NVIDIA CUDA 或 Intel XPU，独立 `.venv_las` 子进程；有匹配的 AOTInductor `.pt2` 缓存时优先加载）。没有可用 GPU/torch 或 LAS2 失败时会自动回退 SGBM；启动时间、缓存与排障见 [LAS2 XPU AOTI 加速包与 Level-Zero 崩溃根治（2026-12-22）](Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md)。
 - **地图**：`nav_mapping.KeyframeGridMapper` 按关键帧融合双目点云，成 free / occupied / unknown 三态。**unknown 永远不当可通行**；free 只来自看见的地面，不做自由空间射线追踪。障碍判定按观测距离分层——视差深度误差随距离平方增长，1.5 m 以外的抖动会把真地面推进障碍带。
-- **控制**：后端控制台 / API 仍支持 `goto`（地图系 `x/y`）、`explore`、`cancel`；LLM 工具面已注册 `vrc_nav_brief`（全局简报、地标/历史记忆、可选 3D SoM 或俯视标号图）与 `vrc_nav_act`（`goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`，目标可用 3D SoM 标号、地标词、区域、前沿、方向或玩家）。授权、双目/位姿新鲜度、近距急停和其它自主目标的安全门沿用；双目断了就停，没有近距急停不能盲走。
+- **控制**：后端控制台 / API 仍支持 `goto`（地图系 `x/y`）、`explore`、`cancel`；2026-12-28 起 `goto`/`goto_relative` 默认由统一运动控制器 `LocomotionController`（`unified`）接管限速与收步。高层接口为 `GET /worldmodel/navmesh/brief`（全局简报、地标/历史记忆、可选 3D SoM 或俯视标号图）与 `POST /worldmodel/navmesh/act`（`goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`，目标可用 3D SoM 标号、地标词、区域、前沿、方向或玩家）；2026-12-23 收口后主模型经 `body_goal` 委派中层大脑调用它们（`vrc_nav_brief` / `vrc_nav_act` 方法体仍在但未注册进工具/调试枚举）。授权、双目/位姿新鲜度、近距急停和其它自主目标的安全门沿用；双目断了就停，没有近距急停不能盲走。
 - **坐标**：地图系是**会话自建**的（原点 = 会话起点，追踪米），**不是 VRChat 世界坐标**；对外 `goto`/`status` 一律是世界米 = 追踪米 × `world_scale`。写长度时必须标明是**追踪米**还是**世界米**，这是登记在案的口径规矩。
-- **它同时是控制台面与 LLM 工具面**：驾驶入口是后端控制台 `/navmesh` 及其 API；在线建图运行中，Agent 优先用 `vrc_nav_brief` 了解环境，再用 `vrc_nav_act` 执行寻路避障或社交跟随（旧的 `vrc_autonomy_goal` / `vrc_wander_step` 仍服务本地视觉导航）。插件调试面板仍不含建图界面，地图/记忆入口在独立后端控制台（`/navmesh`、`/navmesh/memory`、`/coverage`）。
+- **它同时是控制台面与中层大脑/CLI 的接口面**：驾驶入口是后端控制台 `/navmesh` 及其 API；在线建图运行中，主模型用 `body_goal` 委派中层大脑寻路避障或社交跟随（底层为 brief/act HTTP 接口；`vrc_nav_brief` / `vrc_nav_act` 方法体保留但未注册，旧的 `vrc_autonomy_goal` / `vrc_wander_step` 仍服务本地视觉导航且经 `debug_command` 可达）。插件调试面板仍不含建图界面，地图/记忆入口在独立后端控制台（`/navmesh`、`/navmesh/memory`、`/coverage`）。
 - **在线 3D 语义 OBB（默认关）**：`[navmesh.semantic]` 的增量 3D 语义 OBB 默认 `enabled = false`（防止误消耗云端 VLM 额度），可在 `/navmesh` 按需开启或配置启用；配置键、云端 VLM 的 `.env`/环境变量、限流、费用/隐私和清理见 [在线 3D 语义 OBB 与云端 VLM 运维（现行）](Docs/在线3D语义OBB与云端VLM运维（现行）.md)。
 
 ### 跨会话记忆：她认得以前来过的地方
@@ -358,7 +358,7 @@ body_chatbox(text="你好", immediate=true)
 
 ## 安装与验证
 
-发行包（`dist/neko_anyadance_body-<版本>-windows-x64-py311-profile-safe.neko-plugin`）**当前仓库文件为 `0.13.30`，构建于 2026-09-18**，早于 11–12 月新增的 ARDY、LAS2 AOTI、在线 3D 语义 OBB 与 `vrc_nav_brief` / `vrc_nav_act` 等源码能力；安装版需按 [发行包重建](packaging/README.md) 重新构建并升级版本后才会包含这些能力。包内自带模型与第三方依赖，**使用者不需要手动装依赖或运行 pip**；`onnxruntime` 由 N.E.K.O 宿主提供，按设计不进入 `vendor/`（避免 DLL 冲突）。导入方式见 [N.E.K.O 宿主一键安装包说明](INSTALL.md)。包内 `DEPENDENCIES.json` 列出依赖版本，各依赖的许可保留在 `vendor/*.dist-info/`，包外 `.sha256` 用于校验下载完整性。
+发行包（`dist/neko_anyadance_body-<版本>-windows-x64-py311-profile-safe.neko-plugin`）**当前仓库文件为 `0.13.30`，构建于 2026-09-18**，早于 11–12 月新增的 ARDY、LAS2 AOTI、在线 3D 语义 OBB 与统一运动控制器等源码能力；`2026-12-23` 另构建了 `dist/neko_anyadance_body-0.13.30-thin-shell.neko-plugin`（仅插件外壳，需配合独立后端，见 [发行包重建](packaging/README.md)）；全量安装版需按 [发行包重建](packaging/README.md) 重新构建并升级版本后才会包含这些能力。包内自带模型与第三方依赖，**使用者不需要手动装依赖或运行 pip**；`onnxruntime` 由 N.E.K.O 宿主提供，按设计不进入 `vendor/`（避免 DLL 冲突）。导入方式见 [N.E.K.O 宿主一键安装包说明](INSTALL.md)。包内 `DEPENDENCIES.json` 列出依赖版本，各依赖的许可保留在 `vendor/*.dist-info/`，包外 `.sha256` 用于校验下载完整性。
 
 开发期用 N.E.K.O 仓库自带 CLI 对此目录执行检查与构建：
 
@@ -376,24 +376,23 @@ python -m plugin.neko_plugin_cli.cli build H:\AI\neko-music\vrc\pc-vr\n.e.k.o_pl
 
 ## 建议调用
 
-`body_status`、`body_stop`、`body_turn`、`body_chatbox`、`body_express`、`body_gesture`、`vrc_nav_brief`、`vrc_nav_act` 等是**独立 LLM 工具**。
-手臂/手部/抓取类没有独立 schema，走**共用入口** `debug_command(command="…", arguments={…})`：
+主对话模型（主 LLM）可见的**独立 LLM 工具只有 5 个**（2026-12-23 `21c7717` 收口后）：`body_goal`、`body_stop`、`body_turn`、`body_look`、`body_chatbox`。
+其余能力没有独立 schema，走**共用入口** `debug_command(command="…", arguments={…})`（Agent 可达，不含面板专属开关）；`body_status`、`body_express`、`body_gesture` 等都在这一侧，NavMesh `brief` / `act` 则仅经中层大脑或 HTTP/CLI 调用：
 
 ```text
-body_status()
-body_status(include=["body", "autonomy"])
+body_goal(intent="回刚才灯笼那条路的出发点")
+body_look()
 body_stop()
-body_gesture(name="wave")
-vrc_nav_brief(with_image="som")
-vrc_nav_act(action="explore")
-vrc_nav_act(action="follow", player="Alice")
+body_turn(degrees=-30)
+debug_command(command="body_status", arguments={include=["body", "autonomy"]})
+debug_command(command="body_gesture", arguments={name="wave"})
 debug_command(command="body_arm_pose", arguments={mode="polar", side="right", elevation_deg=130, azimuth_deg=-25, reach=0.9, wrist_roll_deg=45})
 debug_command(command="body_arm_pose", arguments={mode="anchor", side="right", relative_to="chest", x_m=0.30, y_m=0.10, z_m=-0.45, palm="down"})
 debug_command(command="body_hand", arguments={side="right", pose="grip", strength=1.0})
 debug_command(command="body_vrchat_input", arguments={action="use", side="right"})
 ```
 
-在线建图运行时，优先用 `vrc_nav_brief` 了解环境，再用 `vrc_nav_act` 寻路/探索/跟随；它直转后端在线导航，与本地视觉导航的 `vrc_autonomy_goal` / `vrc_wander_step` 分工不同。参数、前置条件、终态回执与安全门见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)。
+在线建图运行时，主模型用 `body_goal(intent=…)` 委派中层大脑执行寻路/探索/跟随（后端 `/worldmodel/navmesh/*` 提供 brief/act 接口；`vrc_nav_brief` / `vrc_nav_act` 方法体保留但未注册进 `@llm_tool`、调试或面板枚举），与本地视觉导航的 `vrc_autonomy_goal` / `vrc_wander_step`（`debug_command` 可达）分工不同。参数、前置条件、终态回执与安全门见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)。
 
 `vrc_wander_step` 只在插件刚注入 `[VRChat 主模型闲逛路线任务]` 时有意义：它把本次选择绑定到那条待决路线请求，不接受 `target_id`，也不能用来接近或跟随人物。
 

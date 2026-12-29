@@ -93,6 +93,17 @@ class NavGridTests(unittest.TestCase):
         self.assertEqual(ng.classify(ng.to_world((21, 21))), "too_narrow")
         self.assertEqual(ng.classify(ng.to_world((30, 30))), "free_center")
 
+    def test_walked_mask_keeps_breaks_and_discards_entire_invalid_segment(self):
+        ng = make(room())
+        left = np.array([ng.to_world((40, c)) for c in (10, 20)])
+        right = np.array([ng.to_world((40, c)) for c in (80, 90)])
+        bad = np.array([left[-1], [np.nan, 0], right[0]])
+        mask = ng.walked_mask(iter([left, bad, right]), half_m=0)
+        want = np.zeros_like(mask)
+        want[40, 10:21] = want[40, 80:91] = True
+        np.testing.assert_array_equal(mask, want)
+        self.assertFalse(ng.walked_mask([bad]).any())
+
     def test_walked_corridor_counts_but_not_through_obstacle(self):
         g = np.full((40, 100), UNK, np.uint8)
         ng = NavGrid(g, GridMeta(RES, (0.0, 0.0), S))

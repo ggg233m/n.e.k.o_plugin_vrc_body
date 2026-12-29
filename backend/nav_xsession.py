@@ -248,9 +248,7 @@ class XSessionIndex:
         self.indptr = indptr
         self.dirs = dirs
         self.manifest = manifest
-        self._bow = BowIndex(vocab, cap_docs=max(1024, len(sids) * 4))
-        for i in range(len(kfs)):
-            self._bow.add_words(i, words[indptr[i]:indptr[i + 1]])
+        self._bow = BowIndex.from_word_rows(vocab, words, indptr)
         self._kf_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._kf_index: dict[tuple[str, int], int] | None = None
 
@@ -1956,12 +1954,10 @@ class XSessionTracker:
             idx.manifest = manifest_next
             idx._kf_index = None
             if evicted or len(kfs_next) > int(idx._bow._cap):
-                bow = BowIndex(idx.vocab, cap_docs=max(1024, len(kfs_next) * 4))
-                for j in range(len(kfs_next)):
-                    bow.add_words(j, words_next[indptr_next[j]:indptr_next[j + 1]])
-                idx._bow = bow
+                idx._bow = BowIndex.from_word_rows(idx.vocab, words_next, indptr_next)
                 idx._kf_cache.clear()
             else:
+                idx._bow.reserve(len(kfs_next))
                 for j, w in enumerate(wparts):
                     idx._bow.add_words(n0 + j, w)
             for esid in evicted_sids:

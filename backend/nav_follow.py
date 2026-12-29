@@ -13,11 +13,14 @@
 """
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass
 from typing import Any, Sequence
 
 import numpy as np
+
+_PATH_ID_COUNTER = itertools.count(1)
 
 
 def wrap(a: float) -> float:
@@ -138,8 +141,11 @@ class FollowConfig:
     max_speed: float = 1.0          # OSC 前进量上限（0..1）
     slow_speed: float = 0.4
     speed_scale: float = 1.0        # 全局速度倍率（explore 慢逛可设 < 1.0，goto 默认 1.0）
-    max_turn_rate: float = math.radians(90.0)   # rad/s
+    min_forward: float = 0.28       # 巡航段最低前进轴下限（~0.80 m/s → ARDY ~0.96 m/s，避开 0.10 死区与 <0.25 m/s 提前刹车）
+    approach_floor_remain_m: float = 0.0  # >0 时仅在 remain > 该距离的巡航段施加 min_forward，抵近终点段放开以便制动
+    max_turn_rate: float = math.radians(65.0)   # rad/s（自然迈步转身速率，避免 90°/s 甩脚外八）
     turn_in_place_rad: float = math.radians(50.0)
+    turn_exit_rad: float = math.radians(22.0)   # 原地转向滞回退出角：转正到 <=22° 再起走，杜绝 50° 边界抖动切段
     goal_tol_m: float = 0.3
     off_path_m: float = 0.6         # 估计位置离路径超过这个就要求重规划
     slow_sigma_m: float = 0.5
@@ -152,7 +158,13 @@ class PathFollower:
     ``turn_rate`` 是期望偏航角速度（rad/s，逆时针为正）。不发命令、不读栅格，
     只吃 ``NavGrid.plan`` 的路径合约——执行层自己决定怎么变成 OSC/HMD。"""
 
-    def __init__(self, waypoints: Sequence[Sequence[float]], cfg: FollowConfig | None = None) -> None:
+    def __init__(
+        self,
+        waypoints: Sequence[Sequence[float]],
+        cfg: FollowConfig | None = None,
+        *,
+        turning_in_place: bool = False,
+    ) -> None:
         self.cfg = cfg or FollowConfig()
         self.path = np.asarray(waypoints, float).reshape(-1, 2)
         if len(self.path) < 1:
@@ -161,6 +173,8 @@ class PathFollower:
         self._seg_len = np.hypot(seg[:, 0], seg[:, 1]) if len(seg) else np.zeros(0)
         self._cum = np.concatenate([[0.0], np.cumsum(self._seg_len)])
         self._progress = 0.0        # 沿路径弧长，只增不减，防止回头
+        self._turning_in_place = bool(turning_in_place)
+        self.path_id: int = next(_PATH_ID_COUNTER)
 
     @property
     def length_m(self) -> float:
@@ -237,39 +251,176 @@ class PathFollower:
             out.append((float(d[0] * fy - d[1] * fx), float(d[0] * fx + d[1] * fy)))
         return out
 
+    def ardy_chase_snapshot(
+        self,
+        xy: Sequence[float],
+        theta: float,
+        *,
+        horizon_m: float = 3.6,
+        sample_step_m: float = 0.20,
+    ) -> dict[str, Any]:
+        """提取未来 ``horizon_m`` 内沿 A* 验证路径的机体系局部折线 ``(forward_m, right_m)`` 给 ARDY 追目标。
+
+        以角色当前真实位置 ``(0, 0)`` 为起点平滑并回路径，末端在路径进入视野时精确落在真实终点
+        ``self.path[-1]``，以便 ARDY 自行规划过弯倾身、步幅收放与目标点前自然减速停步。
+        """
+        p = np.asarray(xy, float)
+        prog = self._query_progress(p)
+        fx, fy = math.cos(float(theta)), math.sin(float(theta))
+
+        def _to_local(q: np.ndarray) -> tuple[float, float]:
+            d = q - p
+            return (float(d[0] * fx + d[1] * fy), float(d[0] * fy - d[1] * fx))
+
+        s_end = min(self.length_m, prog + max(0.5, float(horizon_m)))
+        step = max(0.08, float(sample_step_m))
+        pts_local: list[tuple[float, float]] = [(0.0, 0.0)]
+        # 当角色因避障或重规划横向偏离 A* 中心线时，按横向偏距拉长并线距离并用三次 Hermite 曲线
+        # 沿当前前向切线平滑并回路径，避免在 0.25 m 内形成 55°–70° 急折横拉诱发 ARDY 螃蟹步侧扑；
+        # 临近终点（<= 0.85 m）保持紧凑采点以确保到点精度。
+        p0_local = _to_local(self._point_at(prog))
+        lat_err = abs(p0_local[1])
+        rem_from_prog = max(0.0, self.length_m - prog)
+        if lat_err > 0.10 and rem_from_prog > 0.85:
+            rejoin_m = max(max(0.25, step), min(1.35, rem_from_prog - 0.30, 2.4 * lat_err))
+        else:
+            rejoin_m = max(0.25, step)
+        s_first = min(s_end, prog + rejoin_m)
+        if s_first > prog + 0.45:
+            p_join = _to_local(self._point_at(s_first))
+            p_next = _to_local(self._point_at(min(s_end, s_first + 0.25)))
+            tdx, tdy = p_next[0] - p_join[0], p_next[1] - p_join[1]
+            tn = math.hypot(tdx, tdy)
+            if p_join[0] > 0.30 and tn > 1e-4:
+                chord = math.hypot(p_join[0], p_join[1])
+                m0_x, m0_y = chord, 0.0
+                m1_x, m1_y = (tdx / tn) * chord, (tdy / tn) * chord
+                n_seg = max(2, int(round(chord / max(0.18, step))))
+                for k in range(1, n_seg):
+                    u = k / n_seg
+                    u2 = u * u
+                    u3 = u2 * u
+                    h10 = u3 - 2.0 * u2 + u
+                    h01 = -2.0 * u3 + 3.0 * u2
+                    h11 = u3 - u2
+                    hx = h10 * m0_x + h01 * p_join[0] + h11 * m1_x
+                    hy = h10 * m0_y + h01 * p_join[1] + h11 * m1_y
+                    if math.hypot(hx - pts_local[-1][0], hy - pts_local[-1][1]) >= 0.04:
+                        pts_local.append((float(hx), float(hy)))
+        s_cur = s_first
+        while s_cur < s_end - 1e-6:
+            pt = _to_local(self._point_at(s_cur))
+            if math.hypot(pt[0] - pts_local[-1][0], pt[1] - pts_local[-1][1]) >= 0.04:
+                pts_local.append(pt)
+            s_cur += step
+        end_pt = _to_local(self._point_at(s_end))
+        if math.hypot(end_pt[0] - pts_local[-1][0], end_pt[1] - pts_local[-1][1]) >= 0.02 or len(pts_local) == 1:
+            pts_local.append(end_pt)
+
+        reaches_goal = bool(s_end >= self.length_m - 1e-6)
+        goal_local = _to_local(self.path[-1])
+        # 以从当前真实位置出发的折线弧长加上视野外余长作为精确剩余行程
+        poly_len = sum(
+            math.hypot(b[0] - a[0], b[1] - a[1])
+            for a, b in zip(pts_local, pts_local[1:])
+        )
+        remaining_m = poly_len + max(0.0, self.length_m - s_end)
+        # 扫描未来已知路径 1.40 m 内的急弯折点（>=85°），供 ARDY 提前避免在折点前浪费 GPU 预取多余行走段。
+        sharp_turn_dist_m: float | None = None
+        sharp_turn_rad = 0.0
+        if len(pts_local) >= 3:
+            cum_l = [0.0]
+            dirs_l: list[float] = []
+            for a_l, b_l in zip(pts_local, pts_local[1:]):
+                df_l, dr_l = b_l[0] - a_l[0], b_l[1] - a_l[1]
+                dl = math.hypot(df_l, dr_l)
+                cum_l.append(cum_l[-1] + dl)
+                dirs_l.append(math.atan2(-dr_l, df_l) if dl > 1e-6 else 0.0)
+            def _dir_at(s_q: float) -> float:
+                sc = max(0.0, min(cum_l[-1], s_q))
+                for idx_l in range(len(dirs_l)):
+                    if sc <= cum_l[idx_l + 1] + 1e-9 or idx_l == len(dirs_l) - 1:
+                        return dirs_l[idx_l]
+                return dirs_l[-1]
+            s_probe = 0.15
+            max_probe = min(cum_l[-1], 1.40)
+            while s_probe <= max_probe + 1e-6:
+                d_before = _dir_at(max(0.0, s_probe - 0.30))
+                d_after = _dir_at(min(cum_l[-1], s_probe + 0.30))
+                d_ang = wrap(d_after - d_before)
+                if abs(d_ang) >= math.radians(85.0):
+                    sharp_turn_dist_m = float(s_probe)
+                    sharp_turn_rad = float(d_ang)
+                    break
+                s_probe += 0.10
+        la_target = self._point_at(prog + self.cfg.lookahead_m)
+        lookahead_err_rad = wrap(math.atan2(la_target[1] - p[1], la_target[0] - p[0]) - float(theta))
+        return {
+            "path_id": int(self.path_id),
+            "points_local": tuple(pts_local),
+            "goal_local": goal_local,
+            "goal_xy_m": (float(self.path[-1][0]), float(self.path[-1][1])),
+            "remaining_m": float(remaining_m),
+            "reaches_goal": reaches_goal,
+            "lookahead_err_rad": float(lookahead_err_rad),
+            "turning_in_place": bool(self._turning_in_place),
+            "sharp_turn_dist_m": sharp_turn_dist_m,
+            "sharp_turn_rad": sharp_turn_rad,
+        }
+
     def step(self, est: dict[str, Any], *, local_stop: bool = False) -> dict[str, Any]:
         cfg = self.cfg
         if local_stop:
+            self._turning_in_place = False
             return {"state": "stopped", "forward": 0.0, "turn_rate": 0.0, "reason": "local_obstacle"}
         if est.get("state") != "localized":
+            self._turning_in_place = False
             return {"state": "wait_localization", "forward": 0.0, "turn_rate": cfg.scan_turn_rate,
                     "reason": est.get("reason", "localization_unknown")}
         p = np.asarray(est["xy"], float)
         sigma = float(est.get("sigma_m", 0.0))
-        if float(np.hypot(*(self.path[-1] - p))) <= cfg.goal_tol_m:
-            return {"state": "arrived", "forward": 0.0, "turn_rate": 0.0, "reason": "goal_reached"}
+        dist_to_goal = float(np.hypot(*(self.path[-1] - p)))
+        if dist_to_goal <= cfg.goal_tol_m:
+            self._turning_in_place = False
+            return {"state": "arrived", "forward": 0.0, "turn_rate": 0.0, "reason": "goal_reached",
+                    "dist_to_goal_m": dist_to_goal, "remaining_m": 0.0}
         if sigma > cfg.stop_sigma_m:
+            self._turning_in_place = False
             return {"state": "wait_localization", "forward": 0.0, "turn_rate": cfg.scan_turn_rate,
-                    "reason": "localization_uncertain", "sigma_m": sigma}
+                    "reason": "localization_uncertain", "sigma_m": sigma, "dist_to_goal_m": dist_to_goal}
         s, lateral = self._project(p, window_fwd=6.0 if self._progress == 0.0 else 3.0)
         self._progress = max(self._progress, s)
         if lateral > cfg.off_path_m:
+            self._turning_in_place = False
             return {"state": "replan", "forward": 0.0, "turn_rate": 0.0, "reason": "off_path",
-                    "lateral_m": lateral}
+                    "lateral_m": lateral, "dist_to_goal_m": dist_to_goal}
         target = self._point_at(self._progress + cfg.lookahead_m)
         err = wrap(math.atan2(target[1] - p[1], target[0] - p[0]) - float(est["theta"]))
+        remain = max(0.0, self.length_m - self._progress)
         # 角速度按 pure pursuit 曲率 2·sin(α)/L 换算，再限幅。
         turn = float(np.clip(2.0 * math.sin(err) / cfg.lookahead_m * cfg.max_speed,
                              -cfg.max_turn_rate, cfg.max_turn_rate))
         if abs(err) > cfg.turn_in_place_rad:
+            self._turning_in_place = True
+        elif self._turning_in_place and abs(err) <= min(cfg.turn_exit_rad, cfg.turn_in_place_rad):
+            self._turning_in_place = False
+        if self._turning_in_place:
             return {"state": "turning", "forward": 0.0, "turn_rate": math.copysign(cfg.max_turn_rate, err),
-                    "reason": "heading_error", "sigma_m": sigma}
-        speed = cfg.slow_speed if sigma > cfg.slow_sigma_m else cfg.max_speed
-        speed *= max(0.3, math.cos(err))
-        remain = self.length_m - self._progress
-        speed = min(speed, max(0.25, remain / 1.0))
+                    "reason": "heading_error", "sigma_m": sigma, "dist_to_goal_m": dist_to_goal,
+                    "remaining_m": remain, "lookahead_err_rad": float(err)}
         scale = float(np.clip(cfg.speed_scale, 0.1, 1.5)) if math.isfinite(cfg.speed_scale) else 1.0
-        speed = min(1.0, speed * scale)
+        cruise = min(1.0, cfg.max_speed * scale)
+        floor_min_remain = max(0.0, float(getattr(cfg, "approach_floor_remain_m", 0.0) or 0.0))
+        in_cruise_floor = (floor_min_remain <= 0.0) or (remain > floor_min_remain)
+        approach_floor = min(cruise, max(0.0, float(cfg.min_forward))) if in_cruise_floor else 0.0
+        if sigma > cfg.slow_sigma_m:
+            speed = min(cruise, max(approach_floor, cfg.slow_speed * scale))
+        else:
+            speed = cruise
+        speed *= max(0.3, math.cos(err))
+        speed = min(speed, max(approach_floor, remain / 1.0))
+        speed = max(approach_floor, speed)
         return {"state": "following", "forward": float(speed), "turn_rate": turn,
                 "reason": "ok", "sigma_m": sigma, "lateral_m": lateral,
-                "progress_m": self._progress}
+                "progress_m": self._progress, "dist_to_goal_m": dist_to_goal,
+                "remaining_m": remain, "lookahead_err_rad": float(err)}

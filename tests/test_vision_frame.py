@@ -655,7 +655,12 @@ class OverlayFrameTests(unittest.TestCase):
             frame_cache_max_width=0,
         )
 
-        runtime.process_frame(buf.getvalue(), observed_at=clock.now)
+        # 与真实采集顺序一致，先发布预览，再给同一张图补上检测结果。
+        data = buf.getvalue()
+        runtime.cache_frame_only(data, observed_at=clock.now)
+        with mock.patch("neko_anyadance_body.backend.vision.encode_frame_jpeg",
+                        side_effect=AssertionError("不应重复编码")):
+            runtime.process_frame(data, observed_at=clock.now)
         result = runtime.latest_frame(overlay=True)
 
         self.assertEqual(result["frame_id"], "openvino-11")
@@ -669,6 +674,11 @@ class OverlayFrameTests(unittest.TestCase):
         self.assertEqual(cache_status["storage"], "memory_single_slot")
         self.assertFalse(cache_status["persistent"])
         self.assertEqual(cache_status["frame_id"], "openvino-11")
+        clock.advance(1.1)
+        runtime.cache_frame_only(b"new preview", observed_at=clock.now)
+        self.assertEqual(runtime.latest_frame()["data"], b"new preview")
+        self.assertEqual(runtime.latest_frame(overlay=True)["frame_id"], "openvino-11")
+        self.assertFalse(runtime.latest_frame(overlay=True, max_age_ms=500)["overlay"]["paired"])
 
 
 class DrawDetectionOverlayTests(unittest.TestCase):

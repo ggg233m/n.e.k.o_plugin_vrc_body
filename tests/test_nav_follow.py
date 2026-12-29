@@ -146,6 +146,75 @@ class FollowerTests(unittest.TestCase):
             y += out["forward"] * v * dt * math.sin(th)
         self.assertEqual(out["state"], "arrived")
 
+    def test_turn_in_place_hysteresis_prevents_50deg_chatter(self):
+        # 超过 50° 进入原地转向后，必须转正到 <=22° 才切回 following，避免 50° 边界反复起停切段。
+        fol = PathFollower([[0, 0], [5, 0]])
+        self.assertLessEqual(fol.cfg.max_turn_rate, math.radians(65.0) + 1e-6)
+        out_enter = fol.step(self.est(0, 0, math.radians(60.0)))
+        self.assertEqual((out_enter["state"], out_enter["forward"]), ("turning", 0.0))
+        # 仍在 45° / 30° 时保持原地转向（不立刻跳成带大转角的前进）
+        for deg in (45.0, 30.0):
+            out_mid = fol.step(self.est(0, 0, math.radians(deg)))
+            self.assertEqual((out_mid["state"], out_mid["forward"]), ("turning", 0.0))
+        # 转正到 20° <= 22° 后顺滑切入前进
+        out_go = fol.step(self.est(0, 0, math.radians(20.0)))
+        self.assertEqual(out_go["state"], "following")
+        self.assertGreater(out_go["forward"], 0.0)
+
+    def test_speed_scale_keeps_approach_above_vrc_deadzone_and_walk_floor(self):
+        # 回归实机 verify_92 停步脚滑主因：goto_speed_scale=0.36 / explore_speed_scale=0.33 时，
+        # 靠终点前（remain=0.31..0.80 m）或高 sigma 降速绝不可把 forward 压成 0.08..0.14 掉进 VRChat 死区。
+        for scale in (0.36, 0.33):
+            fol = PathFollower([[0, 0], [3, 0]], FollowConfig(speed_scale=scale))
+            # 1) 巡航与离终点 0.50 m 均保持稳定步速，不提前压进死区触发 ARDY 假刹车
+            out_far = fol.step(self.est(1.0, 0.0, 0.0, sigma=0.2))
+            self.assertEqual(out_far["state"], "following")
+            self.assertAlmostEqual(out_far["forward"], scale, places=6)
+
+            out_mid = fol.step(self.est(2.50, 0.0, 0.0, sigma=0.2))
+            self.assertEqual(out_mid["state"], "following")
+            self.assertAlmostEqual(out_mid["forward"], scale, places=6)
+
+            # 2) 贴近 goal_tol_m=0.30 m 边缘（remain=0.31 m）仍保持 >= 0.28（~0.80 m/s）
+            out_near = fol.step(self.est(2.69, 0.0, 0.0, sigma=0.2))
+            self.assertEqual(out_near["state"], "following")
+            self.assertGreaterEqual(out_near["forward"], 0.28)
+            self.assertLessEqual(out_near["forward"], scale + 1e-6)
+
+            # 3) 高 sigma 降速也受 min_forward=0.28 保护，不掉成 0.4 * 0.36 = 0.144
+            out_sigma = fol.step(self.est(2.69, 0.0, 0.0, sigma=0.7))
+            self.assertEqual(out_sigma["state"], "following")
+            self.assertAlmostEqual(out_sigma["forward"], 0.28, places=6)
+
+        # 4) 极小 speed_scale 自身巡航封顶不被 min_forward 越界抬高
+        fol_tiny = PathFollower([[0, 0], [3, 0]], FollowConfig(speed_scale=0.20))
+        out_tiny = fol_tiny.step(self.est(1.0, 0.0, 0.0, sigma=0.2))
+        self.assertAlmostEqual(out_tiny["forward"], 0.20, places=6)
+
+    def test_ardy_chase_snapshot_transforms_curve_and_goal_to_body_local(self):
+        # L 形左拐路径：(0,0) -> (1,0) -> (1,1.5)
+        f1 = PathFollower([[0.0, 0.0], [1.0, 0.0], [1.0, 1.5]])
+        f2 = PathFollower([[0.0, 0.0], [1.0, 0.0], [1.0, 1.5]])
+        self.assertGreater(f2.path_id, f1.path_id)
+
+        snap = f1.ardy_chase_snapshot((0.0, 0.0), 0.0, horizon_m=3.6, sample_step_m=0.25)
+        self.assertTrue(snap["reaches_goal"])
+        self.assertAlmostEqual(snap["remaining_m"], 2.5, places=2)
+        # 朝 +x 时左拐目标 (1.0, 1.5) 在机体系为 forward=+1.0, right=-1.5（左负右正）
+        self.assertAlmostEqual(snap["goal_local"][0], 1.0, places=5)
+        self.assertAlmostEqual(snap["goal_local"][1], -1.5, places=5)
+        self.assertEqual(snap["goal_xy_m"], (1.0, 1.5))
+        self.assertEqual(snap["points_local"][0], (0.0, 0.0))
+        self.assertAlmostEqual(snap["points_local"][-1][0], 1.0, places=5)
+        self.assertAlmostEqual(snap["points_local"][-1][1], -1.5, places=5)
+
+        # 视野小于路径长度时 reaches_goal=False，且旋转朝向 +pi/2 时右侧符号正确
+        snap_short = f1.ardy_chase_snapshot((0.0, 0.0), math.pi / 2.0, horizon_m=1.0, sample_step_m=0.25)
+        self.assertFalse(snap_short["reaches_goal"])
+        # 朝 +y 时 (1.0, 0.0) 在正右侧 -> forward=0, right=+1.0
+        self.assertAlmostEqual(snap_short["points_local"][-1][0], 0.0, places=5)
+        self.assertAlmostEqual(snap_short["points_local"][-1][1], 1.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

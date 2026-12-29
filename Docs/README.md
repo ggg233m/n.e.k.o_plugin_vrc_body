@@ -25,8 +25,8 @@
 | 层 | 位置 | 怎么搜 |
 |---|---|---|
 | **真值层** | [`FACTS.md`](FACTS.md) | `rg cam_h Docs/FACTS.md` —— 第一条就是答案 |
-| **现役层** | `Docs/*.md`（**83 份已跟踪且全部登记**，不含本索引；另有本地过程稿未入库、见 §四 规矩 11） | `rg <关键词> Docs/` —— **默认行为** |
-| **历史层** | `Docs/archive/`（55 份，按主题分五个子目录） | `rg <关键词> Docs/archive/` —— 只搜历史（显式给路径即可） |
+| **现役层** | `Docs/*.md`（**77 份已跟踪且全部登记**，不含本索引；另有本地过程稿未入库、见 §四 规矩 11） | `rg <关键词> Docs/` —— **默认行为** |
+| **历史层** | `Docs/archive/`（62 份，按主题分五个子目录） | `rg <关键词> Docs/archive/` —— 只搜历史（显式给路径即可） |
 | **会话记忆层** | `C:\Users\<user>\.claude\projects\H--AI-neko-music-...\memory\`（仓库外，37 份） | `rg <关键词> <memory目录>/` —— **见下方警告** |
 
 > 🔴 **会话记忆层不在仓库里，但结论可能只存在于那里。**
@@ -82,7 +82,7 @@ rg <关键词> Docs/archive/    # 只搜历史
 | 后端配置与适配器 | `backend/README.md` + `config.py` + `plugin.toml` | 2026-12-22 已更新；**代码默认 ≠ 部署值**，以 `config.py::PluginConfig` 与 `plugin.toml` 交叉核对；面板保存的 `backend.settings.json` 覆盖在后 |
 | 相机内参 —— **OBS / 桌面窗口路径** | `config.py::CAMERA_HORIZONTAL_FOV_DEG = 102.45` | 由正交性自标定得出（fx=385.61@960×540） |
 | 相机内参 —— **SteamVR 镜像路径** | `openvr_mirror.projection_intrinsics()`（定义 `backend/openvr_mirror.py`；调用点见 `backend/nav_online.py` 中 `OpenVRSensors` 初始化） | `getProjectionRaw`，2880×1620 经 mip 降到 720×405 ⇒ fx=202.5。旧行号已漂移，定位请用符号名；历史见 [`CONFLICTS.md`](CONFLICTS.md) **C20** |
-| 在线导航架构 | `backend/nav_online.py` + `nav_mapping.py` + `nav_loop.py` + `nav_grid.py` + `nav_follow.py` + `nav_xsession.py` + `nav_memory.py` + `nav_bow.py` + **`nav_semantic.py` / `nav_semantic_vlm.py` / `nav_obb.py`** + **`vrchat_log.py`** | `nav_xsession` 跨会话 P0 默认开；现行工具面、12 月新能力和 3D 语义层见 `Docs/NavMesh-Agent工具面与当前能力（现行）.md`。`nav_follow` 含旧路径跟随与 10Hz 社交跟随 |
+| 在线导航架构 | `backend/nav_online.py`（2026-12-29/30 拆出 `nav_sensors` / `nav_keyframes` / `nav_landmarks` / `nav_targets` / `nav_mirrors` / `nav_spatial` / `nav_stereo_safety` / `nav_visualization` / `nav_avoidance` / `nav_occlusion` / `nav_map_snapshot` / `nav_odometry` / `nav_recording` / `nav_semantic_bridge` 等；`nav_escape` 已并入 `nav_avoidance`）+ `nav_mapping.py` + `nav_loop.py` + `nav_grid.py` + `nav_follow.py` + `nav_xsession.py` + `nav_memory.py` + `nav_bow.py` + **`nav_semantic.py` / `nav_semantic_vlm.py` / `nav_obb.py`** + **`vrchat_log.py`** + **`locomotion.py`**（统一运动控制器，默认 `unified`） | `nav_xsession` 跨会话 P0 默认开；现行工具面、12 月新能力和 3D 语义层见 `Docs/NavMesh-Agent工具面与当前能力（现行）.md`（含 2026-12-30 工具面补丁）。`nav_follow` 含旧路径跟随与 10Hz 社交跟随；`locomotion` 自 12-28 起接管 `goto`/`goto_relative`（见 `backend/README.md`） |
 | 跨会话重定位现状 | 代码 `backend/nav_xsession.py` / `nav_online.py` / **`nav_prior.py`**；过程记录 `Docs/P0*（2026-10-02~03）` | ⚠️ 拆两行读，见 [`CONFLICTS.md`](CONFLICTS.md) **C18**（检索 ✅ / 采纳下游消费 ✅；**prior/ 注入在线 ✅ 但差 live 端到端**） |
 | 离线 2.5D 流水线 | `research/recorder/`（仅保留源码与历史）；旧 `.slam_probe/offline_probe/` 已删除 | ⚠️ **2026-10-11 已存档隔离，发行面/工具面零消费者**；旧 `.slam_probe/offline_probe/recorder/` 与 `ARCHIVED.md` 在 2026-12-18 前已不在磁盘，见 [`CONFLICTS.md`](CONFLICTS.md) **C33**。⚠️ **不要与 `research/tools/offline_fusion.py` 混淆**（那条用双目、产 `prior.npz`、在线消费，仍现役） |
 | 航位推算公式 | `backend/pose_math.py` | **唯一实现**；`online_pose.py`/`pose_graph.py` 已删除 |
@@ -91,13 +91,13 @@ rg <关键词> Docs/archive/    # 只搜历史
 | **漂移的形态：不是线性累积** | `Docs/漂移形态诊断（2026-10-05）.md` | 回环残差与路程**无关**（R² 0.000）⇒ 撤回「2.3–4.5% 线性增长」；**§10.8 = 房间实物竖尺的外部锚点**（1 地图单位 = 0.762 世界米，现役 `world_scale = 0.755` 差 −1.0%）。**⚠️ C23 对 `search_max_m` 的撤回只适用于短场**：10-29 长场已改判 6→20（当前 `nav_loop.LoopConfig.search_max_m = 20.0`，见 FACTS）。**§9.6 = 口径纠正**：「(T_map−T_dr) 的仿射尺度」**不是** DR 尺度误差读数。工具 `drift_shape.py` / `room_ruler.py` / **`affine_caliber.py`** |
 | 受控录制操作 | `Docs/受控录制操作手册.md` | 命令路径已于 2026-09-29 更正为 `research/recorder/` |
 | **全分辨率验证录制（几何升级 go/no-go）** | `Docs/全分辨率验证录制SOP（2026-10-05）.md` | 三段（720/1440/2880）实测：fx×4 只换高度精度 ÷2.0–2.2 ⇒ **建图相定 mip1**；全分辨率 `stereo_ms 1721.8 ms` 不可用。⚠️ **2026-10-17 追加 §九**：三段**不可比**（速度差 3×）、远场孤立 **2.44×** 改善、`B` 的 loop **235 ms 已超立体周期 2.35×**、远场地板 **0.10 m 在 1440 触底**（2880 无增益）⇒ **mip1 仍不该直接上默认** |
-| **文档维护规程（怎么清漂移）** | 现行条款：本文 §四 + `research/tools/doc_health.py`；历史背景见 `Docs/archive/engineering/文档清理方法（2026-09-29）.md` | 配套工具：`doc_health.py`（结构门禁 + 引用软报告 + **FACTS 证据校验 + 索引差集**）、`import_audit.py`（发行面跨根依赖）。2026-12-22 已复跑并修绿；**尚未接入 CI**，提交前须手动运行 |
+| **文档维护规程（怎么清漂移）** | 现行条款：本文 §四 + `research/tools/doc_health.py`；历史背景见 `Docs/archive/engineering/文档清理方法（2026-09-29）.md` | 配套工具：`doc_health.py`（结构门禁 + 引用软报告 + **FACTS 证据校验 + 索引差集**）、`import_audit.py`（发行面跨根依赖）。2026-12-30 已复跑并修绿；**尚未接入 CI**，提交前须手动运行 |
 | **点云精度：融合收益与供给上限** | `Docs/多帧融合-实测收益与供给（2026-10-06）.md` | 融合**已在生效**（体素质心 ≡ 逐帧质心加权）；收益 `err(k)²=σ²/k+σ²/n_ref`、无共模地板；但 **51–61% 体素只被 1 帧看到**（C29）。⚠️ 只吃「帧间独立」项 |
 | **LAS2 XPU AOTI 加速包与 Level-Zero 并发排障** | `Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md` | ✅。**2026-12-22 新增**。① AOTInductor `.pt2`（`aoti_spv_v1`，UI 按钮按需编译）将热启从 126–292 s（16 进程 ~6.9 GB）降至 62–69 s、实机 `las2_launch p50 = 32–34 ms`、`mae = 0.00624 px`；OpenVINO GPU 判否（慢且 `CACHE_DIR` 精度漂移 60×）；② 根治 PyTorch 2.14 XPU AOTI 并发随机 `UR_RESULT_ERROR_DEVICE_LOST`（根因：`run_single_threaded=False` 每帧 `ext_oneapi_submit_barrier()`，改 `True` 后离线 4,500 帧 + 实机 7,206+ 帧零崩溃）；③ 汇总本仓 Arc A770 多进程并发 6 条硬守则 |
 | **在 NVIDIA 显卡上运行** | `Docs/NVIDIA-CUDA移植（2026-12-24）.md` | 2026-12-24 新增。安装脚本、选卡、环境变量、与 XPU 的行为差异；含 RTX 3070 真机数字；未连 VRChat 联调 |
 | **学习型立体能不能用** | `Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md` + `Docs/双目解耦线程与学习型立体取舍实测（2026-10-24）.md` | 当前在线默认 `stereo_backend="las2"`；LAS2-M AOTI 加速包已上线（有 `.pt2` 约 60s 启动，无则回退 torch.compile；缺 `.venv_las`/XPU 回退 SGBM）。CREStereo 不采纳（C30，太慢）；10-07 的「先抬视差预算」仅是历史推理，按当前选择看新文档 |
 | **ARDY 生成式全身动作 / 与 VMC 的主备关系** | `Docs/ARDY接入与VMC回退（现行）.md` | 默认关闭；启用后 ARDY 为主、VMC 回退；配置、`motion_prompt`、根速度闭环与排障统一看这篇 |
-| **NavMesh Agent 工具面 / 12 月新能力** | `Docs/NavMesh-Agent工具面与当前能力（现行）.md` | `vrc_nav_brief` / `vrc_nav_act` 的 goto/find_and_goto/follow/approach_player/explore/cancel，3D SoM、镜面防护、10Hz 跟随、`dsh_nav_ctl` |
+| **NavMesh Agent 工具面 / 12 月新能力** | `Docs/NavMesh-Agent工具面与当前能力（现行）.md` | 顶部 2026-12-30 工具面补丁（主模型经 `body_goal` 委派；`vrc_nav_brief`/`vrc_nav_act` 未注册进任何枚举）；brief/act 接口的 goto/find_and_goto/follow/approach_player/explore/cancel，3D SoM、镜面防护、10Hz 跟随、`dsh_nav_ctl` |
 | **在线 3D 语义 OBB / 云端 VLM** | `Docs/在线3D语义OBB与云端VLM运维（现行）.md` | 默认关闭；`[navmesh.semantic]`、`.env` 密钥优先级、费用/隐私/限流、危险区与失败回退 |
 | **当前 VLA 路线 / G5-v5-v7-G6 / Qwen3.5** | `Docs/VLA当前路线与G5运行时（2026-12-22）.md` | 旧策略头已退役；G6 路线转折；2B/4B 研究选型与 G5 测试运行时边界；FACTS §九同步 |
 | **飞点到底是 SGBM 太差还是视差预算** | `Docs/飞点归因终局-视差预算（2026-10-17）.md` | **2026-10-17 新增**。四条独立论证指向视差预算：调参 ±3% 无用、换匹配器已判否、**双眼不对称（域差）证伪**、`f·b=25.5` 的纯算术。SGBM 绝对亚像素偏差实测 **0.274 px**（相对 3–6%）⇒ **不是「太差」**。⚠️ §7.3 明确留空「对称的模糊」未测。工具 `research/tools/stereo_subpixel_audit.py` |
@@ -112,13 +112,13 @@ rg <关键词> Docs/archive/    # 只搜历史
 
 ---
 
-## 三、文档地图（现役 84 份 ｜ 归档 55 份）
+## 三、文档地图（现役 78 份 ｜ 归档 62 份）
 
 > **详细状态说明在各文档自己的抬头里**；本表只给"这是什么、现在什么状态"。
 > 归档层（§3.2）在 `Docs/archive/`，**默认不参与检索**（`Docs/.ignore`）。
 > 本表由 `doc_health.py` 的 **D 类门禁**（差集检查）守住 —— 新增文档没登记会直接 FAIL。
 
-### 3.1 现役层（`Docs/*.md`，84 份登记）
+### 3.1 现役层（`Docs/*.md`，78 份登记）
 
 图例：⭐ 真值/索引 ｜ ✅ 现行权威 ｜ 📊 数据有效（"当前状态"描述可能失效）｜ 📑 外部调研 ｜ ⚠️ 结论已失效或被取代
 
@@ -127,24 +127,18 @@ rg <关键词> Docs/archive/    # 只搜历史
 | `CONFLICTS.md` | ⭐ | 冲突裁决 C1–C23、C33–C34、C41 详版 + C35–C40 批次裁决（C24–C32 归档；C9/C11 仍开放，C23/C34 已加后续注） |
 | `FACTS.md` | ⭐ | **真值单源**：当前值只认这里 |
 | `ARDY接入与VMC回退（现行）.md` | ✅ | **2026-12-22 新增（现行）**：ARDY Core40 生成式全身动作接入、配置键、`body_express(motion_prompt=…)`、根速度闭环、与 VMC 的主备关系、`/ardy/*` 与故障回退 |
-| `NavMesh-Agent工具面与当前能力（现行）.md` | ✅ | **2026-12-22 新增（现行）**：`vrc_nav_brief` / `vrc_nav_act` 的 action/参数/权限/终态、3D SoM、镜面防护、10Hz 跟随、`dsh_nav_ctl` 与 12 月能力地图 |
+| `NavMesh-Agent工具面与当前能力（现行）.md` | ✅ | **2026-12-22 新增（现行）**：顶部含 2026-12-30 工具面补丁（主模型 5 个 `@llm_tool`，经 `body_goal` 委派中层大脑；`vrc_nav_brief`/`vrc_nav_act` 未注册）；brief/act 接口的 action/参数/权限/终态、3D SoM、镜面防护、10Hz 跟随、`dsh_nav_ctl` 与 12 月能力地图 |
 | `在线3D语义OBB与云端VLM运维（现行）.md` | ✅ | **2026-12-22 新增（现行）**：`[navmesh.semantic]` 默认关、配置/环境变量、费用与隐私边界、危险区/自动保存、失败降级与清理 |
 | `VLA当前路线与G5运行时（2026-12-22）.md` | ⭐ | **2026-12-22 新增（现行）**：旧策略头已退役；G6 路线转折、Qwen3.5-2B/4B 研究选型、G5-v5/v7/G6 运行时与测试 UI 的位置和边界；取代 11-06 VLA 现状定案的“当前”地位 |
 | `G5v5实时推理运行时与测试UI（2026-12-14）.md` | ✅ | G5-v5 实时推理运行时与独立测试 UI；已含 12-15/12-16 的部分 v7 修正（400ms/前向缩放/投影匹配），`map5`/G6 挂钩见 G6 文档与当前 VLA 路线 |
 | `G6-VLA端到端小脑实测定案与路线转折（2026-12-16）.md` | ⭐ | **路线转折定案**：停止 0.8B SFT，转向本地 2B–4B 零样本 VLM + 60Hz 确定性控制器；含 G5-v7/G6 协议与留出基准 |
-| `GOTO数据与历史dropout阶段结论（2026-12-06）.md` | 📊 | GOTO 数据/历史 dropout 阶段记录（12-09 修订：dropout 实验无效）；属于日期化实验证据 |
+| `导航与ARDY运动控制改造计划（2026-12-27）.md` | ⚠️ | 12-27 改造计划（基线 `20d2646`）：P0/P1 统一运动控制器已于 12-28/29 落地（`backend/locomotion.py`，`VRC_NAVMESH_LOCOMOTION_MODE` 默认 `unified`）；文内「以下改造尚未实施」表述已过时，待补实施状态 |
 | `Qwen3.5-2B零样本点定位最小验证定案（2026-12-16）.md` | 📊 | Qwen3.5-2B 零样本 2D 点定位最小验证；研究选型证据 |
 | `Qwen3.5-2B与4B零样本接地对比-bbox_2d增补（2026-12-16）.md` | 📊 | 2B/4B 原生 bbox_2d 补测；精度/延迟对比 |
 | `Qwen3.5-2B与4B截停-置信度-镜像与显存实测（2026-12-17）.md` | 📊 | 2B/4B 截停、logprobs 置信度、镜像与显存实测；选定 2B 研究上机、4B 不进实时环 |
 | `Qwen3.5-0.8B零样本接地补测（2026-12-16）.md` | 📊 | 0.8B 零样本接地补测；明显弱于 2B/4B，不作主定位模型 |
 | `LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md` | ✅ | **2026-12-22 新增**：Arc A770 上 LAS2-M AOTInductor `.pt2` 选型与工具链避坑（OpenVINO 判否）、`run_single_threaded=True` 根治 XPU Level-Zero 随机 `DEVICE_LOST` 完整受控排查，以及多进程 XPU 并发 6 条工程守则 |
 | `NVIDIA-CUDA移植（2026-12-24）.md` | ✅ | **2026-12-24 新增**：NVIDIA CUDA 移植说明、Windows 安装脚本（`setup_nvidia.ps1`）、选卡与环境变量、与 XPU 的行为差异及 RTX 3070 真机数据（未连 VRChat 联调） |
-| `S2封存定案与传感器阶段清单（2026-11-06）.md` | ⭐ | **S2 纯感知读出的封存定案**：停止主信号是当前速度而非视觉读出；A″ 定为下一轮基线；不生成停止产物、不启动真机；含下一轮停止头验收门槛、传感器阶段执行清单与近场覆盖（nd 扫描）排除实验 |
-| `人工标注-可见区域标注工具（2026-11-06）.md` | ✅ | 可见区域人工标注工具与数据契约（七类/manifest/labels.jsonl/导出），Tk GUI 为退路；主流程走 X-AnyLabeling |
-| `X-AnyLabeling接入指南（2026-11-06）.md` | ✅ | X-AnyLabeling 4.3.1 发行版的工程格式、启动、属性、回收与限制；不声称视觉塔已具备语义 |
-| `闭环数据基础设施（2026-11-08）.md` | ✅ | 第一阶段：闭环数据契约与实现（shadow/takeover/时间线/DAgger 合并），无真实接管标签、brake_risk fail-closed |
-| `闭环数据基础设施-第二阶段（2026-11-08）.md` | ✅ | 第二阶段：修 --timeline 未读/接管事件重复，补离线 replay、可选接线探针、人工 marker 导入；仍无真实标签 |
-| `人工纠正录制协议（M2-2026-11-08）.md` | ✅ | 给未来那次录制用的操作手册（怎么录/怎么标），当前真实人工标签 0 条、brake_risk 继续 fail-closed |
 | `P0.3b会话末自动采纳（2026-10-03）.md` | ✅ | 会话末自动采纳 |
 | `世界模型路线约束（现行）.md` | ✅ | 仍生效的硬约束（§五改法/输出契约/§17.8） |
 | `业界世界模型方案落地评估（2026-09-29）.md` | ✅ | 业界方案裁决 |
@@ -209,13 +203,13 @@ rg <关键词> Docs/archive/    # 只搜历史
 | `spatial-memory-research-2026.md` | 📑 | 外部调研（片段级证据） |
 | `开放世界具身智能体-项目计划.md` | 📑 | 外部参考设计（非本项目实测） |
 
-### 3.2 归档层（`Docs/archive/`，55 份 = 54 篇归档 + 本目录索引）
+### 3.2 归档层（`Docs/archive/`，62 份 = 61 篇归档 + 本目录索引）
 
 这些是**日期化实验报告**、**已被取代的结论**与**已停研究路线的证据**，保留用于溯源（被推翻的假设是证据）。按主题分在五个文件夹：
 
 | 文件夹 | 内容 | 篇数 |
 |---|---|---:|
-| `vla/` | 已退役的 0.8B VLA / 策略头路线、训练与读出记录；当前路线见 `VLA当前路线与G5运行时（2026-12-22）.md` | 16 |
+| `vla/` | 已退役的 0.8B VLA / 策略头路线、训练、数据与标注记录（2026-12-30 补入 7 篇停线遗留）；当前路线见 `VLA当前路线与G5运行时（2026-12-22）.md` | 23 |
 | `slam-navigation/` | 旧 SLAM/建图/定位、跨会话对齐、离线回放与自动到达差距 | 25 |
 | `perception/` | 点云、立体匹配与清障/感知的旧评估 | 5 |
 | `planning/` | 旧路线图版本、世界模型与具身计划评估 | 4 |
@@ -223,7 +217,7 @@ rg <关键词> Docs/archive/    # 只搜历史
 
 > 归档判定依据与检索方式见 [`archive/README.md`](archive/README.md)；**本表不表示这些结论仍现行**。
 
-#### `vla/` — 已退役 VLA / 策略线（16 篇）
+#### `vla/` — 已退役 VLA / 策略线（23 篇）
 
 | 文档 | 状态 | 说明 |
 |---|---|---|
@@ -243,6 +237,13 @@ rg <关键词> Docs/archive/    # 只搜历史
 | `vla/本轮改动交付-掉驱动与走停（2026-11-02）.md` | 📊 | **2026-12-22 归档**。掉驱动与走停定案（`563700e` 交付） |
 | `vla/视觉读出实验记录（2026-11-19）.md` | 📊 | **2026-12-22 归档**。**读出线结案（2026-11-19 拍板）**：位置可线性解码；vq 与 4×7+槽位 dropout 统计打平、8×14 更差；空间结构不加正则无正收益；§11 保留八次修订记录以便复核 |
 | `vla/可见区域语义probe（2026-11-08）.md` | 📊 | **2026-12-22 归档**。冻结视觉特征中可跨世界线性读出人工区域类别（macro-F1≈0.32–0.35），超出位置先验；明确不证明动作头使用语义 |
+| `vla/S2封存定案与传感器阶段清单（2026-11-06）.md` | ⚠️ | **2026-12-30 归档**。S2 纯感知读出封存结论（停止主信号是当前速度而非视觉读出；A″ 定为下一轮基线；不生成停止产物、不启动真机）与下一轮停止头/传感器阶段清单；属已停的 0.8B 线 |
+| `vla/闭环数据基础设施（2026-11-08）.md` | ⚠️ | **2026-12-30 归档**。0.8B 线闭环数据契约第一阶段（shadow/takeover/时间线/DAgger），真实接管标签 0 条、brake_risk fail-closed |
+| `vla/闭环数据基础设施-第二阶段（2026-11-08）.md` | ⚠️ | **2026-12-30 归档**。第二阶段：修 `--timeline` 未读/接管事件重复，补离线 replay、接线探针与人工 marker 导入；仍无真实标签 |
+| `vla/人工纠正录制协议（M2-2026-11-08）.md` | ⚠️ | **2026-12-30 归档**。给未来一次 M2 人工纠正录制用的操作手册；真实人工标签 0 条、录制未发生 |
+| `vla/人工标注-可见区域标注工具（2026-11-06）.md` | ⚠️ | **2026-12-30 归档**。0.8B 线可见区域人工标注工具与数据契约（七类/manifest/labels.jsonl/导出），Tk GUI 为退路、主流程走 X-AnyLabeling |
+| `vla/X-AnyLabeling接入指南（2026-11-06）.md` | ⚠️ | **2026-12-30 归档**。X-AnyLabeling 4.3.1 发行版的工程格式、启动、属性、回收与限制 |
+| `vla/GOTO数据与历史dropout阶段结论（2026-12-06）.md` | ⚠️ | **2026-12-30 归档**。0.8B 线 GOTO 数据/训练与历史动作 dropout 阶段记录（12-09 修订：dropout 实验无效） |
 
 #### `slam-navigation/` — SLAM / 建图 / 定位（25 篇）
 

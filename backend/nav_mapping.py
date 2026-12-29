@@ -32,13 +32,14 @@ from __future__ import annotations
 
 import math
 import time
+from functools import lru_cache
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 import cv2
 import numpy as np
 
-from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, PathContract, build_grid_csr_topology
+from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, PathContract, build_grid_csr_topology, pack_walked_xy
 
 
 @dataclass
@@ -469,6 +470,15 @@ def stereo_disparity(left_gray: np.ndarray, right_gray: np.ndarray, matcher: Any
     return m.compute(left_gray, right_gray).astype(np.float32) / 16.0
 
 
+@lru_cache(maxsize=8)
+def _stereo_grid(height: int, width: int, step: int) -> tuple[np.ndarray, np.ndarray]:
+    """只保存两条坐标轴，广播出的只读视图无需分配整幅网格。"""
+    rows = np.arange(0, height, step)
+    cols = np.arange(0, width, step)
+    shape = (rows.size, cols.size)
+    return np.broadcast_to(rows[:, None], shape), np.broadcast_to(cols, shape)
+
+
 def stereo_points(left_gray: np.ndarray, right_gray: np.ndarray, *, fx: float, cx: float,
                   cy: float, baseline_m: float, max_range_m: float = 3.5,
                   min_range_m: float = 0.0, step: int = 2, matcher: Any = None,
@@ -482,15 +492,20 @@ def stereo_points(left_gray: np.ndarray, right_gray: np.ndarray, *, fx: float, c
     if disp is None:
         disp = stereo_disparity(left_gray, right_gray, matcher)
     d = disp[::step, ::step]
-    v, u = np.mgrid[0:disp.shape[0]:step, 0:disp.shape[1]:step]
+    v, u = _stereo_grid(disp.shape[0], disp.shape[1], step)
     ok = np.isfinite(d) & (d > 1.0)
-    z = fx * baseline_m / d[ok]
-    keep = np.isfinite(z) & (z > 0.0) & (z > min_range_m) & (z <= max_range_m)
-    z = z[keep]
-    x = (u[ok][keep] - cx) * z / fx
-    y = (v[ok][keep] - cy) * z / fx
-    pts = np.column_stack([z, -x, -y]).astype(np.float32)
-    valid = np.all(np.isfinite(pts), axis=1) & (pts[:, 0] > 0.0)
+    # 无效视差用安全分母占位，仍由 ok 排除。合并距离筛选后只取一次坐标，
+    # 保持原来的行序和投影精度，直接写入最终 float32 点云。
+    z = fx * baseline_m / np.where(ok, d, 1)
+    ok &= np.isfinite(z) & (z > 0.0) & (z > min_range_m) & (z <= max_range_m)
+    z = z[ok]
+    pts = np.empty((len(z), 3), dtype=np.float32)
+    pts[:, 0] = z
+    pts[:, 1] = -((u[ok] - cx) * z / fx)
+    pts[:, 2] = -((v[ok] - cy) * z / fx)
+    # 转成 float32 后仍可能溢出或下溢为零。逐列检查，避免按短行归约。
+    valid = (np.isfinite(pts[:, 0]) & (pts[:, 0] > 0.0)
+             & np.isfinite(pts[:, 1]) & np.isfinite(pts[:, 2]))
     return pts if bool(np.all(valid)) else pts[valid]
 
 
@@ -1615,21 +1630,29 @@ class KeyframeGridMapper:
         cand = np.flatnonzero(self._acc_o.reshape(-1) > c.min_pts - 0.5)
         if not len(cand):
             return veto
-        hit = self._ray_hit.reshape(len(self._ray_hit), -1)[:, cand].astype(np.float32)
-        mis = self._ray_mis.reshape(len(self._ray_mis), -1)[:, cand].astype(np.float32)
+        walk_votes = None
         if walked:
             line = np.zeros((H, W), np.uint8)
             k = 1.0 / (c.world_scale * c.res_m)
-            for q in walked:
-                qa = np.asarray(q, float)
-                if not len(qa) or not bool(np.all(np.isfinite(qa))):
-                    continue
-                if float(np.abs(qa).max()) * abs(k) > _MAX_CELL_COORD:
-                    continue
-                p = np.column_stack([np.floor(qa[:, 0] * k) - x0, np.floor(qa[:, 1] * k) - y0]).astype(np.int32)
-                cv2.polylines(line, [p.reshape(-1, 1, 2)], False, 1, 1)
-            mis += line.reshape(-1)[cand].astype(np.float32) * np.float32(c.ray_walk_w)
-        veto.reshape(-1)[cand] = (hit > 0).any(axis=0) & ~((hit > 0) & (mis < c.ray_beta * hit)).any(axis=0)
+            xy, cuts = pack_walked_xy(walked, cell_limit=(k, _MAX_CELL_COORD))
+            if len(xy):
+                # 批量换算后按原断点分开画，不能把跳变两端连成走过的路径。
+                p = (np.floor(xy * k) - (x0, y0)).astype(np.int32)
+                cv2.polylines(line, np.split(p.reshape(-1, 1, 2), cuts), False, 1, 1)
+            walk_votes = line.reshape(-1)[cand].astype(np.float32) * np.float32(c.ray_walk_w)
+        # 按高度层顺序读，避免一次跨层取列、转置并复制两份三维票数。
+        # 任意层有打中，且没有一层打中后仍然存活，才允许清除该格。
+        has_hit = np.zeros(len(cand), bool)
+        survives = np.zeros(len(cand), bool)
+        for hits, misses in zip(self._ray_hit, self._ray_mis):
+            hit = hits.reshape(-1)[cand].astype(np.float32)
+            mis = misses.reshape(-1)[cand].astype(np.float32)
+            if walk_votes is not None:
+                mis += walk_votes
+            positive = hit > 0
+            has_hit |= positive
+            survives |= positive & (mis < c.ray_beta * hit)
+        veto.reshape(-1)[cand] = has_hit & ~survives
         # 近距票豁免（默认关）。1.5 m 处 δz 只有 9 cm，一次近距打中本身就是可信的，不该让
         # **远距离**的"看穿"统计把它抹掉。现有判据要求整列**所有** z 层都不通过才清零，而一根
         # 从相机掠过矮墙顶、往墙后地面俯冲的射线会在墙顶那一层 0.80~0.90 m 处穿过去记一次看穿，
@@ -1693,13 +1716,25 @@ class KeyframeGridMapper:
             return []
         # 每个关键帧先放自己，再放挂在它上面的轨迹点；位姿批量套，1200 帧时逐帧 Python 循环要 15 ms。
         cur_box = self._acc_box()
-        bad_set = {
-            k for k in keys
-            if k in self._outlier_keys or not self._pose_usable(k)
-            or (cur_box is not None and not self._xy_near_box(
-                float(self._pose[k][0, 3]), float(self._pose[k][1, 3]), cur_box, res))
-        }
-        Ts = np.array([np.eye(4) if k in bad_set else self._pose[k] for k in keys])
+        Ts = np.array([self._pose[k] for k in keys])
+        # 常规轨迹整体在合法范围内，一次检查联合包围盒即可。超限时仍按单帧判定并断开轨迹。
+        all_ok = not self._outlier_keys and bool(np.isfinite(Ts).all())
+        if all_ok:
+            xy = Ts[:, :2, 3]
+            x0, y0 = xy.min(axis=0)
+            x1, y1 = xy.max(axis=0)
+            if cur_box is not None:
+                x0, y0 = min(x0, cur_box[0] * res), min(y0, cur_box[1] * res)
+                x1, y1 = max(x1, cur_box[2] * res), max(y1, cur_box[3] * res)
+            all_ok = _xy_span_ok(float(x0), float(y0), float(x1), float(y1), res)
+        bad_set = set()
+        if not all_ok:
+            for i, k in enumerate(keys):
+                if (k in self._outlier_keys or not self._pose_usable(k)
+                        or (cur_box is not None and not self._xy_near_box(
+                            float(Ts[i, 0, 3]), float(Ts[i, 1, 3]), cur_box, res))):
+                    bad_set.add(k)
+                    Ts[i] = np.eye(4)
         tr = [self._trail_xy_d(k) for k in keys]
         n = np.array([1 + len(t[0]) for t in tr])
         owner = np.repeat(np.arange(len(keys)), n)
@@ -1789,6 +1824,19 @@ class KeyframeGridMapper:
         T = self._pose.get(int(node_id))
         return None if T is None else np.array(T, np.float64, copy=True)
 
+    def _usable_pose_ids(self) -> list[int]:
+        return [k for k in self._pose if k not in self._outlier_keys and self._pose_usable(k)]
+
+    def keyframe_poses_world(self) -> dict[int, tuple[float, float, float]]:
+        """导出与锚点选择口径一致的有效位姿，平移用世界米，朝向用弧度。"""
+        scale = float(self.cfg.world_scale)
+        poses = {}
+        for k in self._usable_pose_ids():
+            t = self._pose[k]
+            poses[int(k)] = (float(t[0, 3]) * scale, float(t[1, 3]) * scale,
+                             math.atan2(float(t[1, 0]), float(t[0, 0])))
+        return poses
+
     def anchor(self, xy_track: tuple[float, float]) -> tuple[int, tuple[float, float]] | None:
         """把地图系一点挂到最近的关键帧上（该关键帧水平系下的偏移）。回环后地图系会动，
         目标用 ``resolve`` 跟着关键帧走，而不是钉死在旧坐标上。"""
@@ -1797,7 +1845,7 @@ class KeyframeGridMapper:
         p = np.asarray(xy_track, float)
         if not bool(np.all(np.isfinite(p))):
             return None
-        cands = [i for i in self._pose if i not in self._outlier_keys and self._pose_usable(i)]
+        cands = self._usable_pose_ids()
         if not cands:
             return None
         px, py = float(p[0]), float(p[1])
@@ -1858,7 +1906,7 @@ class KeyframeGridMapper:
             elif self._grid_dims(*seen_box, pad_override=0.0) is not None:
                 cur = seen_box
                 pad_override = 0.0
-        pose_keys = [k for k in self._pose if k not in self._outlier_keys and self._pose_usable(k)]
+        pose_keys = self._usable_pose_ids()
         if pose_keys:
             if cur is None:
                 ref = self._anchor_ref(pose_keys, self._acc_box(), None)
@@ -1927,30 +1975,37 @@ class KeyframeGridMapper:
             pts.append(np.array(anchors, float))
         allxy = np.vstack(pts) if pts else np.zeros((1, 2))
         lo_i, lo, w, h = self._bounded_grid_frame(allxy, seen_box, extra_xy)
-        n_g, n_o, o_n, o_m, g_n, o_mk = (np.zeros((h, w)) for _ in range(6))
-        if self._acc_g is not None:
+        if self._acc_g is None:
+            n_g, n_o, o_n, o_m, g_n, o_mk = (np.zeros((h, w)) for _ in range(6))
+        else:
             (x0, y0), (H, W) = self._acc_lo, self._acc_g.shape
             lx, ly = int(lo_i[0]), int(lo_i[1])
             self._grid_lo = (lx, ly)
             ox0, oy0 = max(lx, x0), max(ly, y0)
             ox1, oy1 = min(lx + w, x0 + W), min(ly + h, y0 + H)
-            if ox1 > ox0 and oy1 > oy0:
-                dv = (slice(oy0 - ly, oy1 - ly), slice(ox0 - lx, ox1 - lx))
-                sv = (slice(oy0 - y0, oy1 - y0), slice(ox0 - x0, ox1 - x0))
-                for dst, src in zip((n_g, n_o, o_n, o_m, g_n, o_mk),
-                                    (self._acc_g, self._acc_o, self._acc_on, self._acc_om,
-                                     self._acc_gn, self._acc_omk)):
-                    dst[dv] = src[sv]
-                # ray_clear 在 base_occ / label_cells（_by_quality）之前将 n_o 置 0，不改 n_g 且不写入
-                # rejected：因此若该格已有 n_g > 0.5（含单个远带地面点），assemble_labels 会将其标为
-                # FREE 而非留在 UNK。计划的行为审计（ray_exempt_conn.py + nav_audit + offline_fusion.py
-                # 同步）当前暂缓（GM-7）；切勿直接把原始 veto 并入 rejected（_ray_veto 未经 occ_ground_ratio
-                # 与 majority3 过滤，会误压纯 FREE 格）。
+            dv = (slice(oy0 - ly, oy1 - ly), slice(ox0 - lx, ox1 - lx))
+            sv = (slice(oy0 - y0, oy1 - y0), slice(ox0 - x0, ox1 - x0))
+            sources = (self._acc_g, self._acc_o, self._acc_on, self._acc_om, self._acc_gn, self._acc_omk)
+            overlap = ox1 > ox0 and oy1 > oy0
+            if ox1 - ox0 == w and oy1 - oy0 == h:
+                # 裁剪范围完全落在累加器里时直接读切片。只有看穿清障会改票数，必须单独复制。
+                n_g, n_o, o_n, o_m, g_n, o_mk = (src[sv] for src in sources)
                 if veto is not None:
-                    v = veto[oy0 - y0:oy1 - y0, ox0 - x0:ox1 - x0]
-                    view = n_o[oy0 - ly:oy1 - ly, ox0 - lx:ox1 - lx]
-                    self.ray_cleared_cells = int((v & (view > c.min_pts - 0.5)).sum())
-                    view[v] = 0.0
+                    n_o = n_o.copy()
+            else:
+                n_g, n_o, o_n, o_m, g_n, o_mk = (np.zeros((h, w)) for _ in sources)
+                if overlap:
+                    for dst, src in zip((n_g, n_o, o_n, o_m, g_n, o_mk), sources):
+                        dst[dv] = src[sv]
+            # ray_clear 在 base_occ / label_cells（_by_quality）之前将 n_o 置 0，不改 n_g 且不写入
+            # rejected：因此若该格已有 n_g > 0.5（含单个远带地面点），assemble_labels 会将其标为
+            # FREE 而非留在 UNK。计划的行为审计（ray_exempt_conn.py + nav_audit + offline_fusion.py
+            # 同步）当前暂缓（GM-7）；切勿直接把原始 veto 并入 rejected（_ray_veto 未经 occ_ground_ratio
+            # 与 majority3 过滤，会误压纯 FREE 格）。
+            if veto is not None and overlap:
+                v, view = veto[sv], n_o[dv]
+                self.ray_cleared_cells = int((v & (view > c.min_pts - 0.5)).sum())
+                view[v] = 0.0
         # 权重 = 原始点数，min_pts 语义不变；累加器是整数加减，用 ±0.5 比较免得 1e-12 级残差翻转。
         # 扁平口径（历史规则）：只数格内总票数，看不见"这些票是几米外打的"。
         occ = ((n_o > c.min_pts - 0.5) & (n_o >= c.occ_ground_ratio * n_g)).astype(np.uint8)
@@ -2057,6 +2112,17 @@ class KeyframeGridMapper:
         ``near_band_check``）用**继承覆写**它来截取入参出参——那是它们看生产路径的唯一窗口。
         规则本体一旦在这里和离线各写一份，就会漂移；实测过（见 ``label_cells`` 的 docstring）。
         """
+        # 未启用近距单独判障时，候选之外的三种输出必然全为 False。
+        # 大幅稀疏的图只取候选票数，密集图和特殊配置仍走整图规则。
+        if (self.cfg.q_tiers and self.cfg.q_near_pts == 0
+                and np.count_nonzero(base_occ) * 4 < base_occ.size):
+            idx = np.nonzero(base_occ)
+            labels = label_cells(self.cfg, base_occ[idx], n_g[idx], n_o[idx],
+                                 o_n[idx], o_m[idx], g_n[idx], o_mk[idx])
+            occ, restored, rejected = (np.zeros(base_occ.shape, bool) for _ in range(3))
+            for dst, values in zip((occ, restored, rejected), labels):
+                dst[idx] = values
+            return occ, restored, rejected
         return label_cells(self.cfg, base_occ, n_g, n_o, o_n, o_m, g_n, o_mk)
 
     def coverage_counts(self) -> dict[str, Any] | None:
@@ -2148,15 +2214,18 @@ class KeyframeGridMapper:
                 "lo_xy": self._acc_lo, "res_m": float(self.cfg.res_m),
                 "above_m": float(self.cfg.obst_top_m)}
 
-    def surface_grid(self) -> dict[str, np.ndarray] | None:
-        """``surface_counts`` 的矩按 NavGrid 布局裁好，另给出 mean_h / sd_h（追踪米）。"""
+    def surface_grid(self, *, mean_only: bool = False) -> dict[str, np.ndarray] | None:
+        """按 NavGrid 布局裁出独立数组。显示快照只需权重和平均高度，跳过二阶矩和标准差。"""
         sc = self.surface_counts()
         if sc is None:
             return None
-        out = {k: self._cut_acc(sc[k]) for k in ("n", "sum_h", "sum_h2")}
+        keys = ("n", "sum_h") if mean_only else ("n", "sum_h", "sum_h2")
+        out = {k: self._cut_acc(sc[k]) for k in keys}
         nz = out["n"] > 0.5
         n = np.where(nz, out["n"], 1.0)
         out["mean_h"] = np.where(nz, out["sum_h"] / n, np.nan)
+        if mean_only:
+            return {"n": out["n"], "mean_h": out["mean_h"]}
         out["sd_h"] = np.where(nz, np.sqrt(np.maximum(out["sum_h2"] / n - out["mean_h"] ** 2, 0.0)),
                                np.nan)
         return out
@@ -2317,6 +2386,116 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     return out[:limit]
 
 
+def _point_to_polyline_dist_m(pt: np.ndarray, poly: np.ndarray) -> float:
+    """点到 2D 折线的最短欧氏距离（米）。"""
+    if len(poly) == 0:
+        return math.inf
+    if len(poly) == 1:
+        return float(math.hypot(float(pt[0] - poly[0, 0]), float(pt[1] - poly[0, 1])))
+    a = poly[:-1]
+    b = poly[1:]
+    ab = b - a
+    ab_len2 = np.einsum("ij,ij->i", ab, ab)
+    ap = pt - a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(ab_len2 > 1e-12, np.einsum("ij,ij->i", ap, ab) / ab_len2, 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    proj = a + t[:, None] * ab
+    d2 = np.einsum("ij,ij->i", pt - proj, pt - proj)
+    return float(math.sqrt(max(0.0, float(np.min(d2)))))
+
+
+def _sample_follower_ahead(follower: Any, start_s: float, horizon_m: float, step_m: float = 0.25) -> list[np.ndarray]:
+    """沿 PathFollower 从 start_s 起向前采样 horizon_m 内的 2D 点列。"""
+    length = float(getattr(follower, "length_m", 0.0) or 0.0)
+    point_at = getattr(follower, "_point_at", None)
+    if not callable(point_at):
+        return []
+    s0 = max(0.0, min(length, float(start_s)))
+    s1 = max(s0, min(length, s0 + max(0.25, float(horizon_m))))
+    pts: list[np.ndarray] = [np.asarray(point_at(s0), dtype=float)]
+    s = s0 + step_m
+    while s < s1 - 1e-6:
+        pts.append(np.asarray(point_at(s), dtype=float))
+        s += step_m
+    if s1 > s0 + 1e-6:
+        pts.append(np.asarray(point_at(s1), dtype=float))
+    return pts
+
+
+def _project_point_arc_s(pt: np.ndarray, poly: np.ndarray) -> float:
+    """将 2D 点投影到折线上并返回最近点对应的弧长 s（米）。"""
+    if len(poly) <= 1:
+        return 0.0
+    a = poly[:-1]
+    b = poly[1:]
+    ab = b - a
+    seg_len = np.linalg.norm(ab, axis=1)
+    ab_len2 = seg_len * seg_len
+    ap = pt - a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(ab_len2 > 1e-12, np.einsum("ij,ij->i", ap, ab) / ab_len2, 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    proj = a + t[:, None] * ab
+    d2 = np.einsum("ij,ij->i", pt - proj, pt - proj)
+    idx = int(np.argmin(d2))
+    cum = float(np.sum(seg_len[:idx])) if idx > 0 else 0.0
+    return cum + float(t[idx] * seg_len[idx])
+
+
+def _paths_equivalent_ahead(
+    prev_follower: Any,
+    new_follower: Any,
+    *,
+    horizon_m: float = 3.6,
+    tol_m: float = 0.28,
+    check_goal_end: bool = True,
+) -> bool:
+    """判断常规地图刷新产生的新路径在未来 horizon_m 内是否仍与旧路径几何重合（<= tol_m）。
+
+    仅比较前方视距内的对称折线距离（goto 模式额外校验终点重合，explore 模式允许前方推进的前沿终点延伸）：
+    真正绕新障碍（侧移 > tol_m）或换方向时返回 False 让 ARDY 立刻换道；常规关键帧建图推进/微抖时返回 True
+    以保持 path_id 稳定不断步。
+    """
+    prev_path = getattr(prev_follower, "path", None)
+    new_path = getattr(new_follower, "path", None)
+    if prev_path is None or new_path is None or len(prev_path) < 1 or len(new_path) < 1:
+        return False
+    prev_arr = np.asarray(prev_path, dtype=float).reshape(-1, 2)
+    new_arr = np.asarray(new_path, dtype=float).reshape(-1, 2)
+    if check_goal_end:
+        if float(math.hypot(float(prev_arr[-1, 0] - new_arr[-1, 0]), float(prev_arr[-1, 1] - new_arr[-1, 1]))) > tol_m:
+            return False
+    prev_prog = float(getattr(prev_follower, "_progress", 0.0) or 0.0)
+    prev_len = float(getattr(prev_follower, "length_m", 0.0) or 0.0)
+    new_len = float(getattr(new_follower, "length_m", 0.0) or 0.0)
+    if check_goal_end:
+        prev_ahead_s = prev_prog
+        eff_horizon = horizon_m
+    else:
+        # explore 后台重规划耗时期间角色可能已前进 0.3-0.5 m；将新路径起点投影回旧路径，
+        # 只在双方共享的前方重叠走廊（>=0.45 m）内比对，避免旧起点滞后或前沿前移造成误判。
+        prev_ahead_s = max(prev_prog, _project_point_arc_s(new_arr[0], prev_arr))
+        eff_horizon = min(horizon_m, max(0.0, prev_len - prev_ahead_s), new_len)
+        if eff_horizon < 0.45:
+            return False
+    prev_start_s = max(0.0, prev_ahead_s - 0.5)
+    prev_rem_pts = _sample_follower_ahead(prev_follower, prev_start_s, max(eff_horizon + 1.0, prev_len - prev_start_s))
+    prev_rem_poly = np.asarray(prev_rem_pts, dtype=float).reshape(-1, 2) if prev_rem_pts else prev_arr
+    new_pts = _sample_follower_ahead(new_follower, 0.0, eff_horizon)
+    if not new_pts:
+        return False
+    for pt in new_pts:
+        if _point_to_polyline_dist_m(pt, prev_rem_poly) > tol_m:
+            return False
+    # 反向抽查旧路径前方是否被新路径绕开（防止新路径拐大弯而首尾恰好相近）
+    prev_ahead_pts = _sample_follower_ahead(prev_follower, prev_ahead_s, eff_horizon)
+    for pt in prev_ahead_pts:
+        if _point_to_polyline_dist_m(pt, new_arr) > tol_m:
+            return False
+    return True
+
+
 class NavSession:
     """增量地图上的"去某处 / 探索"会话：每次地图更新（新关键帧或回环）都重新栅格化、
     重新规划、换一个新的跟随器。
@@ -2442,7 +2621,11 @@ class NavSession:
         self._route_anchors: list[Any] = []                 # 多航点路线的有序锚点链（含终点）
         self._route_req: list[tuple[float, float]] | None = None
         self._gen = 0               # 意图（goto/explore/cancel/到达）每变一次 +1；过期的规划结果丢弃
+        self._applied_gen = -1      # 最近一次 apply 成功提交的意图代数，用于识别同目标常规刷新
         self._awaiting = False      # 已请求异步重规划、结果还没回来
+        self._arriving = False      # 两阶段到达：已进入容差，等待停稳确认后再清目标
+        self._turning_in_place = False  # 跨异步重规划保留原地转向滞回（即使 follower 暂置为 None）
+        self.defer_goto_arrival = False  # 由在线层按需置位，保持 step(est, local_stop=...) 两参签名兼容测试桩
         self.follower: Any = None
         self.contract: Any = None
         self.last: dict[str, Any] = {}
@@ -2494,6 +2677,8 @@ class NavSession:
         self._route_req = None
         self._gen += 1
         self._awaiting = mode in ("goto", "explore")
+        self._arriving = False
+        self._turning_in_place = False
         self._reset_stall(reset_budget=True)
         self._set_blocks([])
         self._exp_target_since = None
@@ -3238,8 +3423,15 @@ class NavSession:
             fcfg = self.follow_cfg
             if mode == "explore" and abs(self.explore_speed_scale - 1.0) > 1e-6:
                 fcfg = _dc_replace(fcfg or FollowConfig(), speed_scale=self.explore_speed_scale)
-            elif mode == "goto" and abs(self.goto_speed_scale - 1.0) > 1e-6:
-                fcfg = _dc_replace(fcfg or FollowConfig(), speed_scale=self.goto_speed_scale)
+            elif mode == "goto":
+                base_cfg = fcfg or FollowConfig()
+                # P0: 将 0.28 最低前进轴限制在巡航段（remain > 0.80 m），抵近终点段允许提前平稳制动。
+                repl: dict[str, Any] = {}
+                if abs(self.goto_speed_scale - 1.0) > 1e-6:
+                    repl["speed_scale"] = self.goto_speed_scale
+                if float(getattr(base_cfg, "approach_floor_remain_m", 0.0) or 0.0) <= 0.0:
+                    repl["approach_floor_remain_m"] = 0.80
+                fcfg = _dc_replace(base_cfg, **repl) if repl else base_cfg
             res["follower"] = PathFollower(c.waypoints_xy_m, fcfg)
         return res
 
@@ -3273,7 +3465,46 @@ class NavSession:
             now_bl = float(self._clock())
             for pt in bl_add:
                 self._blacklist_frontier(pt, now_bl)
-        self.mode, self._anchor, self.follower = res["mode"], res["anchor"], res["follower"]
+        prev_mode = self.mode
+        prev_follower = self.follower
+        new_follower = res["follower"]
+        # 同一 goto / explore 会话在常规关键帧建图刷新时，若新旧 A* 路径在前方视距内仍几何重合，
+        # 沿用原 path_id（仍换上最新路点几何），避免每 0.4 s 误触发 ARDY path_replanned 步中强切导致一瘸一拐。
+        if (
+            int(res["gen"]) == self._applied_gen
+            and prev_follower is not None
+            and new_follower is not None
+        ):
+            if (
+                prev_mode == "goto"
+                and res["mode"] == "goto"
+                and _paths_equivalent_ahead(prev_follower, new_follower, horizon_m=3.6, tol_m=0.28, check_goal_end=True)
+            ):
+                new_follower.path_id = prev_follower.path_id
+            elif (
+                prev_mode == "explore"
+                and res["mode"] == "explore"
+                and _paths_equivalent_ahead(prev_follower, new_follower, horizon_m=2.6, tol_m=0.35, check_goal_end=False)
+            ):
+                new_follower.path_id = prev_follower.path_id
+        self._applied_gen = int(res["gen"])
+        # 同一目标重规划（gen 未变，含异步重规划期间 follower 暂为 None）重建跟随器时保留原地转向滞回状态，
+        # 避免 53°→49°→45° 重规划瞬间清掉 _turning_in_place 导致未对正就误起步。
+        was_turning_in_place = bool(
+            self._turning_in_place
+            or (prev_follower is not None and bool(getattr(prev_follower, "_turning_in_place", False)))
+        )
+        if (
+            prev_mode == res["mode"]
+            and res["mode"] in ("goto", "explore")
+            and new_follower is not None
+            and was_turning_in_place
+        ):
+            new_follower._turning_in_place = True
+            self._turning_in_place = True
+        elif res["mode"] not in ("goto", "explore"):
+            self._turning_in_place = False
+        self.mode, self._anchor, self.follower = res["mode"], res["anchor"], new_follower
         if res["mode"] == "explore" and res["anchor"] is not None:
             if res.get("exp_target_reset"):
                 self._exp_target_since = max(float(self._clock()), self._pause_until)
@@ -3592,7 +3823,64 @@ class NavSession:
         rate = getattr(self.follow_cfg, "scan_turn_rate", None)
         return float(rate) if rate else math.radians(30.0)
 
-    def step(self, est: dict[str, Any], *, local_stop: bool = False) -> dict[str, Any]:
+    def confirm_arrival(self) -> None:
+        """两阶段到达确认停稳后清空目标并切回 idle。"""
+        self._arriving = False
+        if self.mode == "goto":
+            self._intent("idle")
+
+    def abort_unconfirmed_arrival(self) -> None:
+        """到达停稳确认超时后保持停止并清空当前目标（不发 arrived）。"""
+        self._arriving = False
+        if self.mode == "goto":
+            self._intent("idle")
+
+    def verify_short_path(
+        self,
+        here_xy: tuple[float, float],
+        goal_xy: tuple[float, float],
+        *,
+        max_dist_m: float = 0.75,
+        min_clearance_m: float = 0.22,
+    ) -> tuple[bool, str | None]:
+        """验证距终点极近（如 0.325 m 避障后短步）时是否存在已建图确认安全的短直达走廊。"""
+        ng = self.ng
+        if ng is None:
+            return False, "no_map_grid"
+        dx = float(goal_xy[0]) - float(here_xy[0])
+        dy = float(goal_xy[1]) - float(here_xy[1])
+        dist = math.hypot(dx, dy)
+        if not math.isfinite(dist) or dist > max_dist_m:
+            return False, "short_path_too_long"
+        if dist <= 1e-4:
+            return True, None
+        step = max(0.03, float(ng.meta.cell_world_m) * 0.45)
+        n_steps = max(2, int(math.ceil(dist / step)))
+        clr = getattr(ng, "clearance", None)
+        center = getattr(ng, "center", None)
+        for i in range(1, n_steps + 1):
+            u = i / n_steps
+            pt = (float(here_xy[0]) + dx * u, float(here_xy[1]) + dy * u)
+            rc = ng.to_cell(pt)
+            if not ng.inside(rc):
+                return False, "short_path_outside_grid"
+            cell_v = int(ng.grid[rc])
+            if cell_v == OCC:
+                return False, "short_path_obstacle"
+            if cell_v != FREE:
+                if center is None or not bool(center[rc]):
+                    return False, "short_path_unknown"
+            if clr is not None and float(clr[rc]) < min_clearance_m:
+                return False, "short_path_too_narrow"
+        return True, None
+
+    def step(
+        self,
+        est: dict[str, Any],
+        *,
+        local_stop: bool = False,
+        defer_arrival: bool = False,
+    ) -> dict[str, Any]:
         idle = {"forward": 0.0, "turn_rate": 0.0}
         # 记下这次的位置与朝向：卡住时 _mark_blocked 要把"过不去"落到具体格上。
         xy = est.get("xy")
@@ -3632,6 +3920,7 @@ class NavSession:
             return self._stall_scan(est, "blocked", why, idle) or {
                 "state": "blocked", "reason": why, **idle}
         out = self.follower.step(est, local_stop=local_stop)
+        self._turning_in_place = bool(getattr(self.follower, "_turning_in_place", False))
         if out["state"] == "replan":
             self._local_turn_since = None
             self._local_turn_sign = 0.0
@@ -3756,7 +4045,27 @@ class NavSession:
                     self._pause_until = now + float(self.explore_pause_s)
                 self._need_update(est)
                 return {**out, "state": "frontier_reached"}
+            if (defer_arrival or self.defer_goto_arrival) and self.mode == "goto":
+                # P0 两阶段到达：先保留目标并进入收步，等待停稳确认后再清目标并发 arrived。
+                self._arriving = True
+                return {
+                    **out,
+                    "state": "arriving",
+                    "forward": 0.0,
+                    "turn_rate": 0.0,
+                    "reason": "entering_goal_tol",
+                }
             self._intent("idle")
+        elif self._arriving and self.mode == "goto":
+            # 离开目标容差时先重新验证短路径，避免反复盲目补步。
+            self._arriving = False
+            self._need_update(est)
+            return {
+                "state": "wait_map",
+                "reason": "replan_after_leave_tol",
+                "forward": 0.0,
+                "turn_rate": 0.0,
+            }
         return out
 
 

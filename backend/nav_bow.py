@@ -38,6 +38,7 @@
 from __future__ import annotations
 
 import math
+import threading
 
 import numpy as np
 
@@ -169,14 +170,45 @@ class BowIndex:
     支撑集上算文档范数，把分数虚抬到 0.86（真值 0.47）且排名完全失真（`.tmp/_bow_dbg.py`）。
     """
 
-    def __init__(self, vocab: BowVocabulary, cap_docs: int = 8192):
+    def __init__(self, vocab: BowVocabulary, cap_docs: int = 8192, *, compact_docs: int | None = None):
         self.v = vocab
         self.V = vocab.n_words
         self._ids: list[int] = []
         self._df = np.zeros(self.V, np.int32)
-        self._cap = int(cap_docs)
-        self._C = np.zeros((256, self.V), np.float32)     # 词频，按块增长
+        # 会话内原来先分配 256 行，扩容时才检查上限，保留小容量调用的收帧行为。
+        self._cap = max(256 if compact_docs is None else 0, int(cap_docs))
+        # 会话内保持 float32 行存储。跨会话批量装入时先用窄整数，按实际最高词频升位。
+        rows = 256 if compact_docs is None else min(compact_docs, self._cap)
+        self._C = np.zeros((rows, self.V), np.float32 if compact_docs is None else np.uint8)
         self._n = 0
+        self._weights: tuple[np.ndarray, np.ndarray] | None = None
+        self._lock = threading.RLock()
+
+    @classmethod
+    def from_word_rows(cls, vocab: BowVocabulary, words: np.ndarray, indptr: np.ndarray) -> "BowIndex":
+        """从跨会话缓存按实际文档数建表。先按原行序求范数，再按列压紧词频供反复检索。"""
+        n = len(indptr) - 1
+        idx = cls(vocab, cap_docs=max(1024, n * 4), compact_docs=n)
+        for i in range(n):
+            idx.add_words(i, words[indptr[i]:indptr[i + 1]])
+        idx._weights = idx._idf_norms()
+        packed = np.empty_like(idx._C, order="F")
+        # 按块转置布局，让源行留在缓存内，避免逐列跨整张表读取。
+        step = max(1, _QUERY_CHUNK_ELEMS // idx.V)
+        for i in range(0, n, step):
+            packed[i:i + step] = idx._C[i:i + step]
+        idx._C = packed
+        return idx
+
+    def reserve(self, docs: int) -> None:
+        """已知追加批量时一次扩到目标行数，只拷贝有效前缀，避免 np.resize 周期性复制。"""
+        with self._lock:
+            rows = min(docs, self._cap)
+            if rows > self._C.shape[0]:
+                order = "F" if self._C.flags.f_contiguous else "C"
+                grown = np.empty((rows, self.V), dtype=self._C.dtype, order=order)
+                grown[:self._n] = self._C[:self._n]
+                self._C = grown
 
     def __len__(self) -> int:
         return self._n
@@ -186,16 +218,42 @@ class BowIndex:
 
     def add_words(self, kf_id: int, words: np.ndarray) -> None:
         """直接收一帧的 word id 序列（跨会话索引从持久化直方图重建时用，免去重算 transform）。"""
-        w = np.asarray(words, np.int64)
-        cnt = np.bincount(w, minlength=self.V).astype(np.float32)
-        if self._n == self._C.shape[0]:
+        with self._lock:
             if self._n >= self._cap:
-                return                                    # 超上限则不再收新帧（见 cap_docs）
-            self._C = np.resize(self._C, (min(self._cap, self._C.shape[0] * 2), self.V))
-        self._C[self._n] = cnt
-        self._df[cnt > 0] += 1
-        self._ids.append(int(kf_id))
-        self._n += 1
+                return
+            w = np.asarray(words, np.int64)
+            cnt = np.bincount(w, minlength=self.V)
+            if self._n == self._C.shape[0]:
+                self.reserve(max(1, 2 * self._n))
+            if self._C.dtype.kind == "u" and len(w) > 255:
+                # 新帧可能比历史文档出现更多同词，不能让窄整数静默回绕。
+                peak = cnt.max()
+                if peak > np.iinfo(self._C.dtype).max:
+                    self._C = self._C.astype(np.uint16 if peak <= 65535 else np.float32)
+            self._C[self._n] = cnt
+            self._df += cnt > 0
+            self._ids.append(int(kf_id))
+            self._n += 1
+            self._weights = None
+
+    def _idf_norms(self) -> tuple[np.ndarray, np.ndarray]:
+        """IDF 依赖文档全集。每次追加都失效，查询本身不改变权重。"""
+        n = self._n
+        idf = (np.log((n + 1.0) / (self._df.astype(np.float32) + 1.0)) + 1.0).astype(
+            np.float32, copy=False
+        )
+        C = self._C[:n]
+        # 保持与原检索同形状、同行序的整表乘法。分块乘会改变 BLAS 的分线程和
+        # 尾行求和顺序，可能改变临界分数的排名。临时浮点表只在建表或追加后使用一次。
+        if C.flags.c_contiguous:
+            counts = C.astype(np.float32, copy=False)
+        else:
+            counts = np.empty(C.shape, dtype=np.float32)
+            step = max(1, _QUERY_CHUNK_ELEMS // self.V)
+            for i in range(0, n, step):
+                # 追加后的列存储先连续读入小块，避免逐行跨整表访问。
+                counts[i:i + step] = C[i:i + step].copy(order="F")
+        return idf, counts @ idf
 
     def query(self, des: np.ndarray, top_n: int = 4, min_score: float = 0.0
               ) -> list[tuple[int, float]]:
@@ -218,27 +276,28 @@ class BowIndex:
         """
         if self._n == 0 or top_n <= 0:
             return []
-        n = self._n
         q = np.bincount(np.asarray(words, np.int64), minlength=self.V).astype(np.float32)
         nz = np.nonzero(q)[0]
         if not len(nz):
             return []
-        idf_all = (np.log((n + 1.0) / (self._df.astype(np.float32) + 1.0)) + 1.0).astype(
-            np.float32, copy=False
-        )
+        # 范数计算会释放 GIL，须与追加互斥，避免旧权重覆盖刚失效的缓存。
+        # 已写入的行和 ID 不再修改，拿到同一版本的前缀和权重后可并行打分。
+        with self._lock:
+            if self._weights is None:
+                self._weights = self._idf_norms()
+            idf_all, dn = self._weights
+            n = self._n
+            C = self._C[:n]
         q_nz = q[nz]
         idf_nz = idf_all[nz]
         qs = float(np.dot(q_nz, idf_nz))
         if not (math.isfinite(qs) and qs > 0.0):
             return []
-        C = self._C[:n]
-        # 文档 L1 范数直接走矩阵-向量乘（仅分配 (n,)），不物化完整 (n, V) 临时矩阵；
         # 因 idf_all >= 1.0 > 0，min(C*idf, q*idf) == min(C, q) * idf，按行分块仅切 nz 列。
-        dn = C @ idf_all
         num = np.empty(n, dtype=np.float32)
         step = max(1, min(n, _QUERY_CHUNK_ELEMS // len(nz)))
         for i in range(0, n, step):
-            sub = C[i:i + step, nz]
+            sub = C[i:i + step, nz].astype(np.float32, copy=False)
             np.minimum(sub, q_nz, out=sub)
             num[i:i + step] = sub @ idf_nz
         qs_f = np.float32(qs)

@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import contextlib
 import ctypes
+from functools import lru_cache
 import io
 import json
 import math
@@ -229,6 +230,14 @@ def cap_openmp_threads(threads: int) -> dict[str, Any]:
     return result
 
 
+@lru_cache(maxsize=4)
+def _openmp_thread_reader(name: str) -> Callable[[], int]:
+    """只复用成功加载的函数，线程上限仍在调用线程实时读取，加载失败可重试。"""
+    reader = ctypes.CDLL(name).omp_get_max_threads
+    reader.restype = ctypes.c_int
+    return reader
+
+
 def openmp_thread_count() -> int | None:
     """返回 OpenMP 当前的最大线程数，取不到就返回 ``None``。
 
@@ -237,9 +246,7 @@ def openmp_thread_count() -> int | None:
     """
     for name in _OPENMP_RUNTIME_DLLS:
         try:
-            dll = ctypes.CDLL(name)
-            dll.omp_get_max_threads.restype = ctypes.c_int
-            return int(dll.omp_get_max_threads())
+            return int(_openmp_thread_reader(name)())
         except Exception:
             continue
     return None
@@ -567,10 +574,13 @@ class OpenVinoLocalDetector:
         # 避免实体 ID 与帧计数被并发破坏。
         self._infer_lock = threading.Lock()
         self._compiled_model: Any | None = None
+        self._gpu_retry_at = 0.0
+        self._gpu_rebuilds = 0
         self._onnx_session: Any | None = None
         self._opencv_net: Any | None = None
         self._input_name: Any | None = None
         self._input_layout = "NCHW"
+        self._input_tensor: Any | None = None
         self._runtime = "injected" if infer is not None else "none"
         # 保持历史注入适配器的来源命名空间稳定，同时在 status() 中单独暴露
         # 实际运行时。
@@ -1225,21 +1235,68 @@ class OpenVinoLocalDetector:
             # 三个都没有时的最后兜底：纯 numpy 抗混叠缩放。比 Pillow 慢得多，
             # 但仍然远好过最近邻——宁可掉帧，也不能让检测器瞎掉。
             resized = self._resize_bilinear(np, array, self._input_width, self._input_height)
-        tensor = resized.astype(np.float32) / 255.0
+        # observe 在 _infer_lock 内同步完成推理。每个检测器只保留一块输入，
+        # 将归一化结果直接写成连续布局，避免运行时再复制转置后的浮点图。
         if self._input_layout == "NCHW":
-            tensor = np.transpose(tensor, (2, 0, 1))[None, ...]
-        else:
-            tensor = tensor[None, ...]
+            resized = resized.transpose(2, 0, 1)
+        shape = (1, *resized.shape)
+        tensor = self._input_tensor
+        if tensor is None or tensor.shape != shape:
+            tensor = self._input_tensor = np.empty(shape, dtype=np.float32)
+        np.divide(resized, np.float32(255.0), out=tensor[0], dtype=np.float32)
         return tensor
 
     def _run_openvino(self, frame: Any) -> Any:
+        if self._clock() < self._gpu_retry_at:
+            raise RuntimeError("OpenVINO GPU 恢复冷却中：CL_OUT_OF_RESOURCES")
+        try:
+            return self._infer_openvino(frame)
+        except RuntimeError as exc:
+            device = self._resolved_device or ""
+            if not device.upper().startswith("GPU") or "CL_OUT_OF_RESOURCES" not in str(exc):
+                raise
+            self._openvino_error = str(exc)[:400]
+        # 旧队列可能已失效。仅在推理锁内重建一次，失败时禁止逐帧重编译。
+        self._gpu_retry_at = self._clock() + 30.0
+        self._gpu_rebuilds += 1
+        try:
+            from openvino import Core
+            core = Core()
+            model = core.read_model(model=self._model_path)
+            target = device
+            try:
+                compiled = self._compile_on_device(core, model, target)
+                result = self._infer_openvino(frame, compiled)
+            except Exception:
+                if self._device.upper() != "AUTO":
+                    raise
+                target = "CPU"
+                compiled = self._compile_on_device(core, model, target)
+                result = self._infer_openvino(frame, compiled)
+        except Exception:
+            self._gpu_retry_at = self._clock() + 30.0
+            raise
+        # 新模型通过真实推理后再替换，避免半初始化状态泄露给状态查询。
+        with self._lock:
+            self._compiled_model = compiled
+            self._gpu_retry_at = 0.0
+            self._resolved_device = target
+            if target == "CPU":
+                self._degraded = True
+                self._device_fallbacks += (f"{device}: CL_OUT_OF_RESOURCES",)
+        return result
+
+    def _infer_openvino(self, frame: Any, compiled: Any = None) -> Any:
         tensor = self._preprocess(frame)
-        compiled = self._compiled_model
+        if compiled is None:
+            compiled = self._compiled_model
         if compiled is None:
             raise RuntimeError("OpenVINO compiled model is unavailable")
         try:
             result = compiled({self._input_name: tensor})
-        except Exception:
+        except Exception as exc:
+            if "CL_OUT_OF_RESOURCES" in str(exc):
+                raise
             # 一些模拟/测试运行时和旧版 OpenVINO 可以直接接收张量，或要求
             # 使用输入端口作为键。
             try:
@@ -1280,6 +1337,15 @@ class OpenVinoLocalDetector:
             })
         return {"detections": rows}
 
+    def inference_status(self) -> Mapping[str, Any]:
+        """逐帧调度只需可用性和设备回退信息，避免为此遍历身份库和探测线程池。"""
+        with self._lock:
+            return {
+                "available": self._available,
+                "resolved_device": self._resolved_device,
+                "gpu_rebuilds": self._gpu_rebuilds,
+            }
+
     def status(self) -> Mapping[str, Any]:
         with self._lock:
             return {
@@ -1301,6 +1367,7 @@ class OpenVinoLocalDetector:
                 # 「跑的」经常不同；GPU 掉到 CPU 是 22 倍的延迟差，必须能从
                 # 外面直接看出来，而不是靠观察循环变慢去猜。
                 "resolved_device": self._resolved_device,
+                "gpu_rebuilds": self._gpu_rebuilds,
                 "device_fallbacks": list(self._device_fallbacks),
                 "openvino_error": self._openvino_error,
                 "openvino_devices": list(self._core_devices),
@@ -1699,6 +1766,11 @@ class OpenVinoLocalDetector:
             center_x = (left + right) / 2.0
             center_y = (top + bottom) / 2.0
             bearing = (center_x - 0.5) * self._horizontal_fov_deg
+            # 左眼投影可能不对称，画面正中不一定是视线正前方。
+            projection = getattr(frame, "projection", None)
+            if isinstance(projection, tuple) and len(projection) == 2 and projection[0] > 0:
+                bearing = math.degrees(math.atan2(center_x - projection[1], projection[0]))
+                fov_half = 90.0
             # 刻意不提供 ``distance_m``：二维检测器无法推断深度，而 VRChat
             # avatar 身高跨度可达十倍，按固定身高反算米制距离的误差会大于
             # 距离本身。改为发布实测的表观高度，让导航器直接闭环；深度适配器

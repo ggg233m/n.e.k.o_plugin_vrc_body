@@ -159,6 +159,11 @@ class InstalledFlavorTest(unittest.TestCase):
 
 
 class AotiPerDeviceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.object(las2_aoti, "_TOOLCHAIN_CACHE", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_packages_do_not_collide_and_xpu_name_is_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_AOTI_DIR=td):
             ckpt = Path(td) / "w.pth"

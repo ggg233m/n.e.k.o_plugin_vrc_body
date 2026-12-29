@@ -132,7 +132,7 @@ class ArdyMotionConfig:
     crossfade_ms: int = 300
     prefetch_lead_s: float = 0.90
     stale_after_s: float = 1.50
-    default_prompt: str = "A person stands calmly with relaxed arms."
+    default_prompt: str = "A person stands calmly."
     living_idle: bool = True
     living_idle_interval_s: float = 5.5
 
@@ -284,6 +284,7 @@ NAVMESH_ONLINE_KEYS: dict[str, tuple[type, float, float]] = {
     # 也能吃到 LAS2；关掉 = 回到进程内后端（仅 .venv_las 启动时可用）。A/B 用。
     "stereo_subprocess": (bool, 0, 1),
     "map_min_interval_s": (float, 0.05, 10.0),
+    "map_adaptive_refresh": (bool, 0, 1),
     "kf_dist_m": (float, 0.05, 5.0),
     "kf_turn_deg": (float, 1.0, 180.0),
     "kf_max_age_s": (float, 0.1, 60.0),
@@ -294,6 +295,11 @@ NAVMESH_ONLINE_KEYS: dict[str, tuple[type, float, float]] = {
     # 单帧双目近距渐变减速 + 轻柔侧向避障（防长距离 SLAM 漂移时 4 m/s 满速撞墙）。
     "local_avoid": (bool, 0, 1),
     "stop_min_pts": (int, 1, 100000),
+    # 自身手部/前臂/躯干点云剔除（复用同帧 OpenVR 手柄与髋/头显位姿，防止挥手/摆臂/低头胸口误触发近障与建图）。
+    "self_hand_cull": (bool, 0, 1),
+    "self_hand_radius_m": (float, 0.04, 0.35),
+    "self_forearm_radius_m": (float, 0.03, 0.25),
+    "self_torso_radius_m": (float, 0.0, 0.35),
     "radius_m": (float, 0.05, 2.0),
     "move_hold_ms": (int, 100, 5000),
     "record_max_mb": (float, 1.0, 100000.0),
@@ -555,9 +561,7 @@ class VisionConfig:
     # 主 LLM 看图会占用对话 token。未解决的 selector 至少间隔这么久才允许
     # 产生下一张候选图；请求本身不唤醒模型，普通用户回合可以顺便消费它。
     semantic_main_llm_min_interval_s: float = 12.0
-    # 给 agent 看的单槽内存帧缓存。这条路径与 world_state 完全无关：帧只喂理解，
-    # 不产生实体也不产生事件。检测完成后把 JPEG 与同帧实体原子配对，编码按间隔
-    # 做一次；不创建临时图片、不保留历史，也不增加世界持久化写入。
+    # 预览按间隔更新，检测另存最近一组同帧像素和实体。OpenVR 只在读图时编码。
     frame_cache_interval_s: float = 1.0
     frame_max_width: int = 960
     frame_jpeg_quality: int = 70
@@ -825,11 +829,16 @@ class PluginConfig:
             memory=_navmesh_memory(_section(navmesh, "memory")),
         )
         vision_source = str(vision.get("source", "none")).strip().lower() or "none"
-        if vision_source not in {"none", "mss", "dxcam", "desktop_mirror", "wgc", "external"}:
-            raise ValueError("vision.source must be none, mss, dxcam, desktop_mirror, wgc, or external")
+        # 兼容旧配置，迁移后不再创建窗口捕捉会话。
+        if vision_source == "wgc":
+            vision_source = "openvr"
+        if vision_source not in {"none", "mss", "dxcam", "desktop_mirror", "openvr", "external"}:
+            raise ValueError("vision.source must be none, mss, dxcam, desktop_mirror, openvr, or external")
         capture_backend = str(vision.get("capture", "desktop_mirror")).strip().lower() or "desktop_mirror"
-        if capture_backend not in {"desktop_mirror", "mss", "dxcam", "wgc", "external"}:
-            raise ValueError("vision.capture must be desktop_mirror, mss, dxcam, wgc, or external")
+        if capture_backend == "wgc":
+            capture_backend = "openvr"
+        if capture_backend not in {"desktop_mirror", "mss", "dxcam", "openvr", "external"}:
+            raise ValueError("vision.capture must be desktop_mirror, mss, dxcam, openvr, or external")
         local_backend = str(vision.get("local_backend", "openvino")).strip().lower() or "openvino"
         if local_backend not in {"openvino", "none", "external"}:
             raise ValueError("vision.local_backend must be openvino, none, or external")
@@ -1184,7 +1193,7 @@ class PluginConfig:
         ardy_url = str(ardy.get("service_url", "http://127.0.0.1:2346")).strip()
         if not ardy_url.lower().startswith(("http://", "https://")) or "\x00" in ardy_url:
             raise ValueError("ardy.service_url must be an http(s) URL")
-        ardy_prompt = str(ardy.get("default_prompt", "A person stands calmly with relaxed arms.")).strip()
+        ardy_prompt = str(ardy.get("default_prompt", "A person stands calmly.")).strip()
         if not ardy_prompt or len(ardy_prompt) > 320 or "\x00" in ardy_prompt:
             raise ValueError("ardy.default_prompt must be a non-empty string up to 320 characters")
         ardy_config = ArdyMotionConfig(

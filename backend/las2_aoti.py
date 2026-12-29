@@ -70,6 +70,9 @@ _ONEAPI_ENV_CACHE: dict[str, dict[str, str]] = {}
 
 # 后台按需构建状态（串行：同一时间只允许一个构建子进程）
 _BUILD_LOCK = threading.Lock()
+# 只缓存工具链探测结果，受 _BUILD_LOCK 保护。包、权重和构建进度仍逐次检查。
+_TOOLCHAIN_TTL_S = 30.0
+_TOOLCHAIN_CACHE: tuple[tuple[str | None, ...], float, tuple[str, ...]] | None = None
 _BUILD_STATE: dict[str, Any] = {
     "state": "idle",       # idle / building / ready / failed
     "stage": None,         # env / loading / exporting / compiling / verifying / done
@@ -461,6 +464,34 @@ def aoti_toolchain_available(device_type: str | None = None) -> bool:
     return not aoti_toolchain_missing(device_type)
 
 
+def _toolchain_missing_locked(
+    device_type: str,
+    python_exe: str,
+    *,
+    refresh: bool = False,
+) -> list[str]:
+    """面板轮询复用探测结果，设备/解释器/环境切换或主动构建立即复查，原地安装/卸载靠超时刷新。"""
+    global _TOOLCHAIN_CACHE
+    py_key = os.path.normcase(os.path.abspath(python_exe))
+    key = (
+        device_type,
+        py_key,
+        os.getcwd(),
+        *(os.environ.get(name) for name in (
+            "PATH", "PATHEXT", "NoDefaultCurrentDirectoryInExePath",
+            "NEKO_LAS_SKIP_ONEAPI", "LEVEL_ZERO_V1_SDK_PATH", "NEKO_ONEAPI_SETVARS", "ONEAPI_ROOT",
+            "NEKO_LAS_SKIP_CUDA_TOOLKIT", "NEKO_CUDA_HOME", "CUDA_HOME", "CUDA_PATH",
+            "ProgramFiles", "ProgramFiles(x86)",
+        )),
+    )
+    cached = _TOOLCHAIN_CACHE
+    if not refresh and cached is not None and cached[0] == key and time.monotonic() < cached[1]:
+        return list(cached[2])
+    missing = tuple(aoti_toolchain_missing(device_type, python_exe))
+    _TOOLCHAIN_CACHE = (key, time.monotonic() + _TOOLCHAIN_TTL_S, missing)
+    return list(missing)
+
+
 def _capture_oneapi_env() -> dict[str, str]:
     if os.name != "nt" or os.environ.get("NEKO_LAS_SKIP_ONEAPI") == "1":
         return {}
@@ -633,7 +664,7 @@ def _build_view_locked(
     if st == "building" and not building:
         st = "ready" if info["valid"] else "failed"
     effective_state = "building" if building else ("ready" if info["valid"] else (st if st == "failed" else "idle"))
-    tc_missing = aoti_toolchain_missing(kind, py)
+    tc_missing = _toolchain_missing_locked(kind, py)
     tc_ok = not tc_missing
     disabled = os.environ.get("NEKO_LAS_DISABLE") == "1"
     return {
@@ -694,18 +725,16 @@ def las2_aoti_build_start(
     if not os.path.isfile(ckpt):
         st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=py)
         return {"ok": False, "reason": "ckpt_missing", "error": f"找不到权重文件：{ckpt}", "aoti": st}
-    kind = installed_device_type(py)
-    missing = aoti_toolchain_missing(kind, py)
-    if missing:
-        st = las2_aoti_status((h, w), ckpt_path=ckpt, python_exe=py)
-        return {
-            "ok": False,
-            "reason": "oneapi_toolchain_missing" if kind == "xpu" else f"{kind}_toolchain_missing",
-            "error": "无法编译 .pt2 加速包，缺少：" + "、".join(missing),
-            "aoti": st,
-        }
-
     with _BUILD_LOCK:
+        kind = installed_device_type(py)
+        missing = _toolchain_missing_locked(kind, py, refresh=True)
+        if missing:
+            return {
+                "ok": False,
+                "reason": "oneapi_toolchain_missing" if kind == "xpu" else f"{kind}_toolchain_missing",
+                "error": "无法编译 .pt2 加速包，缺少：" + "、".join(missing),
+                "aoti": _build_view_locked((h, w), ckpt_path=ckpt, python_exe=py),
+            }
         if _BUILD_STATE["state"] == "building" and _BUILD_THREAD is not None and _BUILD_THREAD.is_alive():
             st = _build_view_locked((h, w), ckpt_path=ckpt, python_exe=_BUILD_STATE.get("python_exe"))
             return {"ok": True, "already_building": True, "aoti": st}

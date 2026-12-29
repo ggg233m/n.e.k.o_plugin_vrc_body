@@ -1,34 +1,36 @@
 # NavMesh Agent 工具面与当前能力（现行）
 
-> **状态：现行。** 复核日期：2026-12-22；基准 HEAD `1320cbe`（2026-12-22 01:15 +0800）。
+> **状态：现行。** 复核日期：2026-12-22；基准 HEAD `1320cbe`（2026-12-22 01:15 +0800）；**2026-12-30 增补工具面补丁**（见下）。
 > 范围：在线 NavMesh 的 Agent/LLM 工具面、只读查询、CLI、权限门与 11–12 月落地能力。
 > 依据：直接核对当前工作树的 `tool_defs.py`、`__init__.py`、`instructions.py`、`backend/service.py`、`backend/nav_online.py`、`backend/nav_memory.py`、`backend/vrchat_log.py`、`backend/standalone_ui/navmesh.*` 与 `research/tools/dsh_nav_ctl.py`。
 > 语义 OBB 的配置/费用/隐私/持久化细节见 [在线3D语义OBB与云端VLM运维（现行）](在线3D语义OBB与云端VLM运维（现行）.md)。本文不把历史实验报告当现行契约。
 
+> 📌 **2026-12-30 工具面补丁（与下方正文冲突时以本块为准）**：2026-12-23 `21c7717` 收口主对话工具面后，主 LLM 只保留 5 个 `@llm_tool`：`body_goal`、`body_stop`、`body_turn`、`body_look`、`body_chatbox`（`tests/test_smoke.py` 钉死）。在线 NavMesh 的主模型路径变为 **`body_goal(intent=…)` 委派中层大脑**（后端调 `/worldmodel/navmesh/*`）+ `body_look` 拉当前画面 + 每轮注入的 `live_state`。`vrc_nav_brief` / `vrc_nav_act` 的 HTTP 接口（`GET /worldmodel/navmesh/brief`、`POST /worldmodel/navmesh/act`）、`backend/client.py` 封装、`__init__.py` 方法体与 `research/tools/dsh_nav_ctl.py` CLI 仍在，但**不在 `@llm_tool`、`_DEBUG_COMMAND_NAMES`、`_PANEL_SWITCH_NAMES` 任何枚举里**（2026-12-30 复核，决定不加回 debug 枚举），主模型与 Agent 当前不能直接调它们。下文 §2/§3 保留为这两条底层方法/HTTP 接口的契约说明，不再是主模型工具 schema；§1 的入口口径以本块为准。
+
 ## 0. 一句话结论
 
-在线 NavMesh 已经同时是**后端控制台面**和 **Agent/LLM 工具面**：先用 `vrc_nav_brief` 读一跳简报（可带 3D SoM 图），再用 `vrc_nav_act` 执行 `goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`；也可用纯标准库 CLI `research/tools/dsh_nav_ctl.py` 做同样的事。
+在线 NavMesh 同时是**后端控制台面**和**中层大脑/CLI 的 HTTP 接口面**：底层用 `GET /worldmodel/navmesh/brief` 读一跳简报（可带 3D SoM 图），用 `POST /worldmodel/navmesh/act` 执行 `goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`；主模型经 `body_goal` 委派中层大脑使用，也可用纯标准库 CLI `research/tools/dsh_nav_ctl.py` 做同样的事（见顶部 2026-12-30 工具面补丁）。
 
-**两个硬前提**：在线 NavMesh 会话已经启动；用户已在面板或 `POST /autonomy/arm` 手动授权。`vrc_nav_brief` 是只读的，未授权也能读；`vrc_nav_act` 的受理不等于已经移动，是否真正驱动由后端每一拍的 `drive_block` 决定。
+**两个硬前提**：在线 NavMesh 会话已经启动；用户已在面板或 `POST /autonomy/arm` 手动授权。`brief` 是只读的，未授权也能读；`act` 的受理不等于已经移动，是否真正驱动由后端每一拍的 `drive_block` 决定。
 
 ## 1. 工具注册、权限与驾驶门
 
 | 入口 | 类型 | 说明 |
 |---|---|---|
-| `vrc_nav_brief` | 独立 `@llm_tool`（`__init__.py`） | 只读；调用后端 `GET /worldmodel/navmesh/brief`。可未授权调用 |
-| `vrc_nav_act` | 独立 `@llm_tool`（`__init__.py`） | 调用后端 `POST /worldmodel/navmesh/act`；仅做参数校验和转发，不绕过手动武装 |
+| `vrc_nav_brief` | 底层方法 `__init__.py` + HTTP `GET /worldmodel/navmesh/brief`（**当前未注册**：不在 `@llm_tool`/调试/面板枚举） | 只读一跳简报。可由中层大脑、CLI 或 HTTP 调用；可未授权调用 |
+| `vrc_nav_act` | 底层方法 `__init__.py` + HTTP `POST /worldmodel/navmesh/act`（**当前未注册**：同上） | 统一高层动作入口；仅做参数校验和转发，不绕过手动武装 |
 | `research/tools/dsh_nav_ctl.py` | 纯标准库 CLI，HTTP IPC | 默认只连回环地址；凭据 `NEKO_BACKEND_URL` / `NEKO_BACKEND_TOKEN` 或 `--url` / `--token` / `--token-file`；不打印密钥 |
 | `/navmesh` 页面 | 独立后端控制台 | 启动/停止会话、录制、语义 3D 开关、探索/取消、LAS2 重拉/加速包编译等 |
 
-- `vrc_nav_brief` / `vrc_nav_act` **不是** `panel_command` 或 `debug_command`；面板里还没有建图/驾驶界面（面板只管身体与视觉；地图页在独立后端 `/navmesh`、`/navmesh/memory`、`/coverage`）。
-- 必须先显式启动在线 NavMesh 会话：`/navmesh` 页面的“启动”，或 `POST /worldmodel/navmesh/start`（`record`、`record_images`、`semantic` 是启动参数）。工具不会替你 `start`。
-- 手动武装：在面板手动授权，或 `POST /autonomy/arm`（CLI：`dsh_nav_ctl.py arm --ttl 300`）。未武装时 `vrc_nav_act` 可能先返回异步 `ok:true, async:true`，但随后控制拍会把 `drive_block` 置为 `autonomy_not_armed` 并停车；带 `wait_s>0` 的等待会返回 `ok:false`、`done_reason:"drive_blocked:autonomy_not_armed"`。
-- **与旧自主入口的分工**：`vrc_autonomy_goal` / `vrc_wander_step` / `body_stop(scope="navigation")` 仍属于 `LocalNavigator` 的实体/局部导航面；`vrc_nav_brief` / `vrc_nav_act` 属于已启动在线 NavMesh 的整图/语义导航面，在线建图运行时应优先用本工具。
-- `Service._navmesh_drive_block()` 还要求**没有本地自主目标**：用 `vrc_autonomy_goal` 正在执行自主目标时 `drive_block="autonomy_goal_active"`，NavMesh 与 `LocalNavigator` 不能同时发轴。需要切换时先停另一个目标，再调用本工具。
-- 其他常见 `drive_block`：`stereo_stale`（双目断流/过旧）、`dashboard_visible`（SteamVR Dashboard 遮挡镜像眼）、`falling`、`respawn_relocalizing`、`respawn_reloc_failed`，以及 `backend_not_started`。先读 `vrc_nav_brief` 的 `available/running/armed`，或 `GET /worldmodel/navmesh` 的 `drive_block`，再决定是否重试。
+- `vrc_nav_brief` / `vrc_nav_act` 当前既不在 `@llm_tool`，也不在 `debug_command` / `panel_command` 枚举中，主模型与 Agent 都调不到（2026-12-30 决定不加回 debug 枚举）；在线建图时主模型走 `body_goal` 委派中层大脑，`body_look` 看画面，每轮另有 `live_state`。面板里还没有建图/驾驶界面（面板只管身体与视觉；地图页在独立后端 `/navmesh`、`/navmesh/memory`、`/coverage`）。
+- 必须先显式启动在线 NavMesh 会话：`/navmesh` 页面的“启动”，或 `POST /worldmodel/navmesh/start`（`record`、`record_images`、`semantic` 是启动参数）。导航入口不会替你 `start`。
+- 手动武装：在面板手动授权，或 `POST /autonomy/arm`（CLI：`dsh_nav_ctl.py arm --ttl 300`）。未武装时 `act` 可能先返回异步 `ok:true, async:true`，但随后控制拍会把 `drive_block` 置为 `autonomy_not_armed` 并停车；带 `wait_s>0` 的等待会返回 `ok:false`、`done_reason:"drive_blocked:autonomy_not_armed"`。
+- **与旧自主入口的分工**：`vrc_autonomy_goal` / `vrc_wander_step` / `body_stop(scope="navigation")` 仍属于 `LocalNavigator` 的实体/局部导航面（经 `debug_command` 可调）；在线 NavMesh 的整图/语义导航面当前经 `body_goal` 委派中层大脑，或由 CLI/HTTP 直接调用。
+- `Service._navmesh_drive_block()` 还要求**没有本地自主目标**：用 `vrc_autonomy_goal` 正在执行自主目标时 `drive_block="autonomy_goal_active"`，NavMesh 与 `LocalNavigator` 不能同时发轴。需要切换时先停另一个目标，再调用对应导航入口。
+- 其他常见 `drive_block`：`stereo_stale`（双目断流/过旧）、`dashboard_visible`（SteamVR Dashboard 遮挡镜像眼）、`falling`、`respawn_relocalizing`、`respawn_reloc_failed`，以及 `backend_not_started`。先读 `brief`（HTTP/CLI）的 `available/running/armed`，或 `GET /worldmodel/navmesh` 的 `drive_block`，再决定是否重试。
 - 返回中的 `ok:true` / `accepted` 只表示命令被受理或已发送；**不等于到达、不等于 VRChat 位置已被独立确认**。到达判断只看带 `wait_s>0` 的 `done_reason`、事件流或后续简报中的状态，并知道它来自航位推算/地图位姿。
 
-## 2. `vrc_nav_brief`：一跳决策包
+## 2. `GET /worldmodel/navmesh/brief`（底层方法 `vrc_nav_brief`）：一跳决策包
 
 参数：
 
@@ -46,14 +48,14 @@
 
 - 由 `nav_online.annotate_first_person_som` 生成：静态主地标按视野投影成 `#1`…`#k`（最多 10 个，仅 0.45–7.5 m、LOS 可达、非 overhead、非 prop），每个标号带标签、水平距离、至多 2 个 affordance；同时用绿色框标注可见真人 `P1`…、底栏显示左/中/右余隙和最近前沿方向。
 - 返回的 `som_frame.marks[]` 给 `mark`、`entity_id`、`label`、`dist_m`、`affordances`、`px`、`pill_box`；`players[]` 为可见玩家，`clearance_m` 为 `[center,left,right]`（无数据时可为 `null`）。
-- **标号是易失缓存**：每次生成 SoM 都替换 `_som_marks`；`vrc_nav_act(mark="#1")` 只能解析最近一次 SoM 帧的标号，不能跨帧/跨会话保存。必须先看当前 SoM 图再选号；看不到标号就改用 `query`/`entity_id`/`zone`/`frontier`。画面超龄或不可用可返回 `no_recent_frame`。
+- **标号是易失缓存**：每次生成 SoM 都替换 `_som_marks`；`act(mark="#1")` 只能解析最近一次 SoM 帧的标号，不能跨帧/跨会话保存。必须先看当前 SoM 图再选号；看不到标号就改用 `query`/`entity_id`/`zone`/`frontier`。画面超龄或不可用可返回 `no_recent_frame`。
 - `overview` 是带标注的全局三态栅格俯视图（`grid_view(..., annotate=True)`，`png_base64`）；不是第一人称图。
 - **实现注意（2026-12-22 核对）**：后端 `navmesh_som_frame` / `navmesh_brief` 把 SoM JPEG 放在 `som_frame.data_base64`；插件 `_push_nav_embedded_images` 当前取 `jpeg_base64` 再转 image part，因此工具层可能把 SoM base64 留在回包而不注入图片。`overview.png_base64` 的键名一致。依赖 SoM 图时优先用 `/worldmodel/navmesh/som` 或 `dsh_nav_ctl.py snap --annotate` 验证；这是实现注意，不是建议忽略。
 - 图片会占用上下文：`with_image="both"` 一次最多追加两张图；Nav 图片不走 `vrc_vision_frame` 的 `frame_max_per_minute` 配额。优先使用文字/增量（`none`），仅在需要选标号/看俯视时带图，且不要每步 `both`。
 
-## 3. `vrc_nav_act`：统一高层入口
+## 3. `POST /worldmodel/navmesh/act`（底层方法 `vrc_nav_act`）：统一高层入口
 
-### 3.1 参数（工具 schema）
+### 3.1 参数（方法 schema）
 
 | 参数 | 默认/范围 | 说明 |
 |---|---|---|
@@ -89,7 +91,7 @@
 
 ### 3.3 异步、等待、终态与失败
 
-- `wait_s=0`：返回 `{ok:true, async:true, action, result, event_seq, est_dist_m, est_eta_s}`。这只是一次性受理；`est_dist_m`/`est_eta_s` 可能为 `null`。用 `event_seq` 配合 `GET /worldmodel/navmesh/events?since=…` 长轮询，或下一次 `vrc_nav_brief(since_event_seq=…)` 收增量；不要高频轮询整张地图。
+- `wait_s=0`：返回 `{ok:true, async:true, action, result, event_seq, est_dist_m, est_eta_s}`。这只是一次性受理；`est_dist_m`/`est_eta_s` 可能为 `null`。用 `event_seq` 配合 `GET /worldmodel/navmesh/events?since=…` 长轮询，或下一次 `brief(since_event_seq=…)` 收增量；不要高频轮询整张地图。
 - `wait_s>0`（工具上限 60 s，CLI/HTTP 可达 90 s）：服务端事件驱动等待，返回 `ok`、`async:false`、`done_reason`、`elapsed_s`、`moved_m`、`result`、`receipt`。`receipt` 是当前简报（`dynamic_text`、`delta`、`cursors`、`recovery_options`、按 `with_image` 带的 SoM/overview）；`moved_m` 是起点到终点的地图坐标欧氏距离，不是路程。
 - 成功 `done_reason` 例：`arrived`、`landmark_arrived` / `arrived_view`、`explore_done`、`player_reached`、`player_approached`。失败例：`timeout`、`blocked:<reason>`（连续 4 s 处于 blocked）、`drive_blocked:<drive_block>`、`target_not_found`、`player_lost`、`aborted:<reason>`、`cancelled`、`session_stopped`；`aborted`/`cancelled` 等也在等待循环的终态集合里。
 - `ok:false` 且 `auto_cancel` 为 true：等待失败后目标已自动取消；若 `auto_cancel:false`，目标可能还在执行，需 `cancel` 或继续等待。`auto_cancel` 不会在 `ok:true` 的到达后触发取消。只有 `ok:true` 的终态回执才是到达语义；`arrived_view` 表示到了可看的站位但因驾驶门（例如 `autonomy_not_armed`/`stereo_stale`；事件里的 reason 可能是该门名）无法完成最终朝向，**不是完整到达**。
@@ -120,7 +122,7 @@
 
 - **导航基线**：`world_scale=0.755` 基准并按本场眼高自动缩放（`config.py::NavmeshConfig`、`OnlineNavConfig`；`avatar_ref_eye_height_m` 参考值 1.2577 在运行配置中），`expected_baseline_m=0.126`；位姿 20 Hz 航位推算 + ORB/PnP 回环（只修平移，朝向 HMD），`loop_closure=true`、`xsession_world_tree=true`。
 - **双目与安全**：`stereo_backend="las2"`（LAS2-M，XPU；缺少 `.venv_las`/torch/权重时退回 SGBM）；`stereo_subprocess=true`；部署 `[navmesh]`：`radius_m=0.32`、`stop_ahead_m=0.70`、`local_avoid=true`。`local_avoid` 开启时会按实测速度拉长动态急停距离（`max(stop_ahead_m, 0.45+0.30*v)`）并做近距渐变减速/绕行；盲走被双目失效、未定位、Dashboard 遮挡等门禁阻止。
-- **语义 OBB**：`[navmesh.semantic].enabled=false` 默认关；开启后才有 3D 地标/affordance/room_zone 与 hazard/mirror 数据。`vrc_nav_brief` 返回的 `som_frame.marks`/`matched_landmarks` 与 `vrc_nav_act` 的 `goto(mark|query|entity_id)`、`find_and_goto` 依赖它；未开时仍可用坐标/区域/前沿/方向/玩家跟随。所有键、环境变量与费用/隐私见语义运维文档。
+- **语义 OBB**：`[navmesh.semantic].enabled=false` 默认关；开启后才有 3D 地标/affordance/room_zone 与 hazard/mirror 数据。`brief` 返回的 `som_frame.marks`/`matched_landmarks` 与 `act` 的 `goto(mark|query|entity_id)`、`find_and_goto` 依赖它；未开时仍可用坐标/区域/前沿/方向/玩家跟随。所有键、环境变量与费用/隐私见语义运维文档。
 - **镜面防护屏障**：`5125df8` 落地。仅当语义 OBB 已认出 `mirror` 平面时才生效（`_mirror_planes_snap` 来自 `IncrementalSemanticMap.mirror_planes()`）：裁剪镜后虚像点、给镜面玻璃走廊余隙、在栅格中封堵/抹除幻影房、过滤镜中倒影的视觉人形，并把镜面地标的观赏站距保到 ≥1.85 m。语义关闭时该防护不激活，不能把“默认有镜面防护”当作事实。
 - **社交跟随**：`follow_player` 10 Hz 本地闭环，`stop_dist_m` 默认 1.6，`resume_dist_m` 默认 stop+0.6，`max_lost_s` 默认 12；逻辑在 `backend/nav_online.py`，`nav_follow.py` 保留纯追逐/路径跟随组件。
 - **日志权威名单**：`backend/vrchat_log.py` 读取 VRChat `output_log_*.txt`（默认 `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`，`VRC_LOG_DIR` 覆盖；非 dry-run 默认启动，`VRC_DISABLE_LOG_WATCHER=1` 关闭）。维护 `vrchat:player:*` 权威实体；`brief.players` 给 `in_world_count`、`roster`、`visible`、`vrchat_log_active`、`reflections_filtered` 等。日志确认空房时，纯视觉 person 误检被抑制；它不替代视觉测距/朝向。
@@ -133,7 +135,7 @@
 - `navmesh` 未运行 → `navmesh_not_running`；未武装 → `drive_block=autonomy_not_armed`；有自主目标 → `autonomy_goal_active`；双目/位姿过期 → `stereo_stale`/`not_localized`；SteamVR Dashboard → `dashboard_visible`。按这个顺序先排门禁，再调目标。
 - 语义关闭或未配置 VLM Key：地标类 goto/find_and_goto 不可用（`semantic_inactive:...`），但地图/前沿/区域/相对方向盘/玩家跟随仍可用；配置与排障跳到语义运维文档。
 - 长会话漂移与跨趟错位仍有已知局限：`world_scale` 缩放基准、漂移、回环覆盖等旧结论见 `Docs/FACTS.md` §二/§三/§七；不要在单次成功 `goto` 后声称“全局定位已解决”。
-- 安全/护栏：不要并行使用 `vrc_autonomy_goal` 与 `vrc_nav_act`；急停用 `body_stop(scope="all")` 或面板急停（冻结语义不同）；`dsh_nav_ctl.py estop` 不等同于身体 freeze。
+- 安全/护栏：不要并行使用 `vrc_autonomy_goal` 与在线 NavMesh 目标（`body_goal` 委派或 `/worldmodel/navmesh/*` 发起的导航）；急停用 `body_stop(scope="all")` 或面板急停（冻结语义不同）；`dsh_nav_ctl.py estop` 不等同于身体 freeze。
 
 ## 7. 相关文档（历史 vs 现行）
 

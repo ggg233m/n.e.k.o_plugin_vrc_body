@@ -9,7 +9,7 @@ from unittest import mock
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend import openvr_mirror
-from neko_anyadance_body.backend.wgc_capture import _D3D11_TEXTURE2D_DESC, _release
+from neko_anyadance_body.backend.d3d11 import _D3D11_TEXTURE2D_DESC, _release
 
 
 class _MockBuf:

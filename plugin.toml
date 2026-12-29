@@ -291,13 +291,9 @@ history_size = 64
 # 发布配置启用桌面采集和随插件携带的人物检测模型。
 [vision]
 enabled = true
-# 按窗口捕获 VRChat（Windows.Graphics.Capture）。它从 DWM 取该窗口自己的合成
-# 内容，压在上面的窗口不参与，因此别的窗口盖住 VRChat 时画面依然是游戏本身。
-# 桌面镜像做不到这点：它抓的是合成后的桌面，被盖住时采集照样「成功」，内容却
-# 是上层窗口的像素——那正是遮挡检测必须存在的原因。实测同一时刻两者相关系数
-# 仅 0.065。改回 "desktop_mirror" 可退到旧行为（需要 Win10 1903+）。
-source = "wgc"
-capture = "wgc"
+# 导航运行时复用双目左眼；独立看图只读左眼，不抓取桌面。
+source = "none"
+capture = "openvr"
 local_backend = "openvino"
 # OpenVINO IR XML/ONNX 模型和可选标签文件。留空表示未部署本地模型；此时感知
 # 会报告 unavailable，而不是进行猜测。
@@ -378,11 +374,7 @@ semantic_max_per_minute = 30
 # selector 未解决时，下一张主 LLM 语义图的最小间隔。pending 单槽不会重复注入，
 # 所以 12 秒是兜底重试而不是固定截图频率。
 semantic_main_llm_min_interval_s = 12.0
-# 给 agent 看的单槽内存帧缓存。这条路径与 world_state 完全无关：帧只喂理解，不
-# 产生实体也不产生事件，更不能用来满足 body_reach_and_grab 的 preconditions。
-# 检测完成后 JPEG、同帧实体和 revision 一起覆盖内存单槽；不写临时图片、不保留
-# 历史、不增加世界持久化写入。编码按 frame_cache_interval_s 限流。
-# 实时预览使用独立 MJPEG 单槽，按约 30 FPS 更新最新帧；不积压历史帧。
+# 预览和检测各保留最新帧，OpenVR 在请求图片时编码，同帧共享 JPEG。
 frame_cache_interval_s = 0.0333
 # 降采样宽度。给 LLM 的图不需要原始分辨率——降采样同时压低 token 成本和
 # 「盯着模糊像素脑补」的风险。0 表示不缩放。
@@ -400,7 +392,7 @@ dxcam_device_idx = -1
 dxcam_output_idx = -1
 # auto 先尝试 DXGI，再尝试 Windows Graphics Capture (WinRT)。
 dxcam_backend = "auto"
-# 约 30 Hz 的 WGC/视觉采集轮询；队列为单槽，处理跟不上时丢弃旧帧。
+# 约 30 Hz 轮询，重复帧不进入检测队列。
 interval_ms = 33
 queue_size = 1
 # 检测器的 CPU 上限，三个旋钮拧的是三个不同的池子，缺一个就收不住。
@@ -452,13 +444,10 @@ detector_interval_ms = 500
 # 无关。GPU 也没有随帧率上升——推理只占 11.7 ms，剩下的是预处理，跑在 CPU 上。
 detector_accelerator_interval_ms = 100
 lifecycle_watermark_limit = 4096
-# 采集目标窗口的标题。capture = "wgc" 时用它 FindWindow 取句柄后按窗口捕获，
-# 不涉及屏幕坐标；capture = "desktop_mirror"/"dxcam"/"mss" 时则取窗口矩形只采集
-# 该区域。留空在 wgc 下等于关闭采集（无从确定捕获哪个窗口）。
+# 仅桌面采集后端需要窗口标题。
 window_title = "VRChat"
 # 重新解析窗口矩形的间隔（毫秒）。窗口被拖动、改分辨率或全屏切换后，启动时
 # 解析的坐标就过期了；矩形真的变了才会重建采集源。0 表示只在启动时解析一次。
-# 仅对桌面镜像类采集生效：wgc 的捕获项跟着窗口走，不需要重新解析坐标。
 window_track_interval_ms = 5000
 
 [clips]

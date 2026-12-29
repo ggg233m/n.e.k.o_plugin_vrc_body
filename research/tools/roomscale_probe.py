@@ -201,7 +201,7 @@ def main() -> int:
         osc = None if a.no_osc else AllOscRecorder("127.0.0.1", 9001)
 
         if a.snap_every > 0:
-            from backend.wgc_capture import _release  # noqa: F401
+            from backend.d3d11 import _release  # noqa: F401
             from research.tools.openvr_mirror_probe import MirrorEye, create_device, read_stereo
             device, context = create_device()
             compositor = openvr.VRCompositor()
@@ -237,7 +237,7 @@ def main() -> int:
         for mirror in eyes:
             mirror.close()
         if context is not None:
-            from backend.wgc_capture import _release
+            from backend.d3d11 import _release
             _release(context)
             _release(device)
         openvr.shutdown()

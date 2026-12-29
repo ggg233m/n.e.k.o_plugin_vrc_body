@@ -769,6 +769,8 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                                                            semantic=sem_opt)
             elif self.path == "/worldmodel/navmesh/stop":
                 result = self.server.service.navmesh_stop()
+            elif self.path == "/worldmodel/navmesh/dashboard/auto-close":
+                result = self.server.service.navmesh_set_dashboard_auto_close(value.get("enabled"))
             elif self.path == "/worldmodel/navmesh/las2/restart":
                 result = self.server.service.navmesh_las2_restart(force=value.get("force") is True)
             elif self.path == "/worldmodel/navmesh/las2/aoti/build":
@@ -823,7 +825,14 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             elif self.path == "/worldmodel/navmesh/act":
                 result = self.server.service.navmesh_act(value)
             elif self.path == "/worldmodel/navmesh/cancel":
-                result = self.server.service.navmesh_cancel()
+                result = self.server.service.navmesh_cancel(soft=value.get("soft") is True)
+            elif self.path == "/worldmodel/navmesh/locomotion_mode":
+                if value.get("mode") is not None:
+                    result = self.server.service.set_navmesh_locomotion_mode(str(value.get("mode")))
+                else:
+                    result = {"ok": True, **self.server.service.navmesh_locomotion_status()}
+            elif self.path == "/worldmodel/navmesh/locomotion_rollback":
+                result = self.server.service.rollback_navmesh_locomotion()
             elif self.path == "/worldmodel/navmesh/recover":
                 result = self.server.service.navmesh_recover_tracking(
                     mode=str(value.get("mode") or "auto"),

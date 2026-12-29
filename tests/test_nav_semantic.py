@@ -557,6 +557,14 @@ def test_audit_bugfixes_align_landmark_and_loop_off() -> None:
     assert done.is_set() and nav._semantic_reproj_thread is None and nav._semantic_last_hazards is None
 
 
+def _control_tick_with_pose(nav, tick: float) -> None:
+    """离线模拟运行态和位姿采样，让最终安全复查与规划使用同一时钟。"""
+    nav._has_alive_threads = lambda: True
+    nav._clock = lambda: tick
+    nav._pose_at = tick
+    nav._control_tick(tick)
+
+
 def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
     from backend.nav_grid import FREE, NavGrid
     from backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession
@@ -606,17 +614,17 @@ def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
         {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
         if local_stop else {"state": "following", "forward": 1.0, "turn_rate": 0.0}
     )
-    nav._control_tick(1.0)
+    _control_tick_with_pose(nav, 1.0)
     assert nav._avoid_stopped is True and moves == [] and len(turns) == 1 and turns[0] > 0.0
     # 4b) 仅退出到 0.78 m（< 0.70 + 0.20 滞回带）仍保持停止，不抖动
     turns.clear()
     nav._clearance = (0.78, 2.40, 0.60)
-    nav._control_tick(1.1)
+    _control_tick_with_pose(nav, 1.1)
     assert nav._avoid_stopped is True and moves == []
     # 4b2) U 型角落里 dl/dr 突然反转 -> 仍锁死左转（+），绝不中途左右反悔
     turns.clear()
     nav._clearance = (0.60, 0.55, 2.40)
-    nav._control_tick(1.15)
+    _control_tick_with_pose(nav, 1.15)
     assert len(turns) == 1 and turns[0] > 0.0
     # 4c) 刚脱困且 PathFollower 要求原地 turning 往回右转 -> 先缓行直行并抑制回转
     turns.clear()
@@ -625,17 +633,23 @@ def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
         if local_stop else {"state": "turning", "forward": 0.0, "turn_rate": -1.5}
     )
     nav._clearance = (1.50, 2.20, 0.90)
-    nav._control_tick(1.2)
+    _control_tick_with_pose(nav, 1.2)
     assert nav._avoid_stopped is False and len(moves) == 1 and moves[0][0] >= 0.35 and turns == []
-    # 4d) 过完 1.0 s 脱困窗且进入窄通道（side_max=1.05 ∈ [0.8, 1.5)）-> 线性限速并向空旷右侧微调
+    # 4d) 脱困窗结束后窄道仍限速，前方开阔且侧距未小于 0.62 m 时不偏转。
     moves.clear(); turns.clear()
     nav._stereo_at = 2.5
     nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 1.0, "turn_rate": 0.0}  # type: ignore[method-assign]
     nav._clearance = (2.50, 0.65, 1.05)
-    nav._control_tick(2.5)
+    _control_tick_with_pose(nav, 2.5)
     expected_cap = 0.45 + (1.0 - 0.45) * (1.05 - 0.8) / (1.5 - 0.8)
     assert len(moves) == 1 and math.isclose(moves[0][0], expected_cap, rel_tol=1e-6)
-    assert nav._last_step.get("avoid_narrow") is True and turns[-1] < 0.0
+    assert nav._last_step.get("avoid_narrow") is True and turns == []
+    nav._clearance = (2.50, 0.62, 1.05)
+    _control_tick_with_pose(nav, 2.6)
+    assert turns == []
+    nav._clearance = (2.50, 0.61, 1.05)
+    _control_tick_with_pose(nav, 2.7)
+    assert len(turns) == 1 and turns[0] < 0.0
     # 4e) 8 s 内原地连续触发 3 次 stopped -> 进入 10 s 拉锯冷却期，停止 pivot
     nav._reset_avoid()
     nav._est = lambda: {"state": "localized", "xy": (1.0, 1.0), "theta": 0.0, "sigma_m": 0.2}  # type: ignore[method-assign]
@@ -647,21 +661,21 @@ def test_temp_block_self_clear_stall_reset_and_avoid_hysteresis() -> None:
         t_s = 10.0 + i * 1.0
         nav._stereo_at = t_s
         nav._clearance = (0.60, 2.40, 0.60)
-        nav._control_tick(t_s)
+        _control_tick_with_pose(nav, t_s)
         if i < 2:
             nav._stereo_at = t_s + 0.5
             nav._clearance = (2.00, 2.40, 2.40)
-            nav._control_tick(t_s + 0.5)
+            _control_tick_with_pose(nav, t_s + 0.5)
     assert nav._avoid_osc_cooldown_until > 12.0
     turns.clear()
     nav._stereo_at = 12.1
     nav._clearance = (0.60, 2.40, 0.60)
-    nav._control_tick(12.1)
+    _control_tick_with_pose(nav, 12.1)
     assert turns == []
 
 
 def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
-    """Batch 5A 避障平滑 3 项微调：avoid_pivot 门控、avoid_turn 0.95 权重、窄通道线性限速。"""
+    """验证原地转向门控、前方有障碍时的侧向平滑和窄通道线性限速。"""
     from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
 
     assert OnlineNavConfig().stop_ahead_m == pytest.approx(0.70)
@@ -697,7 +711,7 @@ def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
     nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
         {"state": "stopped", "reason": "local_obstacle", "forward": 0.25, "turn_rate": 0.0}
     )
-    nav._control_tick(1.1)
+    _control_tick_with_pose(nav, 1.1)
     assert nav._avoid_stopped is True
     assert moves == []
     assert len(turns) == 1 and turns[0] == pytest.approx(45.0 / 10.0)
@@ -715,7 +729,7 @@ def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
     nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
         {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
     )
-    nav._control_tick(1.1)
+    _control_tick_with_pose(nav, 1.1)
     assert nav._avoid_stopped is True and moves == [] and turns == []
 
     # v_cur=1.6 (>=1.5) -> 即使 dc=dyn_stop+0.03 也不触发 pivot
@@ -731,7 +745,7 @@ def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
     nav.session.step = lambda est, local_stop=False: (  # type: ignore[method-assign]
         {"state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0}
     )
-    nav._control_tick(1.1)
+    _control_tick_with_pose(nav, 1.1)
     assert nav._avoid_stopped is True and moves == [] and turns == []
 
     # stop_ahead_m=0.70 与 0.20 m 释放滞回保持不变
@@ -743,28 +757,27 @@ def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
     for t_s, dc, exp_stop in ((1.0, 0.71, False), (1.1, 0.69, True), (1.2, 0.89, True), (1.3, 0.91, False)):
         nav._stereo_at = t_s
         nav._clearance = (dc, 2.40, 2.40)
-        nav._control_tick(t_s)
+        _control_tick_with_pose(nav, t_s)
         assert nav._avoid_stopped is exp_stop
 
-    # (b) avoid_turn 偏置权重 0.95（非旧 0.65）并保留 0.55/0.45 EMA 平滑
+    # (b) 前方 2 m 内有障碍时用 0.75 增益，连续两拍按 0.72 / 0.28 平滑。
     nav, moves, turns = _make_nav()
     nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 1.0, "turn_rate": 0.0}  # type: ignore[method-assign]
     dc, dl, dr = 1.35, 2.00, 1.20
     closeness = (2.0 - dc) / 1.35
     raw_bias = (dl - dr) * closeness
-    ema1 = 0.45 * raw_bias
-    ema2 = 0.55 * ema1 + 0.45 * raw_bias
+    ema1 = 0.28 * raw_bias
+    ema2 = 0.72 * ema1 + 0.28 * raw_bias
     nav._stereo_at = 2.0
     nav._clearance = (dc, dl, dr)
-    nav._control_tick(2.0)
+    _control_tick_with_pose(nav, 2.0)
     assert nav._avoid_bias_ema == pytest.approx(ema1)
-    assert turns[0] == pytest.approx(math.degrees(ema1 * 0.95) / 10.0)
-    assert not math.isclose(turns[0], math.degrees(ema1 * 0.65) / 10.0, rel_tol=0.05)
+    assert turns[0] == pytest.approx(math.degrees(ema1 * 0.75) / 10.0)
     nav._stereo_at = 2.1
-    nav._control_tick(2.1)
+    _control_tick_with_pose(nav, 2.1)
     assert nav._avoid_bias_ema == pytest.approx(ema2)
-    assert turns[1] == pytest.approx(math.degrees(ema2 * 0.95) / 10.0)
-    assert nav._last_step["avoid_turn"] == pytest.approx(round(ema2 * 0.95, 3))
+    assert turns[1] == pytest.approx(math.degrees(ema2 * 0.75) / 10.0)
+    assert nav._last_step["avoid_turn"] == pytest.approx(round(ema2 * 0.75, 3))
 
     # (c) 窄通道线性限速（1.5 -> 0.8 m 过渡到 0.45），非对称与 NaN 不误限速
     cases = [
@@ -785,7 +798,7 @@ def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
         nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 1.0, "turn_rate": 0.0}  # type: ignore[method-assign]
         nav._stereo_at = 3.0
         nav._clearance = (3.0, dl_c, dr_c)
-        nav._control_tick(3.0)
+        _control_tick_with_pose(nav, 3.0)
         assert len(moves) == 1 and math.isfinite(moves[0][0])
         assert moves[0][0] == pytest.approx(exp_fwd, rel=1e-6), (dl_c, dr_c, moves[0][0])
         if exp_narrow:
@@ -798,7 +811,7 @@ def test_avoidance_smoothness_pivot_gate_turn_weight_and_narrow_ramp() -> None:
     nav.session.step = lambda est, local_stop=False: {"state": "following", "forward": 0.60, "turn_rate": 0.0}  # type: ignore[method-assign]
     nav._stereo_at = 3.0
     nav._clearance = (3.0, 1.15, 1.15)
-    nav._control_tick(3.0)
+    _control_tick_with_pose(nav, 3.0)
     assert len(moves) == 1 and moves[0][0] == pytest.approx(0.60)
     assert "avoid_narrow" not in nav._last_step
 
@@ -3187,7 +3200,9 @@ def test_lr_mismatch_skips_keyframe_keeps_stereo_alive_and_undoes(monkeypatch: p
     assert nav_in._near is True and nav_in._stereo_at is not None
     kf_items = [it for kd, it in nav_in._pending if kd == "kf"]
     assert len(kf_items) == 1
-    assert kf_items[0][0] == -1  # OR-10：inline 初始 kf_id=-1，说明首帧被拦截未递增
+    # 首帧被拦截不占号。与异步路径一致，第一张有效帧可以作为轨迹锚点。
+    assert kf_items[0][0] == nav_in._last_committed_kf == 0
+    assert nav_in._kf_next_id == 1
     assert kf_items[0][14] == pytest.approx(0.015)
     assert kf_items[0][15] == pytest.approx(100.25)
 
@@ -4049,11 +4064,11 @@ def test_forward_floor_safe_and_cold_start_blind_spot_exit() -> None:
 
     # 1) 面向虚空/水池（floor_ok=False）：绝不前进，原地 30°/s 扫描；超 12 s 后停下
     nav._floor_safe = (False, 0, 0, False)
-    nav._control_tick(1.0)
+    _control_tick_with_pose(nav, 1.0)
     assert moves == [] and len(turns) == 1 and nav._last_step["reason"] == "start_unknown_scan"
     nav._stereo_at = 14.0
     turns.clear()
-    nav._control_tick(14.0)
+    _control_tick_with_pose(nav, 14.0)
     assert nav._blind_exit_used is True and moves == [] and turns == []
 
     # 2) 重置后朝向平地（floor_ok=True）：以 0.35 缓行，走出 >= 1.6 m 后立刻停止
@@ -4061,12 +4076,12 @@ def test_forward_floor_safe_and_cold_start_blind_spot_exit() -> None:
     nav._reset_avoid()
     nav._floor_safe = (True, 500, 0, False)
     nav._stereo_at = 20.0
-    nav._control_tick(20.0)
+    _control_tick_with_pose(nav, 20.0)
     assert len(moves) == 1 and moves[0][0] == pytest.approx(0.35) and nav._last_step["state"] == "blind_spot_exit"
     pos[0] = 1.65
     moves.clear()
     nav._stereo_at = 22.0
-    nav._control_tick(22.0)
+    _control_tick_with_pose(nav, 22.0)
     assert nav._blind_exit_used is True and moves == []
 
     # 3) 常规 following 遇到深悬崖（steep_drop=True）：立即刹停
@@ -4078,7 +4093,7 @@ def test_forward_floor_safe_and_cold_start_blind_spot_exit() -> None:
     )
     nav._floor_safe = (False, 0, 300, True)
     nav._stereo_at = 30.0
-    nav._control_tick(30.0)
+    _control_tick_with_pose(nav, 30.0)
     assert nav._avoid_stopped is True and moves == [] and nav._last_step.get("drop_stop") is True
 
     # 4) 纯色无纹理出生点保守回退：双目 floor_ok=False 但 drop_n=0 且盲区外 1.8-3.0 m 有连续 FREE 环 -> 允许缓行
@@ -4101,7 +4116,7 @@ def test_forward_floor_safe_and_cold_start_blind_spot_exit() -> None:
     nav._floor_safe = (False, 12, 0, False)
     nav._stereo_at = 40.0
     moves.clear()
-    nav._control_tick(40.0)
+    _control_tick_with_pose(nav, 40.0)
     assert len(moves) == 1 and nav._last_step["state"] == "blind_spot_exit" and nav._last_step.get("floor_fallback") is True
     # 有下陷点 drop_n=5 或前方有 OCC 时严禁回退迈步
     nav._blind_exit_origin = None
@@ -4109,13 +4124,13 @@ def test_forward_floor_safe_and_cold_start_blind_spot_exit() -> None:
     nav._floor_safe = (False, 12, 5, False)
     nav._stereo_at = 41.0
     moves.clear()
-    nav._control_tick(41.0)
+    _control_tick_with_pose(nav, 41.0)
     assert moves == [] and nav._last_step["reason"] == "start_unknown_scan"
     ng_ring.grid[48:52, 62:66] = OCC
     nav._floor_safe = (False, 12, 0, False)
     nav._stereo_at = 42.0
     moves.clear()
-    nav._control_tick(42.0)
+    _control_tick_with_pose(nav, 42.0)
     assert moves == [] and nav._last_step["reason"] == "start_unknown_scan"
 
 
@@ -5339,7 +5354,14 @@ def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, c
     f1_orig = ann_v["frontiers"][0]["goal_xy_m"]
     nav._kf_poses_snap = {k: (x + 1.5, y - 0.5, yaw) for k, (x, y, yaw) in nav._kf_poses_snap.items()}
     got_calls: list[tuple[float, float]] = []
-    nav.goto = lambda gx, gy: (got_calls.append((gx, gy)), {"ok": True, "goal_xy_m": [gx, gy]})[1]  # type: ignore[method-assign]
+
+    def record_frontier_goal(gx: float, gy: float, *, _goal_kind: str):
+        # 前沿导航必须保留来源，不能被普通定点移动的控制器接管。
+        assert _goal_kind == "frontier"
+        got_calls.append((gx, gy))
+        return {"ok": True, "goal_xy_m": [gx, gy]}
+
+    monkeypatch.setattr(nav, "goto", record_frontier_goal)
     r_bad = nav.goto_frontier("F99")
     assert r_bad["ok"] is False and r_bad["reason"] == "frontier_not_found"
     r_ok = nav.goto_frontier("1")
@@ -5616,7 +5638,9 @@ def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) ->
         cov_calls[0] += 1
         return orig_cov(res)
     monkeypatch.setattr(nav, "_update_coverage", _spy_cov)
-    monkeypatch.setattr(nav.mapper, "surface_grid", mock.Mock(side_effect=AssertionError("should skip sd_h")))
+    # 在线快照允许走建图器的轻量路径，不能为显示额外计算标准差。
+    surface = mock.Mock(wraps=nav.mapper.surface_grid)
+    monkeypatch.setattr(nav.mapper, "surface_grid", surface)
     def _wait_until(pred, timeout_s: float = 3.0) -> None:
         dl = time.monotonic() + timeout_s
         while not pred() and time.monotonic() < dl:
@@ -5648,6 +5672,7 @@ def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) ->
             th.join(timeout=3.0)
         assert len(rec_trails) == 4
         assert spy_at.call_count == 2  # 0.00 与 0.05，中间 2 条 <2cm 被跳过
+        assert surface.call_args_list == [mock.call(mean_only=True)] * 2
         assert nav._layer_snap is not None
         assert nav._layer_snap["surface"]["mean_h"].flags.writeable is False
         assert nav._layer_snap["bands"].flags.writeable is False
@@ -5711,6 +5736,9 @@ def test_no_landmark_zones_goto_relative_and_clamp(tmp_path: Path, capsys: pytes
     )
     lz = nav.list_zones(limit=6)
     assert lz["available"] is True and lz["zones"][0]["id"] == "origin"
+    assert nav._zone_choices["origin"]["anchor_kf"] == 5
+    assert any(z["anchor_kf"] == 10 for z in nav._zone_choices.values())
+    assert all("anchor_kf" not in z and "anchor_local" not in z for z in lz["zones"])
     assert all(z["thumb_kf"] is None for z in lz["zones"])  # 权威空集不回退伪造 thumb_kf
     # 切到有缩略图的 mem，再验证 grid_view(annotate=True) 带 zones
     nav._mem = SimpleNamespace(
@@ -6009,7 +6037,7 @@ def test_s12_avoid_clear_gate_obstacle_escape_and_clamp_reason(monkeypatch: pyte
     monkeypatch.setattr(type(nav.mapper), "__len__", lambda self: 2)
 
     def _set_stereo(dc: float = 2.5, dl: float = 2.0, dr: float = 2.0, near: bool = False, floor_ok: bool = True) -> None:
-        nav._stereo_at = clk[0]
+        nav._pose_at = nav._stereo_at = clk[0]
         nav._near = near
         nav._clearance = (dc, dl, dr)
         nav._floor_safe = (floor_ok, 120 if floor_ok else 0, 0, False)
@@ -7270,7 +7298,6 @@ def test_social_follow_companion_loop_hysteresis_facing_reacquire_and_act(
     import json
     import math
     import threading
-    import time
     from types import SimpleNamespace
     from backend.nav_grid import FREE, UNK, GridMeta, NavGrid
     from backend.nav_online import OnlineNavConfig, OnlineNavigator
@@ -7404,8 +7431,20 @@ def test_social_follow_companion_loop_hysteresis_facing_reacquire_and_act(
     players_state["visible"] = [{"id": "avatar:session:1", "tag": "Alice", "dist_m": 1.4, "bearing_deg": 5.0, "xy_m": [8.8, 2.0]}]
     pose_xy[:] = [7.4, 2.0]; pose_th[0] = 0.0
 
+    # 单独跑用例时，首次查询空间状态可能比一拍更久。等真实目标装入后才执行唯一一次控制。
+    goal_ready = threading.Event()
+    follow_player = nav.follow_player
+
+    def _follow_and_notify(*args, **kwargs):
+        result = follow_player(*args, **kwargs)
+        goal_ready.set()
+        return result
+
+    monkeypatch.setattr(nav, "follow_player", _follow_and_notify)
+
     def _tick_once_bg() -> None:
-        time.sleep(0.06)
+        if not goal_ready.wait(timeout=3.0):
+            return
         clk[0] = 118.0; nav._stereo_at = clk[0]
         nav._control_tick(clk[0])
 

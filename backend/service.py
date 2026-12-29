@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from collections import deque
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -30,6 +30,7 @@ from .adapters import (
 from .cognition import CognitionRuntime
 from .autonomy import AutonomyRuntime
 from .navigator import LocalNavigator
+from .openvr_source import OpenVRFrameSource
 from .vision import (
     cap_openmp_threads,
     preload_inference_runtime,
@@ -44,7 +45,6 @@ from .vision import (
     VisionObservation,
     VisionRuntime,
     VisionWorker,
-    WgcWindowFrameSource,
     WindowTrackedFrameSource,
 )
 from .world_state import WorldStateStore
@@ -57,10 +57,23 @@ from .ardy_bridge import (
     MotionContext,
     sanitize_inline_motion_prompt,
 )
-from .time_alignment import TimeAlignmentBuffer
 from .nav_memory import NavMemoryStore, config_from_plugin as nav_memory_config, world_dir_name
 from .nav_online import OnlineNavConfig, OnlineNavigator
 from .nav_prior import prior_meta
+from .locomotion import (
+    ArdyMotionSample,
+    LocomotionController,
+    LocomotionDecision,
+    LocomotionMode,
+    MotionFeedbackSample,
+    NavLocomotionSnapshot,
+    SchedulerHeadingSample,
+    VALID_LOCOMOTION_MODES,
+    max_safe_speed_for_distance,
+    stopping_distance_m,
+    vrc_axis_to_speed_mps as _loco_axis_to_speed_mps,
+    vrc_speed_mps_to_axis as _loco_speed_mps_to_axis,
+)
 from .blackboard import BodyBlackboard
 from .executive import EmbodiedExecutive, ExecutiveSettings
 
@@ -274,10 +287,12 @@ _ARDY_VEL_DRIVE_BRAKE_LEAD_S = 0.14
 _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS = 0.20
 _ARDY_VEL_DRIVE_PERIOD_S = 0.02
 _ARDY_VEL_DRIVE_AXIS_TTL_S = 0.12
-_ARDY_VEL_DRIVE_START_GRACE_S = 1.10
+# 起步等待宽限 3.50 s：覆盖首次 waypoints 编译 / GPU 瞬时抖动 / runaway seed 重试（~0.8–2.8 s），
+# 确保 ARDY 真正迈步才推摇杆（消灭站立平推滑冰）；若 motion-service 离线仍 0 ms 切回开环 OSC 防死锁。
+_ARDY_VEL_DRIVE_START_GRACE_S = 3.50
 _ARDY_VEL_DRIVE_FALLBACK_MAX_MPS = 1.00
-# 正常停步减速尾迹上限 1.35 s：覆盖 ~0.30 s GPU 推理尾段 + ~0.85 s 自然收脚步（双脚停稳即提前退出；急停 stop_movement 与近障仍 0 ms 硬清零）。
-_ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S = 1.35
+# 正常停步减速尾迹上限 1.65 s：覆盖 ~0.30 s GPU 推理尾段 + ~1.1 s 自然收脚步（双脚停稳即提前退出；急停 stop_movement 与近障仍 0 ms 硬清零）。
+_ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S = 1.65
 
 
 def vrc_axis_to_speed_mps(
@@ -320,6 +335,9 @@ class _LocomotionIntent:
     expires_at: float
     awaiting_walk_start: bool = False
     entered_walking: bool = False
+    navigation: bool = False
+    peak_fwd_mps: float = 0.0
+    peak_right_mps: float = 0.0
 
 
 @dataclass
@@ -332,6 +350,14 @@ class _DecelTail:
     max_fwd_mps: float
     max_right_mps: float
     low_vel_since: float = 0.0
+    navigation: bool = False
+    path_chase: bool = False
+    late_ramped: bool = False
+    last_out_fwd_mps: float = 0.0
+    last_out_right_mps: float = 0.0
+    remaining_budget_m: float | None = None
+    consumed_m: float = 0.0
+    last_step_t: float = 0.0
 
 
 class _DryRunDatagramTransport:
@@ -413,6 +439,7 @@ class BackendService:
         # 为已配置的来源保留工厂，使视觉停止/启动接口可以销毁并重新创建句柄。
         # 注入的来源只保证一个生命周期；测试或旁路进程可显式提供工厂来重复创建。
         self._vision_source_factory = vision_source_factory
+        self._mirror_lock = threading.RLock()
         self._vision_source_external = vision_source is not None and vision_source_factory is None
         self._vision_stop_reason = "not_configured"
         if vision_source is None:
@@ -507,6 +534,7 @@ class BackendService:
             main_llm_min_interval_s=self.config.vision.semantic_main_llm_min_interval_s,
             observation_callback=self._on_vision_observation,
             detect_interval_s=effective_detector_interval_ms / 1000.0,
+            cpu_detect_interval_s=self.config.vision.detector_interval_ms / 1000.0,
             frame_cache_interval_s=self.config.vision.frame_cache_interval_s,
             frame_cache_max_width=self.config.vision.frame_max_width,
             frame_cache_quality=self.config.vision.frame_jpeg_quality,
@@ -551,6 +579,22 @@ class BackendService:
         self._vel_drive_last_axes: tuple[float, float] = (0.0, 0.0)
         self._vel_drive_last_ardy_vel: tuple[float, float] = (0.0, 0.0)
         self._vel_drive_nonzero_since: float = 0.0
+        self._navmesh_safety_fault: str | None = None
+        self._last_explicit_zero_vel_perf: float | None = None
+        self._unified_nav_snapshot: NavLocomotionSnapshot | None = None
+        self._unified_last_turn_sent_deg: float = 0.0
+        self._unified_in_hard_stop: bool = False
+        self._unified_last_regime_key: tuple[int, str, bool, bool] | None = None
+        self._stop_cal_pending: tuple[str, float, list[tuple[float, float]]] | None = None
+        _raw_loco_mode = str(os.getenv("VRC_NAVMESH_LOCOMOTION_MODE") or "unified").strip().lower()
+        _init_loco_mode: LocomotionMode = (
+            _raw_loco_mode if _raw_loco_mode in VALID_LOCOMOTION_MODES else "unified"  # type: ignore[assignment]
+        )
+        self._locomotion_controller = LocomotionController(
+            mode=_init_loco_mode,
+            vrc_fwd_max_mps=self._vrc_fwd_max_mps,
+            vrc_right_max_mps=self._vrc_right_max_mps,
+        )
         self._locomotion_cmd_started_mono: float = 0.0
         self._prev_osc_vfwd: float = 0.0
         self._prev_osc_vright: float = 0.0
@@ -567,9 +611,13 @@ class BackendService:
         self._turn_prewarm: tuple[float, float] | None = None
         self._nav_turn_rate_rps: float = 0.0
         self._nav_turn_last_mono: float = 0.0
+        self._nav_turn_wait_since: float = 0.0
+        self._nav_turn_zero_omega_since: float = 0.0
         self._nav_curve_yaw_rps: float = 0.0
         self._nav_curve_last_mono: float = 0.0
         self._locomotion_stop_gen: int = 0
+        self._expression_generation: int | None = None
+        self._expression_block: str | None = None
         self._locomotion_stop_event = threading.Event()
         self._idle_source: CompositeIdleSource | None = None
         self.host_vmc: HostVmcController | None = None
@@ -605,6 +653,7 @@ class BackendService:
         # 导航器是本地有界控制环，刻意与 LLM 和视觉 worker 分离；只有观察到
         # 新鲜且可见的目标后，才发送短时 AnyaDance 轴更新。
         self.navigator = LocalNavigator(
+            wander_guard=lambda: self.navmesh.wander_block_reason(),
             world_provider=lambda: self.vision.snapshot(),
             goal_provider=lambda: self.autonomy.snapshot(),
             send_axes=self._navigator_send_axes,
@@ -615,9 +664,6 @@ class BackendService:
             complete_goal=self._navigator_complete_goal,
             turn_retarget_supported=True,
         )
-        # 光流按 WGC 帧时刻取对齐后的 OSC 速度；只保留有界样本。
-        self.time_alignment = TimeAlignmentBuffer()
-        self._last_osc_alignment_timestamp: float | None = None
         # navmesh 持久记忆：按世界分区；上次没正常结束的会话在这里标成 interrupted。
         self.navmesh_memory = NavMemoryStore(
             Path(os.getenv("VRC_NAVMESH_MEMORY_DIR") or (self.state_dir / "navmesh_memory")),
@@ -633,7 +679,7 @@ class BackendService:
             vertical_history=self._navmesh_vertical_history,
             param_history=self._navmesh_param_history,
             avatar_snapshot=self._navmesh_avatar_snapshot,
-            send_move=lambda forward, ms: self.set_locomotion(forward, 0.0, ms),
+            send_move=lambda forward, ms: self.set_locomotion(forward, 0.0, ms, navigation=True),
             send_turn=self._navigator_send_turn,
             stop_motion=self.stop_movement,
             soft_stop_motion=self.soft_stop_locomotion,
@@ -647,6 +693,12 @@ class BackendService:
         # 供语义建图剔除视野内动态玩家，以及社交跟随 10 Hz 读取实时玩家 3D 方位
         self.navmesh._person_bboxes_fn = self._visible_person_bboxes_norm
         self.navmesh._players_provider = self._collect_players_context
+        self.navmesh._awaiting_walk_start_fn = self._ardy_awaiting_walk_start
+        self.navmesh._unified_control_cb = self._on_navmesh_control_snapshot
+        self.navmesh._motion_feedback_fn = self._navmesh_motion_feedback_and_axes_zero
+        self.navmesh._vrc_fwd_max_mps_fn = lambda: self._vrc_fwd_max_mps
+        self.navmesh.share_vision = isinstance(vision_source, OpenVRFrameSource)
+        self.navmesh.before_sensors_open = self._release_left_eye
         # 串行化 navmesh_start 与 world_model_set_world（锁序：_navmesh_world_lock →
         # navmesh.life_lock → world_model._lock），避免判完未运行就并发启动的竞态。
         self._navmesh_world_lock = threading.Lock()
@@ -674,52 +726,6 @@ class BackendService:
             logger=self.logger,
         )
 
-    def _sync_osc_alignment_samples(self) -> None:
-        """把 OSC 接收线程产生的新速度样本复制到视觉对齐缓冲。"""
-        if self.osc is None:
-            return
-        try:
-            samples = self.osc.motion_history()
-        except Exception:
-            return
-        for sample in samples:
-            try:
-                timestamp = float(sample.get("timestamp"))
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if (self._last_osc_alignment_timestamp is not None
-                    and timestamp <= self._last_osc_alignment_timestamp):
-                continue
-            # VelocityX/Z 是变化驱动参数，不能用相隔很久的两条轴拼成一个“当前”
-            # 速度。两轴没有在同一小窗口内到达时，宁可让当前 WGC 帧得到 unknown。
-            try:
-                x_at = float(sample.get("velocity_x_timestamp", timestamp))
-                z_at = float(sample.get("velocity_z_timestamp", timestamp))
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if abs(x_at - z_at) > self.time_alignment.max_gap_s:
-                continue
-            if self.time_alignment.add_motion(
-                timestamp, sample.get("velocity_x"), sample.get("velocity_z")
-            ):
-                self._last_osc_alignment_timestamp = timestamp
-
-    def _vision_motion_feedback(self, captured_at: float | None = None) -> Mapping[str, Any]:
-        """给光流使用与当前 WGC 帧配对的 OSC 速度；不给时刻时读最新值。"""
-        self._sync_osc_alignment_samples()
-        if captured_at is None:
-            if self.osc is None:
-                return {"available": False, "reason": "osc_unavailable"}
-            try:
-                return self.osc.motion_feedback()
-            except Exception:
-                return {"available": False, "reason": "osc_feedback_error"}
-        result = self.time_alignment.sample_motion(captured_at)
-        # 保留可读的 OSC 缺失原因，同时明确这不是静止速度。
-        if not result.get("available") and self.osc is None:
-            result["reason"] = "osc_unavailable"
-        return result
-
     # ---- 在线增量 navmesh（航位推算 + 镜像双目）----
     def _navmesh_motion_history(self) -> list[dict[str, Any]]:
         osc = self.osc
@@ -741,6 +747,15 @@ class BackendService:
         # query=True：缓存没收到眼高时现问 VRChat OSCQuery —— world_scale 要按它换算。
         return {} if fn is None else fn(query=True)
 
+    def _ardy_awaiting_walk_start(self) -> bool:
+        """当前是否正等待 ARDY 生成首段 walking 动作（尚未向 VRChat 推杆），供导航碰壁检测暂停计次。"""
+        with self._vel_drive_lock:
+            if self._unified_nav_snapshot is not None:
+                # 统一控制器没有旧版 intent。片段失效或尚未起步时没有推杆，静止不代表顶到了墙。
+                return self._vel_drive_last_axes == (0.0, 0.0)
+            intent = self._locomotion_intent
+            return bool(intent is not None and intent.awaiting_walk_start)
+
     def _navmesh_drive_block(self) -> str | None:
         """None = 可以驾驶；否则是不能动的原因。与自主目标互斥。"""
         if not self._started or self.osc is None or self.scheduler is None:
@@ -758,16 +773,81 @@ class BackendService:
         status = self.navmesh.status()
         vl = getattr(self, "vrchat_log", None)
         status["vrchat_log"] = vl.status() if vl is not None else {"active": False}
+        ctrl = getattr(self, "_locomotion_controller", None)
+        if ctrl is not None:
+            loco_st = ctrl.snapshot_status()
+            loco_st["safety_fault"] = getattr(self, "_navmesh_safety_fault", None)
+            status["locomotion"] = loco_st
         if include_grid:
             view = self.navmesh.grid_view(layer, annotate=True) if annotate else self.navmesh.grid_view(layer)
             status["grid_png_base64"] = None if view is None else view.pop("png_base64")
             status["grid_meta"] = view
         return status
 
+    def navmesh_locomotion_status(self) -> dict[str, Any]:
+        """返回导航运动控制器当前模式、统计、安全故障和影子对比摘要。"""
+        ctrl = self._locomotion_controller
+        st = ctrl.snapshot_status()
+        st["safety_fault"] = self._navmesh_safety_fault
+        return st
+
+    def set_navmesh_locomotion_mode(self, mode: str) -> dict[str, Any]:
+        """单一导航模式开关（legacy / shadow / unified）；仅允许在静止无目标时切换。"""
+        norm = str(mode or "").strip().lower()
+        if norm not in VALID_LOCOMOTION_MODES:
+            return {"ok": False, "reason": f"invalid_mode:{mode}", "mode": self._locomotion_controller.mode}
+        with self._vel_drive_lock:
+            axes_idle = (
+                abs(self._vel_drive_last_axes[0]) <= 1e-4
+                and abs(self._vel_drive_last_axes[1]) <= 1e-4
+                and self._locomotion_intent is None
+                and self._locomotion_decel_tail is None
+            )
+        nav = getattr(self, "navmesh", None)
+        nav_mode = "idle"
+        if nav is not None:
+            sess = getattr(nav, "session", None)
+            if sess is not None:
+                nav_mode = str(getattr(sess, "mode", "idle") or "idle")
+        has_goal = nav_mode not in ("idle", "done")
+        with self._vel_drive_lock:
+            ok, reason = self._locomotion_controller.set_mode(
+                norm,  # type: ignore[arg-type]
+                is_stationary=axes_idle,
+                has_active_goal=has_goal,
+            )
+            if ok:
+                self._unified_nav_snapshot = None
+                self._unified_in_hard_stop = False
+                self._unified_last_regime_key = None
+        return {"ok": ok, "reason": reason, "mode": self._locomotion_controller.mode}
+
+    def rollback_navmesh_locomotion(self) -> dict[str, Any]:
+        """故障回退：立刻清轴、撤销目标、丢弃旧动作段并切回含 P0 修复的 legacy，不重置地图。"""
+        self.stop_movement()
+        nav = getattr(self, "navmesh", None)
+        if nav is not None and callable(getattr(nav, "cancel", None)):
+            try:
+                nav.cancel(soft=False)
+            except TypeError:
+                nav.cancel()
+        with self._vel_drive_lock:
+            self._unified_nav_snapshot = None
+            self._unified_in_hard_stop = False
+            self._unified_last_regime_key = None
+            self._locomotion_controller.set_mode("legacy", force_rollback=True)
+        return {"ok": True, "mode": self._locomotion_controller.mode}
+
     def navmesh_coverage(self) -> dict[str, Any]:
         """覆盖俯视快照：伴生覆盖网格（观测计数/近看质量）+ 洞分类 + 诚实进度指标。只读。"""
         view = self.navmesh.coverage_view()
         return view if view is not None else {"available": False, "reason": "no_map_yet"}
+
+    def _release_left_eye(self) -> None:
+        # 也覆盖导航内部的故障恢复、身高变化等自动重启。
+        with self._mirror_lock:
+            if isinstance(self._vision_source, OpenVRFrameSource):
+                self._vision_source.release_solo()
 
     def navmesh_start(self, record: bool = False, record_images: bool = False,
                       semantic: bool | None = None) -> dict[str, Any]:
@@ -776,6 +856,10 @@ class BackendService:
                 return {**self.navmesh.status(), "ok": False, "reason": "backend_not_started"}
             res = self.navmesh.start(record=record, record_images=record_images, semantic=semantic)
             return {"ok": True, **res}
+
+    def navmesh_set_dashboard_auto_close(self, enabled: bool) -> dict[str, Any]:
+        self.navmesh.dashboard_auto_close.set_enabled(enabled)
+        return {"ok": True, **self.navmesh.dashboard_auto_close.status()}
 
     def navmesh_las2_restart(self, force: bool = False) -> dict[str, Any]:
         """关闭旧 LAS2 子进程并在后台重新预热；navmesh 运行中时暂跑 SGBM，就绪后自动热切回 LAS2。"""
@@ -1268,14 +1352,10 @@ class BackendService:
             except Exception:  # noqa: BLE001
                 bgr = None
         if bgr is None:
-            hist = getattr(self.navmesh, "_policy_hist", None)
-            if hist:
-                try:
-                    _ts, rgb = hist[-1]
-                    if isinstance(rgb, np.ndarray) and rgb.ndim == 3:
-                        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                except Exception:  # noqa: BLE001
-                    bgr = None
+            # 不能用未经场景校验的历史帧绕过遮挡或过期检查。
+            sample = self.navmesh.vision_sample() if self.navmesh.running else None
+            if sample is not None and 0 <= time.perf_counter() - sample[0] <= limit_ms / 1000:
+                bgr = cv2.cvtColor(sample[1], cv2.COLOR_RGB2BGR)
         if bgr is None:
             return {"ok": False, "available": False, "reason": "no_recent_frame"}
         players = self._collect_players_context(include_bbox=True).get("visible") or []
@@ -1900,11 +1980,7 @@ class BackendService:
             interval_s=self.config.vision.interval_ms / 1000.0,
             queue_size=self.config.vision.queue_size,
             capture_only=not backend_available,
-            # 光流只需要读取现有 OSC/scheduler 状态，不向控制线程反向发送命令。
-            # provider 在 worker 真正启动后才调用，此时 scheduler/OSC 已完成初始化。
-            motion_provider=self._vision_motion_feedback,
-            turning_provider=self._navigator_turn_state,
-            # 显式传，不依赖默认值：captured_at 要与 OSC 样本时间戳相减，必须同域。
+            # 保持采集时刻与视觉缓存的时钟一致。
             clock=self.vision._clock,
         )
 
@@ -1923,13 +1999,8 @@ class BackendService:
         if not vision.enabled or vision.source == "external" or vision.capture == "external":
             return None
 
-        if vision.capture == "wgc" or vision.source == "wgc":
-            # 按窗口捕获：不经桌面合成，因此既不需要窗口矩形，也不需要
-            # WindowTrackedFrameSource 那层 TTL 重解析——窗口被拖动或改分辨率时
-            # 捕获项自己跟着走。没有 window_title 就无从捕获，直接放弃。
-            if not vision.window_title:
-                return None
-            return WgcWindowFrameSource(title=vision.window_title)
+        if vision.capture == "openvr" or vision.source == "openvr":
+            return OpenVRFrameSource(lambda: self.navmesh, self._mirror_lock)
 
         if vision.capture == "mss" or vision.source == "mss":
             def build(region: Mapping[str, int] | None) -> FrameSource:
@@ -2106,6 +2177,8 @@ class BackendService:
                     self.config.profile,
                     self.config.safety,
                     context_provider=self._ardy_motion_context,
+                    path_limit=self.navmesh.expression_path_limit,
+                    world_scale_provider=self._ardy_world_scale,
                     logger=self.logger,
                 )
                 if ardy_enabled:
@@ -3717,7 +3790,8 @@ class BackendService:
             result["precondition_check"] = precondition_check
         return finish(result)
 
-    def snapshot(self) -> dict[str, Any]:
+    def _body_and_driver_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """完整状态和身体自知都要检查驱动冲突，避免轻量查询漏掉撤销授权。"""
         scheduler = self.scheduler
         body = scheduler.snapshot() if scheduler else {
             "state": "shutdown",
@@ -3728,6 +3802,10 @@ class BackendService:
         }
         driver_log = self.driver_log.snapshot() if self.driver_log else {"enabled": False}
         self._apply_driver_sender_conflict(body, driver_log)
+        return body, driver_log
+
+    def snapshot(self) -> dict[str, Any]:
+        body, driver_log = self._body_and_driver_snapshot()
         return {
             "body": body,
             "vrchat_osc": self.osc.snapshot() if self.osc else {"enabled": False},
@@ -3782,7 +3860,9 @@ class BackendService:
             return result
 
     def awareness(self) -> dict[str, Any]:
-        body = self.snapshot()["body"]
+        body, _ = self._body_and_driver_snapshot()
+        # 原来的完整快照会在授权到期时释放输入，即使没有其他 UDP 发送者也要检查。
+        self.autonomy.snapshot()
         awareness = dict(body.get("awareness") or {})
         awareness["vrchat_osc"] = self.osc.awareness() if self.osc else {"enabled": False}
         return awareness
@@ -4084,26 +4164,90 @@ class BackendService:
         wake_ardy_turn = False
         if ardy_active and not has_move and abs(float(delta_deg)) >= 1.5:
             # NavMesh 以 10 Hz 发小步 correction_deg；若不限速，scheduler 默认 360°/s 会在 25 ms 内
-            # 抽搐转完、随后僵停 75 ms，且因残角 < pre_stop_deg 导致 ARDY 始终收 0 转速脚底打滑。
-            # 这里按 10 Hz 连续步频限速并把真实角速度喂给 ARDY，实现平滑迈步转身。
+            # 抽搐转完、随后僵停 75 ms；这里按 10 Hz 步频留 5% 裕量平滑填满 100 ms 周期，
+            # 并把 1:1 对应的真实角速度喂给 ARDY（与 scheduler 无 18° 压速的 correction_deg 转速严格一致）。
             inst_dps = abs(float(delta_deg)) * 10.0
-            smooth_dps = round(max(65.0, min(140.0, inst_dps * 1.15)), 1)
+            smooth_dps = round(max(30.0, min(72.0, inst_dps * 1.05)), 1)
             turn_payload["speed_dps"] = smooth_dps
             now_t = time.monotonic()
             prev_rate = float(getattr(self, "_nav_turn_rate_rps", 0.0) or 0.0)
             prev_at = float(getattr(self, "_nav_turn_last_mono", 0.0) or 0.0)
             new_rate = math.copysign(
-                min(2.1, max(0.85, math.radians(max(inst_dps, 50.0)))),
+                min(1.15, max(0.60, math.radians(inst_dps))),
                 float(delta_deg),
             )
             wake_ardy_turn = (now_t - prev_at) > 0.25 or (prev_rate * new_rate) <= 0.0
             self._nav_turn_rate_rps = new_rate
             self._nav_turn_last_mono = now_t
-        elif ardy_active and has_move and abs(float(delta_deg)) >= 1.0:
-            # 行进中弯道转向：向 ARDY 喂轻柔弯道角速度，避免 HMD 侧拐而双腿死走直线导致步态扭曲。
-            inst_dps = abs(float(delta_deg)) * 10.0
-            self._nav_curve_yaw_rps = math.copysign(min(0.85, math.radians(inst_dps)), float(delta_deg))
-            self._nav_curve_last_mono = time.monotonic()
+            # 原地大角度转向起步同步闸门（与行走 awaiting_walk_start 对称）：
+            # 若 ARDY 仍在播放静止 idle、尚未切入 turning，先立刻唤醒 ARDY 并暂缓向 scheduler 发送旋转，
+            # 最多等待 0.85 s 宽限，避免在静止待机段里像雕塑一样在转盘上硬转完前 60-90°。
+            if abs(float(delta_deg)) >= 3.0:
+                sample_fn = getattr(ardy, "sample_root_velocity", None)
+                if callable(sample_fn):
+                    try:
+                        _, _, ardy_regime, ardy_ok = sample_fn(lead_s=0.0)
+                    except Exception:
+                        ardy_regime, ardy_ok = "turning", False
+                    if ardy_ok and ardy_regime == "turning":
+                        self._nav_turn_wait_since = 0.0
+                        # 1:1 ARDY 偏航速度闭环反驱（与行走 vel_drive 对称）：
+                        # 用 ARDY 本拍 [t, t+105ms] 真实根偏航增量精确驱动 BodyScheduler，
+                        # 使支撑脚在世界系零滑动、双脚落稳换重心或拍手后自然放手起转期零地板空转；
+                        # 停顿超 1.45 s 自动温和兜底防死锁。
+                        yaw_delta_fn = getattr(ardy, "sample_root_yaw_delta", None)
+                        if callable(yaw_delta_fn):
+                            try:
+                                dy_rad, dy_regime, dy_ok = yaw_delta_fn(window_s=0.105, lead_s=0.0)
+                            except Exception:
+                                dy_rad, dy_regime, dy_ok = 0.0, "idle", False
+                            if dy_ok and dy_regime == "turning":
+                                req_sign = 1.0 if float(delta_deg) > 0.0 else -1.0
+                                same_dir_deg = math.degrees(dy_rad) * req_sign
+                                if same_dir_deg >= 0.6:
+                                    self._nav_turn_zero_omega_since = 0.0
+                                    step_mag = min(11.5, same_dir_deg)
+                                    turn_payload["correction_deg"] = req_sign * step_mag
+                                    turn_payload["speed_dps"] = round(max(12.0, min(120.0, step_mag / 0.10)), 1)
+                                else:
+                                    zero_since = float(getattr(self, "_nav_turn_zero_omega_since", 0.0) or 0.0)
+                                    if zero_since <= 0.0:
+                                        zero_since = now_t
+                                        self._nav_turn_zero_omega_since = zero_since
+                                    if (now_t - zero_since) < 1.45:
+                                        return True
+                                    turn_payload["speed_dps"] = min(55.0, smooth_dps)
+                    elif ardy_ok:
+                        self._nav_turn_zero_omega_since = 0.0
+                        wait_since = float(getattr(self, "_nav_turn_wait_since", 0.0) or 0.0)
+                        if wake_ardy_turn or wait_since <= 0.0:
+                            wait_since = now_t
+                            self._nav_turn_wait_since = wait_since
+                        if wake_ardy_turn:
+                            notify_fn = getattr(ardy, "notify_context_changed", None)
+                            if callable(notify_fn):
+                                notify_fn()
+                        if (now_t - wait_since) < 0.85:
+                            return True
+        elif ardy_active and has_move:
+            chase_fn = getattr(ardy, "is_path_chase_active", None)
+            if callable(chase_fn):
+                try:
+                    if bool(chase_fn()):
+                        # 路径追目标模式：ARDY 正沿 NavMesh 真实弯道走，并通过帧同步 yaw_handoff_rad
+                        # 1:1 驱动 BodyScheduler._yaw_rad，绝不再叠加开环 turn_rate 造成双倍转向拧脚。
+                        return True
+                except Exception:
+                    pass
+            if abs(float(delta_deg)) >= 1.5:
+                # 行进中弯道转向：仅对 >=15°/s 的明显弯道喂轻柔角速度（上限 0.35 rad/s），
+                # 既保留轻柔过弯感，又避免 49°/s 急弯路点与 Playspace 旋转叠加导致大外八拧脚并破坏直走步态保护。
+                inst_dps = abs(float(delta_deg)) * 10.0
+                self._nav_curve_yaw_rps = math.copysign(min(0.35, math.radians(inst_dps) * 0.55), float(delta_deg))
+                self._nav_curve_last_mono = time.monotonic()
+            if self._ardy_awaiting_walk_start():
+                # 起步等待 ARDY 生成首段 walking 期间角色仍静止在原地，保留弯道角速度提示但暂缓向调度器发转盘旋转。
+                return True
         result = scheduler.submit("turn", turn_payload)
         accepted = bool(result.get("accepted"))
         if accepted and wake_ardy_turn and ardy is not None:
@@ -4276,13 +4420,14 @@ class BackendService:
                 return False
         return True
 
-    def _anticipate_locomotion_start(self, vertical: float, horizontal: float) -> bool:
+    def _anticipate_locomotion_start(self, vertical: float, horizontal: float, *, navigation: bool = False) -> bool:
         """在发送首个移动 OSC 包前提前唤醒 ARDY 生成真实第一步，最多等待 _locomotion_start_anticipation_ms。
 
-        返回 True 表示正常完成预热可继续下发移动轴；返回 False 表示等待期间收到 stop_movement，
+        返回 True 表示正常完成预热可继续下发移动轴；返回 False 表示等待期间收到急停或导航取消，
         必须放弃下发以防“停后漏走”。若 ARDY 提前切出待机状态也会立即提前结束等待。
         """
         stop_gen = self._locomotion_stop_gen
+        wait_cancel = getattr(self.navmesh, "wait_for_cancel", None) if navigation else None
         self._locomotion_stop_event.clear()
         self._last_locomotion_stop_mono = 0.0
         now = time.monotonic()
@@ -4305,7 +4450,12 @@ class BackendService:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 return True
-            self._locomotion_stop_event.wait(timeout=min(0.025, remaining))
+            timeout = min(0.025, remaining)
+            if wait_cancel is None:
+                self._locomotion_stop_event.wait(timeout)
+            elif wait_cancel(timeout):
+                self._locomotion_prewarm = None
+                return False
 
     def _ardy_vel_drive_active(self) -> bool:
         """Return True iff ARDY 瞬时根速度闭环驱动 VRChat 线性摇杆的条件满足。"""
@@ -4328,8 +4478,18 @@ class BackendService:
         """清空 ARDY 根速度闭环驱动意图与减速尾迹；急停路径在锁内串行化防止旧包覆盖归零。"""
         with self._vel_drive_lock:
             self._locomotion_stop_gen += 1
+            if self._expression_generation is not None and self.ardy is not None:
+                self.ardy.cancel_expression_travel(self._expression_generation)
+            self._expression_generation = None
             self._locomotion_intent = None
             self._locomotion_decel_tail = None
+            self._unified_nav_snapshot = None
+            self._unified_in_hard_stop = False
+            self._unified_last_regime_key = None
+            self._stop_cal_pending = None
+            ctrl = getattr(self, "_locomotion_controller", None)
+            if ctrl is not None:
+                ctrl.reset_goal_state()
             self._vel_drive_last_axes = (0.0, 0.0)
             self._vel_drive_last_ardy_vel = (0.0, 0.0)
             self._vel_drive_nonzero_since = 0.0
@@ -4375,6 +4535,575 @@ class BackendService:
             self._vel_drive_wakeup.wait(timeout=timeout)
             self._vel_drive_wakeup.clear()
 
+    def _expression_velocity(self, generation: int) -> tuple[float, float, str | None]:
+        """取表演溢出的根速度，地图检查在轴锁外完成，写轴前再核对代次。"""
+        try:
+            sample = self.ardy.sample_expression_velocity(generation)
+            if sample is None:
+                return 0.0, 0.0, "finished"
+            fwd, right = sample
+            speed = math.hypot(fwd, right)
+            if not math.isfinite(speed):
+                return 0.0, 0.0, "invalid_velocity"
+            if speed < 0.10:
+                return 0.0, 0.0, None
+            scale = min(1.0, 1.6 / speed)
+            fwd, right = fwd * scale, right * scale
+            block = self.navmesh.expression_motion_block(fwd, right)
+            if block:
+                return 0.0, 0.0, block
+            return fwd, right, None
+        except Exception:
+            return 0.0, 0.0, "expression_check_failed"
+
+    def _sample_motion_feedback_perf(self, now_perf: float | None = None) -> MotionFeedbackSample:
+        """读取 VRChat OSC 实测速度/触地反馈，并将时间戳在边界换算到 perf_counter 域。"""
+        now_p = time.perf_counter() if now_perf is None else float(now_perf)
+        osc = getattr(self, "osc", None)
+        if osc is None:
+            return MotionFeedbackSample(available=False, reason="osc_unavailable")
+        try:
+            fb = osc.motion_feedback(max_age_ms=350)
+        except TypeError:
+            try:
+                fb = osc.motion_feedback()
+            except Exception:
+                return MotionFeedbackSample(available=False, reason="feedback_read_error")
+        except Exception:
+            return MotionFeedbackSample(available=False, reason="feedback_read_error")
+        if not isinstance(fb, Mapping):
+            return MotionFeedbackSample(available=False, reason="feedback_invalid")
+
+        avail = bool(fb.get("available"))
+        h_spd = fb.get("horizontal_speed_mps")
+        v_spd = fb.get("vertical_speed_mps")
+        vx = fb.get("velocity_x")
+        vz = fb.get("velocity_z")
+        grounded = fb.get("grounded") if isinstance(fb.get("grounded"), bool) else None
+        h_spd_f = float(h_spd) if isinstance(h_spd, (int, float)) and math.isfinite(float(h_spd)) else None
+        if avail and h_spd_f is not None and h_spd_f < 0.08:
+            val_age_ms = fb.get("value_age_ms")
+            age_s = (
+                max(0.0, float(val_age_ms) / 1000.0)
+                if isinstance(val_age_ms, (int, float)) and math.isfinite(float(val_age_ms))
+                else 0.0
+            )
+            self._last_explicit_zero_vel_perf = now_p - age_s
+        elif not avail and fb.get("reason") == "velocity_feedback_quiet":
+            # 若变化驱动的 OSC 已静默，检查 motion_history 最后一条样本是否为显式零速，
+            # 并将 monotonic 时间戳在边界换算为 perf_counter（不跨时钟直接相减）。
+            hist_fn = getattr(osc, "motion_history", None)
+            if callable(hist_fn):
+                try:
+                    hist = hist_fn(limit=8)
+                except Exception:
+                    hist = ()
+                if hist:
+                    last_item = hist[-1]
+                    if isinstance(last_item, Mapping):
+                        lvx = float(last_item.get("velocity_x") or 0.0)
+                        lvz = float(last_item.get("velocity_z") or 0.0)
+                        if math.hypot(lvx, lvz) < 0.08:
+                            ts_osc = last_item.get("timestamp")
+                            if isinstance(ts_osc, (int, float)) and math.isfinite(float(ts_osc)):
+                                # VrchatOscBridge._clock 默认 time.perf_counter（测试中可注入假钟），
+                                # 用同一时钟源求年龄后再换算到 perf_counter，杜绝跨时钟域相减。
+                                osc_clock = getattr(osc, "_clock", None)
+                                osc_now = float(osc_clock()) if callable(osc_clock) else time.perf_counter()
+                                osc_age = max(0.0, osc_now - float(ts_osc))
+                                est_zero_p = now_p - osc_age
+                                if (
+                                    self._last_explicit_zero_vel_perf is None
+                                    or est_zero_p > self._last_explicit_zero_vel_perf
+                                ):
+                                    self._last_explicit_zero_vel_perf = est_zero_p
+
+        return MotionFeedbackSample(
+            available=avail,
+            reason=str(fb.get("reason")) if fb.get("reason") is not None else None,
+            horizontal_feedback_confirmed=bool(fb.get("horizontal_feedback_confirmed", False)),
+            horizontal_speed_mps=h_spd_f,
+            vertical_speed_mps=float(v_spd) if isinstance(v_spd, (int, float)) and math.isfinite(float(v_spd)) else None,
+            velocity_x=float(vx) if isinstance(vx, (int, float)) and math.isfinite(float(vx)) else None,
+            velocity_z=float(vz) if isinstance(vz, (int, float)) and math.isfinite(float(vz)) else None,
+            grounded=grounded,
+            last_explicit_zero_vel_at_s=self._last_explicit_zero_vel_perf,
+        )
+
+    def _navmesh_motion_feedback_and_axes_zero(self) -> tuple[MotionFeedbackSample, bool]:
+        """供 OnlineNavigator 两阶段到达确认读取实测速度反馈与当前摇杆是否归零。"""
+        fb = self._sample_motion_feedback_perf()
+        with self._vel_drive_lock:
+            ax_v, ax_h = self._vel_drive_last_axes
+            axes_zero = (
+                abs(ax_v) <= 1e-4
+                and abs(ax_h) <= 1e-4
+                and self._locomotion_intent is None
+                and self._locomotion_decel_tail is None
+            )
+        return fb, axes_zero
+
+    def _sample_ardy_motion_proposal(
+        self,
+        *,
+        lead_s: float = _ARDY_VEL_DRIVE_LEAD_S,
+        turn_horizon_s: float = 0.60,
+    ) -> ArdyMotionSample:
+        bridge = getattr(self, "ardy", None)
+        if bridge is None:
+            return ArdyMotionSample(active=False)
+        # 只有没有安装或明确关闭 ARDY 才允许直接使用导航速度。推理延迟、播放过期和
+        # 采样失败时仍由 ARDY 持有动作来源，不能在没有配套步态时突然推到巡航速度。
+        try:
+            if not bridge.is_active():
+                enabled = getattr(bridge, "is_enabled", None)
+                if callable(enabled) and not enabled():
+                    return ArdyMotionSample(active=False)
+                return ArdyMotionSample(active=True, regime="unavailable", chunk_valid=False)
+            vf, vr, regime, ok = bridge.sample_root_velocity(lead_s=lead_s)
+            if not ok or not (math.isfinite(vf) and math.isfinite(vr)):
+                return ArdyMotionSample(active=True, regime=str(regime or "stale"), chunk_valid=False)
+        except Exception:
+            return ArdyMotionSample(active=True, regime="sample_error", chunk_valid=False)
+        yaw_delta = 0.0
+        yaw_fn = getattr(bridge, "sample_root_yaw_delta", None)
+        if callable(yaw_fn):
+            try:
+                yd, _yr, yok = yaw_fn(window_s=0.10, lead_s=0.0)
+                if yok:
+                    yaw_delta = float(yd)
+            except Exception:
+                yaw_delta = 0.0
+        upcoming_yaw = 0.0
+        has_gen_turn = False
+        up_fn = getattr(bridge, "sample_upcoming_turn_yaw", None)
+        if callable(up_fn):
+            try:
+                upcoming_yaw, has_gen_turn = up_fn(horizon_s=max(0.05, float(turn_horizon_s)))
+            except Exception:
+                upcoming_yaw, has_gen_turn = 0.0, False
+        path_chase = False
+        pc_fn = getattr(bridge, "is_path_chase_active", None)
+        if callable(pc_fn):
+            try:
+                path_chase = bool(pc_fn())
+            except Exception:
+                path_chase = False
+        goal_app = False
+        ga_fn = getattr(bridge, "is_goal_approach_active", None)
+        if callable(ga_fn):
+            try:
+                goal_app = bool(ga_fn())
+            except Exception:
+                goal_app = False
+        braking_or_walk = False
+        bw_fn = getattr(bridge, "is_braking_or_walking", None)
+        if callable(bw_fn):
+            try:
+                braking_or_walk = bool(bw_fn())
+            except Exception:
+                braking_or_walk = False
+        chunk_goal_id = 0
+        chunk_path_id = 0
+        chunk_valid = True
+        meta_fn = getattr(bridge, "active_chunk_meta", None)
+        if callable(meta_fn):
+            try:
+                meta = meta_fn()
+                if isinstance(meta, Mapping):
+                    chunk_goal_id = int(meta.get("goal_id") or 0)
+                    chunk_path_id = int(meta.get("path_id") or 0)
+                    chunk_valid = bool(meta.get("valid", True))
+            except Exception:
+                chunk_valid = False
+        try:
+            idle_fn = getattr(bridge, "is_standing_idle", None)
+            awaiting_start = bool(callable(idle_fn) and idle_fn())
+        except Exception:
+            return ArdyMotionSample(active=True, regime="sample_error", chunk_valid=False)
+        return ArdyMotionSample(
+            active=True,
+            regime=str(regime or "idle"),
+            v_fwd_mps=float(vf),
+            v_right_mps=float(vr),
+            yaw_delta_rad=yaw_delta,
+            upcoming_yaw_rad=float(upcoming_yaw),
+            has_generated_turn_chunk=bool(has_gen_turn),
+            path_chase_active=path_chase,
+            goal_approach_active=goal_app,
+            is_braking_or_walking=braking_or_walk,
+            chunk_goal_id=chunk_goal_id,
+            chunk_path_id=chunk_path_id,
+            chunk_valid=chunk_valid,
+            awaiting_walk_start=awaiting_start,
+        )
+
+    def _sample_scheduler_heading(self) -> SchedulerHeadingSample:
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is None:
+            return SchedulerHeadingSample(available=False)
+        try:
+            snap = scheduler.snapshot()
+        except Exception:
+            return SchedulerHeadingSample(available=False)
+        heading = snap.get("heading") if isinstance(snap, Mapping) else None
+        if not isinstance(heading, Mapping):
+            return SchedulerHeadingSample(available=False)
+        return SchedulerHeadingSample(
+            available=True,
+            yaw_deg=float(heading.get("yaw_deg") or 0.0),
+            target_yaw_deg=float(heading.get("target_yaw_deg") or 0.0),
+            turning=bool(heading.get("turning", False)),
+            turn_speed_dps=float(heading.get("turn_speed_dps") or 0.0),
+        )
+
+    def _release_unified_navigation_locked(self) -> bool:
+        """在速度锁内交还控制权。撤销旧轴和在途转向，收势只交给身体，不再创建推杆尾段。"""
+        if getattr(self, "_unified_nav_snapshot", None) is None:
+            return False
+        self._clear_ardy_vel_drive_state(stop_osc=True)
+        self._last_locomotion_stop_mono = time.monotonic()
+        if self.scheduler is not None:
+            self.scheduler.submit("turn", {"halt": True})
+        self._notify_ardy_walk_stopped(clear_style=True, axes_zeroed=True)
+        return True
+
+    def _ardy_world_scale(self) -> float:
+        """读取当前导航会话动态标定的 world_scale（VRChat 世界米 / SteamVR 追踪米）。"""
+        nav = getattr(self, "navmesh", None)
+        nav_cfg = getattr(nav, "cfg", None) if nav is not None else None
+        ws = getattr(nav_cfg, "world_scale", None)
+        if ws is None:
+            ws = getattr(getattr(self.config, "navmesh", None), "world_scale", None)
+        try:
+            val = float(ws) if ws is not None else 1.0
+        except (TypeError, ValueError):
+            return 1.0
+        return val if (math.isfinite(val) and val > 0.0) else 1.0
+
+    def _on_navmesh_control_snapshot(self, nav_snap: NavLocomotionSnapshot | None) -> bool:
+        """OnlineNavigator 10 Hz 单回调入口：影子模式只记录，统一模式原子接管普通 goto / goto_relative 与 explore。"""
+        ctrl = getattr(self, "_locomotion_controller", None)
+        if ctrl is None:
+            return False
+        with self._vel_drive_lock:
+            if nav_snap is None or not nav_snap.is_unified_nav():
+                self._release_unified_navigation_locked()
+                return False
+            ctrl.set_vrc_max_speeds(self._vrc_fwd_max_mps, self._vrc_right_max_mps)
+            mode = ctrl.mode
+            rem_horizon = ctrl.turn_monitor.remaining_stall_budget_s(nav_snap.snapshot_at_s)
+        if mode == "legacy":
+            with self._vel_drive_lock:
+                self._unified_nav_snapshot = None
+                self._unified_last_regime_key = None
+            return False
+
+        if mode == "shadow":
+            ardy_sample = self._sample_ardy_motion_proposal(turn_horizon_s=rem_horizon)
+            fb = self._sample_motion_feedback_perf(nav_snap.snapshot_at_s)
+            sched = self._sample_scheduler_heading()
+            with self._vel_drive_lock:
+                if ctrl.mode != "shadow":
+                    return False
+                decision = ctrl.step(nav_snap, ardy_sample, fb, sched, now_s=nav_snap.snapshot_at_s)
+                leg_axes = self._vel_drive_last_axes
+                ctrl.record_shadow_comparison(
+                    decision,
+                    ardy=ardy_sample,
+                    nav=nav_snap,
+                    legacy_axes=leg_axes,
+                    legacy_turn_deg=math.degrees(nav_snap.avoid_turn_rate_rps) * 0.10,
+                )
+            return False
+
+        # mode == "unified": 接管普通 goto / goto_relative；交接时先清空旧分支状态，严禁两处同写一轴。
+        with self._vel_drive_lock:
+            if ctrl.mode != "unified":
+                return False
+            prev_snap = self._unified_nav_snapshot
+            handover = prev_snap is None or prev_snap.goal_id != nav_snap.goal_id
+            if handover:
+                self._release_unified_navigation_locked()
+                self._locomotion_intent = None
+                self._locomotion_decel_tail = None
+                self._expression_generation = None
+                self._locomotion_prewarm = None
+                self._last_locomotion_stop_mono = 0.0
+                self._unified_in_hard_stop = False
+            in_turn_now = bool(
+                nav_snap.recovery_turn_rate_rps()
+                or nav_snap.turning_in_place
+                or nav_snap.state == "turning"
+                or ctrl.turn_monitor.active
+            )
+            regime_key = (
+                int(nav_snap.goal_id),
+                str(nav_snap.state),
+                in_turn_now,
+                bool(nav_snap.short_step_allowed),
+            )
+            regime_changed = (regime_key != self._unified_last_regime_key)
+            self._unified_last_regime_key = regime_key
+            self._unified_nav_snapshot = nav_snap
+        if self._started and (self._vel_drive_thread is None or not self._vel_drive_thread.is_alive()):
+            self._start_ardy_vel_drive_thread()
+        if self.ardy is not None:
+            if handover:
+                resume_fn = getattr(self.ardy, "notify_locomotion_resumed", None)
+                if callable(resume_fn):
+                    resume_fn()
+                else:
+                    self.ardy.notify_context_changed()
+            elif regime_changed:
+                # 同一目标内状态切换（wait_map <-> turning <-> following <-> arriving / short_step）立即唤醒 ARDY
+                self.ardy.notify_context_changed()
+        # 若 50 Hz 后台线程未启动（如离线回放/单元测试），当场同步推进一拍保证确定性。
+        if self._vel_drive_thread is None or not self._vel_drive_thread.is_alive():
+            self._step_unified_locomotion(now_perf=nav_snap.snapshot_at_s)
+        else:
+            self._vel_drive_wakeup.set()
+        return True
+
+    def _step_unified_locomotion(self, now_perf: float | None = None) -> bool:
+        """在 50 Hz 速度线程内执行一拍统一导航运动控制，单一来源写入平移轴与偏航。"""
+        now_p = time.perf_counter() if now_perf is None else float(now_perf)
+        ctrl = getattr(self, "_locomotion_controller", None)
+        if ctrl is None:
+            return False
+        with self._vel_drive_lock:
+            if ctrl.mode != "unified":
+                return False
+            cached = self._unified_nav_snapshot
+            if cached is None:
+                return False
+            stop_gen = self._locomotion_stop_gen
+            rem_horizon = ctrl.turn_monitor.remaining_stall_budget_s(now_p)
+
+        ardy_sample = self._sample_ardy_motion_proposal(turn_horizon_s=rem_horizon)
+        fb_sample = self._sample_motion_feedback_perf(now_p)
+        sched_sample = self._sample_scheduler_heading()
+
+        # 最后再读一次轻量安全快照，覆盖采样期间发生的取消、近障或目标替换。
+        # 缓存只用于核对归属，绝不在导航已撤销授权时用它继续驱动旧目标。
+        nav_obj = getattr(self, "navmesh", None)
+        try:
+            live_snap = nav_obj.locomotion_snapshot() if nav_obj is not None else None
+        except Exception as exc:  # noqa: BLE001
+            # 读取故障要触发急停，保留同一目标的风格和停稳期限，不能用缓存继续行动。
+            self._navmesh_safety_fault = f"locomotion_snapshot_error:{type(exc).__name__}"
+            live_snap = replace(cached, safety_read_error=self._navmesh_safety_fault, translation_allowed=False)
+        else:
+            if (self._navmesh_safety_fault or "").startswith("locomotion_snapshot_error:"):
+                self._navmesh_safety_fault = None
+        if now_perf is None:
+            now_p = time.perf_counter()
+        osc = self.osc
+        now_m = time.monotonic()
+        with self._vel_drive_lock:
+            # 急停竞态保护：若采样期间收到 stop_movement / rollback / 清目标，立刻放弃本拍写入！
+            if (
+                stop_gen != self._locomotion_stop_gen
+                or self._unified_nav_snapshot is not cached
+                or ctrl.mode != "unified"
+            ):
+                return False
+            if (
+                live_snap is None or not live_snap.running or not live_snap.is_unified_nav()
+                or live_snap.goal_id != cached.goal_id
+            ):
+                self._release_unified_navigation_locked()
+                return False
+            ctrl.set_vrc_max_speeds(self._vrc_fwd_max_mps, self._vrc_right_max_mps)
+            prev_dec = ctrl._last_decision
+            prev_clamped_zero = ctrl.translation_clamped_zero
+            decision = ctrl.step(live_snap, ardy_sample, fb_sample, sched_sample, now_s=now_p)
+            cur_clamped_zero = ctrl.translation_clamped_zero
+            wake_ardy_turn_exit = bool(
+                prev_dec is not None
+                and prev_dec.phase in ("turning_in_place", "recovery_turn")
+                and decision.phase == "hold_stop"
+                and "ardy_not_ready:turning" in decision.reasons
+            )
+            last_axes = self._vel_drive_last_axes
+            if osc is not None:
+                if decision.axis_vertical != 0.0 or decision.axis_horizontal != 0.0:
+                    set_axes = getattr(osc, "set_axes", None)
+                    ttl = max(0.08, float(decision.axis_ttl_s or _ARDY_VEL_DRIVE_AXIS_TTL_S))
+                    if callable(set_axes):
+                        set_axes(
+                            {"move_vertical": decision.axis_vertical, "move_horizontal": decision.axis_horizontal},
+                            ttl,
+                        )
+                    else:
+                        osc.set_axis("move_vertical", decision.axis_vertical, ttl)
+                        osc.set_axis("move_horizontal", decision.axis_horizontal, ttl)
+                    if self._vel_drive_nonzero_since <= 0.0:
+                        self._vel_drive_nonzero_since = now_m
+                    self._vel_drive_last_axes = (decision.axis_vertical, decision.axis_horizontal)
+                    self._vel_drive_last_ardy_vel = (decision.approved_v_fwd_mps, decision.approved_v_right_mps)
+                    self._stop_cal_pending = None
+                else:
+                    if last_axes != (0.0, 0.0):
+                        stop_axes = getattr(osc, "stop_axes", None)
+                        if callable(stop_axes):
+                            stop_axes(("move_vertical", "move_horizontal"))
+                        else:
+                            osc.stop_all_axes()
+                        self._last_locomotion_stop_mono = now_m
+                        if abs(last_axes[0]) > 0.08 or abs(last_axes[1]) > 0.08:
+                            cal_axis = "forward" if abs(last_axes[0]) >= abs(last_axes[1]) else "lateral"
+                            init_buf: list[tuple[float, float]] = []
+                            if fb_sample.available:
+                                v0_c = (
+                                    abs(float(fb_sample.velocity_z))
+                                    if (cal_axis == "forward" and fb_sample.velocity_z is not None)
+                                    else (
+                                        abs(float(fb_sample.velocity_x))
+                                        if (cal_axis == "lateral" and fb_sample.velocity_x is not None)
+                                        else (
+                                            abs(float(fb_sample.horizontal_speed_mps))
+                                            if fb_sample.horizontal_speed_mps is not None
+                                            else None
+                                        )
+                                    )
+                                )
+                                if v0_c is not None:
+                                    init_buf.append((now_p, v0_c))
+                            self._stop_cal_pending = (cal_axis, now_p, init_buf)
+                    self._vel_drive_last_axes = (0.0, 0.0)
+                    self._vel_drive_last_ardy_vel = (0.0, 0.0)
+                    self._vel_drive_nonzero_since = 0.0
+
+            # 在线静默收集停车速度轨迹供 StopModelCalibrator 持续标定 L / a
+            if self._stop_cal_pending is not None and fb_sample.available:
+                cal_axis, stop_t, samples_buf = self._stop_cal_pending
+                spd_c: float | None = None
+                if cal_axis == "forward" and fb_sample.velocity_z is not None:
+                    spd_c = abs(float(fb_sample.velocity_z))
+                elif cal_axis == "lateral" and fb_sample.velocity_x is not None:
+                    spd_c = abs(float(fb_sample.velocity_x))
+                elif fb_sample.horizontal_speed_mps is not None:
+                    spd_c = abs(float(fb_sample.horizontal_speed_mps))
+                if spd_c is not None:
+                    samples_buf.append((now_p, spd_c))
+                    if spd_c < 0.08 or (now_p - stop_t) >= 1.2:
+                        if len(samples_buf) >= 3:
+                            ctrl.calibrator.calibrate_from_trace(
+                                axis=cal_axis,  # type: ignore[arg-type]
+                                stop_cmd_at_s=stop_t,
+                                samples=samples_buf,
+                            )
+                        self._stop_cal_pending = None
+
+            fire_hard_stop = bool(decision.hard_stop and not self._unified_in_hard_stop)
+            self._unified_in_hard_stop = bool(decision.hard_stop)
+            turn_corr = float(decision.turn_correction_deg)
+            accepted_t: bool | None = None
+            # 平移、转向与交接共用同一把锁。排队后才允许新控制器发令，避免迟到的旧 halt 覆盖新转身。
+            scheduler = self.scheduler
+            if scheduler is not None:
+                if decision.halt_turn:
+                    scheduler.submit("turn", {"halt": True})
+                elif abs(turn_corr) >= 0.5:
+                    payload: dict[str, Any] = {"correction_deg": turn_corr}
+                    if decision.turn_speed_dps is not None:
+                        payload["speed_dps"] = float(decision.turn_speed_dps)
+                    accepted_t = bool(scheduler.submit("turn", payload).get("accepted"))
+
+            # 行走切入原地转向或避障脱困转向时，立刻撤销旧 walking 段的 path_chase 偏航过户，
+            # 防止旧弯道段继续叠加偏航与 recovery_turn 双重甩头。
+            if (
+                decision.phase in ("turning_in_place", "recovery_turn")
+                and ardy_sample.active
+                and ardy_sample.regime == "walking"
+                and self.ardy is not None
+            ):
+                takeover_fn = getattr(self.ardy, "notify_turn_takeover", None)
+                if callable(takeover_fn):
+                    takeover_fn()
+
+            # 急停只在上升沿触发。临时避让保留步态风格，目标结束才清除；
+            # 若正在原地转向/避障脱困转向，保留在途 turning 推理不被 _turn_generation 误杀。
+            if fire_hard_stop and self.ardy is not None:
+                hard_fn = getattr(self.ardy, "notify_hard_stop", None)
+                if callable(hard_fn):
+                    keep_turning = decision.phase in ("recovery_turn", "turning_in_place")
+                    try:
+                        hard_fn(clear_style=False, keep_turning=keep_turning)
+                    except TypeError:
+                        try:
+                            hard_fn(clear_style=False)
+                        except TypeError:
+                            hard_fn()
+            elif (
+                cur_clamped_zero
+                and not prev_clamped_zero
+                and ardy_sample.active
+                and ardy_sample.regime == "walking"
+                and decision.phase not in ("turning_in_place", "recovery_turn")
+                and self.ardy is not None
+            ):
+                # 50 Hz 控制器因停距/净空/等图持续将平移摇杆压成 0 时，原地刹住旧 walking 段的双腿，
+                # 保留同目标步态风格（clear_style=False），杜绝“干走路不前进”。
+                self._notify_ardy_walk_stopped(clear_style=False, axes_zeroed=True)
+            elif (
+                prev_clamped_zero
+                and not cur_clamped_zero
+                and decision.phase in ("cruise", "approach", "short_step")
+                and self.ardy is not None
+            ):
+                # 临时停滞解除时立即恢复原步态，避免与 ARDY 刹停状态互相干等。
+                resume_fn = getattr(self.ardy, "notify_locomotion_resumed", None)
+                if callable(resume_fn):
+                    resume_fn()
+            if decision.arrival_confirmed or decision.arrival_unconfirmed or decision.turn_no_progress:
+                self._unified_nav_snapshot = None
+                self._unified_in_hard_stop = False
+                self._unified_last_regime_key = None
+                ctrl.reset_goal_state()
+                self._notify_ardy_walk_stopped(clear_style=True, axes_zeroed=True)
+
+        if wake_ardy_turn_exit and self.ardy is not None:
+            # 50 Hz 转向监护刚刚退出原地转向进入 ardy_not_ready:turning 等待时，立即唤醒 ARDY 生成 walking 段，
+            # 不多等最多 100 ms 的生产者休眠或下一次 10 Hz 快照推送。
+            self.ardy.notify_context_changed()
+        if accepted_t is not None:
+            self._record_turn_submission("locomotion_unified", turn_corr, accepted_t)
+            if self.action_timeline is not None:
+                self.action_timeline.record_turn(yaw_delta=turn_corr, sent=accepted_t)
+        # 导航回调可能获取导航锁，留在速度锁外执行，并由导航按目标编号复核。
+        if decision.arrival_confirmed:
+            if nav_obj is not None and callable(getattr(nav_obj, "confirm_goal_arrived", None)):
+                try:
+                    nav_obj.confirm_goal_arrived(
+                        decision.goal_id,
+                        first_tol_to_settled_m=decision.first_tol_to_settled_m,
+                        first_tol_odometry_m=decision.first_tol_odometry_m,
+                        first_tol_map_correction_m=decision.first_tol_map_correction_m,
+                    )
+                except TypeError:
+                    nav_obj.confirm_goal_arrived(
+                        decision.goal_id,
+                        first_tol_to_settled_m=decision.first_tol_to_settled_m,
+                    )
+            return False
+        if decision.arrival_unconfirmed:
+            if nav_obj is not None and callable(getattr(nav_obj, "abort_goal_unconfirmed", None)):
+                nav_obj.abort_goal_unconfirmed(
+                    decision.goal_id,
+                    decision.arrival_unconfirmed_reason or "settle_timeout",
+                )
+            return False
+        if decision.turn_no_progress:
+            if nav_obj is not None and callable(getattr(nav_obj, "report_turn_no_progress", None)):
+                nav_obj.report_turn_no_progress(decision.goal_id, decision.turn_diagnostic)
+            return False
+        if decision.left_goal_tolerance:
+            if nav_obj is not None and callable(getattr(nav_obj, "request_short_path_revalidation", None)):
+                nav_obj.request_short_path_revalidation(decision.goal_id)
+        return True
+
     def _step_ardy_vel_drive(self, now: float | None = None) -> bool:
         """执行一拍（50 Hz）ARDY 瞬时根速度 -> VRChat 线性摇杆闭环换算。
 
@@ -4384,16 +5113,39 @@ class BackendService:
         3. 仅在指令方向且同号门控内输出并限幅（<= 1.15× 目标速），防止行走骨盆左右摆动串扰横移轴；
         4. 按实测死区 0.10 + 线性斜率反解摇杆值，发 120 ms 短 TTL 死人保护包，急停时在锁内立刻硬清零。
         """
+        ctrl = getattr(self, "_locomotion_controller", None)
+        if (
+            ctrl is not None
+            and ctrl.mode == "unified"
+            and getattr(self, "_unified_nav_snapshot", None) is not None
+        ):
+            return self._step_unified_locomotion()
+
         t = time.monotonic() if now is None else float(now)
-        notify_ardy = False
         bridge = self.ardy
         osc = self.osc
+        generation = self._expression_generation
+        travel = self._expression_velocity(generation) if generation is not None else None
         with self._vel_drive_lock:
             intent = self._locomotion_intent
             decel = self._locomotion_decel_tail
+            if generation != self._expression_generation:
+                travel = None
+            if intent is not None or decel is not None:
+                self._expression_generation = None
+                travel = None
+            if travel is not None and travel[2]:
+                if travel[2] != "finished" and bridge is not None:
+                    bridge.cancel_expression_travel(generation, obstacle=travel[2] in {
+                        "corridor_blocked", "front_obstacle", "front_drop", "start_not_free", "no_exit",
+                    })
+                self._expression_generation = None
+                self._expression_block = travel[2]
+                self._last_locomotion_stop_mono = t
+                travel = None
             last_axes = self._vel_drive_last_axes
             last_vel = self._vel_drive_last_ardy_vel
-            if intent is None and decel is None and last_axes == (0.0, 0.0):
+            if travel is None and intent is None and decel is None and last_axes == (0.0, 0.0):
                 return False
             if osc is None:
                 self._locomotion_intent = None
@@ -4414,6 +5166,9 @@ class BackendService:
                 self._vel_drive_last_ardy_vel = (0.0, 0.0)
                 self._vel_drive_nonzero_since = 0.0
                 set_axes = getattr(osc, "set_axes", None)
+                # 下线移交也要遵守导航急停，不能把上一拍的旧意图直接续发给 OSC。
+                if intent is not None and intent.navigation and self._navmesh_near_obstacle_stop():
+                    intent = None
                 if intent is not None and rem > 0.05 and callable(set_axes):
                     set_axes({"move_vertical": intent.vertical, "move_horizontal": intent.horizontal}, rem)
                 elif last_axes != (0.0, 0.0):
@@ -4426,6 +5181,20 @@ class BackendService:
 
             sample_lead_s = _ARDY_VEL_DRIVE_BRAKE_LEAD_S if (intent is None and decel is not None) else _ARDY_VEL_DRIVE_LEAD_S
             v_fwd, v_right, regime, ardy_ok = bridge.sample_root_velocity(lead_s=sample_lead_s)
+            path_chase_fn = getattr(bridge, "is_path_chase_active", None)
+            goal_approach_fn = getattr(bridge, "is_goal_approach_active", None)
+            path_chase_active = False
+            goal_approach_active = False
+            if callable(path_chase_fn):
+                try:
+                    path_chase_active = bool(path_chase_fn())
+                except Exception:
+                    path_chase_active = False
+            if callable(goal_approach_fn):
+                try:
+                    goal_approach_active = bool(goal_approach_fn())
+                except Exception:
+                    goal_approach_active = False
             if not ardy_ok:
                 self._locomotion_intent = None
                 self._locomotion_decel_tail = None
@@ -4440,8 +5209,7 @@ class BackendService:
                 self._vel_drive_nonzero_since = 0.0
                 return False
 
-            out_v_fwd = 0.0
-            out_v_right = 0.0
+            out_v_fwd, out_v_right = travel[:2] if travel is not None else (0.0, 0.0)
 
             if intent is not None:
                 if regime == "walking":
@@ -4458,19 +5226,29 @@ class BackendService:
                     out_v_fwd = 0.0
                     out_v_right = 0.0
                 elif t >= intent.expires_at:
-                    # 正常定时走位自然到期：若刚在走，切入有界减速尾迹（<= 0.35 s）跟 ARDY 收脚落地。
+                    # 定时走位自然到期，切入有界减速尾迹跟 ARDY 收脚落地。
                     if intent.entered_walking and (abs(last_vel[0]) > 0.12 or abs(last_vel[1]) > 0.12):
+                        tgt_f_exp = abs(vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps))
+                        tgt_r_exp = abs(vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps))
+                        decel_budget: float | None = None
+                        if intent.navigation:
+                            decel_budget = self._navmesh_remaining_stop_budget()
                         decel = _DecelTail(
                             started_at=t,
+                            navigation=intent.navigation,
+                            path_chase=path_chase_active,
                             sign_fwd=(1.0 if intent.vertical > 0.0 else (-1.0 if intent.vertical < 0.0 else 0.0)),
                             sign_right=(1.0 if intent.horizontal > 0.0 else (-1.0 if intent.horizontal < 0.0 else 0.0)),
-                            max_fwd_mps=abs(last_vel[0]),
-                            max_right_mps=abs(last_vel[1]),
+                            max_fwd_mps=max(abs(last_vel[0]), intent.peak_fwd_mps, tgt_f_exp * 1.28),
+                            max_right_mps=max(abs(last_vel[1]), intent.peak_right_mps, tgt_r_exp * 1.28, 1.40 if path_chase_active else 0.0),
+                            remaining_budget_m=decel_budget,
+                            last_step_t=t,
                         )
                         self._locomotion_decel_tail = decel
                     self._locomotion_intent = None
                     intent = None
-                    notify_ardy = True
+                    self._last_locomotion_stop_mono = t
+                    self._notify_ardy_walk_stopped()
                 else:
                     tgt_fwd = vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps)
                     tgt_right = vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps)
@@ -4481,61 +5259,196 @@ class BackendService:
                     elif regime in ("turning", "expressive"):
                         out_v_fwd = 0.0
                         out_v_right = 0.0
+                    elif regime == "idle" and intent.entered_walking:
+                        # 若上层发了极小残余摇杆（<0.25 m/s）已把 ARDY 送入自然刹停段，不得用极小 tgt_fwd
+                        # 把正在收脚的 ARDY 根速度夹死在原地搓脚；按入刹前巡航上限 1:1 跟随，并在落脚阈值干脆归零。
+                        braking_check = getattr(bridge, "is_braking_or_walking", None)
+                        still_braking = True
+                        if callable(braking_check):
+                            try:
+                                still_braking = bool(braking_check())
+                            except Exception:
+                                still_braking = True
+                        sub_walk_cmd = math.hypot(tgt_fwd, tgt_right) < 0.25
+                        if still_braking or not sub_walk_cmd:
+                            cap_f = max(abs(tgt_fwd) * 1.28, intent.peak_fwd_mps) if still_braking else abs(tgt_fwd) * 1.28
+                            cap_r = max(abs(tgt_right) * 1.28, intent.peak_right_mps) if still_braking else abs(tgt_right) * 1.28
+                            if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
+                                out_v_fwd = math.copysign(min(abs(v_fwd), cap_f), intent.vertical)
+                            if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
+                                out_v_right = math.copysign(min(abs(v_right), cap_r), intent.horizontal)
+                            if sub_walk_cmd and math.hypot(out_v_fwd, out_v_right) < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
+                                out_v_fwd = 0.0
+                                out_v_right = 0.0
                     else:
-                        if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
-                            out_v_fwd = math.copysign(
-                                min(abs(v_fwd), abs(tgt_fwd) * 1.15),
-                                intent.vertical,
-                            )
-                        if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
-                            out_v_right = math.copysign(
-                                min(abs(v_right), abs(tgt_right) * 1.15),
-                                intent.horizontal,
-                            )
+                        if path_chase_active:
+                            cap_f = max(abs(tgt_fwd) * 1.35, 1.80)
+                            if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
+                                out_v_fwd = math.copysign(min(abs(v_fwd), cap_f), intent.vertical)
+                            if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
+                                out_v_right = math.copysign(min(abs(v_right), abs(tgt_right) * 1.28), intent.horizontal)
+                            elif abs(v_right) >= 0.16:
+                                # 过弯迈步/斜向起步的真实局部侧向速度 1:1 同步到横移轴，消除弯道脚底侧滑；
+                                # 直走段因 _straight_walk_path 严格 v_right==0，绝不抖动横移轴。
+                                out_v_right = math.copysign(min(abs(v_right), 1.40), v_right)
+                            if goal_approach_active and math.hypot(out_v_fwd, out_v_right) < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
+                                out_v_fwd = 0.0
+                                out_v_right = 0.0
+                        else:
+                            if abs(intent.vertical) >= 0.05 and (v_fwd * intent.vertical > 0.0):
+                                out_v_fwd = math.copysign(
+                                    min(abs(v_fwd), abs(tgt_fwd) * 1.28),
+                                    intent.vertical,
+                                )
+                            if abs(intent.horizontal) >= 0.05 and (v_right * intent.horizontal > 0.0):
+                                out_v_right = math.copysign(
+                                    min(abs(v_right), abs(tgt_right) * 1.28),
+                                    intent.horizontal,
+                                )
+                        if regime == "walking":
+                            intent.peak_fwd_mps = max(intent.peak_fwd_mps, abs(out_v_fwd), abs(tgt_fwd) * 1.28)
+                            intent.peak_right_mps = max(intent.peak_right_mps, abs(out_v_right), abs(tgt_right) * 1.28)
+                    # P0 安全与停距限幅（旧版/影子模式同样生效）：导航安全失效/近障即停，按停距限制含侧移的总速度。
+                    if intent.navigation:
+                        if self._navmesh_near_obstacle_stop():
+                            out_v_fwd = 0.0
+                            out_v_right = 0.0
+                            self._locomotion_intent = None
+                            intent = None
+                        else:
+                            nav_budget = self._navmesh_remaining_stop_budget()
+                            if nav_budget is not None:
+                                sm = self._locomotion_controller.stop_model
+                                v_cap = max_safe_speed_for_distance(
+                                    nav_budget,
+                                    max(sm.latency_fwd_s, sm.latency_lat_s),
+                                    min(sm.decel_fwd_mps2, sm.decel_lat_mps2),
+                                    sm.safety_margin_m,
+                                )
+                                tot_v = math.hypot(out_v_fwd, out_v_right)
+                                if tot_v > v_cap + 1e-4:
+                                    sc = 0.0 if tot_v <= 1e-6 else max(0.0, v_cap / tot_v)
+                                    out_v_fwd *= sc
+                                    out_v_right *= sc
 
             if intent is None and decel is not None:
                 dt_decel = t - decel.started_at
                 near_obs = self._navmesh_near_obstacle_stop()
+                turning_requested = bool(
+                    (t - float(getattr(self, "_nav_turn_last_mono", 0.0) or 0.0)) <= 0.25
+                    and abs(float(getattr(self, "_nav_turn_rate_rps", 0.0) or 0.0)) >= 0.30
+                )
                 if near_obs or dt_decel >= _ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S or regime not in ("walking", "idle"):
                     self._locomotion_decel_tail = None
                     decel = None
                 else:
                     # 仅在进入刹车/静止段（regime == "idle"）后收紧单调上限防止再加速；
-                    # GPU 仍在生成刹车段的最初 ~0.3 s（regime == "walking"）保留起步巡航上限，
-                    # 避免单步双脚支撑波谷把最后一迈的收脚步速度永久砍半造成脚滑。
+                    # GPU 仍在生成刹车段的最初 ~0.35 s（regime == "walking"）保留起步巡航上限，
+                    # 避免单步双脚支撑波谷把最后一迈的收脚步速度永久砍半造成脚滑；
+                    # 但若正在走切转（turning_requested）或非 goal_approach 段超 0.35 s 仍未切进 idle 刹停段，
+                    # 立即按时间平滑收速归零，彻底杜绝停步/拐弯后继续满速飞出 1.3–2.0 m！
                     in_braking_idle = (regime == "idle")
-                    if decel.sign_fwd != 0.0 and (v_fwd * decel.sign_fwd > 0.0):
-                        mag = min(abs(v_fwd), decel.max_fwd_mps)
-                        if in_braking_idle:
-                            decel.max_fwd_mps = mag
-                        out_v_fwd = math.copysign(mag, decel.sign_fwd)
-                    elif in_braking_idle:
-                        decel.max_fwd_mps = 0.0
-                    if decel.sign_right != 0.0 and (v_right * decel.sign_right > 0.0):
-                        mag = min(abs(v_right), decel.max_right_mps)
-                        if in_braking_idle:
-                            decel.max_right_mps = mag
-                        out_v_right = math.copysign(mag, decel.sign_right)
-                    elif in_braking_idle:
-                        decel.max_right_mps = 0.0
-
-                    spd = math.hypot(out_v_fwd, out_v_right)
-                    still_braking = True
-                    braking_check = getattr(bridge, "is_braking_or_walking", None)
-                    if callable(braking_check):
-                        try:
-                            still_braking = bool(braking_check())
-                        except Exception:
-                            still_braking = True
-                    # 达到落脚阈值（< 0.20 m/s）或 ARDY 已切回平静站立时立刻松杆归零（不再多等 60 ms 发 0.12 非零杆推滑行）。
-                    if (in_braking_idle and not still_braking and spd < 0.22) or spd < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
+                    walk_wait_scale = 1.0
+                    if not in_braking_idle:
+                        if turning_requested:
+                            walk_wait_scale = max(0.0, 1.0 - dt_decel / 0.25)
+                        elif not goal_approach_active and dt_decel > 0.35:
+                            walk_wait_scale = max(0.0, 1.0 - (dt_decel - 0.35) / 0.28)
+                            decel.late_ramped = True
+                    elif decel.late_ramped and not goal_approach_active and dt_decel > 0.35:
+                        # 刹车段迟于 0.35 s 才切入 idle 时沿同一衰减包络平稳收零，严禁反弹加速过冲。
+                        walk_wait_scale = max(0.0, 1.0 - (dt_decel - 0.35) / 0.28)
+                    if walk_wait_scale <= 1e-4:
                         out_v_fwd = 0.0
                         out_v_right = 0.0
                         self._locomotion_decel_tail = None
                         decel = None
                     else:
-                        decel.low_vel_since = 0.0
+                        if decel.sign_fwd != 0.0 and (v_fwd * decel.sign_fwd > 0.0):
+                            mag = min(abs(v_fwd), decel.max_fwd_mps)
+                            if in_braking_idle and not decel.late_ramped:
+                                decel.max_fwd_mps = mag
+                            out_mag = mag * walk_wait_scale
+                            if decel.last_out_fwd_mps > 0.0 and (in_braking_idle or decel.late_ramped):
+                                out_mag = min(out_mag, decel.last_out_fwd_mps)
+                            decel.last_out_fwd_mps = out_mag
+                            out_v_fwd = math.copysign(out_mag, decel.sign_fwd)
+                        elif in_braking_idle:
+                            decel.max_fwd_mps = 0.0
+                            decel.last_out_fwd_mps = 0.0
+                        if turning_requested and not in_braking_idle:
+                            out_v_right = 0.0
+                        elif decel.sign_right != 0.0 and (v_right * decel.sign_right > 0.0):
+                            mag = min(abs(v_right), decel.max_right_mps)
+                            if in_braking_idle and not decel.late_ramped:
+                                decel.max_right_mps = mag
+                            out_mag_r = mag * walk_wait_scale
+                            if decel.last_out_right_mps > 0.0 and (in_braking_idle or decel.late_ramped):
+                                out_mag_r = min(out_mag_r, decel.last_out_right_mps)
+                            decel.last_out_right_mps = out_mag_r
+                            out_v_right = math.copysign(out_mag_r, decel.sign_right)
+                        elif decel.path_chase and abs(v_right) >= 0.16:
+                            mag = min(abs(v_right), decel.max_right_mps)
+                            if in_braking_idle and not decel.late_ramped:
+                                decel.max_right_mps = mag
+                            out_mag_r = mag * walk_wait_scale
+                            if decel.last_out_right_mps > 0.0 and (in_braking_idle or decel.late_ramped):
+                                out_mag_r = min(out_mag_r, decel.last_out_right_mps)
+                            decel.last_out_right_mps = out_mag_r
+                            out_v_right = math.copysign(out_mag_r, v_right)
+                        elif in_braking_idle:
+                            decel.max_right_mps = 0.0
+                            decel.last_out_right_mps = 0.0
 
+                        spd = math.hypot(out_v_fwd, out_v_right)
+                        # P0: 旧减速尾段同样受剩余停距预算约束（含侧移总位移），杜绝到达后再推 0.74 s 越界。
+                        if decel.remaining_budget_m is not None:
+                            dt_tail = (
+                                max(0.0, min(0.10, t - decel.last_step_t))
+                                if decel.last_step_t > 0.0
+                                else _ARDY_VEL_DRIVE_PERIOD_S
+                            )
+                            decel.last_step_t = t
+                            rem_b = max(0.0, decel.remaining_budget_m - decel.consumed_m)
+                            sm_t = self._locomotion_controller.stop_model
+                            v_b_cap = min(
+                                max_safe_speed_for_distance(
+                                    rem_b,
+                                    max(sm_t.latency_fwd_s, sm_t.latency_lat_s),
+                                    min(sm_t.decel_fwd_mps2, sm_t.decel_lat_mps2),
+                                    sm_t.safety_margin_m,
+                                ),
+                                rem_b / max(dt_tail, _ARDY_VEL_DRIVE_PERIOD_S),
+                            )
+                            if rem_b <= 0.01 or v_b_cap <= 0.04:
+                                out_v_fwd = 0.0
+                                out_v_right = 0.0
+                                spd = 0.0
+                            elif spd > v_b_cap + 1e-4:
+                                sc_b = max(0.0, v_b_cap / spd)
+                                out_v_fwd *= sc_b
+                                out_v_right *= sc_b
+                                spd = math.hypot(out_v_fwd, out_v_right)
+                            decel.consumed_m += spd * dt_tail
+                        still_braking = True
+                        braking_check = getattr(bridge, "is_braking_or_walking", None)
+                        if callable(braking_check):
+                            try:
+                                still_braking = bool(braking_check())
+                            except Exception:
+                                still_braking = True
+                        # 达到落脚阈值（< 0.20 m/s）或 ARDY 已切回平静站立时立刻松杆归零（不再多等 60 ms 发 0.12 非零杆推滑行）。
+                        if (in_braking_idle and not still_braking and spd < 0.22) or spd < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
+                            out_v_fwd = 0.0
+                            out_v_right = 0.0
+                            self._locomotion_decel_tail = None
+                            decel = None
+                        else:
+                            decel.low_vel_since = 0.0
+
+            # 长收脚可能超过最初的反馈屏蔽窗口。以最后一次松杆为准，隔离迟到的速度回传。
+            if intent is None and decel is None and travel is None and last_axes != (0.0, 0.0):
+                self._last_locomotion_stop_mono = t
             ax_v = vrc_speed_mps_to_axis(out_v_fwd, self._vrc_fwd_max_mps)
             ax_h = vrc_speed_mps_to_axis(out_v_right, self._vrc_right_max_mps)
             set_axes = getattr(osc, "set_axes", None)
@@ -4563,14 +5476,32 @@ class BackendService:
             keep_running = bool(
                 self._locomotion_intent is not None
                 or self._locomotion_decel_tail is not None
+                # 表演起步和换脚间隙也要按 50 Hz 采样，不能降到 80 ms 才发现短步。
+                or self._expression_generation is not None
                 or self._vel_drive_last_axes != (0.0, 0.0)
             )
 
-        if notify_ardy and bridge is not None:
-            bridge.notify_context_changed()
         return keep_running
 
-    def set_locomotion(self, vertical: Any, horizontal: Any, duration_ms: Any) -> tuple[bool, str | None]:
+    def _notify_ardy_walk_stopped(self, *, clear_style: bool = False, axes_zeroed: bool = False) -> None:
+        """在移动意图撤销时同步作废旧步态，避免下一条起步请求被迟到的停车通知误清。"""
+        bridge = self.ardy
+        if bridge is not None:
+            notify = getattr(bridge, "notify_locomotion_stopped", None)
+            if callable(notify):
+                try:
+                    notify(clear_style=clear_style, axes_zeroed=axes_zeroed)
+                except TypeError:
+                    try:
+                        notify(clear_style=clear_style)
+                    except TypeError:
+                        notify()
+            else:
+                bridge.notify_context_changed()
+
+    def set_locomotion(
+        self, vertical: Any, horizontal: Any, duration_ms: Any, *, navigation: bool = False,
+    ) -> tuple[bool, str | None]:
         """走位固定走 VRChat OSC，不经过 ``input.primary`` 路由。
 
         移动是游戏输入，不是骨骼姿态。VMC 那条路把摇杆值写成 avatar 的手臂
@@ -4597,6 +5528,12 @@ class BackendService:
                 )
 
         if self._ardy_vel_drive_active():
+            if not navigation:
+                # 手动走位接管：先清除统一导航接管状态，严禁两处同写一轴。
+                with self._vel_drive_lock:
+                    if self._unified_nav_snapshot is not None:
+                        self._unified_nav_snapshot = None
+                        self._locomotion_controller.reset_goal_state()
             if abs(normalized_vertical) <= 0.05 and abs(normalized_horizontal) <= 0.05:
                 ok_s, err_s = self.soft_stop_locomotion()
                 record(ok_s)
@@ -4630,7 +5567,11 @@ class BackendService:
                     entered_walking = bool(prev.entered_walking) if prev is not None else False
                     created_at = prev.created_at if prev is not None else now
                     started_at = prev.started_at if (prev is not None and same_dir) else now
+                self._expression_generation = None
+                prev_peak_f = prev.peak_fwd_mps if (prev is not None and same_dir) else 0.0
+                prev_peak_r = prev.peak_right_mps if (prev is not None and same_dir) else 0.0
                 self._locomotion_intent = _LocomotionIntent(
+                    navigation=navigation,
                     vertical=normalized_vertical,
                     horizontal=normalized_horizontal,
                     duration_s=duration_s,
@@ -4640,6 +5581,8 @@ class BackendService:
                     expires_at=now + duration_s,
                     awaiting_walk_start=awaiting_start,
                     entered_walking=entered_walking,
+                    peak_fwd_mps=prev_peak_f,
+                    peak_right_mps=prev_peak_r,
                 )
                 self._locomotion_decel_tail = None
                 self._locomotion_prewarm = None
@@ -4650,7 +5593,11 @@ class BackendService:
             if self._started and (self._vel_drive_thread is None or not self._vel_drive_thread.is_alive()):
                 self._start_ardy_vel_drive_thread()
             if self.ardy is not None:
-                self.ardy.notify_context_changed()
+                resume_fn = getattr(self.ardy, "notify_locomotion_resumed", None)
+                if callable(resume_fn):
+                    resume_fn()
+                else:
+                    self.ardy.notify_context_changed()
             self._vel_drive_wakeup.set()
             record(True)
             return True, None
@@ -4659,8 +5606,15 @@ class BackendService:
         if self._should_anticipate_locomotion_start(
             normalized_vertical, normalized_horizontal, normalized_duration
         ):
-            if not self._anticipate_locomotion_start(normalized_vertical, normalized_horizontal):
-                return False, "locomotion cancelled by stop_movement during start anticipation"
+            if not self._anticipate_locomotion_start(normalized_vertical, normalized_horizontal, navigation=navigation):
+                return False, "locomotion cancelled during start anticipation"
+        # 起步预热期间可能收到新的近障或陡降帧。仅限制导航推杆，手动操作和归零不受影响。
+        if navigation and (normalized_vertical or normalized_horizontal):
+            blocked, reason, _ = self._navmesh_safety_check()
+            if blocked:
+                self.stop_movement()
+                record(False)
+                return False, reason
         set_axes = getattr(self.osc, "set_axes", None)
         if callable(set_axes):
             result = set_axes(
@@ -4825,41 +5779,127 @@ class BackendService:
             self.ardy.notify_context_changed()
         return bool(result.get("accepted")), result.get("reason")
 
-    def _navmesh_near_obstacle_stop(self) -> bool:
-        """检查 NavMesh 当前是否触发近障急停或前方净空过窄（< 0.65 m），用于软停减速尾迹安全兜底。"""
+    def _navmesh_remaining_stop_budget(self) -> float | None:
+        """从最新 NavMesh 快照取得当前导航目标的可用停距预算（世界米）；无导航目标时返回 None。"""
         nav = getattr(self, "navmesh", None)
         if nav is None or not getattr(nav, "running", False):
-            return False
+            return None
+        snap_fn = getattr(nav, "locomotion_snapshot", None)
+        if not callable(snap_fn):
+            return None
         try:
-            st = nav.status(include_grid=False)
+            snap = snap_fn()
         except Exception:
-            return False
+            return None
+        if snap is None or not isinstance(snap, NavLocomotionSnapshot):
+            return None
+        if not snap.is_unified_nav():
+            return None
+        sm = self._locomotion_controller.stop_model
+        budgets: list[float] = []
+        if snap.in_goal_tol or snap.state in ("arriving", "arrived"):
+            budgets.append(sm.goal_overshoot_cap_m)
+        else:
+            rem = snap.effective_remaining_m()
+            if rem is not None:
+                budgets.append(max(0.0, rem + sm.goal_overshoot_cap_m))
+        dc = float(snap.clearance_m[0]) if snap.clearance_m else 9.9
+        if math.isfinite(dc) and dc < 1.60:
+            budgets.append(max(0.0, dc - 0.70))
+        return min(budgets) if budgets else None
+
+    def _navmesh_safety_check(self) -> tuple[bool, str | None, dict[str, Any] | None]:
+        """读取 NavMesh 轻量安全快照（50 Hz 无重锁），读取失败或过期按 fail-closed 禁推并保留故障原因。"""
+        nav = getattr(self, "navmesh", None)
+        if nav is None or not getattr(nav, "running", False):
+            self._navmesh_safety_fault = None
+            return False, None, None
+        snap_fn = getattr(nav, "motion_safety_snapshot", None)
+        if callable(snap_fn):
+            try:
+                snap = snap_fn()
+            except Exception as exc:  # noqa: BLE001
+                fault = f"motion_safety_snapshot_error:{type(exc).__name__}"
+                self._navmesh_safety_fault = fault
+                return True, fault, None
+            if not isinstance(snap, Mapping):
+                fault = "motion_safety_snapshot_invalid"
+                self._navmesh_safety_fault = fault
+                return True, fault, None
+            now_c = snap.get("clock_s")
+            valid_u = snap.get("valid_until_s")
+            if isinstance(now_c, (int, float)) and isinstance(valid_u, (int, float)) and float(now_c) > float(valid_u):
+                fault = "motion_safety_snapshot_expired"
+                self._navmesh_safety_fault = fault
+                return True, fault, dict(snap)
+            self._navmesh_safety_fault = None
+            if snap.get("near_obstacle") or snap.get("steep_drop") or snap.get("falling"):
+                return True, str(snap.get("stop_reason") or "near_obstacle"), dict(snap)
+            if snap.get("pose_stale") or snap.get("stereo_stale"):
+                return True, str(snap.get("stop_reason") or "sensor_stale"), dict(snap)
+            if snap.get("narrow_front"):
+                return True, "narrow_front", dict(snap)
+            clr = snap.get("clearance_m")
+            if isinstance(clr, (list, tuple)) and len(clr) >= 1:
+                try:
+                    if float(clr[0]) < 0.65:
+                        return True, "narrow_front", dict(snap)
+                except (TypeError, ValueError):
+                    pass
+            if snap.get("translation_allowed") is False:
+                return True, str(snap.get("stop_reason") or "translation_blocked"), dict(snap)
+            return False, None, dict(snap)
+
+        # 兼容未实现 motion_safety_snapshot 的轻量测试桩：严格无参调用 status()（修复 include_grid=False 误传参 Bug），
+        # 读取失败按 fail-closed 禁推并保留故障原因。
+        try:
+            st = nav.status()
+        except Exception as exc:  # noqa: BLE001
+            fault = f"nav_status_error:{type(exc).__name__}"
+            self._navmesh_safety_fault = fault
+            return True, fault, None
         if not isinstance(st, Mapping):
-            return False
+            fault = "nav_status_invalid"
+            self._navmesh_safety_fault = fault
+            return True, fault, None
+        self._navmesh_safety_fault = None
+        if st.get("falling"):
+            return True, "falling", dict(st)
         near_obs = st.get("near_obstacle")
         if isinstance(near_obs, Mapping) and near_obs.get("stop"):
-            return True
+            return True, "near_obstacle", dict(st)
         last_step = st.get("last_step")
         if isinstance(last_step, Mapping):
+            if last_step.get("drop_stop"):
+                return True, "steep_drop", dict(st)
             clr = last_step.get("clearance_m")
             if isinstance(clr, (list, tuple)) and len(clr) >= 1:
                 try:
                     if float(clr[0]) < 0.65:
-                        return True
+                        return True, "narrow_front", dict(st)
                 except (TypeError, ValueError):
                     pass
-        return False
+        return False, None, dict(st)
+
+    def _navmesh_near_obstacle_stop(self) -> bool:
+        """检查 NavMesh 当前是否触发近障/陡降/过期/读失败急停，用于软停减速尾迹与导航推杆安全兜底。"""
+        stop, _reason, _snap = self._navmesh_safety_check()
+        return bool(stop)
 
     def soft_stop_locomotion(self) -> tuple[bool, str | None]:
         """正常到达/收尾时的防脚滑软停：立刻切换 ARDY 到收脚步，并用有界减速尾迹 1:1 跟随根速度落地。
 
         安全守卫：若 ARDY 未启用、未在行走、当前速度极低或 NavMesh 前方近障，自动降级为 0 ms 硬急停。
         """
-        if not self._ardy_vel_drive_active() or self._navmesh_near_obstacle_stop():
+        with self._vel_drive_lock:
+            if self._release_unified_navigation_locked():
+                return True, None
+        if self._expression_generation is not None or not self._ardy_vel_drive_active() or self._navmesh_near_obstacle_stop():
             return self.stop_movement()
 
         now = time.monotonic()
         entered_soft = False
+        cancelled_pending_only = False
         with self._vel_drive_lock:
             intent = self._locomotion_intent
             if intent is None and self._locomotion_decel_tail is not None:
@@ -4885,20 +5925,52 @@ class BackendService:
                     sign_r = 1.0 if last_vel[1] > 0.0 else -1.0
                 init_f = abs(last_vel[0])
                 init_r = abs(last_vel[1])
-                if intent is not None and init_f < 0.15 and sign_f != 0.0:
-                    init_f = abs(vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps))
-                if intent is not None and init_r < 0.15 and sign_r != 0.0:
-                    init_r = abs(vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps))
+                if intent is not None and sign_f != 0.0:
+                    tgt_f = abs(vrc_axis_to_speed_mps(intent.vertical, self._vrc_fwd_max_mps))
+                    init_f = max(init_f, intent.peak_fwd_mps, tgt_f * 1.28)
+                if intent is not None and sign_r != 0.0:
+                    tgt_r = abs(vrc_axis_to_speed_mps(intent.horizontal, self._vrc_right_max_mps))
+                    init_r = max(init_r, intent.peak_right_mps, tgt_r * 1.28)
                 if sign_f != 0.0 or sign_r != 0.0:
+                    bridge_cur = self.ardy
+                    chase_fn = getattr(bridge_cur, "is_path_chase_active", None)
+                    in_chase = False
+                    if callable(chase_fn):
+                        try:
+                            in_chase = bool(chase_fn())
+                        except Exception:
+                            in_chase = False
+                    decel_budget = self._navmesh_remaining_stop_budget() if (intent and intent.navigation) else None
                     self._locomotion_decel_tail = _DecelTail(
                         started_at=now,
+                        navigation=bool(intent and intent.navigation),
+                        path_chase=in_chase,
                         sign_fwd=sign_f,
                         sign_right=sign_r,
                         max_fwd_mps=max(0.25, init_f),
-                        max_right_mps=max(0.25, init_r),
+                        max_right_mps=max(0.25, init_r, 1.40 if in_chase else 0.0),
+                        remaining_budget_m=decel_budget,
+                        last_step_t=now,
                     )
                     self._locomotion_intent = None
+                    self._notify_ardy_walk_stopped()
                     entered_soft = True
+            elif abs(last_axes[0]) <= 1e-4 and abs(last_axes[1]) <= 1e-4:
+                # 尚未真正推杆起步（例如 awaiting_walk_start 期间切回转向）或已完全停稳：
+                # 仅撤销挂起意图并作废在途行走生成，绝不降级成 stop_movement() 误发 notify_hard_stop() 打断转身/停稳站姿。
+                if intent is not None:
+                    self._locomotion_intent = None
+                    self._notify_ardy_walk_stopped()
+                cancelled_pending_only = True
+
+        if cancelled_pending_only:
+            self._locomotion_prewarm = None
+            self._locomotion_cmd_started_mono = 0.0
+            self._locomotion_cmd_duration_ms = 0.0
+            self._nav_curve_yaw_rps = 0.0
+            self._nav_curve_last_mono = 0.0
+            self._vel_drive_wakeup.set()
+            return True, None
 
         if not entered_soft:
             return self.stop_movement()
@@ -4909,13 +5981,13 @@ class BackendService:
         self._turn_prewarm = None
         self._nav_turn_rate_rps = 0.0
         self._nav_turn_last_mono = 0.0
+        self._nav_turn_wait_since = 0.0
+        self._nav_turn_zero_omega_since = 0.0
         self._nav_curve_yaw_rps = 0.0
         self._nav_curve_last_mono = 0.0
         self._last_locomotion_stop_mono = now
         if self.scheduler is not None:
             self.scheduler.submit("turn", {"halt": True})
-        if self.ardy is not None:
-            self.ardy.notify_context_changed()
         self._vel_drive_wakeup.set()
         return True, None
 
@@ -4934,6 +6006,8 @@ class BackendService:
         self._turn_prewarm = None
         self._nav_turn_rate_rps = 0.0
         self._nav_turn_last_mono = 0.0
+        self._nav_turn_wait_since = 0.0
+        self._nav_turn_zero_omega_since = 0.0
         self._nav_curve_yaw_rps = 0.0
         self._nav_curve_last_mono = 0.0
         self._locomotion_stop_event.set()
@@ -4955,7 +6029,10 @@ class BackendService:
                 if self.ardy is not None:
                     hard_fn = getattr(self.ardy, "notify_hard_stop", None)
                     if callable(hard_fn):
-                        hard_fn()
+                        try:
+                            hard_fn(clear_style=True)
+                        except TypeError:
+                            hard_fn()
                     else:
                         self.ardy.notify_context_changed()
                 return True, None
@@ -4965,7 +6042,10 @@ class BackendService:
             if self.ardy is not None:
                 hard_fn = getattr(self.ardy, "notify_hard_stop", None)
                 if callable(hard_fn):
-                    hard_fn()
+                    try:
+                        hard_fn(clear_style=True)
+                    except TypeError:
+                        hard_fn()
                 else:
                     self.ardy.notify_context_changed()
             return True, None
@@ -5065,6 +6145,8 @@ class BackendService:
         self._turn_prewarm = None
         self._nav_turn_rate_rps = 0.0
         self._nav_turn_last_mono = 0.0
+        self._nav_turn_wait_since = 0.0
+        self._nav_turn_zero_omega_since = 0.0
         self._nav_curve_yaw_rps = 0.0
         self._nav_curve_last_mono = 0.0
         self._locomotion_stop_event.set()
@@ -5191,18 +6273,87 @@ class BackendService:
         has_cmd_move = False
         walk_pre_stopping = False
         intent_active = False
+        unified_turning = False
+        turn_remaining_deg: float | None = None
         sent_mv_axis = 0.0
         sent_mh_axis = 0.0
         vel_drive_pushing_s = 0.0
         now_mono = time.monotonic()
 
-        # 0) ARDY 根速度闭环驱动期间，优先从上层 _locomotion_intent 读取期望速度（与跟随环输出解耦，绝不产生反馈震荡）。
+        # 0) ARDY 根速度闭环驱动期间，优先从上层 _locomotion_intent 或统一导航快照读取期望速度。
         with self._vel_drive_lock:
             intent = self._locomotion_intent
+            unified_snap = (
+                self._unified_nav_snapshot
+                if (
+                    getattr(self, "_locomotion_controller", None) is not None
+                    and self._locomotion_controller.mode == "unified"
+                )
+                else None
+            )
+            expression_active = self._expression_generation is not None
+            # 已到期但尚未被驱动线程回收的意图，也仍然拥有上一拍的摇杆输出。
+            motion = intent or self._locomotion_decel_tail
+            drive_owns_axes = motion is not None or expression_active or unified_snap is not None
             sent_mv_axis, sent_mh_axis = self._vel_drive_last_axes
             if self._vel_drive_nonzero_since > 0.0:
                 vel_drive_pushing_s = max(0.0, now_mono - self._vel_drive_nonzero_since)
-            if intent is not None and (intent.awaiting_walk_start or now_mono < intent.expires_at):
+            if unified_snap is not None and unified_snap.is_unified_nav():
+                now_p = time.perf_counter()
+                if not unified_snap.is_expired(now_p):
+                    ctrl_turning = bool(self._locomotion_controller.turn_monitor.active)
+                    recovery_yaw = unified_snap.recovery_turn_rate_rps()
+                    if unified_snap.in_goal_tol or unified_snap.state in (
+                        "arriving", "arrived", "frontier_reached", "explore_done",
+                    ):
+                        has_cmd_move = False
+                        cmd_fwd = 0.0
+                        cmd_right = 0.0
+                    elif recovery_yaw or unified_snap.turning_in_place or unified_snap.state == "turning" or ctrl_turning:
+                        has_cmd_move = False
+                        cmd_fwd = 0.0
+                        cmd_right = 0.0
+                        unified_turning = True
+                        if (
+                            not recovery_yaw
+                            and unified_snap.lookahead_err_rad is not None
+                            and math.isfinite(unified_snap.lookahead_err_rad)
+                        ):
+                            turn_remaining_deg = abs(math.degrees(float(unified_snap.lookahead_err_rad)))
+                        if recovery_yaw:
+                            cmd_yaw = recovery_yaw
+                        elif abs(unified_snap.requested_turn_rate_rps) >= 0.30:
+                            cmd_yaw = float(unified_snap.requested_turn_rate_rps)
+                        elif (
+                            unified_snap.lookahead_err_rad is not None
+                            and abs(unified_snap.lookahead_err_rad) > math.radians(22.0)
+                        ):
+                            cmd_yaw = math.copysign(1.0, float(unified_snap.lookahead_err_rad))
+                    elif (
+                        unified_snap.can_translate()
+                        and not self._locomotion_controller.translation_clamped_zero
+                        and (
+                            unified_snap.path_waypoints_usable
+                            or unified_snap.short_step_allowed
+                            or (unified_snap.effective_remaining_m() is None or unified_snap.effective_remaining_m() > 0.65)
+                        )
+                    ):
+                        intent_active = True
+                        rec_spd = (
+                            self._locomotion_controller._last_decision.recommended_cruise_speed_mps
+                            if self._locomotion_controller._last_decision is not None
+                            else None
+                        )
+                        des_spd = float(unified_snap.desired_speed_mps)
+                        if rec_spd is not None and rec_spd > 0.25:
+                            des_spd = min(des_spd, float(rec_spd))
+                        # 只要统一导航授权平移（can_translate=True），就确保给 ARDY 喂 >=0.45 m/s 的起步步速，
+                        # 防止 avoid_slow 将 desired_speed_mps 压至 <0.25 m/s 导致 ARDY 持续生成 idle、
+                        # 控制器死等 awaiting_walk_start；实际摇杆位移仍受 LocomotionController 净空/停距严格限幅。
+                        des_spd = max(0.45, des_spd)
+                        cmd_fwd = max(0.0, des_spd)
+                        has_cmd_move = cmd_fwd > 0.02
+            elif intent is not None and (intent.awaiting_walk_start or now_mono < intent.expires_at):
                 intent_active = True
                 intent_rem_ms = (
                     intent.duration_ms
@@ -5234,7 +6385,8 @@ class BackendService:
                 mv = active_axes.get("move_vertical")
                 mh = active_axes.get("move_horizontal")
                 lh = active_axes.get("look_horizontal")
-                if not intent_active:
+                # 仅直发模式从摇杆推断移动。减速时依旧推杆，但不能由此生成新的走路动作。
+                if not drive_owns_axes:
                     if isinstance(mv, Mapping):
                         mv_rem = float(mv.get("remaining_ms") or 0.0)
                         val = float(mv.get("value") or 0.0)
@@ -5282,12 +6434,11 @@ class BackendService:
             # 2) 收紧到 350 ms 的实测 OSC 速度反馈（避免停止后沿用 2 秒过期速度原地踏步）；
             #    显式调用 stop_movement 后 450 ms 内、定时行走预停窗内、或软停减速尾迹运行期间忽略残留速度，
             #    防止软停尾迹推杆产生的 VRChat VelocityZ 反向喂回 ARDY 导致停不下来。
-            decel_tail_active = self._locomotion_decel_tail is not None
             recently_stopped = (
                 not has_cmd_move
                 and (
                     walk_pre_stopping
-                    or decel_tail_active
+                    or drive_owns_axes
                     or (
                         self._last_locomotion_stop_mono > 0.0
                         and (now_mono - self._last_locomotion_stop_mono) < 0.45
@@ -5379,6 +6530,12 @@ class BackendService:
                     v_right = cmd_right
             if abs(yaw_rate) < 0.05 and abs(cmd_yaw) >= 0.08:
                 yaw_rate = cmd_yaw
+        else:
+            if has_cmd_move:
+                v_fwd = cmd_fwd
+                v_right = cmd_right
+            if abs(yaw_rate) < 0.05 and abs(cmd_yaw) >= 0.08:
+                yaw_rate = cmd_yaw
 
         turn_prewarm_active = False
         t_pre = self._turn_prewarm
@@ -5390,9 +6547,10 @@ class BackendService:
             else:
                 self._turn_prewarm = None
 
-        nav_turn_active = False
+        nav_turn_active = bool(unified_turning)
         if (
-            not has_cmd_move
+            not nav_turn_active
+            and not has_cmd_move
             and abs(yaw_rate) < 0.05
             and (now_mono - float(getattr(self, "_nav_turn_last_mono", 0.0) or 0.0)) <= 0.25
             and abs(float(getattr(self, "_nav_turn_rate_rps", 0.0) or 0.0)) >= 0.30
@@ -5423,9 +6581,9 @@ class BackendService:
                 pre_stop_deg = min(24.0, max(10.0, turn_spd_dps * self._ardy_turn_pre_stop_lead_s))
                 if not has_cmd_move and not turn_prewarm_active and not nav_turn_active and abs(diff) <= pre_stop_deg:
                     yaw_rate = 0.0
-                elif abs(yaw_rate) < 0.05 and abs(diff) > 3.0:
-                    # 直接按调度器当前真实转速（例如 95°/s ≈ 1.66 rad/s）驱动 ARDY 转身步频。
-                    yaw_rate = math.copysign(min(2.1, max(1.4, math.radians(turn_spd_dps))), diff)
+                elif not has_cmd_move and abs(yaw_rate) < 0.05 and abs(diff) > 3.0:
+                    # 仅原地转身时兜底读取调度器转速；直走期间绝不把上一段转身的残余角速度漏进 walking 步态。
+                    yaw_rate = math.copysign(min(1.65, max(0.80, math.radians(turn_spd_dps))), diff)
         speed = math.hypot(v_fwd, v_right)
         if speed >= 0.25:
             nav_mode = "walking"
@@ -5441,12 +6599,91 @@ class BackendService:
                 mood_tag = str(drives_obj.snapshot().get("mood") or "")
             except Exception:
                 mood_tag = ""
+        is_nav_motion = bool((motion and motion.navigation) or (unified_snap is not None and unified_snap.is_unified_nav()))
+        path_target: dict[str, Any] | None = None
+        if is_nav_motion and nav_mode == "walking":
+            nav_obj = getattr(self, "navmesh", None)
+            pt_fn = getattr(nav_obj, "ardy_path_target", None) if nav_obj is not None else None
+            if callable(pt_fn):
+                try:
+                    path_target = pt_fn(cruise_speed_mps=max(0.75, speed))
+                except Exception:
+                    path_target = None
+            eff_nav_snap = unified_snap
+            if eff_nav_snap is None and nav_obj is not None:
+                snap_fn = getattr(nav_obj, "locomotion_snapshot", None)
+                if callable(snap_fn):
+                    try:
+                        cand_snap = snap_fn()
+                        if cand_snap is not None and cand_snap.is_unified_nav() and not cand_snap.is_expired(time.perf_counter()):
+                            eff_nav_snap = cand_snap
+                    except Exception:
+                        eff_nav_snap = None
+            if path_target is None and eff_nav_snap is not None:
+                dist_s = (
+                    eff_nav_snap.direct_goal_dist_m
+                    if eff_nav_snap.direct_goal_dist_m is not None
+                    else eff_nav_snap.effective_remaining_m()
+                )
+                in_short_zone = bool(
+                    dist_s is not None
+                    and eff_nav_snap.goal_tol_m < dist_s <= 0.65
+                    and not eff_nav_snap.path_waypoints_usable
+                )
+                if eff_nav_snap.short_step_allowed and eff_nav_snap.goal_local is not None:
+                    # 0.325 m 避障后安全短步：构建受终点停距约束的短步目标，禁止退回无终点巡航！
+                    rem_s = float(dist_s if dist_s is not None else math.hypot(*eff_nav_snap.goal_local))
+                    path_target = {
+                        "goal_id": int(eff_nav_snap.goal_id),
+                        "path_id": int(eff_nav_snap.path_id),
+                        "points_local": ((0.0, 0.0), eff_nav_snap.goal_local),
+                        "goal_local": eff_nav_snap.goal_local,
+                        "goal_xy_m": eff_nav_snap.goal_xy_m,
+                        "remaining_m": rem_s,
+                        "reaches_goal": True,
+                        "lookahead_err_rad": float(eff_nav_snap.lookahead_err_rad or 0.0),
+                        "turning_in_place": False,
+                        "cruise_speed_mps": min(0.85, max(0.45, speed)),
+                        "clearance_m": eff_nav_snap.clearance_m,
+                        "avoid_bias_ema": eff_nav_snap.avoid_bias_ema,
+                        "short_step": True,
+                    }
+                elif in_short_zone and eff_nav_snap.path_waypoints_block_reason in ("avoid_bias_high", "local_avoid_override"):
+                    # 未通过短路径校验时保持原地静止，严禁在旧版/影子模式下退回无终点巡航步态
+                    nav_mode = "idle"
+                    v_fwd = 0.0
+                    v_right = 0.0
+            if path_target is not None and unified_snap is not None:
+                with self._vel_drive_lock:
+                    vel_sc, yaw_sc = self._locomotion_controller.approved_branch_scales()
+                path_target = dict(path_target)
+                path_target["approved_vel_scale"] = vel_sc
+                path_target["approved_yaw_scale"] = yaw_sc
+        recenter_xz = (0.0, 0.0)
+        recenter_pivot = (0.0, 0.0)
+        diag_fn = getattr(self.scheduler, "offset_diagnostics", None)
+        if callable(diag_fn):
+            try:
+                diag = diag_fn()
+                r = diag.get("recenter_local_xz") if isinstance(diag, Mapping) else None
+                p = diag.get("pivot_local_xz") if isinstance(diag, Mapping) else None
+                if isinstance(r, (list, tuple)) and len(r) >= 2:
+                    recenter_xz = (float(r[0]), float(r[1]))
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    recenter_pivot = (float(p[0]), float(p[1]))
+            except Exception:
+                pass
         return MotionContext(
             v_fwd_mps=v_fwd,
             v_right_mps=v_right,
             yaw_rate_rps=yaw_rate,
             nav_mode=nav_mode,
             mood=mood_tag,
+            navigation=is_nav_motion,
+            path_target=path_target,
+            recenter_offset_local_xz=recenter_xz,
+            recenter_pivot_local_xz=recenter_pivot,
+            turn_remaining_deg=(turn_remaining_deg if nav_mode == "turning" else None),
         )
 
     def _record_ardy_prompt_event(
@@ -5528,6 +6765,8 @@ class BackendService:
                 "enabled": bool(self._ardy_vel_drive_enabled),
                 "active": bool(self._ardy_vel_drive_active()),
                 "intent_active": intent is not None,
+                "expression_active": self._expression_generation is not None,
+                "expression_block": self._expression_block,
                 "awaiting_walk_start": bool(intent.awaiting_walk_start) if intent is not None else False,
                 "decel_tail_active": self._locomotion_decel_tail is not None,
                 "lead_ms": int(round(_ARDY_VEL_DRIVE_LEAD_S * 1000.0)),
@@ -5560,6 +6799,20 @@ class BackendService:
         bridge.set_living_idle(bool(enabled))
         return {"ok": True, "ardy": self.ardy_status()}
 
+    def _release_expression_axes_locked(self) -> None:
+        """只撤销表演占用的轴，不能影响独立导航和减速尾段。"""
+        self._expression_block = None
+        if self._expression_generation is None:
+            return
+        self._expression_generation = None
+        if self._locomotion_intent is not None or self._locomotion_decel_tail is not None:
+            return
+        if self._vel_drive_last_axes != (0.0, 0.0) and self.osc is not None:
+            self.osc.stop_axes(("move_vertical", "move_horizontal"))
+        self._vel_drive_last_axes = (0.0, 0.0)
+        self._vel_drive_last_ardy_vel = (0.0, 0.0)
+        self._vel_drive_nonzero_since = 0.0
+
     def ardy_set_prompt(
         self,
         prompt: str | None,
@@ -5579,7 +6832,9 @@ class BackendService:
             )
             return {"ok": False, "accepted": False, "reason": "ardy_not_initialized"}
         if prompt is None or not str(prompt).strip():
-            res = bridge.clear_prompt()
+            with self._vel_drive_lock:
+                self._release_expression_axes_locked()
+                res = bridge.clear_prompt()
             self._record_ardy_prompt_event(
                 source="api",
                 raw_prompt=None,
@@ -5590,7 +6845,20 @@ class BackendService:
             return {"ok": True, **res}
         clean_prompt = str(prompt).strip()
         try:
-            res = bridge.set_prompt(clean_prompt, duration_s=float(duration_s), immediate=bool(immediate))
+            # 仅给已武装、空闲时新接收的显式动作授权，随机待机和旧队列不能借用。
+            stop_gen = self._locomotion_stop_gen
+            allow = (isinstance(bridge, ArdyMotionBridge)
+                     and self._ardy_vel_drive_active() and self._navmesh_drive_block() is None
+                     and self.navmesh.running and self.navmesh.drive_enabled
+                     and self._locomotion_intent is None and self._locomotion_decel_tail is None)
+            with self._vel_drive_lock:
+                allow = allow and stop_gen == self._locomotion_stop_gen
+                res = bridge.set_prompt(clean_prompt, duration_s=float(duration_s), immediate=bool(immediate),
+                                        **({"allow_travel": True} if allow else {}))
+                if stop_gen == self._locomotion_stop_gen and res.get("accepted"):
+                    self._release_expression_axes_locked()
+                    self._expression_generation = res.get("travel_generation") if allow else None
+                    self._vel_drive_wakeup.set()
         except ValueError as exc:
             self._record_ardy_prompt_event(
                 source="api",
@@ -5615,7 +6883,9 @@ class BackendService:
         bridge = self.ardy
         if bridge is None:
             return {"ok": False, "reason": "ardy_not_initialized"}
-        return {"ok": True, **bridge.reset()}
+        with self._vel_drive_lock:
+            self._release_expression_axes_locked()
+            return {"ok": True, **bridge.reset()}
 
     def semantic_express(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """在后端选择 VMD，然后提交生成的动作；若提供英文 motion_prompt 且 ARDY 在线则优先交由 ARDY 生成。"""
@@ -5807,7 +7077,7 @@ class BackendService:
             observed_at=observation.observed_at,
             frame_id=observation.frame_id,
         )
-        self.autonomy.update_world(self.vision.snapshot())
+        self.autonomy.update_world(self.vision.autonomy_snapshot())
         if self.config.vision.semantic_backend == "main_llm":
             autonomy = self.autonomy.snapshot()
             goal = autonomy.get("goal") if isinstance(autonomy.get("goal"), Mapping) else {}

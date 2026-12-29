@@ -77,7 +77,13 @@
     </section>
     <section class="status card">
       <div class="title">导航状态</div>
-      <div class="state" id="state">—</div>
+      <div role="status">
+        <div class="state" id="state">—</div>
+        <p id="dashboardHint" hidden>SteamVR 仪表盘已打开。<span id="dashboardAction"></span>关闭仪表盘后，建图会自动恢复。</p>
+      </div>
+      <label>
+        <input type="checkbox" id="autoCloseDashboard" disabled> 建图时自动关闭 SteamVR 仪表盘（2 秒后）
+      </label>
       <div class="controls">
         <button id="start" class="primary">启动</button>
         <button id="stop">停止</button>

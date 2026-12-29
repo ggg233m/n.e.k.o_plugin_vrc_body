@@ -89,6 +89,10 @@ class FrameState:
     # 原子朝向过户增量（弧度）：idle source（如 ARDY 表演结束站稳/切入行走）将自由转出的局部偏航角
     # 随首帧一并原子过户给 BodyScheduler._yaw_rad，实现 0.000° 帧跳变与零转盘回正。
     yaw_handoff_rad: float = field(default=0.0, compare=False)
+    # 原地换脚和行走都可能出现较大的脚速。只在调度器内使用，不进入驱动协议。
+    in_place: bool = field(default=False, compare=False)
+    # ARDY 根节点（骨盆）在重定向局部坐标中的水平偏移（追踪米），仅用于回中诊断/控制，不进入驱动协议。
+    root_offset_xz: tuple[float, float] = field(default=(0.0, 0.0), compare=False)
 
     def clone(self) -> "FrameState":
         return copy.deepcopy(self)

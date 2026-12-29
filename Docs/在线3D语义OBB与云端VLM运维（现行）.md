@@ -6,7 +6,7 @@
 
 ## 0. 一句话结论
 
-这是一层**默认关闭**、需要云端 VLM 的在线静态场景标注：从双目关键帧的 RGB + 深度生成/合并 3D OBB、房间分区、affordance 和危险区，供 `vrc_nav_brief` / `vrc_nav_act` 的地标 goto、`find_and_goto`、3D SoM 标注使用；它**不是**旧的 2D 人物语义识别，也不是离线 2.5D 建图。
+这是一层**默认关闭**、需要云端 VLM 的在线静态场景标注：从双目关键帧的 RGB + 深度生成/合并 3D OBB、房间分区、affordance 和危险区，供 NavMesh `brief` / `act` 接口（`GET /worldmodel/navmesh/brief`、`POST /worldmodel/navmesh/act`；主模型经 `body_goal` 委派中层大脑，2026-12-23 收口后 `vrc_nav_brief` / `vrc_nav_act` 不再注册为独立 LLM 工具）的地标 goto、`find_and_goto`、3D SoM 标注使用；它**不是**旧的 2D 人物语义识别，也不是离线 2.5D 建图。
 
 **打开方式**：在 `/navmesh` 页面启动会话前勾选「语义 3D (VLM)」，或在 `plugin.toml` 的 `[navmesh.semantic]` 设 `enabled = true` 并启动会话。默认 `enabled=false`、`plugin.toml` 也不开启；会话运行中 UI 会锁定该勾选框，不能中途热开。
 
@@ -94,7 +94,7 @@
 - **保存路径**：`OnlineNavigator._semantic_target_path`：若在线关键帧记忆开启（默认 `[navmesh.memory].enabled=true`），写 `<state_dir>/navmesh_memory/<world>/<session>/semantic_obbs.json`；若仅录制而无记忆，写录制会话目录；两者都没有时不落盘。世界身份未设置时记忆不写盘。
 - **自动保存**：`auto_save=true` 时，语义 revision 变化且距上次保存 ≥`save_interval_s` 会在后台线程原子落盘；会话结束/关闭时（`_end_semantic`）还会 `force=True` 再保存一次；`auto_save=false` 时这些保存都会被跳过。文件包含 `session_id/world_scale/poses/observations/entities/merged_into` 等，不含 API key。
 - **跨会话**：每次 `start` 都新建空的 `IncrementalSemanticMap`，**不会**把旧会话的 `semantic_obbs.json` 加载为当前在线 OBB，也不直接复用旧 3D 几何；`from_dict/load` 目前只在离线工具/测试或旧代码路径可见，生产在线启动不调用。
-- **但并非完全“只写”**：`backend/nav_memory.py` 的 `world_label_summary` 会读取前若干场 `semantic_obbs.json` 给 `navmesh_context`/`vrc_nav_brief` 做历史标签提示；`recall_semantic_keyframes` 在 `recall_kf --history` 或 `vrc_nav_brief(query=…)` 的 `matched_history` 中按标签/实体 ID 查历史关键帧缩略图。它们只提供历史检索/提示，不会把旧 OBB 合并进当前地图或恢复几何。
+- **但并非完全“只写”**：`backend/nav_memory.py` 的 `world_label_summary` 会读取前若干场 `semantic_obbs.json` 给 `navmesh_context`/NavMesh `brief` 接口做历史标签提示；`recall_semantic_keyframes` 在 `recall_kf --history` 或 `brief(query=…)` 的 `matched_history` 中按标签/实体 ID 查历史关键帧缩略图。它们只提供历史检索/提示，不会把旧 OBB 合并进当前地图或恢复几何。
 - ✅ **FACTS 已同步修正**：`Docs/FACTS.md` 的「在线增量 3D 语义 OBB」条已更新，不再把 `semantic_obbs.json` 写成“只写无消费者”。当前行为是：**当前在线地图不加载旧 OBB，但历史标签与关键帧召回（`world_label_summary` / `recall_semantic_keyframes`）会读取历史文件**；以本节与代码为准。
 - **清理**：关闭语义只影响后续建图，不自动删除已有 `semantic_obbs.json`；这些文件随会话记忆目录保留，按世界的配额清理或 `/navmesh/memory` 管理页删除会话/清理时才可能移除。不要删除正在运行会话的文件；要下线可先 `stop` 会话，再清理历史目录/记忆。
 

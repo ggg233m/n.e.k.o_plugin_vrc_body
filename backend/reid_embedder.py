@@ -140,9 +140,7 @@ class OsnetReidEmbedder:
             import numpy as np  # type: ignore[import-not-found]
 
             array = np.asarray(frame)
-            if array.ndim == 2:
-                array = np.repeat(array[..., None], 3, axis=2)
-            if array.ndim != 3 or array.shape[2] < 3:
+            if array.ndim != 2 and (array.ndim != 3 or array.shape[2] < 3):
                 return None
             height, width = array.shape[:2]
             if height < 4 or width < 4:
@@ -152,25 +150,28 @@ class OsnetReidEmbedder:
             y0 = min(height - 1, max(0, int(math.floor(top * height))))
             x1 = min(width, max(x0 + 1, int(math.ceil(right * width))))
             y1 = min(height, max(y0 + 1, int(math.ceil(bottom * height))))
-            crop = array[y0:y1, x0:x1, :3]
+            crop = array[y0:y1, x0:x1]
             if crop.shape[0] < 4 or crop.shape[1] < 4:
                 return None
-            crop = np.nan_to_num(
-                crop.astype(np.float32, copy=False), nan=0.0, posinf=255.0, neginf=0.0
-            )
-            # 与 appearance_descriptor 相同的量程判断：兼容 [0,1] 浮点帧。
-            if float(np.max(crop)) <= 1.5:
-                crop = crop * 255.0
-            crop_u8 = np.clip(crop, 0.0, 255.0).astype(np.uint8)
+            crop = np.repeat(crop[..., None], 3, axis=2) if crop.ndim == 2 else crop[..., :3]
+            if crop.dtype == np.uint8:
+                # OpenVR 的 RGB 可直接缩放。仅含 0/1 的暗图仍按旧量程放大，不能改写原帧。
+                crop_u8 = crop if crop.max() > 1 else crop * np.uint8(255)
+            else:
+                crop = np.nan_to_num(
+                    crop.astype(np.float32, copy=False), nan=0.0, posinf=255.0, neginf=0.0
+                )
+                if float(np.max(crop)) <= 1.5:
+                    crop *= 255.0
+                crop_u8 = np.clip(crop, 0.0, 255.0).astype(np.uint8)
             resized = self._resize(np, crop_u8)
             if resized is None:
                 return None
-            tensor = resized.astype(np.float32) / 255.0
-            tensor = (tensor - np.asarray(_IMAGENET_MEAN, dtype=np.float32)) / np.asarray(
-                _IMAGENET_STD, dtype=np.float32
-            )
-            tensor = np.transpose(tensor, (2, 0, 1))[None, ...]
-            output = session.run(None, {self._input_name: tensor})[0]
+            # 按模型的通道顺序直接生成连续数组；只在本次调用的私有内存中归一化。
+            tensor = np.divide(resized.transpose(2, 0, 1), 255.0, dtype=np.float32, order="C")
+            tensor -= np.asarray(_IMAGENET_MEAN, dtype=np.float32)[:, None, None]
+            tensor /= np.asarray(_IMAGENET_STD, dtype=np.float32)[:, None, None]
+            output = session.run(None, {self._input_name: tensor[None]})[0]
             vector = np.asarray(output, dtype=np.float32).reshape(-1)
             norm = float(np.linalg.norm(vector))
             if not math.isfinite(norm) or norm <= 1e-8:

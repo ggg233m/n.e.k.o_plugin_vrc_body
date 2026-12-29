@@ -2,8 +2,7 @@
 
 Converts ARDY Core40 27-joint motion output (right-handed Y-up, +X left, +Z forward)
 into AnyaDance 6-tracker FrameStates (right-handed Y-up, +X right, -Z forward):
-  - Strips global horizontal root translation (x, z) and root heading (Root-Lock),
-    keeping OnlineNavigator + BodyScheduler play-space yaw as the single locomotion owner.
+  - 分离水平行程与朝向，普通直走时保留横向换重心和骨盆扭转。
   - Applies calibrated canonical tracker mount offsets so ARDY rest T-pose maps
     identically to AnyaDance neutral_frame().
   - Applies stratified HMD stabilization clamping to protect stereo SLAM / NavMesh
@@ -119,11 +118,9 @@ for _j, _p in enumerate(CORE27_PARENTS):
 _IDX_HIPS = 0
 _IDX_HEAD = 6
 _IDX_RIGHT_ARM = 8
-_IDX_RIGHT_FOREARM = 9
 _IDX_RIGHT_HAND = 10
 _IDX_RIGHT_HAND_END = 11
 _IDX_LEFT_ARM = 14
-_IDX_LEFT_FOREARM = 15
 _IDX_LEFT_HAND = 16
 _IDX_LEFT_HAND_END = 17
 _IDX_RIGHT_FOOT = 21
@@ -144,21 +141,34 @@ _DEVICE_JOINT_INDEX: dict[str, int] = {
 # Upright ≈ 0.99, HMD = 1.50 m):
 # - HMD & controllers are direct-tracked in SteamVR (NOT FBT offset-calibrated):
 #   * HMD receives the +0.10 m head-origin -> headset mount lift (rest HMD = 1.50 m).
-#   * Controllers use anatomical 1.28x shoulder->palm reach (~0.61 m full arm length, matching
-#     anime avatar arm span without locking bent elbows straight during boxing/clap/wave) +
-#     0.035 m anime shoulder drop (shoulders ~1.195 m, straight idle wrists ~0.58 m).
+#   * 控制器沿肩到掌心放大 1.22 倍，与 AnyaDance 的 MMD 重定向一致。肩高补偿独立计算。
 # - FBT trackers (hip, left_foot, right_foot) ARE offset-calibrated by VRChat against
 #   neutral_frame() T-pose (hip y=1.07 m, feet y=0.26 m). They MUST carry rigid rotated
 #   mount offsets (same as vmc_idle.py) so ARDY takeover causes zero floor sinking or knee bend.
 _CANONICAL_HEIGHT_M = 1.50
-_DEFAULT_HAND_REACH_SCALE = 1.28
+_DEFAULT_HAND_REACH_SCALE = 1.22
+# Core27 静止姿势的手腕旋转为单位阵。用静止前臂向量确定掌心在腕部局部坐标中的位置。
+_LEFT_PALM_OFFSET = 0.21 * _CORE27_REL_OFFSETS[_IDX_LEFT_HAND]
+_RIGHT_PALM_OFFSET = 0.21 * _CORE27_REL_OFFSETS[_IDX_RIGHT_HAND]
 _DEFAULT_HAND_SHOULDER_DROP_M = 0.035
 _DEFAULT_HEAD_MOUNT_UP_M = 0.10
 _EXPRESSIVE_ROOMSCALE_RADIUS_M = 0.75
-# 原地转身与平静待机的小范围活动半径：保留轴转踩步圆弧与待机自然重心换脚/微晃（~13–15 cm），
+# 原地转身与平静待机的小范围活动半径：保留轴转踩步圆弧（0.22 m）与待机自然重心换脚/微晃（0.18 m），
 # 离开阈值后由跨模式缓归温和回中；刹停段（is_braking=True）保持 Root-Lock 让全部刹停位移进 vel_drive。
-_TURNING_ROOMSCALE_RADIUS_M = 0.16
+_TURNING_ROOMSCALE_RADIUS_M = 0.22
 _IDLE_ROOMSCALE_RADIUS_M = 0.18
+# 平静待机段内允许自然微转髋的 C1 软封顶（<=18° 严格线性 1:1，封顶 30°），
+# 防止前段偶发残余拧髋在 free 待机里反向回弹 100°+ 甩偏头显与 NavMesh 朝向；显式表演不受此限。
+_IDLE_MAX_REL_YAW_DEG = 30.0
+# 导航收步/站定落脚后保留的局部活动封顶半径：1.00 m（对应 playspace ~0.83 m，远低于 3.0 m 安全限幅），
+# 既覆盖常规直走停步，也留足高速转弯入目标（walking -> turning -> idle 实测 ~0.85 m）的最后收步余量，
+# 避免贴到 0.75 m 硬墙倒拖双脚，同时仍以固定上限封顶防止连续多段漂移无限外逃。
+_NAVIGATION_SETTLE_MAX_RADIUS_M = 1.00
+# 覆盖 service.py _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS (0.20 m/s) 及紧邻低速慢收脚（<= 0.30 m/s），
+# 远低于真实迈步速度（>= 0.45 m/s）：若刹车尾段不再有真迈步、剩余位移 <= 0.35 m 且装得进 0.75 m 封顶，
+# 则提前冻结地板，避免 vel_drive 跌破 0.20 m/s 永久松杆后本地 Root-Lock 继续倒拖支撑脚。
+_BRAKE_SUB_CUTOFF_SPEED_MPS = 0.30
+_BRAKE_SUB_CUTOFF_TAIL_SPAN_M = 0.35
 # 跨模式切回回中模式（idle / walking）时每 2 秒段最大平滑回中步幅与最大偏航回正角，
 # 保证任何状态切换（expressive/turning -> idle/walking）都无瞬移断崖，且温和可控。
 _GLIDE_RETURN_MAX_OFFSET_M = 0.35
@@ -273,6 +283,113 @@ def _quat_angle_deg(a: Quat, b: Quat) -> float:
     return math.degrees(2.0 * math.acos(min(1.0, max(0.0, dot))))
 
 
+def repair_idle_wrists(frames: Sequence[FrameState], fps: float) -> int:
+    """只修复轻度腕部旋转噪声，保留手的位置、其余关节和首尾姿态。调用方仍须复检。"""
+    if len(frames) < 5:
+        return 0
+    repaired = 0
+    for dev in CONTROLLER_IDS:
+        rotations = [f.devices[dev].rotation for f in frames]
+        speeds = sorted(_quat_angle_deg(a, b) * fps for a, b in zip(rotations, rotations[1:]))
+        med, p90 = speeds[len(speeds)//2], speeds[int(len(speeds)*0.9)]
+        if speeds[-1] > 1100 or med > 350 or p90 > 750 or (med <= 180 and p90 <= 450):
+            continue
+        # 对称球面插值避免引入时间延迟，拒绝需要大幅改姿势的修正。
+        filtered = rotations
+        for _ in range(2):
+            filtered = [filtered[0]] + [
+                quat_slerp(q, quat_slerp(prev, nxt, 0.5), 0.5)
+                for prev, q, nxt in zip(filtered, filtered[1:], filtered[2:])
+            ] + [filtered[-1]]
+        if max(_quat_angle_deg(a, b) for a, b in zip(rotations, filtered)) > 18:
+            continue
+        for frame, rot in zip(frames, filtered):
+            frame.devices[dev].rotation = rot
+        repaired += 1
+    return repaired
+
+
+def _navigation_plant_frame(
+    joints: np.ndarray, roots: np.ndarray, contacts: Any, scale: float, fps: float,
+) -> int | None:
+    """从整段收步中找最后一步落稳的起点。短暂双支撑和骨盆速度波谷不能提前锁地。"""
+    rate = max(1., float(fps))
+    window = max(2, math.ceil(.15 * rate))
+    if len(roots) <= window:
+        return None
+    weights = np.asarray(contacts, dtype=np.float64) if contacts is not None else None
+    if weights is not None and (weights.shape != (len(roots), 4) or not np.isfinite(weights).all()):
+        weights = None
+    hip_speed = np.linalg.norm(np.diff(roots[:, (0, 2)], axis=0), axis=1) * scale * rate
+    settled = hip_speed <= .22
+    # 刹车段已有完整未来帧。只在最后一次明显迈步之后找落脚点，允许站稳后轻微摆动。
+    stepping = hip_speed > .45
+    for heel, toe, col in ((_IDX_LEFT_FOOT, _IDX_LEFT_TOE, 0), (_IDX_RIGHT_FOOT, _IDX_RIGHT_TOE, 2)):
+        foot = joints[:, (heel, toe)]
+        speed = np.linalg.norm(np.diff(foot, axis=0), axis=2) * scale * rate
+        if weights is not None:
+            contact = weights[:, col:col+2] >= .5
+        else:
+            # 旧服务可能不返回接触标记。仅接受靠近该脚最低位置且速度很低的支撑点。
+            height = foot[:, :, 1]
+            contact = (height - height.min(axis=0)) * scale <= .025
+        planted = contact[:-1] & contact[1:]
+        settled &= np.any(planted & (speed <= .16), axis=1)
+        stepping |= np.all(speed > .45, axis=1)
+        # 最后一步也可能很慢。连续离地两拍时，之前的双支撑仍是步间停顿。
+        airborne = ~contact.any(axis=1)
+        stepping |= airborne[:-1] & airborne[1:]
+    start = int(np.flatnonzero(stepping)[-1]) + 1 if stepping.any() else 0
+    for idx in range(start, len(roots) - window):
+        if settled[idx:idx+window].all():
+            return idx
+    return None
+
+
+def _stance_offsets(joints: np.ndarray, contacts: Any, scale: float, fps: float) -> dict[str, np.ndarray]:
+    """在模型世界坐标中抵消支撑点的小幅水平漂移。保留脚跟滚至前掌的转动。"""
+    if contacts is None:
+        return {}
+    try:
+        weights = np.asarray(contacts, dtype=np.float64)
+    except (ValueError, TypeError):
+        return {}
+    if not len(joints) or weights.shape != (len(joints), 4) or not np.isfinite(weights).all():
+        return {}
+    offsets = {}
+    # Core27 通道顺序为左跟、左趾、右跟、右趾；至少两帧确认同一接触点。
+    for dev, heel, toe, channel in (("left_foot", _IDX_LEFT_FOOT, _IDX_LEFT_TOE, 0),
+                                     ("right_foot", _IDX_RIGHT_FOOT, _IDX_RIGHT_TOE, 2)):
+        delta = np.zeros((len(joints), 3))
+        stable = np.minimum(weights[:-1], weights[1:])
+        toes = stable[:, channel+1] >= .5
+        drift = np.where(toes[:, None], np.diff(joints[:, toe], axis=0),
+                         np.diff(joints[:, heel], axis=0))
+        support = (toes | (stable[:, channel] >= .5)) & (np.linalg.norm(drift, axis=1)*scale*fps <= .45)
+        drift[:, 1] = 0.0
+        edges = np.flatnonzero(np.diff(np.r_[False, support, False]))
+        for idx in range(0, len(edges), 2):
+            start, end = edges[idx:idx+2]
+            next_start = edges[idx+2] if idx+2 < len(edges) else len(delta)-1
+            release = min(4, next_start-end)
+            correction = -np.cumsum(drift[start:end], axis=0)
+            # 仅在离地后卸掉偏移。若片段末脚还在支撑，均摊必须保留的净位移，
+            # 避免末帧回拉；混合系数对整个支撑段一致，保证修正不增加该段峰值。
+            if release == 0:
+                correction -= np.linspace(0., 1., end-start+1)[1:, None]*correction[-1]
+            peak = float(np.linalg.norm(correction, axis=1).max()) * scale
+            if peak < .001:
+                continue
+            factor = min(1., .03/peak)
+            if release:
+                factor = min(factor, .008*release/max(1e-9, np.linalg.norm(correction[-1])*scale))
+            delta[start+1:end+1] = correction * factor
+            if release:
+                delta[end+1:end+release+1] = np.linspace(delta[end], np.zeros(3), release+1)[1:]
+        offsets[dev] = delta
+    return offsets
+
+
 def assess_chunk_health(
     frames: Sequence[FrameState],
     *,
@@ -289,13 +406,16 @@ def assess_chunk_health(
     dt = 1.0 / max(1.0, float(fps))
     profile_scale = (profile.height_m if profile else _CANONICAL_HEIGHT_M) / _CANONICAL_HEIGHT_M
     rest_hip_y = float(_CANONICAL_FBT_POSITIONS["hip"][1]) * profile_scale
+    rest_hmd_y = float(profile.height_m if profile else _CANONICAL_HEIGHT_M)
 
     hand_speeds: list[float] = []
     hand_rot_dps: list[float] = []
     hip_ys = [float(frames[0].devices["hip"].position[1])]
+    hmd_ys = [float(frames[0].devices["hmd"].position[1])]
 
     for prev, curr in zip(frames, frames[1:]):
         hip_ys.append(float(curr.devices["hip"].position[1]))
+        hmd_ys.append(float(curr.devices["hmd"].position[1]))
         for dev in CONTROLLER_IDS:
             pa = prev.devices[dev].position
             pb = curr.devices[dev].position
@@ -314,6 +434,7 @@ def assess_chunk_health(
     p90_rot = hand_rot_dps[min(n - 1, int(n * 0.90))]
     max_rot = hand_rot_dps[-1]
     min_hip_ratio = min(hip_ys) / max(0.2, rest_hip_y)
+    min_hmd_ratio = min(hmd_ys) / max(0.3, rest_hmd_y)
 
     metrics = {
         "median_hand_speed_mps": round(med_speed, 3),
@@ -323,6 +444,7 @@ def assess_chunk_health(
         "p90_hand_rot_dps": round(p90_rot, 1),
         "max_hand_rot_dps": round(max_rot, 1),
         "min_hip_y_ratio": round(min_hip_ratio, 3),
+        "min_hmd_y_ratio": round(min_hmd_ratio, 3),
     }
 
     if mode == "idle":
@@ -334,6 +456,14 @@ def assess_chunk_health(
         if med_speed > 0.90 or p90_speed > 3.2 or max_speed > 5.5:
             return False, f"hand_pos_jitter(med={med_speed:.2f}mps,p90={p90_speed:.2f}mps,max={max_speed:.2f}mps)", metrics
         return True, None, metrics
+
+    # 行走/转身（含刹停）只允许自然屈膝，绝不允许抽到前扑趴地/深弯腰低头撞地坏种子（如头显骤降 40 cm 穿模黑屏）；
+    # expressive 模式保留无限制（允许主动坐下/蹲下/躺卧/起身表演）。
+    if mode in ("walking", "turning"):
+        if min_hip_ratio < 0.68:
+            return False, f"locomotion_collapse_drift(hip_ratio={min_hip_ratio:.2f})", metrics
+        if min_hmd_ratio < 0.82:
+            return False, f"locomotion_collapse_drift(hmd_ratio={min_hmd_ratio:.2f})", metrics
 
     # Expressive / locomotion chunks legitimately reach ~3.5-5 m/s and occasional single-frame
     # fast wrist pronation snaps (~3500 dps at 20 Hz) during boxing punches; reject sustained
@@ -499,7 +629,13 @@ def interpolate_frame_linear(a: FrameState, b: FrameState, alpha: float) -> Fram
             for k in ca.finger_bends
         }
         controllers[name] = ControllerState(finger_bends=bends)
-    return FrameState(devices=devices, controllers=controllers)
+    return FrameState(
+        devices=devices, controllers=controllers, in_place=b.in_place,
+        root_offset_xz=(
+            a.root_offset_xz[0] + (b.root_offset_xz[0] - a.root_offset_xz[0]) * t,
+            a.root_offset_xz[1] + (b.root_offset_xz[1] - a.root_offset_xz[1]) * t,
+        ),
+    )
 
 
 def crossfade_frames(prev: FrameState, curr: FrameState, progress: float) -> FrameState:
@@ -527,7 +663,11 @@ def rotate_frame_yaw(frame: FrameState, yaw_rad: float) -> FrameState:
         name: ControllerState(finger_bends=dict(ctrl.finger_bends))
         for name, ctrl in frame.controllers.items()
     }
-    return FrameState(devices=devices, controllers=controllers)
+    rx, rz = frame.root_offset_xz
+    return FrameState(
+        devices=devices, controllers=controllers, in_place=frame.in_place,
+        root_offset_xz=(rx * cos_y + rz * sin_y, rz * cos_y - rx * sin_y),
+    )
 
 
 def sample_chunk_at(frames: Sequence[FrameState], elapsed_s: float, fps: float = 20.0) -> FrameState:
@@ -542,6 +682,30 @@ def sample_chunk_at(frames: Sequence[FrameState], elapsed_s: float, fps: float =
         return frames[-1].clone()
     frac = pos - idx0
     return interpolate_frame_linear(frames[idx0], frames[idx0 + 1], frac)
+
+
+def _straight_walk_path(
+    roots: np.ndarray, headings: np.ndarray, scale: float,
+) -> tuple[float, np.ndarray] | None:
+    """只分离直走的行程。首尾落在同一条线上，段内保留真实步速与横摆。"""
+    xz = roots[:, (0, 2)]
+    delta = xz - xz[0]
+    distance = float(np.linalg.norm(delta[-1]))
+    if distance * scale < 0.30:
+        return None
+    forward = delta[-1] / distance
+    course = math.atan2(float(forward[0]), float(forward[1]))
+    # 比较朝向向量，跨越 ±π 时也能识别直走。侧步、倒走、明显转向沿用逐帧锁定。
+    if np.any(np.cos(headings - course) < math.cos(math.radians(20.0))):
+        return None
+    progress = delta @ forward
+    path = xz[0] + progress[:, None] * forward
+    # 大幅弯道、折返不能当作换重心，否则会把导航位移留在局部空间。
+    if np.max(np.linalg.norm(xz - path, axis=1)) * scale > 0.06:
+        return None
+    if np.max(np.maximum.accumulate(progress) - progress) * scale > 0.05:
+        return None
+    return course, path
 
 
 def compute_local_root_velocities(
@@ -647,27 +811,33 @@ class ArdyRetargeter:
         # rotated per frame with r_delta (matches vmc_idle.py so VRChat FBT calibration never sinks).
         rest_joints = CORE27_NEUTRAL_JOINTS.copy()
         rest_joints[:, 1] -= _REST_FLOOR_Y
-        rest_anchors = self._extract_device_anchors_single(rest_joints)
         self._fbt_mount_offsets: dict[str, np.ndarray] = {}
         for dev in _FBT_TRACKER_IDS:
-            rest_pos = (_R_180_Y @ rest_anchors[dev]) * self._scale
+            rest_pos = (_R_180_Y @ rest_joints[_DEVICE_JOINT_INDEX[dev]]) * self._scale
             canonical_pos = _CANONICAL_FBT_POSITIONS[dev] * profile_scale
             self._fbt_mount_offsets[dev] = canonical_pos - rest_pos
 
-    def _extract_device_anchors_single(self, joints_27: np.ndarray) -> dict[str, np.ndarray]:
-        """Extract the 6 anatomical anchor points in ARDY space using vmd_bake reach geometry."""
-        # Palm center from wrist + 0.21*(wrist - forearm) extended along shoulder->palm by hand_reach_scale
-        # so 1.80m mocap arms scaled to 1.50m reach VRChat anime avatar arm length without elbow flare.
-        l_wrist = joints_27[_IDX_LEFT_HAND]
-        l_elbow = joints_27[_IDX_LEFT_FOREARM]
+        # 在追踪器的局部系内保存脚跟、前掌及髋关节。脚跟用踝关节在静止地面上的投影估计。
+        self.sole_offsets: dict[str, tuple[Vec3, Vec3]] = {}
+        for name, toe in (("left_foot", _IDX_LEFT_TOE), ("right_foot", _IDX_RIGHT_TOE)):
+            ankle = _DEVICE_JOINT_INDEX[name]
+            heel_offset = -self._fbt_mount_offsets[name]
+            heel_offset[1] -= rest_joints[ankle, 1] * self._scale
+            toe_offset = (_R_180_Y @ (rest_joints[toe] - rest_joints[ankle])) * self._scale
+            toe_offset -= self._fbt_mount_offsets[name]
+            self.sole_offsets[name] = (tuple(heel_offset.tolist()), tuple(toe_offset.tolist()))
+        self.hip_joint_offset: Vec3 = tuple((-self._fbt_mount_offsets["hip"]).tolist())
+
+    def _extract_device_anchors_single(
+        self, joints_27: np.ndarray, global_rots: np.ndarray,
+    ) -> dict[str, np.ndarray]:
+        """在 ARDY 空间定位六个设备。掌心随手腕转动，控制器握持方向在后续单独处理。"""
         l_shoulder = joints_27[_IDX_LEFT_ARM]
-        l_palm = l_wrist + 0.21 * (l_wrist - l_elbow)
+        l_palm = joints_27[_IDX_LEFT_HAND] + global_rots[_IDX_LEFT_HAND] @ _LEFT_PALM_OFFSET
         l_hand = l_shoulder + self.hand_reach_scale * (l_palm - l_shoulder)
 
-        r_wrist = joints_27[_IDX_RIGHT_HAND]
-        r_elbow = joints_27[_IDX_RIGHT_FOREARM]
         r_shoulder = joints_27[_IDX_RIGHT_ARM]
-        r_palm = r_wrist + 0.21 * (r_wrist - r_elbow)
+        r_palm = joints_27[_IDX_RIGHT_HAND] + global_rots[_IDX_RIGHT_HAND] @ _RIGHT_PALM_OFFSET
         r_hand = r_shoulder + self.hand_reach_scale * (r_palm - r_shoulder)
 
         return {
@@ -678,6 +848,17 @@ class ArdyRetargeter:
             "left_foot": joints_27[_IDX_LEFT_FOOT],
             "right_foot": joints_27[_IDX_RIGHT_FOOT],
         }
+
+    def aligned_anchor(
+        self, heading: float, origin: tuple[float, float], yaw: float, shift: tuple[float, float],
+    ) -> tuple[float, tuple[float, float]]:
+        """将落脚时整副骨架的局部变换折回模型参考系。逐脚修正留在原段。"""
+        angle = heading - yaw
+        c, s = math.cos(angle), math.sin(angle)
+        x, z = shift
+        # 局部位置为 -R(-angle) (p - origin) * scale，反算平移要用骨架比例。
+        return angle, (origin[0] + (c*x + s*z) / self._scale,
+                       origin[1] + (c*z - s*x) / self._scale)
 
     def _clamp_position(self, pos: np.ndarray) -> Vec3:
         # 水平面采用旋转不变的圆形包络（sqrt(x^2 + z^2) <= max_abs），
@@ -779,14 +960,21 @@ class ArdyRetargeter:
         hand_pose: str | None = None,
         preserve_relative_yaw: bool = False,
         is_braking: bool = False,
+        goal_plant: bool = False,
+        navigation_settle: bool = False,
+        preserve_gait: bool = True,
+        expressive_travel: bool = False,
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
         out_anchors: list[tuple[float, tuple[float, float]]] | None = None,
         out_yaw_handoff: list[float] | None = None,
+        foot_contacts: Any = None,
+        fps: float = 20.0,
     ) -> list[FrameState]:
         """Convert ARDY Core27 numpy arrays into a list of Root-Locked FrameStates."""
         global_rots, posed_joints = fk_core27(local_rot_mats, root_positions)
         t_len = posed_joints.shape[0]
+        support = _stance_offsets(posed_joints, foot_contacts, self._scale, fps)
         headings: np.ndarray | None = None
         if root_heading is not None:
             headings = np.asarray(root_heading, dtype=np.float64).reshape(-1)
@@ -794,11 +982,16 @@ class ArdyRetargeter:
                 raise ValueError(f"root_heading length {headings.shape[0]} != frames {t_len}")
         resolved_pose = (hand_pose or ("open" if open_hands else "relaxed")).strip().lower()
         bends_template = _HAND_POSE_BENDS.get(resolved_pose, _RELAXED_FINGER_BENDS)
-        frame0_theta = (
-            float(headings[0])
-            if headings is not None
-            else _infer_heading_from_hips(global_rots[0, _IDX_HIPS])
-        )
+        if headings is None:
+            headings = np.asarray([_infer_heading_from_hips(rot) for rot in global_rots[:, _IDX_HIPS]])
+        course = None
+        locked_xz = root_positions[:, (0, 2)]
+        if (preserve_gait and stabilize_mode == "walking" and not is_braking
+                and not preserve_relative_yaw and not expressive_travel and not navigation_settle):
+            walk = _straight_walk_path(root_positions, headings, self._scale)
+            if walk is not None:
+                course, locked_xz = walk
+        frame0_theta = course if course is not None else float(headings[0])
         frame0_xz = np.asarray((float(root_positions[0, 0]), 0.0, float(root_positions[0, 2])), dtype=np.float64)
 
         # 1) 相对偏航无缝衔接（方案 2：原子过户给 BodyScheduler._yaw_rad，彻底消灭地板转盘回正）：
@@ -836,7 +1029,8 @@ class ArdyRetargeter:
             start_theta = frame0_theta
             if anchor_heading_rad is not None:
                 raw_yaw_err = ((frame0_theta - float(anchor_heading_rad) + math.pi) % (2.0 * math.pi)) - math.pi
-                if abs(raw_yaw_err) > math.radians(1.0):
+                # 直走每段的行进方向可能只差零点几度，续接时也要对冲这部分角度。
+                if abs(raw_yaw_err) > (1e-9 if course is not None else math.radians(1.0)):
                     if out_yaw_handoff is not None and pelvis_upright:
                         handoff_yaw_rad = raw_yaw_err
                     else:
@@ -851,12 +1045,20 @@ class ArdyRetargeter:
         # 2) Playspace 水平原点无缝衔接：
         # - allow_roomscale_xz=True：允许自然房间内重心移动（表演 0.75 m / 待机 0.18 m / 转身 0.16 m）；
         #   表演期放宽至 0.65 m 贴近硬边界才温和回中，避免平躺（~0.50 m 骨盆后移）在地板上滑冰。
-        # - allow_roomscale_xz=False（行走 / 刹停）：全部水平位移由 root_xz_origin 剥离并送入 vel_drive
-        #   驱动 VRChat 线性摇杆，保证 1:1 锁脚；若有跨模式残留偏移（> 5 mm）则 smoothstep 缓归 (0, 0)。
+        # - 行走 / 刹停由 root_xz_origin 提供摇杆位移。直走只送出沿路径的分量，横摆留给骨架。
         allow_roomscale_xz = preserve_relative_yaw or turning_roomscale or idle_roomscale
+        travel_weight = 1.0
         if preserve_relative_yaw:
+            # 在源骨架的 18～30 cm 区间平滑增加外移比例。整段共用一个权重，
+            # 防止身体摆动经过阈值时反复切换包络。未授权的表演仍用原房间范围。
             roomscale_radius_m = _EXPRESSIVE_ROOMSCALE_RADIUS_M
-            recenter_thresh_m = 0.65
+            if expressive_travel:
+                span = float(np.max(np.linalg.norm(
+                    root_positions[:, (0, 2)] - root_positions[0, (0, 2)], axis=1
+                )))
+                roomscale_radius_m = 0.18
+                travel_weight = smoothstep((span - roomscale_radius_m) / (0.30 - roomscale_radius_m))
+            recenter_thresh_m = math.inf if expressive_travel else 0.65
             recenter_step_m = 0.25
         elif idle_roomscale:
             roomscale_radius_m = _IDLE_ROOMSCALE_RADIUS_M
@@ -867,9 +1069,9 @@ class ArdyRetargeter:
             recenter_thresh_m = 0.10
             recenter_step_m = 0.10
 
-        # 合法的跨模式原点偏移不会超过最大房间活动半径（0.75 m + 容差 0.15 m）；
-        # 若因上游序列号错位出现数米级的伪跳变，直接熔断忽略，防止把角色甩出安全边界。
-        _max_sane_origin_err = _EXPRESSIVE_ROOMSCALE_RADIUS_M + 0.15
+        # 合法的跨模式原点偏移不会超过安全余量（1.80 m，远高于最大房间活动半径 1.00 m）；
+        # 避免在 1.15 m 临界边缘被一帧清零瞬移回弹，仅拦截真正数米级的序列号错位伪跳变。
+        _max_sane_origin_err = max(_EXPRESSIVE_ROOMSCALE_RADIUS_M, _NAVIGATION_SETTLE_MAX_RADIUS_M, 1.80)
         if anchor_origin_xz is not None and allow_roomscale_xz:
             cand_origin = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
             if math.hypot(float(frame0_xz[0] - cand_origin[0]), float(frame0_xz[2] - cand_origin[2])) <= _max_sane_origin_err:
@@ -880,6 +1082,12 @@ class ArdyRetargeter:
             start_origin_xz = frame0_xz.copy()
         origin_err = frame0_xz - start_origin_xz
         origin_err_dist = math.hypot(float(origin_err[0]), float(origin_err[2]))
+        if navigation_settle and (idle_roomscale or turning_roomscale):
+            # 保留已占用的局部空间，不能因为连续转身不断放宽总半径。
+            recenter_thresh_m = math.inf
+            roomscale_radius_m = max(origin_err_dist, _NAVIGATION_SETTLE_MAX_RADIUS_M)
+        if expressive_travel:
+            roomscale_radius_m = max(roomscale_radius_m, origin_err_dist)
         if allow_roomscale_xz and origin_err_dist > recenter_thresh_m:
             # Allow genuine room-scale footwork (0.75 m expressive / 0.16 m turning) before gently gliding back.
             glide_frac = min(1.0, recenter_step_m / origin_err_dist)
@@ -888,22 +1096,36 @@ class ArdyRetargeter:
             origin_recenter = np.zeros(3, dtype=np.float64)
 
         entry_origin_offset = np.zeros(3, dtype=np.float64)
-        origin_glide_return = np.zeros(3, dtype=np.float64)
+        raw_off_dist = 0.0
         if not allow_roomscale_xz and anchor_origin_xz is not None:
             anc_o_vec = np.asarray((float(anchor_origin_xz[0]), 0.0, float(anchor_origin_xz[1])), dtype=np.float64)
             raw_off = frame0_xz - anc_o_vec
             raw_off_dist = math.hypot(float(raw_off[0]), float(raw_off[2]))
-            if 0.005 < raw_off_dist <= _max_sane_origin_err:
+            min_offset = 0.0 if course is not None else 0.005
+            if min_offset < raw_off_dist <= _max_sane_origin_err:
                 entry_origin_offset = raw_off
-                return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
-                origin_glide_return = entry_origin_offset * return_frac
 
-        # 刹停段混合锚点（消除停稳后骨盆微晃倒拖支撑脚）：
-        # - 收脚步减速阶段（水平骨盆速度 > 0.22 m/s）：保持 Root-Lock，把全部刹停位移送进 vel_drive；
-        # - 一旦连续 2 帧速度落到 <= 0.22 m/s（双脚已踩实地面），立刻把地板锚点冻结在落脚点，
-        #   让后半段 1.5 s 内的骨盆回正/微晃全部发生在踩实的双脚之上，彻底消灭收脚后倒拖滑步。
+        # 导航收脚（含目标追随自带停步段）要等双脚落稳再冻结地板，普通走位沿用原骨盆速度判据。
         brake_plant_idx: int | None = None
-        if is_braking and (not allow_roomscale_xz) and t_len >= 6:
+        if (is_braking or goal_plant) and not allow_roomscale_xz and navigation_settle:
+            brake_plant_idx = _navigation_plant_frame(posed_joints, root_positions, foot_contacts, self._scale, fps)
+            # 若骨盆速度已永久落到低速慢收脚阈值（0.30 m/s）以下、剩余行程 <= 0.35 m 且冻地后
+            # 不超 1.00 m 安全封顶，则提前冻结地板，避免 vel_drive 松杆归零后本地 Root-Lock 倒拖支撑脚。
+            if t_len >= 2:
+                hip_speeds = np.linalg.norm(np.diff(root_positions[:, (0, 2)], axis=0), axis=1) * self._scale * max(1.0, float(fps))
+                fast_steps = np.flatnonzero(hip_speeds > _BRAKE_SUB_CUTOFF_SPEED_MPS)
+                sub_idx = int(fast_steps[-1]) + 1 if fast_steps.size else 0
+                if sub_idx < t_len:
+                    tail_span_m = float(
+                        np.max(np.linalg.norm(root_positions[sub_idx:, (0, 2)] - root_positions[sub_idx, (0, 2)], axis=1))
+                    ) * self._scale
+                    plant_origin_sub = locked_xz[sub_idx] - entry_origin_offset[[0, 2]]
+                    max_radius_sub = float(
+                        np.max(np.linalg.norm(root_positions[sub_idx:, (0, 2)] - plant_origin_sub, axis=1))
+                    )
+                    if tail_span_m <= _BRAKE_SUB_CUTOFF_TAIL_SPAN_M and max_radius_sub <= _NAVIGATION_SETTLE_MAX_RADIUS_M:
+                        brake_plant_idx = sub_idx if brake_plant_idx is None else min(brake_plant_idx, sub_idx)
+        elif is_braking and (not allow_roomscale_xz) and t_len >= 6:
             low_streak = 0
             # ARDY 固定 20 Hz（dt = 0.05 s），0.22 m/s 等价于 0.011 m/帧（按身高缩放前）
             plant_step_m = 0.22 * 0.05 / max(0.5, self._scale)
@@ -919,42 +1141,187 @@ class ArdyRetargeter:
                         break
                 else:
                     low_streak = 0
+
+        origin_glide_return = np.zeros(3, dtype=np.float64)
+        glide_progress: np.ndarray | None = None
+        if not allow_roomscale_xz and raw_off_dist > 0.0 and float(np.linalg.norm(entry_origin_offset)) > 0.0:
+            # 纯导航刹停（is_braking）本身已在收脚，绝不回中以免产生额外滑步；
+            # 而 goal_plant 停步前仍有真实行走行程（0 .. brake_plant_idx），在行走阶段按步进进度把偏心
+            # 平滑消化回 playspace 原点，落稳后（t >= brake_plant_idx）严格冻结 0 cm 滑移，杜绝多跳偏心越滚越大！
+            if not (is_braking and navigation_settle):
+                walk_end_idx = (
+                    brake_plant_idx
+                    if (goal_plant and brake_plant_idx is not None and brake_plant_idx > 0)
+                    else (t_len - 1)
+                )
+                walk_delta = locked_xz[walk_end_idx] - locked_xz[0]
+                walk_dist = float(math.hypot(float(walk_delta[0]), float(walk_delta[1])))
+                walk_angle = (
+                    math.atan2(float(walk_delta[0]), float(walk_delta[1]))
+                    if walk_dist > 1e-6
+                    else frame0_theta
+                )
+                if goal_plant and navigation_settle:
+                    if walk_dist >= 0.25:
+                        fwd_u = np.asarray((math.sin(walk_angle), 0.0, math.cos(walk_angle)), dtype=np.float64)
+                        right_u = np.asarray((-math.cos(walk_angle), 0.0, math.sin(walk_angle)), dtype=np.float64)
+                        d_fwd = float(np.dot(entry_origin_offset, fwd_u))
+                        d_right = float(np.dot(entry_origin_offset, right_u))
+                        max_fwd_g = min(_GLIDE_RETURN_MAX_OFFSET_M, 0.22 * walk_dist)
+                        g_fwd = max(-max_fwd_g, min(max_fwd_g, d_fwd))
+                        max_right_g = (
+                            min(_GLIDE_RETURN_MAX_OFFSET_M, 0.22 * walk_dist)
+                            if abs(d_right) > 0.25
+                            else min(0.06, 0.15 * walk_dist)
+                        )
+                        g_right = max(-max_right_g, min(max_right_g, d_right))
+                        origin_glide_return = fwd_u * g_fwd + right_u * g_right
+                        seg_lens = np.zeros(t_len, dtype=np.float64)
+                        if walk_end_idx > 0:
+                            diffs_w = np.linalg.norm(np.diff(locked_xz[: walk_end_idx + 1], axis=0), axis=1)
+                            seg_lens[1 : walk_end_idx + 1] = np.cumsum(diffs_w)
+                            total_arc = float(seg_lens[walk_end_idx])
+                            if total_arc > 1e-6:
+                                seg_lens[walk_end_idx:] = total_arc
+                                glide_progress = np.clip(seg_lens / total_arc, 0.0, 1.0)
+                else:
+                    forward_walk_glide = (
+                        stabilize_mode == "walking"
+                        and not is_braking
+                        and walk_dist >= 0.30
+                        and math.cos(frame0_theta - walk_angle) >= math.cos(math.radians(25.0))
+                    )
+                    if forward_walk_glide:
+                        # 直走回中按真实步进进度调制，避免起步 0 速段反拉与 vel_drive 限幅截断，
+                        # 且限制直走无横向摇杆时的侧向回中速率（<= 4 cm/段，防大偏心横向冰滑）。
+                        h_walk = course if course is not None else walk_angle
+                        fwd_u = np.asarray((math.sin(h_walk), 0.0, math.cos(h_walk)), dtype=np.float64)
+                        right_u = np.asarray((-math.cos(h_walk), 0.0, math.sin(h_walk)), dtype=np.float64)
+                        d_fwd = float(np.dot(entry_origin_offset, fwd_u))
+                        d_right = float(np.dot(entry_origin_offset, right_u))
+                        max_fwd_g = min(_GLIDE_RETURN_MAX_OFFSET_M, 0.14 * walk_dist)
+                        g_fwd = max(-max_fwd_g, min(max_fwd_g, d_fwd))
+                        max_right_g = 0.04 if abs(d_right) <= 0.45 else min(0.15, abs(d_right) - 0.41)
+                        g_right = max(-max_right_g, min(max_right_g, d_right))
+                        origin_glide_return = fwd_u * g_fwd + right_u * g_right
+                        proj = (locked_xz - locked_xz[0]) @ np.asarray(
+                            (math.sin(h_walk), math.cos(h_walk)), dtype=np.float64
+                        )
+                        mono_proj = np.maximum.accumulate(np.maximum(0.0, proj))
+                        end_proj = float(mono_proj[-1])
+                        if end_proj > 1e-6:
+                            glide_progress = np.clip(mono_proj / end_proj, 0.0, 1.0)
+                    else:
+                        return_frac = min(1.0, _GLIDE_RETURN_MAX_OFFSET_M / raw_off_dist)
+                        origin_glide_return = entry_origin_offset * return_frac
         brake_plant_origin: np.ndarray | None = None
+        brake_plant_theta: float | None = None
+        brake_plant_radius: float = _IDLE_ROOMSCALE_RADIUS_M
 
         if out_anchors is not None:
             out_anchors.clear()
 
+        braking_fixed_yaw = bool(is_braking and not preserve_relative_yaw and not allow_roomscale_xz)
+        # 弯道行走（course is None 且未冻结偏航）对 align_theta 做零相位平滑（严格钉住首末两帧），
+        # 将 ARDY 步态骨盆左右摆动（±8–10°）与短促 0.2 s 偏航突刺留在骨盆自身而非灌给 1P 镜头和
+        # BodyScheduler._yaw_rad，同时保持 R(+align_theta)@R(-align_theta)=I（0° 脚滑）与跨段伸缩守恒。
+        smooth_walk_headings: np.ndarray | None = None
+        if (
+            not free_yaw_mode
+            and not braking_fixed_yaw
+            and course is None
+            and stabilize_mode == "walking"
+            and t_len >= 12
+        ):
+            unwrapped_h = np.unwrap(headings)
+            lin_h = np.linspace(float(unwrapped_h[0]), float(unwrapped_h[-1]), t_len, dtype=np.float64)
+            dev_h = unwrapped_h - lin_h
+            kernel = np.asarray((1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 3.0, 2.0, 1.0), dtype=np.float64)
+            kernel /= float(np.sum(kernel))
+            pad = len(kernel) // 2
+            dev_smooth = np.convolve(np.pad(dev_h, (pad, pad), mode="constant"), kernel, mode="valid")
+            idx_arr = np.arange(t_len, dtype=np.float64)
+            end_taper = np.minimum(1.0, np.minimum(idx_arr, (t_len - 1.0) - idx_arr) / 2.0)
+            smooth_walk_headings = lin_h + dev_smooth * end_taper
         frames: list[FrameState] = []
         denom = float(max(1, t_len - 1))
         for t in range(t_len):
             u = smoothstep(t / denom)
-            frame_theta = (
-                float(headings[t])
-                if headings is not None
-                else _infer_heading_from_hips(global_rots[t, _IDX_HIPS])
-            )
+            u_glide = float(glide_progress[t]) if glide_progress is not None else u
+            frame_theta = float(headings[t])
             if free_yaw_mode:
-                base_theta_t = start_theta + yaw_recenter * u
-                align_theta = base_theta_t
-                body_rel_yaw_deg = math.degrees(((frame_theta - base_theta_t + math.pi) % (2.0 * math.pi)) - math.pi)
+                base_theta = start_theta + yaw_recenter * u
+                if idle_roomscale:
+                    intra_yaw = ((frame_theta - frame0_theta + math.pi) % (2.0 * math.pi)) - math.pi
+                    excess_yaw = intra_yaw - _soft_clamp(intra_yaw, math.radians(_IDLE_MAX_REL_YAW_DEG))
+                    align_theta = base_theta + excess_yaw
+                else:
+                    align_theta = base_theta
+            elif navigation_settle and brake_plant_idx is not None and t >= brake_plant_idx:
+                # 导航刹车双脚落稳冻地后同步冻结地板参考偏航，防止刹车尾段自然微转髋时
+                # 绕偏移原点旋转 playspace 把已落稳的双脚扫出弧线滑步。
+                if brake_plant_theta is None:
+                    rem_yaw_t = entry_yaw_err - yaw_glide_return * u
+                    if braking_fixed_yaw:
+                        intra_yaw = ((frame_theta - frame0_theta + math.pi) % (2.0 * math.pi)) - math.pi
+                        excess_yaw = intra_yaw - _soft_clamp(intra_yaw, math.radians(_IDLE_MAX_REL_YAW_DEG))
+                        brake_plant_theta = (start_theta - rem_yaw_t) + excess_yaw
+                    else:
+                        base_walk_theta = (
+                            course
+                            if course is not None
+                            else (float(smooth_walk_headings[t]) if smooth_walk_headings is not None else frame_theta)
+                        )
+                        brake_plant_theta = base_walk_theta - rem_yaw_t
+                align_theta = brake_plant_theta
+            elif braking_fixed_yaw:
+                # 刹停期间 BodyScheduler._yaw_rad 已静止；锁定固定参考航向 start_theta（仅对 >18° 异常大拧转
+                # 做 C1 软封顶），彻底消灭偏心杠杆臂（r × Δθ）横扫支撑脚，并让根速度与胶囊朝向 100% 同轴。
+                rem_yaw_t = entry_yaw_err - yaw_glide_return * u
+                intra_yaw = ((frame_theta - frame0_theta + math.pi) % (2.0 * math.pi)) - math.pi
+                excess_yaw = intra_yaw - _soft_clamp(intra_yaw, math.radians(_IDLE_MAX_REL_YAW_DEG))
+                align_theta = (start_theta - rem_yaw_t) + excess_yaw
             else:
                 rem_yaw_t = entry_yaw_err - yaw_glide_return * u
-                align_theta = frame_theta - rem_yaw_t
-                body_rel_yaw_deg = math.degrees(rem_yaw_t)
+                base_walk_theta = (
+                    course
+                    if course is not None
+                    else (float(smooth_walk_headings[t]) if smooth_walk_headings is not None else frame_theta)
+                )
+                align_theta = base_walk_theta - rem_yaw_t
+            body_rel_yaw_deg = math.degrees((frame_theta - align_theta + math.pi) % (2.0 * math.pi) - math.pi)
 
             if allow_roomscale_xz:
                 base_origin_t = start_origin_xz + origin_recenter * u
+                if turning_roomscale or idle_roomscale:
+                    # 入段已有的偏移留在局部坐标系里。反向旋转只作用于本段真实换重心和骨架。
+                    # 在限幅前移动原点，后续段从任何一帧分支都能直接继承同一坐标系。
+                    theta = align_theta - start_theta
+                    c, s = math.cos(theta), math.sin(theta)
+                    dx, dz = frame0_xz[0] - base_origin_t[0], frame0_xz[2] - base_origin_t[2]
+                    base_origin_t[0] = frame0_xz[0] - (c * dx + s * dz)
+                    base_origin_t[2] = frame0_xz[2] - (c * dz - s * dx)
+                    if turning_roomscale and navigation_settle:
+                        # 另限每段新增的平移，保留自然换脚，防止把过大的原地转身当作步行。
+                        sx, sz = root_positions[t, 0] - frame0_xz[0], root_positions[t, 2] - frame0_xz[2]
+                        shift = math.hypot(sx, sz)
+                        if shift > 0.16:
+                            base_origin_t[0] += sx * (1. - 0.16 / shift)
+                            base_origin_t[2] += sz * (1. - 0.16 / shift)
                 dx_w = float(root_positions[t, 0] - base_origin_t[0])
                 dz_w = float(root_positions[t, 2] - base_origin_t[2])
                 dist_w = math.hypot(dx_w, dz_w)
                 # 从大半径模式（如 expressive 0.75 m）切入小半径模式（idle 0.18 m）时，
                 # 包络半径随回中进度 u 平滑收敛，确保第 0 帧 0 mm 断崖。
                 eff_radius = max(
-                    roomscale_radius_m,
-                    origin_err_dist * (1.0 - u) + roomscale_radius_m * u,
+                    roomscale_radius_m, origin_err_dist * (1.0 - u) + roomscale_radius_m * u,
                 )
                 if dist_w > eff_radius and dist_w > 1e-9:
-                    excess = (dist_w - eff_radius) / dist_w
+                    # 只分配越界部分，剩余位移留在身体坐标中。继承偏移不得产生额外速度。
+                    over = dist_w - eff_radius
+                    if travel_weight < 1.0:
+                        over = max(over * travel_weight, dist_w - max(_EXPRESSIVE_ROOMSCALE_RADIUS_M, origin_err_dist))
+                    excess = over / dist_w
                     root_xz_origin = np.asarray(
                         (base_origin_t[0] + dx_w * excess, 0.0, base_origin_t[2] + dz_w * excess),
                         dtype=np.float64,
@@ -962,23 +1329,31 @@ class ArdyRetargeter:
                 else:
                     root_xz_origin = base_origin_t
             else:
-                rem_off_t = entry_origin_offset - origin_glide_return * u
+                rem_off_t = entry_origin_offset - origin_glide_return * u_glide
                 raw_locked_origin = np.asarray(
                     (
-                        float(root_positions[t, 0]) - float(rem_off_t[0]),
+                        float(locked_xz[t, 0]) - float(rem_off_t[0]),
                         0.0,
-                        float(root_positions[t, 2]) - float(rem_off_t[2]),
+                        float(locked_xz[t, 1]) - float(rem_off_t[2]),
                     ),
                     dtype=np.float64,
                 )
                 if brake_plant_idx is not None and t >= brake_plant_idx:
                     if brake_plant_origin is None:
                         brake_plant_origin = raw_locked_origin.copy()
+                        plant_err = math.hypot(
+                            float(root_positions[t, 0] - brake_plant_origin[0]),
+                            float(root_positions[t, 2] - brake_plant_origin[2]),
+                        )
+                        if navigation_settle:
+                            brake_plant_radius = max(plant_err, _NAVIGATION_SETTLE_MAX_RADIUS_M)
+                        else:
+                            brake_plant_radius = max(_IDLE_ROOMSCALE_RADIUS_M, plant_err)
                     dx_p = float(root_positions[t, 0] - brake_plant_origin[0])
                     dz_p = float(root_positions[t, 2] - brake_plant_origin[2])
                     dist_p = math.hypot(dx_p, dz_p)
-                    if dist_p > _IDLE_ROOMSCALE_RADIUS_M and dist_p > 1e-9:
-                        excess_p = (dist_p - _IDLE_ROOMSCALE_RADIUS_M) / dist_p
+                    if dist_p > brake_plant_radius and dist_p > 1e-9:
+                        excess_p = (dist_p - brake_plant_radius) / dist_p
                         root_xz_origin = np.asarray(
                             (
                                 float(brake_plant_origin[0]) + dx_p * excess_p,
@@ -995,8 +1370,14 @@ class ArdyRetargeter:
             if out_anchors is not None:
                 out_anchors.append((align_theta, (float(root_xz_origin[0]), float(root_xz_origin[2]))))
             r_align = _r_align_matrix(align_theta)
+            root_play_pos = (r_align @ np.asarray((
+                float(root_positions[t, 0] - root_xz_origin[0]), 0.0,
+                float(root_positions[t, 2] - root_xz_origin[2]),
+            ), dtype=np.float64)) * self._scale
 
-            anchors = self._extract_device_anchors_single(posed_joints[t])
+            anchors = self._extract_device_anchors_single(posed_joints[t], global_rots[t])
+            for foot, offsets in support.items():
+                anchors[foot] = anchors[foot] + offsets[t]
             hip_play_pos = (r_align @ (anchors["hip"] - root_xz_origin)) * self._scale
             hip_horiz_xz = (float(hip_play_pos[0]), float(hip_play_pos[2]))
             # 缓归偏航期间同步保持颈部相对骨盆的限幅，避免头与躯干反向拧转。
@@ -1043,6 +1424,7 @@ class ArdyRetargeter:
                         name: ControllerState(finger_bends=dict(bends_template))
                         for name in CONTROLLER_IDS
                     },
+                    root_offset_xz=(float(root_play_pos[0]), float(root_play_pos[2])),
                 )
             )
         return frames
@@ -1056,10 +1438,15 @@ class ArdyRetargeter:
         hand_pose: str | None = None,
         preserve_relative_yaw: bool = False,
         is_braking: bool = False,
+        goal_plant: bool = False,
+        navigation_settle: bool = False,
+        preserve_gait: bool = True,
+        expressive_travel: bool = False,
         anchor_heading_rad: float | None = None,
         anchor_origin_xz: tuple[float, float] | None = None,
         out_anchors: list[tuple[float, tuple[float, float]]] | None = None,
         out_yaw_handoff: list[float] | None = None,
+        fps: float = 20.0,
     ) -> list[FrameState]:
         """Convert a ``/pcvr/step`` JSON ``pose`` dictionary into FrameStates."""
         local_rots = np.asarray(pose["local_rot_mats"], dtype=np.float64)
@@ -1075,6 +1462,12 @@ class ArdyRetargeter:
             hand_pose=hand_pose,
             preserve_relative_yaw=preserve_relative_yaw,
             is_braking=is_braking,
+            goal_plant=goal_plant,
+            navigation_settle=navigation_settle,
+            preserve_gait=preserve_gait,
+            expressive_travel=expressive_travel,
+            foot_contacts=pose.get("foot_contacts"),
+            fps=fps,
             anchor_heading_rad=anchor_heading_rad,
             anchor_origin_xz=anchor_origin_xz,
             out_anchors=out_anchors,
