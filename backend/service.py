@@ -4420,13 +4420,14 @@ class BackendService:
                 return False
         return True
 
-    def _anticipate_locomotion_start(self, vertical: float, horizontal: float) -> bool:
+    def _anticipate_locomotion_start(self, vertical: float, horizontal: float, *, navigation: bool = False) -> bool:
         """在发送首个移动 OSC 包前提前唤醒 ARDY 生成真实第一步，最多等待 _locomotion_start_anticipation_ms。
 
-        返回 True 表示正常完成预热可继续下发移动轴；返回 False 表示等待期间收到 stop_movement，
+        返回 True 表示正常完成预热可继续下发移动轴；返回 False 表示等待期间收到急停或导航取消，
         必须放弃下发以防“停后漏走”。若 ARDY 提前切出待机状态也会立即提前结束等待。
         """
         stop_gen = self._locomotion_stop_gen
+        wait_cancel = getattr(self.navmesh, "wait_for_cancel", None) if navigation else None
         self._locomotion_stop_event.clear()
         self._last_locomotion_stop_mono = 0.0
         now = time.monotonic()
@@ -4449,7 +4450,12 @@ class BackendService:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 return True
-            self._locomotion_stop_event.wait(timeout=min(0.025, remaining))
+            timeout = min(0.025, remaining)
+            if wait_cancel is None:
+                self._locomotion_stop_event.wait(timeout)
+            elif wait_cancel(timeout):
+                self._locomotion_prewarm = None
+                return False
 
     def _ardy_vel_drive_active(self) -> bool:
         """Return True iff ARDY 瞬时根速度闭环驱动 VRChat 线性摇杆的条件满足。"""
@@ -5600,8 +5606,8 @@ class BackendService:
         if self._should_anticipate_locomotion_start(
             normalized_vertical, normalized_horizontal, normalized_duration
         ):
-            if not self._anticipate_locomotion_start(normalized_vertical, normalized_horizontal):
-                return False, "locomotion cancelled by stop_movement during start anticipation"
+            if not self._anticipate_locomotion_start(normalized_vertical, normalized_horizontal, navigation=navigation):
+                return False, "locomotion cancelled during start anticipation"
         # 起步预热期间可能收到新的近障或陡降帧。仅限制导航推杆，手动操作和归零不受影响。
         if navigation and (normalized_vertical or normalized_horizontal):
             blocked, reason, _ = self._navmesh_safety_check()

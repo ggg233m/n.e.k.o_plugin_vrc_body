@@ -1,6 +1,8 @@
 """使用真实的导航、控制器和 ARDY 桥接代码联测，所有运动指令只写入内存。"""
 import math
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import PropertyMock
@@ -89,6 +91,34 @@ def sim(tmp_path, monkeypatch):
     return SimpleNamespace(svc=svc, nav=nav, tick=tick, turns=turns, clock=clock)
 
 
+@pytest.mark.parametrize("soft", [False, True])
+def test_cancel_wakes_navigation_start_before_osc(sim, soft):
+    """预热持有发令锁，取消必须先打断等待，旧目标不能发出第一步。"""
+    svc, nav = sim.svc, sim.nav
+    started = threading.Event()
+    svc.ardy = SimpleNamespace(is_standing_idle=lambda: True, notify_context_changed=started.set)
+    svc._ardy_vel_drive_enabled = False
+    svc._locomotion_start_anticipation_ms = 2000
+    nav._send_move = lambda fwd, ms: svc.set_locomotion(fwd, 0., ms, navigation=True)
+    nav._players_provider = lambda: {"visible": [{"id": "p", "tag": "Alice", "bearing_deg": 0.}]}
+    assert nav.follow_player(target="Alice")["ok"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tick = pool.submit(sim.tick, 100.)
+        assert started.wait(timeout=1.)
+        cancel = pool.submit(nav.cancel, soft=soft)
+        assert cancel.result(timeout=0.5)["ok"]
+        tick.result(timeout=0.5)
+    assert not nav._errors
+    assert nav._follow_goal is None and svc._locomotion_prewarm is None
+    assert all(axes == (0., 0.) for axes in svc.osc.log)
+
+    # 取消信号只针对上一目标，下一次启动仍能正常前进。
+    svc.ardy = None
+    assert nav.follow_player(target="Alice")["ok"]
+    sim.tick(100.1)
+    assert svc.osc.log[-1] == (0.35, 0.)
+
+
 @pytest.mark.parametrize("navigation", [True, False])
 @pytest.mark.parametrize("handover", [True, False])
 def test_osc_rechecks_navigation_after_warmup_or_ardy_disconnect(sim, navigation, handover):
@@ -99,7 +129,7 @@ def test_osc_rechecks_navigation_after_warmup_or_ardy_disconnect(sim, navigation
     svc._ardy_vel_drive_active = lambda: handover
     svc._should_anticipate_locomotion_start = lambda *args: True
 
-    def obstacle_during_start(*args):
+    def obstacle_during_start(*args, **kwargs):
         nav._near = True
         return True
 

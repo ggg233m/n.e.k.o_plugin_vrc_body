@@ -593,6 +593,7 @@ class OnlineNavigator:
         self._nav_lock = threading.RLock()
         # 目标切换与最终发令串行。先取此锁，再取导航锁、状态锁；调用外部驱动时不持后两把锁。
         self._command_lock = threading.RLock()
+        self._cancel_pending = threading.Event()
         self._event_cond = threading.Condition()
         self._events: deque[dict[str, Any]] = deque(maxlen=64)
         self._event_seq: int = 0
@@ -5519,8 +5520,15 @@ class OnlineNavigator:
         self._request_map_update()
         return {"ok": True, "mode": "explore", "event_seq": self.event_seq()}
 
+    def wait_for_cancel(self, timeout: float) -> bool:
+        """供当前发令中的起步预热等待取消，不需要取得发令锁。"""
+        return self._cancel_pending.wait(timeout)
+
     def cancel(self, *, soft: bool = False) -> dict[str, Any]:
+        # 预热持有发令锁，必须先唤醒它。拿到锁后旧指令已退出，正常执行软停或硬停。
+        self._cancel_pending.set()
         with self._command_lock:
+            self._cancel_pending.clear()
             with self._nav_lock:
                 if self._find_goal is not None and self._find_goal.get("state") in ("searching", "found_approaching"):
                     self._find_goal["state"] = "cancelled"
@@ -7072,6 +7080,8 @@ class OnlineNavigator:
         stop_reason: str | None = None
         if not running:
             stop_reason = "not_running"
+        elif self._cancel_pending.is_set():
+            stop_reason = "cancel_pending"
         elif not drive_enabled:
             stop_reason = "drive_disabled"
         elif drive_block:
