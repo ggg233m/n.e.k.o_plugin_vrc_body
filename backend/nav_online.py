@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import inspect
 import itertools
 import math
 import os
@@ -42,7 +41,7 @@ import numpy as np
 # 读数台阶 16.000 ms。两者叠加让 pose_hz=20 的循环实测只有 16.1 Hz（gap p50 62 ms）。
 # Pacer 用绝对截止点 + time.sleep（高精度 waitable timer，不受 tick 影响）+ 1.5 ms
 # 自旋收尾，实测 |err|p99 = 0.014 ms、spin_frac 2.32%。详见 backend/pacing.py。
-from . import nav_avoidance, nav_map_snapshot, nav_spatial
+from . import nav_avoidance, nav_landmarks, nav_map_snapshot, nav_semantic_bridge, nav_spatial, nav_targets
 from .nav_escape import EscapeStep, EscapeWait, obstacle_path
 from .nav_map_snapshot import MapObservation as _MapObservation
 from .nav_dashboard import DashboardAutoClose
@@ -94,7 +93,7 @@ from .nav_semantic import IncrementalSemanticMap, SemanticConfig
 from .nav_semantic_vlm import SemanticVlmWorker, VlmCallable, is_dark_frame, resolve_vlm_config
 from .nav_xsession import XSessionConfig, XSessionTracker, align_into_auto, align_world_tree
 from .nav_mapping import (
-    KeyframeGridMapper, MapperConfig, NavSession, clamp_ray_to_center,
+    KeyframeGridMapper, MapperConfig, NavSession,
     frontiers, stereo_points,
 )
 from .pacing import Gate, Pacer, sleep_until
@@ -1785,57 +1784,7 @@ class OnlineNavigator:
             return Path(self.recorder.dir) / "semantic_obbs.json"
         return None
 
-    @staticmethod
-    def _semantic_hazard_fingerprint(sm: Any) -> tuple[Any, ...]:
-        """读取硬危险与镜面防护几何指纹；无镜面时保持与纯硬危险完全一致的返回格式。"""
-        base_fp: tuple[Any, ...] = ()
-        fp_fn = getattr(sm, "hazard_fingerprint", None)
-        if callable(fp_fn):
-            fp = fp_fn()
-            base_fp = fp if isinstance(fp, tuple) else tuple(fp)
-        else:
-            st_fn = getattr(sm, "status", None)
-            if callable(st_fn):
-                st = st_fn()
-                if isinstance(st, dict):
-                    cnt = int(st.get("hard_hazards") or 0)
-                    base_fp = () if cnt <= 0 else (("hard_hazards_count", cnt),)
-        mfp_fn = getattr(sm, "mirror_fingerprint", None)
-        if callable(mfp_fn):
-            try:
-                mfp = mfp_fn()
-                mfp_t = mfp if isinstance(mfp, tuple) else tuple(mfp)
-                if mfp_t:
-                    return base_fp + (("mirrors", mfp_t),)
-            except Exception:  # noqa: BLE001
-                pass
-        return base_fp
-
-    @staticmethod
-    def _submit_semantic_vlm(
-        worker: Any,
-        ticket: Any,
-        rgb: np.ndarray,
-        pts: np.ndarray,
-        intr: PinholeIntrinsics,
-        sm: Any,
-        *,
-        on_committed: Callable[[dict[str, Any]], None],
-        should_abort: Callable[[], bool],
-        exclude_bboxes_norm: Sequence[tuple[float, float, float, float]] = (),
-    ) -> bool:
-        submit_fn = worker.submit
-        kwargs: dict[str, Any] = {"on_committed": on_committed}
-        try:
-            params = inspect.signature(submit_fn).parameters
-            has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if "should_abort" in params or has_vk:
-                kwargs["should_abort"] = should_abort
-            if exclude_bboxes_norm and ("exclude_bboxes_norm" in params or has_vk):
-                kwargs["exclude_bboxes_norm"] = tuple(exclude_bboxes_norm)
-        except (TypeError, ValueError):
-            pass
-        return bool(submit_fn(ticket, rgb, pts, intr, sm, **kwargs))
+    _submit_semantic_vlm = staticmethod(nav_semantic_bridge.submit_semantic_vlm)
 
     def _is_semantic_current(
         self,
@@ -1880,15 +1829,9 @@ class OnlineNavigator:
         """同步硬危险几何指纹快照；仅当指纹变化（或重投影后仍存在硬危险）时请求重建地图。"""
         if not self._is_semantic_current(sm, gen=gen, sid=sid, stop_ev=stop_ev):
             return False
-        fp = self._semantic_hazard_fingerprint(sm)
+        fp = nav_semantic_bridge.hazard_fingerprint(sm)
         has_hazards = bool(fp)
-        mp_fn = getattr(sm, "mirror_planes", None)
-        mirrors_snap: tuple[dict[str, Any], ...] | None = None
-        if callable(mp_fn):
-            try:
-                mirrors_snap = tuple(mp_fn() or ())
-            except Exception:  # noqa: BLE001
-                mirrors_snap = None
+        mirrors_snap = nav_semantic_bridge.mirror_planes(sm)
         with self._state_lock:
             if self._semantic is not sm:
                 return False
@@ -2011,26 +1954,13 @@ class OnlineNavigator:
                 def _stamp_haz(ng: Any) -> int:
                     if not self._is_semantic_current(sm, gen=gen, sid=sm_sid):
                         return 0
-                    fp_before = self._semantic_hazard_fingerprint(sm)
-                    w_list = list(self.mapper.walked())
-                    cur = self.session._last_xy
-                    if cur is not None:
-                        w_list.append(np.asarray([cur, cur], dtype=np.float64))
-                    stamped = sm.stamp_hard_hazards(ng, walked=w_list,
-                                                    walked_half_m=max(0.20, float(self.cfg.radius_m)))
-                    sm_mb = getattr(sm, "stamp_mirror_barriers", None)
-                    if callable(sm_mb):
-                        kf_xy = [(float(p[0]), float(p[1])) for p in self._kf_poses_snap.values()]
-                        m_res = sm_mb(
-                            ng,
-                            walked=w_list,
-                            walked_half_m=min(0.16, max(0.10, float(self.cfg.radius_m) * 0.5)),
-                            kf_xy_world=kf_xy,
-                        )
-                        if isinstance(m_res, dict):
-                            self._mirror_wall_cells = int(m_res.get("wall_cells") or 0)
-                            self._mirror_erased_cells = int(m_res.get("erased_cells") or 0)
-                            stamped += self._mirror_wall_cells
+                    fp_before = nav_semantic_bridge.hazard_fingerprint(sm)
+                    stamped, counts = nav_semantic_bridge.stamp_hazards(
+                        sm, ng, walked=self.mapper.walked(), current_xy=self.session._last_xy,
+                        radius_m=float(self.cfg.radius_m), kf_poses=self._kf_poses_snap.values(),
+                    )
+                    if counts is not None:
+                        self._mirror_wall_cells, self._mirror_erased_cells = counts
                     self._sync_semantic_hazards(
                         sm, prev_fp=fp_before, init_is_change=False, gen=gen, sid=sm_sid,
                     )
@@ -2062,6 +1992,9 @@ class OnlineNavigator:
             return
         if int(res.get("added") or 0) > 0:
             self._refresh_landmark_goal(sm=target, gen=gen)
+            # 查询站位时已释放导航锁，原语义会话可能在此期间关闭或替换。
+            if not self._is_semantic_current(target, gen=gen, sid=sid, stop_ev=stop_ev):
+                return
             self._emit_nav_event("landmarks_updated", {
                 "added": int(res.get("added") or 0),
                 "entities": int(res.get("entities") or 0),
@@ -2176,23 +2109,8 @@ class OnlineNavigator:
                 except Exception as exc:  # noqa: BLE001
                     self._fail("semantic_final_poses", exc)
             self._save_semantic(sm=sm, force=True)
-            snap_st: dict[str, Any] | None = None
-            st_fn = getattr(sm, "status", None)
-            if callable(st_fn):
-                try:
-                    raw_st = st_fn()
-                    if isinstance(raw_st, dict):
-                        snap_st = dict(raw_st)
-                except Exception:  # noqa: BLE001
-                    snap_st = None
-            vlm_st: dict[str, Any] | None = None
-            if worker is not None and callable(getattr(worker, "status", None)):
-                try:
-                    raw_vlm = worker.status()
-                    if isinstance(raw_vlm, dict):
-                        vlm_st = raw_vlm
-                except Exception:  # noqa: BLE001
-                    vlm_st = None
+            snap_st = nav_semantic_bridge.status_snapshot(sm)
+            vlm_st = nav_semantic_bridge.status_snapshot(worker)
             with self._state_lock:
                 if self._semantic is sm:
                     if snap_st is not None:
@@ -2271,63 +2189,7 @@ class OnlineNavigator:
                     self._semantic_reproj_thread = None
             self._fail("semantic_loop", exc)
 
-    @staticmethod
-    def _snap_landmark_view(
-        ng: Any,
-        xy: tuple[float, float],
-        *,
-        start_lbl: int | None = None,
-        max_m: float = 0.85,
-    ) -> tuple[tuple[float, float], float] | None:
-        """将地标观赏站位吸附到 ``max_m`` 内最近的可达 ``free_center``（不跨 ``OCC`` 墙）。"""
-        if ng is None or float(getattr(ng, "radius_m", 0.0) or 0.0) <= 0.0:
-            return None
-        center = getattr(ng, "center", None)
-        labels = getattr(ng, "labels", None)
-        grid = getattr(ng, "grid", None)
-        if center is None or grid is None or (start_lbl is not None and labels is None):
-            return None
-        rc0 = ng.to_cell(xy)
-        cw = float(ng.meta.cell_world_m)
-        h, w = grid.shape
-        if ng.inside(rc0) and bool(center[rc0]) and (start_lbl is None or int(labels[rc0]) == start_lbl):
-            return (float(xy[0]), float(xy[1])), 0.0
-        k = max(1, int(math.ceil(float(max_m) / max(cw, 1e-6))))
-        r0, c0 = max(0, rc0[0] - k), max(0, rc0[1] - k)
-        r1, c1 = min(h, rc0[0] + k + 1), min(w, rc0[1] + k + 1)
-        if r0 >= r1 or c0 >= c1:
-            return None
-        win = center[r0:r1, c0:c1]
-        if start_lbl is not None:
-            win = win & (labels[r0:r1, c0:c1] == start_lbl)
-        cand = np.argwhere(win)
-        if not len(cand):
-            return None
-        rr = cand[:, 0] + r0
-        cc = cand[:, 1] + c0
-        ds = np.hypot(rr - rc0[0], cc - rc0[1]) * cw
-        order = np.argsort(ds, kind="stable")
-        src_is_occ = bool(ng.inside(rc0) and grid[rc0] == OCC)
-        for idx in order:
-            d_i = float(ds[idx])
-            if d_i > float(max_m):
-                break
-            tr, tc = int(rr[idx]), int(cc[idx])
-            steps = int(abs(tr - rc0[0]) + abs(tc - rc0[1])) + 1
-            lr = np.floor(np.linspace(rc0[0], tr, steps) + 1e-9).astype(int)
-            lc = np.floor(np.linspace(rc0[1], tc, steps) + 1e-9).astype(int)
-            inb = (lr >= 0) & (lr < h) & (lc >= 0) & (lc < w)
-            if inb.any():
-                vals = grid[lr[inb], lc[inb]]
-                if src_is_occ and ng.inside(rc0) and len(vals) > 1:
-                    # 起点本身压在薄墙上时只检查离开起点后的线段，避免直接跨墙仍可走同一连通分量。
-                    if bool((vals[1:] == OCC).any()):
-                        continue
-                elif bool((vals == OCC).any()):
-                    continue
-            wx, wy = ng.to_world((tr, tc))
-            return (float(wx), float(wy)), d_i
-        return None
+    _snap_landmark_view = staticmethod(nav_landmarks.snap_landmark_view)
 
     def _apply_live_mirror_guard(
         self,
@@ -2457,96 +2319,7 @@ class OnlineNavigator:
         ng: Any,
         here: tuple[float, float] | None,
     ) -> tuple[dict[str, Any], tuple[float, float], float]:
-        """在当前栅格上为地标挑出可达观赏站位：主视点 → 其他观测 ``kf_id`` → 最近不跨墙 ``free_center`` 吸附。
-
-        对镜面地标额外保证安全观赏距离（``>= 1.85 m``），避免贴脸站立导致双目深度与回环被镜面反射占满。
-        """
-        vx, vy = float(vp["view_xy_world"][0]), float(vp["view_xy_world"][1])
-        if ng is None or float(getattr(ng, "radius_m", 0.0) or 0.0) <= 0.0:
-            return vp, (vx, vy), 0.0
-        start_lbl: int | None = None
-        if here is not None:
-            sn = ng.snap_to_center(here, 0.5)
-            if sn is not None and getattr(ng, "labels", None) is not None:
-                start_lbl = int(ng.labels[sn[0]])
-        cands: list[dict[str, Any]] = [vp]
-        fn_all = getattr(sm, "viewing_poses_world", None)
-        if callable(fn_all):
-            try:
-                seen_kf = {vp.get("best_kf_id")}
-                for alt in fn_all(str(vp["entity_id"])):
-                    if isinstance(alt, dict) and alt.get("best_kf_id") not in seen_kf:
-                        seen_kf.add(alt.get("best_kf_id"))
-                        cands.append(alt)
-            except Exception:  # noqa: BLE001 - 备选视点查询异常时退回主视点
-                pass
-        is_mirror_lm = (
-            str(vp.get("category") or "").lower() == "mirror"
-            or "mirror" in str(vp.get("label") or "").lower()
-        )
-        exy_raw = vp.get("entity_xy_world")
-        if is_mirror_lm and isinstance(exy_raw, (list, tuple)) and len(exy_raw) >= 2:
-            ex, ey = float(exy_raw[0]), float(exy_raw[1])
-            min_mirror_d = 1.85
-            if math.hypot(vx - ex, vy - ey) < min_mirror_d:
-                # 1) 优先从历史观测站位挑一个距镜面 1.85..4.0 m 且可达的视点
-                for alt_vp in cands[1:]:
-                    axy = alt_vp.get("view_xy_world")
-                    if not (isinstance(axy, (list, tuple)) and len(axy) >= 2):
-                        continue
-                    ax_v, ay_v = float(axy[0]), float(axy[1])
-                    d_alt = math.hypot(ax_v - ex, ay_v - ey)
-                    if min_mirror_d <= d_alt <= 4.0:
-                        sn_alt = self._snap_landmark_view(ng, (ax_v, ay_v), start_lbl=start_lbl, max_m=0.65)
-                        if sn_alt is not None:
-                            gpt, sd = sn_alt
-                            if math.hypot(gpt[0] - ex, gpt[1] - ey) >= 1.65:
-                                return alt_vp, (round(gpt[0], 3), round(gpt[1], 3)), sd
-                # 2) 否则沿镜面前向法向后退至 2.05 m 安全观赏位并吸附到 FREE
-                nx_m, ny_m = 0.0, 0.0
-                for mp in self._mirror_planes_snap:
-                    if str(mp.get("entity_id") or "") == str(vp.get("entity_id") or ""):
-                        nxy = mp.get("normal_xy")
-                        if isinstance(nxy, (list, tuple)) and len(nxy) >= 2:
-                            nx_m, ny_m = float(nxy[0]), float(nxy[1])
-                            break
-                if math.hypot(nx_m, ny_m) < 0.5:
-                    dv_m = math.hypot(vx - ex, vy - ey)
-                    if dv_m > 1e-4:
-                        nx_m, ny_m = (vx - ex) / dv_m, (vy - ey) / dv_m
-                if math.hypot(nx_m, ny_m) >= 0.5:
-                    safe_pt = (ex + nx_m * 2.05, ey + ny_m * 2.05)
-                    sn_safe = self._snap_landmark_view(ng, safe_pt, start_lbl=start_lbl, max_m=0.85)
-                    if sn_safe is not None:
-                        gpt, sd = sn_safe
-                        if math.hypot(gpt[0] - ex, gpt[1] - ey) >= 1.60:
-                            safe_vp = dict(vp)
-                            safe_vp["view_xy_world"] = [round(gpt[0], 3), round(gpt[1], 3)]
-                            return safe_vp, (round(gpt[0], 3), round(gpt[1], 3)), sd
-        # Pass 1：主视点直接可达且连通，零改动返回
-        if self._snap_landmark_view(ng, (vx, vy), start_lbl=start_lbl, max_m=0.0) is not None:
-            return vp, (vx, vy), 0.0
-        # Pass 2：优先选主视点近距吸附（<= 0.6 m）与其他观测站位中吸附距离最短者
-        best_choice: tuple[float, dict[str, Any], tuple[float, float], float] | None = None
-        for i, cand_vp in enumerate(cands):
-            cxy = cand_vp.get("view_xy_world")
-            if not (isinstance(cxy, (list, tuple)) and len(cxy) >= 2):
-                continue
-            pt = (float(cxy[0]), float(cxy[1]))
-            max_m = 0.85 if i == 0 else 0.65
-            snapped = self._snap_landmark_view(ng, pt, start_lbl=start_lbl, max_m=max_m)
-            if snapped is None:
-                continue
-            gpt, sd = snapped
-            # 主视点仅需极小吸附（<= 0.5 m）时直接优先保留主视角
-            if i == 0 and sd <= 0.5:
-                return cand_vp, (round(gpt[0], 3), round(gpt[1], 3)), sd
-            score = sd + (0.0 if i == 0 else 0.05)
-            if best_choice is None or score < best_choice[0]:
-                best_choice = (score, cand_vp, (round(gpt[0], 3), round(gpt[1], 3)), sd)
-        if best_choice is not None:
-            return best_choice[1], best_choice[2], best_choice[3]
-        return vp, (vx, vy), 0.0
+        return nav_landmarks.pick_landmark_goal(sm, vp, ng, here, self._mirror_planes_snap)
 
     def _refresh_landmark_goal(
         self,
@@ -2557,25 +2330,27 @@ class OnlineNavigator:
     ) -> None:
         """回环、语义合并或规划 ``goal_too_narrow`` 后刷新当前 ``goto_landmark`` 的观赏站位点。"""
         with self._nav_lock:
-            with self._state_lock:
-                if gen is not None and self._gen != gen:
-                    return
-                target = self._semantic if sm is None else (sm if self._semantic is sm else None)
-            act = dict(self._active_landmark) if self._active_landmark is not None else None
+            request = self._landmark_request_locked()
+            if request is None or (gen is not None and request.generation != gen):
+                return
+            target = request.semantic
+            if sm is not None and target is not sm:
+                return
+            active = self._active_landmark
+            act = dict(active) if active is not None else None
             mode = self.session.mode
             ng = self.session.ng
             cur_goal = self.session.goal_xy()
-        if target is None or act is None or act.get("state") != "approaching" or mode != "goto":
+        if act is None or act.get("state") != "approaching" or mode != "goto":
             return
         vp = target.viewing_pose_world(str(act["entity_id"]))
         if vp is None:
             if force:
                 with self._nav_lock:
-                    self._landmark_fallback_tried = True
+                    if self._landmark_request_current_locked(request) and self._active_landmark is active:
+                        self._landmark_fallback_tried = True
             return
-        est = self._est()
-        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
-        chosen_vp, (gx, gy), snap_d = self._pick_landmark_goal(target, vp, ng, here)
+        chosen_vp, (gx, gy), snap_d = self._pick_landmark_goal(target, vp, ng, self._localized_xy())
         ox, oy = (float(cur_goal[0]), float(cur_goal[1])) if cur_goal is not None else (
             float(act["view_xy_world"][0]), float(act["view_xy_world"][1]),
         )
@@ -2585,12 +2360,12 @@ class OnlineNavigator:
         shift_goal = math.hypot(gx - ox, gy - oy)
         moved_goal = False
         with self._nav_lock:
-            with self._state_lock:
-                if self._semantic is not target or (gen is not None and self._gen != gen):
-                    return
-            if self._active_landmark is None or self._active_landmark.get("state") != "approaching":
+            if not self._landmark_request_current_locked(request):
                 return
-            self._active_landmark.update(chosen_vp)
+            if (self._active_landmark is not active or active is None
+                    or active.get("state") != "approaching" or self.session.mode != "goto"):
+                return
+            active.update(chosen_vp)
             if force:
                 self._landmark_fallback_tried = True
                 if shift_goal > 0.05:
@@ -5835,8 +5610,24 @@ class OnlineNavigator:
             self._last_sent_forward = True
             self._send_move(min(1.0, forward), c.move_hold_ms)
 
-    def _reset_goal_progress_locked(self, kind: str, *, numbered: bool) -> None:
-        """调用方持有导航锁并处理各自的目标内容。跟随和取消不分配导航目标 ID。"""
+    def _goal_block_locked(self, *, require_map: bool = False) -> str | None:
+        if self._respawn_reloc_pending:
+            return "respawn_relocalizing"
+        if self._respawn_reloc_failed:
+            return "respawn_reloc_failed"
+        if require_map and not len(self.mapper):
+            return "no_keyframes_yet"
+        return None
+
+    def _replace_goal_locked(
+        self, kind: str, *, numbered: bool, landmark: dict[str, Any] | None = None,
+        find_goal: dict[str, Any] | None = None,
+    ) -> None:
+        """切换目标时统一清理旧目标的朝向和控制进度。调用方持有导航锁。"""
+        self._active_landmark = landmark
+        self._route_look_at = None
+        self._find_goal = find_goal
+        self._follow_goal = None
         self._landmark_fallback_tried = False
         self._blind_exit_used = False
         self._obs_esc_used = False
@@ -5856,96 +5647,32 @@ class OnlineNavigator:
         """沿模型自绘的 2..8 个途经锚点（nav_map_xy_world_m）做 A* 安全胶合并 10 Hz 连续跟踪，终点可选自动朝向 look_at_xy。"""
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
-        raw_pts: list[tuple[float, float]] = []
-        for item in waypoints or ():
-            if isinstance(item, (list, tuple)) and len(item) >= 2:
-                try:
-                    fx, fy = float(item[0]), float(item[1])
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(fx) and math.isfinite(fy):
-                    if not raw_pts or math.hypot(fx - raw_pts[-1][0], fy - raw_pts[-1][1]) >= 0.35:
-                        raw_pts.append((fx, fy))
-                    if len(raw_pts) >= 8:
-                        break
+        raw_pts = nav_targets.route_points(waypoints)
         if not raw_pts:
             return {"ok": False, "reason": "waypoints_required"}
-
-        look_xy_clean: list[float] | None = None
-        if isinstance(look_at_xy, (list, tuple)) and len(look_at_xy) >= 2:
-            try:
-                lx, ly = float(look_at_xy[0]), float(look_at_xy[1])
-                if math.isfinite(lx) and math.isfinite(ly):
-                    look_xy_clean = [round(lx, 3), round(ly, 3)]
-            except (TypeError, ValueError):
-                look_xy_clean = None
-        look_yaw_clean: float | None = None
-        if look_at_yaw_deg is not None:
-            try:
-                lyaw = float(look_at_yaw_deg)
-                if math.isfinite(lyaw):
-                    look_yaw_clean = round(lyaw, 1)
-            except (TypeError, ValueError):
-                look_yaw_clean = None
-
+        look_xy_clean, look_yaw_clean = nav_targets.route_orientation(look_at_xy, look_at_yaw_deg)
         with self._nav_lock:
             ng = self.session.ng
-        est = self._est()
-        here_xy: tuple[float, float] | None = (
-            (float(est["xy"][0]), float(est["xy"][1]))
-            if est.get("state") == "localized" and est.get("xy") is not None
-            else None
-        )
-        safe_pts: list[tuple[float, float]] = []
-        clamped_any = False
-        if clamp and ng is not None and here_xy is not None:
-            prev_pt = here_xy
-            for pt in raw_pts:
-                if ng.classify(pt) == "free_center":
-                    safe_pt = pt
-                else:
-                    sn = ng.snap_to_center(pt, 1.4)
-                    if sn is not None:
-                        safe_pt = ng.to_world(sn[0])
-                        clamped_any = True
-                    else:
-                        hit = clamp_ray_to_center(ng, prev_pt, pt, stop_on_gap=False)
-                        if hit is not None:
-                            safe_pt = hit[0]
-                            clamped_any = True
-                        else:
-                            continue
-                if not safe_pts or math.hypot(safe_pt[0] - safe_pts[-1][0], safe_pt[1] - safe_pts[-1][1]) >= 0.35:
-                    safe_pts.append((round(float(safe_pt[0]), 3), round(float(safe_pt[1]), 3)))
-                    prev_pt = safe_pts[-1]
-            if not safe_pts:
-                return {
-                    "ok": False,
-                    "reason": "no_reachable_waypoints",
-                    "requested_waypoints": [[round(p[0], 2), round(p[1], 2)] for p in raw_pts],
-                }
-        else:
-            safe_pts = [(round(p[0], 3), round(p[1], 3)) for p in raw_pts]
+        here_xy = self._localized_xy()
+        safe_pts, clamped_any = nav_targets.resolve_route(raw_pts, ng, here_xy, clamp=clamp)
+        if not safe_pts:
+            return {
+                "ok": False,
+                "reason": "no_reachable_waypoints",
+                "requested_waypoints": [[round(p[0], 2), round(p[1], 2)] for p in raw_pts],
+            }
 
         with self._nav_lock:
-            if self._respawn_reloc_pending:
-                return {"ok": False, "reason": "respawn_relocalizing"}
-            if self._respawn_reloc_failed:
-                return {"ok": False, "reason": "respawn_reloc_failed"}
-            if not len(self.mapper):
-                return {"ok": False, "reason": "no_keyframes_yet"}
-            self._active_landmark = None
-            self._find_goal = None
-            self._follow_goal = None
-            self._reset_goal_progress_locked("route", numbered=True)
+            block = self._goal_block_locked(require_map=True)
+            if block is not None:
+                return {"ok": False, "reason": block}
+            self._replace_goal_locked("route", numbered=True)
             if look_xy_clean is not None or look_yaw_clean is not None:
                 self._route_look_at = {
                     "xy_world": look_xy_clean,
                     "yaw_deg": look_yaw_clean,
                     "state": "approaching",
                 }
-            else:
-                self._route_look_at = None
             self.session.goto_route(safe_pts)
         self._request_map_update()
 
@@ -5988,38 +5715,16 @@ class OnlineNavigator:
         if clamp:
             with self._nav_lock:
                 ng = self.session.ng
-            est = self._est()
-            if ng is None or est.get("state") != "localized" or est.get("xy") is None:
-                return {
-                    "ok": False,
-                    "reason": "no_map_yet" if ng is None else str(est.get("reason") or "not_localized"),
-                }
-            here = (float(est["xy"][0]), float(est["xy"][1]))
-            hit = clamp_ray_to_center(ng, here, (tx, ty), stop_on_gap=False)
-            if hit is None:
-                if ng.snap_to_center(here, 0.5) is None:
-                    return {
-                        "ok": False, "reason": f"start_{ng.classify(here)}",
-                        "clamped": False,
-                        "requested_xy_m": [round(tx, 3), round(ty, 3)],
-                    }
-                return {
-                    "ok": False, "reason": "no_reachable_point_toward_goal",
-                    "requested_xy_m": [round(tx, 3), round(ty, 3)],
-                }
-            (tx, ty), _d, clamped, clamp_reason = hit
+            target = nav_targets.clamp_target(ng, self._est(), tx, ty)
+            if isinstance(target, dict):
+                return target
+            tx, ty = target.xy
+            clamped, clamp_reason = target.clamped, target.clamp_reason
         with self._nav_lock:
-            if self._respawn_reloc_pending:
-                return {"ok": False, "reason": "respawn_relocalizing"}
-            if self._respawn_reloc_failed:
-                return {"ok": False, "reason": "respawn_reloc_failed"}
-            if not len(self.mapper):
-                return {"ok": False, "reason": "no_keyframes_yet"}
-            self._active_landmark = None
-            self._route_look_at = None
-            self._find_goal = None
-            self._follow_goal = None
-            self._reset_goal_progress_locked(str(_goal_kind or "goto"), numbered=True)
+            block = self._goal_block_locked(require_map=True)
+            if block is not None:
+                return {"ok": False, "reason": block}
+            self._replace_goal_locked(str(_goal_kind or "goto"), numbered=True)
             self.session.goto((float(tx), float(ty)))
         self._request_map_update()
         eta = self._estimate_goal_eta(float(tx), float(ty))
@@ -6033,27 +5738,6 @@ class OnlineNavigator:
             resp["requested_xy_m"] = [round(float(x), 3), round(float(y), 3)]
             resp["clamp_reason"] = clamp_reason
         return resp
-
-    _REL_DIR_DEG: dict[str, float] = {
-        "front": 0.0, "forward": 0.0, "ahead": 0.0, "f": 0.0,
-        "front-left": 45.0, "front_left": 45.0, "fl": 45.0,
-        "left": 90.0, "l": 90.0,
-        "back-left": 135.0, "back_left": 135.0, "bl": 135.0,
-        "back": 180.0, "backward": 180.0, "behind": 180.0, "b": 180.0,
-        "back-right": -135.0, "back_right": -135.0, "br": -135.0,
-        "right": -90.0, "r": -90.0,
-        "front-right": -45.0, "front_right": -45.0, "fr": -45.0,
-    }
-    _COMPASS_DIR_DEG: dict[str, float] = {
-        "e": 0.0, "east": 0.0,
-        "ne": 45.0, "northeast": 45.0,
-        "n": 90.0, "north": 90.0,
-        "nw": 135.0, "northwest": 135.0,
-        "w": 180.0, "west": 180.0,
-        "sw": -135.0, "southwest": -135.0,
-        "s": -90.0, "south": -90.0,
-        "se": -45.0, "southeast": -45.0,
-    }
 
     def expression_motion_block(self, forward: float, right: float) -> str | None:
         """播放中每拍复核，保留松杆距离。"""
@@ -6150,91 +5834,44 @@ class OnlineNavigator:
         req_d = min(30.0, float(dist_m))
         with self._nav_lock:
             ng = self.session.ng
-        est = self._est()
-        if ng is None or est.get("state") != "localized" or est.get("xy") is None:
-            return {
-                "ok": False,
-                "reason": "no_map_yet" if ng is None else str(est.get("reason") or "not_localized"),
-            }
-        here = (float(est["xy"][0]), float(est["xy"][1]))
-        th_raw = est.get("theta")
-        theta = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
-        world_ang: float | None = None
-        dir_label: str
-        if direction is not None and str(direction).strip():
-            key = str(direction).strip().lower()
-            if key in self._COMPASS_DIR_DEG:
-                world_ang = math.radians(self._COMPASS_DIR_DEG[key])
-                dir_label = key.upper()
-            elif key in self._REL_DIR_DEG:
-                if theta is None:
-                    return {"ok": False, "reason": "heading_unavailable"}
-                world_ang = theta + math.radians(self._REL_DIR_DEG[key])
-                dir_label = key
-            else:
-                return {"ok": False, "reason": "invalid_direction", "direction": str(direction)}
-        elif bearing_deg is not None:
-            if theta is None:
-                return {"ok": False, "reason": "heading_unavailable"}
-            if not math.isfinite(float(bearing_deg)):
-                return {"ok": False, "reason": "invalid_bearing"}
-            world_ang = theta + math.radians(float(bearing_deg))
-            dir_label = f"{float(bearing_deg):+.0f}deg"
-        else:
-            return {"ok": False, "reason": "direction_or_bearing_required"}
-        assert world_ang is not None
-        raw_target = (here[0] + math.cos(world_ang) * req_d, here[1] + math.sin(world_ang) * req_d)
-        hit = clamp_ray_to_center(ng, here, raw_target, stop_on_gap=True)
-        if hit is None:
-            if ng.snap_to_center(here, 0.5) is None:
-                return {
-                    "ok": False, "reason": f"start_{ng.classify(here)}",
-                    "direction": dir_label, "requested_dist_m": round(req_d, 2),
-                }
-            return {
-                "ok": False, "reason": "blocked_in_direction",
-                "direction": dir_label, "requested_dist_m": round(req_d, 2),
-            }
-        (gx, gy), act_d, clamped, clamp_reason = hit
-        res = self.goto(gx, gy, _goal_kind="goto_relative")
+        target = nav_targets.relative_target(ng, self._est(), direction, bearing_deg, req_d)
+        if isinstance(target, dict):
+            return target
+        res = self.goto(*target.xy, _goal_kind="goto_relative")
         return {
             **res,
             "mode": "goto_relative",
-            "direction": dir_label,
+            "direction": target.direction,
             "requested_dist_m": round(req_d, 2),
-            "actual_dist_m": round(act_d, 2),
-            "clamped": bool(clamped),
-            "clamp_reason": clamp_reason,
+            "actual_dist_m": round(target.distance, 2),
+            "clamped": bool(target.clamped),
+            "clamp_reason": target.clamp_reason,
         }
+
+    def _start_explore_locked(self, find_goal: dict[str, Any] | None = None) -> str | None:
+        block = self._goal_block_locked()
+        if block is None:
+            self._replace_goal_locked("explore", numbered=True, find_goal=find_goal)
+            self.session.explore()
+        return block
 
     def explore(self) -> dict[str, Any]:
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
         with self._nav_lock:
-            if self._respawn_reloc_pending:
-                return {"ok": False, "reason": "respawn_relocalizing"}
-            if self._respawn_reloc_failed:
-                return {"ok": False, "reason": "respawn_reloc_failed"}
-            self._active_landmark = None
-            self._route_look_at = None
-            self._find_goal = None
-            self._follow_goal = None
-            self._reset_goal_progress_locked("explore", numbered=True)
-            self.session.explore()
+            block = self._start_explore_locked()
+        if block is not None:
+            return {"ok": False, "reason": block}
         self._request_map_update()
         return {"ok": True, "mode": "explore", "event_seq": self.event_seq()}
 
     def cancel(self, *, soft: bool = False) -> dict[str, Any]:
         with self._nav_lock:
-            self._active_landmark = None
-            self._route_look_at = None
             if self._find_goal is not None and self._find_goal.get("state") in ("searching", "found_approaching"):
                 self._find_goal["state"] = "cancelled"
-            self._find_goal = None
             if self._follow_goal is not None and self._follow_goal.get("state") not in ("arrived", "lost", "cancelled"):
                 self._follow_goal["state"] = "cancelled"
-            self._follow_goal = None
-            self._reset_goal_progress_locked("idle", numbered=False)
+            self._replace_goal_locked("idle", numbered=False)
             self.session.cancel()
         with self._state_lock:
             self._locomotion_snapshot = None
@@ -6296,71 +5933,18 @@ class OnlineNavigator:
             }
         est = self._est()
         here = tuple(est["xy"]) if est.get("state") == "localized" else None
-        has_q = bool(query and str(query).strip())
-        aff_q = None if affordance is None or not str(affordance).strip() else str(affordance).strip().lower()
-        if has_q:
-            ents = sm.query_landmark(
-                str(query),
-                ref_xy_world=here,
-                navigable_only=navigable_only,
-                include_neighbors=include_neighbors,
-                include_overhead=include_overhead,
-            )
-            if category:
-                ents = [e for e in ents if e.get("category") == category]
-            if not include_props:
-                ents = [e for e in ents if e.get("tier") != "prop"]
-            if aff_q is not None:
-                ents = [e for e in ents if aff_q in (e.get("affordances") or ())]
-        else:
-            list_kw: dict[str, Any] = {
-                "navigable_only": navigable_only,
-                "category": category or None,
-                "include_neighbors": include_neighbors,
-                "include_overhead": include_overhead,
-            }
-            try:
-                lp = inspect.signature(sm.list_landmarks).parameters
-                has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in lp.values())
-                if not include_props and ("include_props" in lp or has_vk):
-                    list_kw["include_props"] = False
-                if aff_q is not None and ("affordance" in lp or has_vk):
-                    list_kw["affordance"] = aff_q
-            except (TypeError, ValueError):
-                pass
-            ents = sm.list_landmarks(**list_kw)
-            if not include_props:
-                ents = [e for e in ents if e.get("tier") != "prop"]
-            if aff_q is not None:
-                ents = [e for e in ents if aff_q in (e.get("affordances") or ())]
-        if here is not None:
-            for e in ents:
-                e["dist_m"] = round(math.hypot(e["center_map_world"][0] - here[0],
-                                               e["center_map_world"][1] - here[1]), 2)
+        ents = nav_landmarks.query_landmarks(
+            sm, here, query=query, category=category, navigable_only=navigable_only,
+            include_neighbors=include_neighbors, include_overhead=include_overhead,
+            include_props=include_props, affordance=affordance,
+        )
         f_list: list[dict[str, Any]] = []
         if here is not None:
             with self._nav_lock:
                 ng = self.session.ng
             if ng is not None:
-                try:
-                    all_ents = sm.list_landmarks() if has_q else ents
-                    for fr in frontiers(ng, here, limit=6):
-                        fx_f, fy_f = float(fr.goal_xy_m[0]), float(fr.goal_xy_m[1])
-                        near_lbl = None
-                        near_d = 4.0
-                        for e in all_ents:
-                            d = math.hypot(e["center_map_world"][0] - fx_f, e["center_map_world"][1] - fy_f)
-                            if d < near_d:
-                                near_d = d
-                                near_lbl = f"{e['label']} ({d:.1f}m)"
-                        f_list.append({
-                            "goal_xy_m": [round(fx_f, 2), round(fy_f, 2)],
-                            "dist_m": round(float(fr.path_dist_m), 2),
-                            "size_m": round(float(fr.size_m), 2),
-                            "near": near_lbl,
-                        })
-                except Exception:  # noqa: BLE001
-                    pass
+                labels = None if query and str(query).strip() else ents
+                f_list = nav_landmarks.nearby_frontiers(ng, here, sm, labels, frontiers)
         with self._nav_lock:
             act = dict(self._active_landmark) if self._active_landmark is not None else None
         return {
@@ -6370,6 +5954,21 @@ class OnlineNavigator:
             "frontiers": f_list,
             "active_landmark": act,
         }
+
+    def _landmark_request_locked(self) -> nav_landmarks.LandmarkRequest | None:
+        with self._state_lock:
+            sm = self._semantic
+            if sm is None:
+                return None
+            return nav_landmarks.LandmarkRequest(
+                sm, self._gen, self._avoid_reset_gen, getattr(sm, "_session_id", None),
+            )
+
+    def _landmark_request_current_locked(self, request: nav_landmarks.LandmarkRequest) -> bool:
+        # 取消和跟随的目标编号都是 0，必须核对每次切换都会递增的版本。
+        return self._avoid_reset_gen == request.goal_version and self._is_semantic_current(
+            request.semantic, gen=request.generation, sid=request.session_id, stop_ev=self._stop,
+        )
 
     def goto_landmark(
         self,
@@ -6384,9 +5983,12 @@ class OnlineNavigator:
         """
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
-        sm = self._semantic
-        if sm is None:
+        with self._nav_lock:
+            request = self._landmark_request_locked()
+            find_goal = self._find_goal if _from_find else None
+        if request is None:
             return {"ok": False, "reason": f"semantic_inactive:{self._semantic_reason}"}
+        sm = request.semantic
         target_eid = str(entity_id).strip() if entity_id else ""
         if target_eid and (target_eid.startswith("#") or (len(target_eid) >= 2 and target_eid[0] in ("M", "m") and target_eid[1:].isdigit())):
             resolved_mark = self.resolve_som_mark(target_eid)
@@ -6397,33 +5999,39 @@ class OnlineNavigator:
             q = str(query or "").strip()
             if not q:
                 return {"ok": False, "reason": "entity_id_or_query_required"}
-            est = self._est()
-            here = tuple(est["xy"]) if est.get("state") == "localized" else None
-            hits = sm.query_landmark(q, ref_xy_world=here)
+            hits = sm.query_landmark(q, ref_xy_world=self._localized_xy())
             if not hits:
                 return {"ok": False, "reason": "landmark_not_found", "query": q}
             target_eid = str(hits[0]["entity_id"])
+        return self._approach_landmark(request, target_eid, find_goal=find_goal)
+
+    def _approach_landmark(
+        self, request: nav_landmarks.LandmarkRequest, target_eid: str, *,
+        find_goal: dict[str, Any] | None = None, search: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """先在锁外计算站位，再将仍然有效的搜索和导航目标一次性切换。"""
+        sm = request.semantic
         vp = sm.viewing_pose_world(target_eid)
         if vp is None:
             return {"ok": False, "reason": "landmark_not_found", "entity_id": target_eid}
-        est = self._est()
-        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
+        here = self._localized_xy()
         with self._nav_lock:
             ng_snap = self.session.ng
         chosen_vp, (gx, gy), snap_d = self._pick_landmark_goal(sm, vp, ng_snap, here)
         with self._nav_lock:
+            if not self._landmark_request_current_locked(request):
+                return {"ok": False, "reason": "goal_changed"}
+            if search is not None and (self._find_goal is not search or search.get("state") != "searching"):
+                return {"ok": False, "reason": "goal_changed"}
             if not len(self.mapper):
                 return {"ok": False, "reason": "no_keyframes_yet"}
-            if self._respawn_reloc_pending:
-                return {"ok": False, "reason": "respawn_relocalizing"}
-            if self._respawn_reloc_failed:
-                return {"ok": False, "reason": "respawn_reloc_failed"}
-            self._active_landmark = {**chosen_vp, "state": "approaching"}
-            if not _from_find:
-                self._find_goal = None
-            self._follow_goal = None
+            block = self._goal_block_locked()
+            if block is not None:
+                return {"ok": False, "reason": block}
             self._last_step = {}
-            self._reset_goal_progress_locked("landmark", numbered=True)
+            self._replace_goal_locked(
+                "landmark", numbered=True, landmark={**chosen_vp, "state": "approaching"}, find_goal=find_goal,
+            )
             self.session.goto((gx, gy))
         self._request_map_update()
         eta = self._estimate_goal_eta(gx, gy)
@@ -6494,50 +6102,25 @@ class OnlineNavigator:
             "timed_out": bool(w_s > 0.0 and not matched),
         }
 
-    def _estimate_goal_eta(self, gx: float, gy: float) -> dict[str, Any]:
+    def _localized_xy(self) -> tuple[float, float] | None:
         est = self._est()
+        xy = est.get("xy")
+        if est.get("state") != "localized" or xy is None:
+            return None
+        return float(xy[0]), float(xy[1])
+
+    def _estimate_goal_eta(self, gx: float, gy: float) -> dict[str, Any]:
+        here = self._localized_xy()
         dist_m: float | None = None
         eta_s: float | None = None
-        if est.get("state") == "localized" and est.get("xy") is not None:
-            d = math.hypot(float(gx) - float(est["xy"][0]), float(gy) - float(est["xy"][1]))
+        if here is not None:
+            d = math.hypot(float(gx) - here[0], float(gy) - here[1])
             if math.isfinite(d):
                 dist_m = round(d, 2)
                 eta_s = round(max(0.8, d / 1.1 + 0.8), 1)
         return {"est_dist_m": dist_m, "est_eta_s": eta_s, "event_seq": self.event_seq()}
 
-    @staticmethod
-    def _match_find_goal(
-        sm: IncrementalSemanticMap,
-        *,
-        query: str | None = None,
-        affordance: str | None = None,
-        category: str | None = None,
-        here: tuple[float, float] | None = None,
-    ) -> dict[str, Any] | None:
-        q = str(query or "").strip()
-        aff = str(affordance or "").strip().lower() or None
-        cat = str(category or "").strip().lower() or None
-        hits: list[dict[str, Any]] = []
-        if q:
-            raw = list(sm.query_landmark(q, ref_xy_world=here, navigable_only=True, include_neighbors=False) or ())
-            for h in raw:
-                if cat and str(h.get("category") or "").lower() != cat:
-                    continue
-                if aff and aff not in [str(a).lower() for a in (h.get("affordances") or ())]:
-                    continue
-                hits.append(h)
-        elif aff or cat:
-            hits = list(sm.list_landmarks(
-                category=cat, affordance=aff, navigable_only=True,
-                include_neighbors=False, include_overhead=False,
-            ) or ())
-            if here is not None:
-                hits.sort(key=lambda e: (
-                    0 if e.get("tier") != "prop" else 1,
-                    math.hypot(float(e["center_map_world"][0]) - here[0], float(e["center_map_world"][1]) - here[1])
-                    if e.get("center_map_world") else 999.0,
-                ))
-        return hits[0] if hits else None
+    _match_find_goal = staticmethod(nav_landmarks.match_find_goal)
 
     def find_and_goto(
         self,
@@ -6555,128 +6138,68 @@ class OnlineNavigator:
         cat = str(category or "").strip().lower() or None
         if not (q or aff or cat):
             return {"ok": False, "reason": "query_affordance_or_category_required"}
-        sm = self._semantic
-        if sm is None:
+        with self._nav_lock:
+            request = self._landmark_request_locked()
+        if request is None:
             return {"ok": False, "reason": f"semantic_inactive:{self._semantic_reason}"}
-        est = self._est()
-        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
-        hit = self._match_find_goal(sm, query=q, affordance=aff, category=cat, here=here)
+        criteria = {"query": q, "affordance": aff, "category": cat}
+        hit = self._match_find_goal(request.semantic, here=self._localized_xy(), **criteria)
+        if hit is None and not auto_explore:
+            return {"ok": False, "reason": "landmark_not_found", **criteria}
+        search = {**criteria, "state": "searching", "started_at": self._clock(), "matched_entity": None}
         if hit is not None:
-            fg = {
-                "query": q, "affordance": aff, "category": cat,
-                "state": "found_approaching",
-                "started_at": self._clock(),
-                "matched_entity": {"entity_id": hit.get("entity_id"), "label": hit.get("label")},
-            }
-            with self._nav_lock:
-                self._find_goal = fg
-            res = self.goto_landmark(entity_id=str(hit["entity_id"]), _from_find=True)
+            res = self._approach_find_hit(request, search, hit, deferred=False)
             if not res.get("ok"):
-                with self._nav_lock:
-                    self._find_goal = None
                 return res
             return {**res, "mode": "find_and_goto", "phase": "approaching", "found_immediately": True}
-        if not auto_explore:
-            return {"ok": False, "reason": "landmark_not_found", "query": q, "affordance": aff, "category": cat}
-        exp_res = self.explore()
-        if not exp_res.get("ok"):
-            return exp_res
         with self._nav_lock:
-            self._find_goal = {
-                "query": q, "affordance": aff, "category": cat,
-                "state": "searching",
-                "started_at": self._clock(),
-                "matched_entity": None,
-            }
-        ev = self._emit_nav_event("find_started", {"query": q, "affordance": aff, "category": cat})
+            if not self._landmark_request_current_locked(request):
+                return {"ok": False, "reason": "goal_changed"}
+            block = self._start_explore_locked(search)
+            if block is not None:
+                return {"ok": False, "reason": block}
+            ev = self._emit_nav_event("find_started", criteria)
+        self._request_map_update()
         return {
-            "ok": True,
-            "mode": "find_and_goto",
-            "phase": "searching",
-            "found_immediately": False,
-            "query": q,
-            "affordance": aff,
-            "category": cat,
-            "event_seq": int(ev["seq"]),
+            "ok": True, "mode": "find_and_goto", "phase": "searching", "found_immediately": False,
+            **criteria, "event_seq": int(ev["seq"]),
         }
 
-    # ---- 社交跟随（10 Hz 本地闭环：保持社交距离、停驻面向、拐角追寻与原方向扫视找回）----
-    @staticmethod
-    def _select_follow_candidate(
-        visible: Sequence[dict[str, Any]],
-        *,
-        target: str | None = None,
-        locked_id: str | None = None,
-        last_xy: tuple[float, float] | None = None,
-    ) -> dict[str, Any] | None:
-        cands = [p for p in visible if isinstance(p, dict)]
-        if not cands:
-            return None
-        if locked_id:
-            for p in cands:
-                if str(p.get("id") or "") == locked_id:
-                    return p
-        t_raw = str(target or "").strip()
-        t_low = t_raw.lower()
-        if t_low and t_low not in ("nearest", "auto", "any"):
-            if len(t_low) >= 2 and t_low[0] == "p" and t_low[1:].isdigit():
-                idx = int(t_low[1:]) - 1
-                if 0 <= idx < len(cands):
-                    return cands[idx]
-            for p in cands:
-                if str(p.get("id") or "").lower() == t_low or str(p.get("tag") or "").lower() == t_low:
-                    return p
-            for p in cands:
-                if t_low in str(p.get("tag") or "").lower() or t_low in str(p.get("id") or "").lower():
-                    return p
-            # 已锁定过且 ReID 换号时，仅允许在旧位置 2.5 m 内按空间连续性重锁，避免跳锁到完全无关的人
-            if last_xy is not None:
-                near_c = [
-                    p for p in cands
-                    if isinstance(p.get("xy_m"), (list, tuple)) and len(p["xy_m"]) >= 2
-                    and math.hypot(float(p["xy_m"][0]) - last_xy[0], float(p["xy_m"][1]) - last_xy[1]) <= 2.5
-                ]
-                if near_c:
-                    return min(near_c, key=lambda p: math.hypot(float(p["xy_m"][0]) - last_xy[0], float(p["xy_m"][1]) - last_xy[1]))
-            return None
-        if last_xy is not None:
-            near_c = [
-                p for p in cands
-                if isinstance(p.get("xy_m"), (list, tuple)) and len(p["xy_m"]) >= 2
-                and math.hypot(float(p["xy_m"][0]) - last_xy[0], float(p["xy_m"][1]) - last_xy[1]) <= 2.5
-            ]
-            if near_c:
-                return min(near_c, key=lambda p: math.hypot(float(p["xy_m"][0]) - last_xy[0], float(p["xy_m"][1]) - last_xy[1]))
-        return min(
-            cands,
-            key=lambda p: (
-                float(p["dist_m"]) if isinstance(p.get("dist_m"), (int, float)) else 999.0,
-                abs(float(p.get("bearing_deg") or 0.0)),
-            ),
+    def _approach_find_hit(
+        self, request: nav_landmarks.LandmarkRequest, search: dict[str, Any], hit: dict[str, Any], *,
+        deferred: bool,
+    ) -> dict[str, Any]:
+        # 站位可能暂时缺失。只有成功安装地标目标才结束搜索，下一次语义更新仍可重试。
+        entity = {"entity_id": hit.get("entity_id"), "label": hit.get("label")}
+        goal = {**search, "state": "found_approaching", "matched_entity": entity}
+        result = self._approach_landmark(
+            request, str(hit["entity_id"]), find_goal=goal, search=search if deferred else None,
         )
+        if deferred and result.get("ok"):
+            with self._nav_lock:
+                if self._find_goal is goal:
+                    self._emit_nav_event("target_found", {
+                        "landmark": dict(entity), "goal_xy_m": result.get("goal_xy_m"),
+                        "est_dist_m": result.get("est_dist_m"),
+                    })
+        return result
 
-    @staticmethod
-    def _standoff_goal_for_player(
-        here: tuple[float, float],
-        player_xy: tuple[float, float],
-        stop_dist_m: float,
-        ng: Any,
-    ) -> tuple[float, float]:
-        dx, dy = here[0] - player_xy[0], here[1] - player_xy[1]
-        d = math.hypot(dx, dy)
-        if d <= 1e-4:
-            return here
-        ux, uy = dx / d, dy / d
-        gx = player_xy[0] + ux * stop_dist_m
-        gy = player_xy[1] + uy * stop_dist_m
-        if ng is not None and hasattr(ng, "classify") and hasattr(ng, "snap_to_center"):
-            if ng.classify((gx, gy)) != "free":
-                sn = ng.snap_to_center((gx, gy), 1.0)
-                if sn is not None and hasattr(ng, "to_world"):
-                    wx, wy = ng.to_world(sn[0])
-                    return float(wx), float(wy)
-        return float(gx), float(gy)
+    def _check_find_goal_match(self, sm: IncrementalSemanticMap, *, gen: int | None = None) -> None:
+        with self._nav_lock:
+            search = self._find_goal
+            if search is None or search.get("state") != "searching":
+                return
+            request = self._landmark_request_locked()
+            if request is None or request.semantic is not sm or (gen is not None and gen != request.generation):
+                return
+        hit = self._match_find_goal(
+            sm, query=search.get("query"), affordance=search.get("affordance"),
+            category=search.get("category"), here=self._localized_xy(),
+        )
+        if hit is not None and self.running:
+            self._approach_find_hit(request, search, hit, deferred=True)
 
+    # ---- 社交跟随（10 Hz 本地闭环：保持社交距离、停驻面向、拐角追寻与原方向扫视找回）----
     def follow_player(
         self,
         *,
@@ -6707,7 +6230,7 @@ class OnlineNavigator:
         except Exception:  # noqa: BLE001
             pinfo = {}
         visible = list(pinfo.get("visible") or ())
-        pick = self._select_follow_candidate(visible, target=t_clean)
+        pick = nav_targets.select_follow_candidate(visible, target=t_clean)
         now = self._clock()
         init_xy: list[float] | None = None
         init_dist: float | None = None
@@ -6732,14 +6255,10 @@ class OnlineNavigator:
             init_state = "holding"
 
         with self._nav_lock:
-            if self._respawn_reloc_pending:
-                return {"ok": False, "reason": "respawn_relocalizing"}
-            if self._respawn_reloc_failed:
-                return {"ok": False, "reason": "respawn_reloc_failed"}
-            self._active_landmark = None
-            self._route_look_at = None
-            self._find_goal = None
-            self._reset_goal_progress_locked("follow", numbered=False)
+            block = self._goal_block_locked()
+            if block is not None:
+                return {"ok": False, "reason": block}
+            self._replace_goal_locked("follow", numbered=False)
             with self._state_lock:
                 self._locomotion_snapshot = None
             self.session.cancel()
@@ -6768,7 +6287,7 @@ class OnlineNavigator:
                 est = self._est()
                 if est.get("state") == "localized" and est.get("xy") is not None:
                     here = (float(est["xy"][0]), float(est["xy"][1]))
-                    sxy = self._standoff_goal_for_player(here, (init_xy[0], init_xy[1]), sd, self.session.ng)
+                    sxy = nav_targets.standoff_goal_for_player(here, (init_xy[0], init_xy[1]), sd, self.session.ng)
                     self.session.goto(sxy)
                     fg["last_goal_xy"] = [round(sxy[0], 3), round(sxy[1], 3)]
                     fg["last_goal_at"] = now
@@ -6832,7 +6351,7 @@ class OnlineNavigator:
 
         last_xy_raw = fg.get("last_xy_m")
         last_xy = (float(last_xy_raw[0]), float(last_xy_raw[1])) if (isinstance(last_xy_raw, list) and len(last_xy_raw) >= 2) else None
-        pick = self._select_follow_candidate(
+        pick = nav_targets.select_follow_candidate(
             visible, target=fg.get("target"), locked_id=fg.get("locked_id"), last_xy=last_xy,
         )
         sd = float(fg["stop_dist_m"])
@@ -6941,7 +6460,7 @@ class OnlineNavigator:
             fg["state"] = "chasing"
             if pxy is not None and here is not None:
                 with self._nav_lock:
-                    sxy = self._standoff_goal_for_player(here, pxy, sd, self.session.ng)
+                    sxy = nav_targets.standoff_goal_for_player(here, pxy, sd, self.session.ng)
                     lg = fg.get("last_goal_xy")
                     goal_age = tick - float(fg.get("last_goal_at") or -math.inf)
                     moved_far = (lg is None) or (
@@ -7031,7 +6550,7 @@ class OnlineNavigator:
                 if st != "seeking_last_known":
                     fg["state"] = "seeking_last_known"
                     with self._nav_lock:
-                        sxy = self._standoff_goal_for_player(here, last_xy, 0.7, self.session.ng)
+                        sxy = nav_targets.standoff_goal_for_player(here, last_xy, 0.7, self.session.ng)
                         self.session.goto(sxy)
                         fg["last_goal_xy"] = [round(sxy[0], 3), round(sxy[1], 3)]
                         fg["last_goal_at"] = tick
@@ -7077,37 +6596,6 @@ class OnlineNavigator:
                 "lost_s": round(lost_for, 1),
             }
         return True
-
-    def _check_find_goal_match(self, sm: IncrementalSemanticMap, *, gen: int | None = None) -> None:
-        with self._nav_lock:
-            fg = dict(self._find_goal) if isinstance(self._find_goal, dict) else None
-        if fg is None or fg.get("state") != "searching":
-            return
-        if gen is not None and gen != self._gen:
-            return
-        est = self._est()
-        here = (float(est["xy"][0]), float(est["xy"][1])) if est.get("state") == "localized" and est.get("xy") is not None else None
-        hit = self._match_find_goal(
-            sm,
-            query=fg.get("query"),
-            affordance=fg.get("affordance"),
-            category=fg.get("category"),
-            here=here,
-        )
-        if hit is None:
-            return
-        with self._nav_lock:
-            if self._find_goal is None or self._find_goal.get("state") != "searching":
-                return
-            self._find_goal["state"] = "found_approaching"
-            self._find_goal["matched_entity"] = {"entity_id": hit.get("entity_id"), "label": hit.get("label")}
-        res = self.goto_landmark(entity_id=str(hit["entity_id"]), _from_find=True)
-        if res.get("ok"):
-            self._emit_nav_event("target_found", {
-                "landmark": {"entity_id": hit.get("entity_id"), "label": hit.get("label")},
-                "goal_xy_m": res.get("goal_xy_m"),
-                "est_dist_m": res.get("est_dist_m"),
-            })
 
     def resolve_som_mark(self, mark: str) -> dict[str, Any] | None:
         raw = str(mark or "").strip().upper()
