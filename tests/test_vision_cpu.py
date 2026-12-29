@@ -8,7 +8,6 @@ import numpy as np
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend import nav_mapping, vision
-from research.tools import wgc_capture
 
 
 class VisionCpuTests(unittest.TestCase):
@@ -159,18 +158,6 @@ class VisionCpuTests(unittest.TestCase):
             self.assertEqual(result["vision"]["detect_throttle"]["interval_s"], 0.4)
             self.assertEqual(result["vision"]["detect_throttle"]["skipped_frames"], 1)
             self.assertIsNone(result["vision"]["last_error"])
-
-    def test_padded_bgra_is_detached(self):
-        try:
-            import cv2
-        except ImportError:
-            cv2 = None
-        for backend in (None, cv2):
-            raw = np.arange(7 * 16 * 4, dtype=np.uint8).reshape(7, 16, 4)
-            expected = raw[:, :11, :3][:, :, ::-1].copy()
-            rgb = wgc_capture._bgra_to_rgb(raw[:, :11], backend)
-            raw.fill(0)
-            np.testing.assert_array_equal(rgb, expected)
 
     def test_jpeg_unchanged(self):
         try:

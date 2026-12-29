@@ -38,6 +38,31 @@ class ResearchIsolationTest(unittest.TestCase):
                 for p in _runtime_files() for ln, n in _bad_imports(p)]
         self.assertEqual(hits, [])
 
+    def test_main_tests_do_not_depend_on_research(self):
+        """主线 tests/ 不得依赖 research/（研究脚本测试统一放在 research/tests/）。"""
+        hits: list[str] = []
+        self_path = Path(__file__).resolve()
+        for path in sorted((ROOT / "tests").rglob("*.py")):
+            if path.resolve() == self_path:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.split(".")[0] == "research":
+                            hits.append(f"{path.relative_to(ROOT)}:{node.lineno} import {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    if node.module.split(".")[0] == "research":
+                        hits.append(f"{path.relative_to(ROOT)}:{node.lineno} from {node.module}")
+                elif (
+                    isinstance(node, ast.BinOp)
+                    and isinstance(node.op, ast.Div)
+                    and isinstance(node.right, ast.Constant)
+                    and node.right.value == "research"
+                ):
+                    hits.append(f"{path.relative_to(ROOT)}:{node.lineno} path / 'research'")
+        self.assertEqual(hits, [])
+
     def test_research_excluded_from_package(self):
         cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertIn("research", cfg["tool"]["neko"]["build"]["exclude_dirs"])

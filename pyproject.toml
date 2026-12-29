@@ -36,3 +36,9 @@ exclude_files = [".git", "test_*.py", "backend.settings.json", "world_memory.jso
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
+# 默认 pytest 只跑插件/后端主线测试（tests/）。
+# 离线研究脚本测试单独分组在 research/tests/，需显式运行：pytest research/tests
+testpaths = ["tests"]
+markers = [
+    "research: 离线研究脚本测试（位于 research/tests/，与主线 tests/ 隔离）",
+]
