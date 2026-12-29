@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+  # 阻止测试中 BackendService.start() 预热拉起 LAS2 子进程
+  NEKO_LAS_DISABLE: "1"
+
+jobs:
+  core-tests:
+    name: Core tests (Windows / py3.11)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install locked runtime dependencies
+        run: uv sync --frozen --no-install-project --no-dev --python python
+
+      - name: Install pytest
+        run: uv pip install --python .venv\Scripts\python.exe "pytest>=8,<10"
+
+      - name: Run core test suite
+        run: .venv\Scripts\python.exe -m pytest --tb=short
+
+      - name: Smoke-check thin-shell export CLI
+        run: .venv\Scripts\python.exe packaging/sync_shell.py --dest "$env:RUNNER_TEMP\neko_anyadance_body_shell"
