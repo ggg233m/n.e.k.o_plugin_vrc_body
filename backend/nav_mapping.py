@@ -39,7 +39,7 @@ from typing import Any, Callable, Sequence
 import cv2
 import numpy as np
 
-from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, PathContract, build_grid_csr_topology
+from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, PathContract, build_grid_csr_topology, pack_walked_xy
 
 
 @dataclass
@@ -1630,21 +1630,29 @@ class KeyframeGridMapper:
         cand = np.flatnonzero(self._acc_o.reshape(-1) > c.min_pts - 0.5)
         if not len(cand):
             return veto
-        hit = self._ray_hit.reshape(len(self._ray_hit), -1)[:, cand].astype(np.float32)
-        mis = self._ray_mis.reshape(len(self._ray_mis), -1)[:, cand].astype(np.float32)
+        walk_votes = None
         if walked:
             line = np.zeros((H, W), np.uint8)
             k = 1.0 / (c.world_scale * c.res_m)
-            for q in walked:
-                qa = np.asarray(q, float)
-                if not len(qa) or not bool(np.all(np.isfinite(qa))):
-                    continue
-                if float(np.abs(qa).max()) * abs(k) > _MAX_CELL_COORD:
-                    continue
-                p = np.column_stack([np.floor(qa[:, 0] * k) - x0, np.floor(qa[:, 1] * k) - y0]).astype(np.int32)
-                cv2.polylines(line, [p.reshape(-1, 1, 2)], False, 1, 1)
-            mis += line.reshape(-1)[cand].astype(np.float32) * np.float32(c.ray_walk_w)
-        veto.reshape(-1)[cand] = (hit > 0).any(axis=0) & ~((hit > 0) & (mis < c.ray_beta * hit)).any(axis=0)
+            xy, cuts = pack_walked_xy(walked, cell_limit=(k, _MAX_CELL_COORD))
+            if len(xy):
+                # 批量换算后按原断点分开画，不能把跳变两端连成走过的路径。
+                p = (np.floor(xy * k) - (x0, y0)).astype(np.int32)
+                cv2.polylines(line, np.split(p.reshape(-1, 1, 2), cuts), False, 1, 1)
+            walk_votes = line.reshape(-1)[cand].astype(np.float32) * np.float32(c.ray_walk_w)
+        # 按高度层顺序读，避免一次跨层取列、转置并复制两份三维票数。
+        # 任意层有打中，且没有一层打中后仍然存活，才允许清除该格。
+        has_hit = np.zeros(len(cand), bool)
+        survives = np.zeros(len(cand), bool)
+        for hits, misses in zip(self._ray_hit, self._ray_mis):
+            hit = hits.reshape(-1)[cand].astype(np.float32)
+            mis = misses.reshape(-1)[cand].astype(np.float32)
+            if walk_votes is not None:
+                mis += walk_votes
+            positive = hit > 0
+            has_hit |= positive
+            survives |= positive & (mis < c.ray_beta * hit)
+        veto.reshape(-1)[cand] = has_hit & ~survives
         # 近距票豁免（默认关）。1.5 m 处 δz 只有 9 cm，一次近距打中本身就是可信的，不该让
         # **远距离**的"看穿"统计把它抹掉。现有判据要求整列**所有** z 层都不通过才清零，而一根
         # 从相机掠过矮墙顶、往墙后地面俯冲的射线会在墙顶那一层 0.80~0.90 m 处穿过去记一次看穿，
@@ -1708,13 +1716,25 @@ class KeyframeGridMapper:
             return []
         # 每个关键帧先放自己，再放挂在它上面的轨迹点；位姿批量套，1200 帧时逐帧 Python 循环要 15 ms。
         cur_box = self._acc_box()
-        bad_set = {
-            k for k in keys
-            if k in self._outlier_keys or not self._pose_usable(k)
-            or (cur_box is not None and not self._xy_near_box(
-                float(self._pose[k][0, 3]), float(self._pose[k][1, 3]), cur_box, res))
-        }
-        Ts = np.array([np.eye(4) if k in bad_set else self._pose[k] for k in keys])
+        Ts = np.array([self._pose[k] for k in keys])
+        # 常规轨迹整体在合法范围内，一次检查联合包围盒即可。超限时仍按单帧判定并断开轨迹。
+        all_ok = not self._outlier_keys and bool(np.isfinite(Ts).all())
+        if all_ok:
+            xy = Ts[:, :2, 3]
+            x0, y0 = xy.min(axis=0)
+            x1, y1 = xy.max(axis=0)
+            if cur_box is not None:
+                x0, y0 = min(x0, cur_box[0] * res), min(y0, cur_box[1] * res)
+                x1, y1 = max(x1, cur_box[2] * res), max(y1, cur_box[3] * res)
+            all_ok = _xy_span_ok(float(x0), float(y0), float(x1), float(y1), res)
+        bad_set = set()
+        if not all_ok:
+            for i, k in enumerate(keys):
+                if (k in self._outlier_keys or not self._pose_usable(k)
+                        or (cur_box is not None and not self._xy_near_box(
+                            float(Ts[i, 0, 3]), float(Ts[i, 1, 3]), cur_box, res))):
+                    bad_set.add(k)
+                    Ts[i] = np.eye(4)
         tr = [self._trail_xy_d(k) for k in keys]
         n = np.array([1 + len(t[0]) for t in tr])
         owner = np.repeat(np.arange(len(keys)), n)
@@ -1942,30 +1962,37 @@ class KeyframeGridMapper:
             pts.append(np.array(anchors, float))
         allxy = np.vstack(pts) if pts else np.zeros((1, 2))
         lo_i, lo, w, h = self._bounded_grid_frame(allxy, seen_box, extra_xy)
-        n_g, n_o, o_n, o_m, g_n, o_mk = (np.zeros((h, w)) for _ in range(6))
-        if self._acc_g is not None:
+        if self._acc_g is None:
+            n_g, n_o, o_n, o_m, g_n, o_mk = (np.zeros((h, w)) for _ in range(6))
+        else:
             (x0, y0), (H, W) = self._acc_lo, self._acc_g.shape
             lx, ly = int(lo_i[0]), int(lo_i[1])
             self._grid_lo = (lx, ly)
             ox0, oy0 = max(lx, x0), max(ly, y0)
             ox1, oy1 = min(lx + w, x0 + W), min(ly + h, y0 + H)
-            if ox1 > ox0 and oy1 > oy0:
-                dv = (slice(oy0 - ly, oy1 - ly), slice(ox0 - lx, ox1 - lx))
-                sv = (slice(oy0 - y0, oy1 - y0), slice(ox0 - x0, ox1 - x0))
-                for dst, src in zip((n_g, n_o, o_n, o_m, g_n, o_mk),
-                                    (self._acc_g, self._acc_o, self._acc_on, self._acc_om,
-                                     self._acc_gn, self._acc_omk)):
-                    dst[dv] = src[sv]
-                # ray_clear 在 base_occ / label_cells（_by_quality）之前将 n_o 置 0，不改 n_g 且不写入
-                # rejected：因此若该格已有 n_g > 0.5（含单个远带地面点），assemble_labels 会将其标为
-                # FREE 而非留在 UNK。计划的行为审计（ray_exempt_conn.py + nav_audit + offline_fusion.py
-                # 同步）当前暂缓（GM-7）；切勿直接把原始 veto 并入 rejected（_ray_veto 未经 occ_ground_ratio
-                # 与 majority3 过滤，会误压纯 FREE 格）。
+            dv = (slice(oy0 - ly, oy1 - ly), slice(ox0 - lx, ox1 - lx))
+            sv = (slice(oy0 - y0, oy1 - y0), slice(ox0 - x0, ox1 - x0))
+            sources = (self._acc_g, self._acc_o, self._acc_on, self._acc_om, self._acc_gn, self._acc_omk)
+            overlap = ox1 > ox0 and oy1 > oy0
+            if ox1 - ox0 == w and oy1 - oy0 == h:
+                # 裁剪范围完全落在累加器里时直接读切片。只有看穿清障会改票数，必须单独复制。
+                n_g, n_o, o_n, o_m, g_n, o_mk = (src[sv] for src in sources)
                 if veto is not None:
-                    v = veto[oy0 - y0:oy1 - y0, ox0 - x0:ox1 - x0]
-                    view = n_o[oy0 - ly:oy1 - ly, ox0 - lx:ox1 - lx]
-                    self.ray_cleared_cells = int((v & (view > c.min_pts - 0.5)).sum())
-                    view[v] = 0.0
+                    n_o = n_o.copy()
+            else:
+                n_g, n_o, o_n, o_m, g_n, o_mk = (np.zeros((h, w)) for _ in sources)
+                if overlap:
+                    for dst, src in zip((n_g, n_o, o_n, o_m, g_n, o_mk), sources):
+                        dst[dv] = src[sv]
+            # ray_clear 在 base_occ / label_cells（_by_quality）之前将 n_o 置 0，不改 n_g 且不写入
+            # rejected：因此若该格已有 n_g > 0.5（含单个远带地面点），assemble_labels 会将其标为
+            # FREE 而非留在 UNK。计划的行为审计（ray_exempt_conn.py + nav_audit + offline_fusion.py
+            # 同步）当前暂缓（GM-7）；切勿直接把原始 veto 并入 rejected（_ray_veto 未经 occ_ground_ratio
+            # 与 majority3 过滤，会误压纯 FREE 格）。
+            if veto is not None and overlap:
+                v, view = veto[sv], n_o[dv]
+                self.ray_cleared_cells = int((v & (view > c.min_pts - 0.5)).sum())
+                view[v] = 0.0
         # 权重 = 原始点数，min_pts 语义不变；累加器是整数加减，用 ±0.5 比较免得 1e-12 级残差翻转。
         # 扁平口径（历史规则）：只数格内总票数，看不见"这些票是几米外打的"。
         occ = ((n_o > c.min_pts - 0.5) & (n_o >= c.occ_ground_ratio * n_g)).astype(np.uint8)
@@ -2072,6 +2099,17 @@ class KeyframeGridMapper:
         ``near_band_check``）用**继承覆写**它来截取入参出参——那是它们看生产路径的唯一窗口。
         规则本体一旦在这里和离线各写一份，就会漂移；实测过（见 ``label_cells`` 的 docstring）。
         """
+        # 未启用近距单独判障时，候选之外的三种输出必然全为 False。
+        # 大幅稀疏的图只取候选票数，密集图和特殊配置仍走整图规则。
+        if (self.cfg.q_tiers and self.cfg.q_near_pts == 0
+                and np.count_nonzero(base_occ) * 4 < base_occ.size):
+            idx = np.nonzero(base_occ)
+            labels = label_cells(self.cfg, base_occ[idx], n_g[idx], n_o[idx],
+                                 o_n[idx], o_m[idx], g_n[idx], o_mk[idx])
+            occ, restored, rejected = (np.zeros(base_occ.shape, bool) for _ in range(3))
+            for dst, values in zip((occ, restored, rejected), labels):
+                dst[idx] = values
+            return occ, restored, rejected
         return label_cells(self.cfg, base_occ, n_g, n_o, o_n, o_m, g_n, o_mk)
 
     def coverage_counts(self) -> dict[str, Any] | None:

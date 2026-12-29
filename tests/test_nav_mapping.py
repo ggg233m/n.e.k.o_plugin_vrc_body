@@ -377,6 +377,22 @@ class RayClearTests(unittest.TestCase):
             self.assertEqual(value_at(ng, (3.52, y)), OCC)
             self.assertEqual(value_at(base, (3.52, y)), OCC)
 
+    def test_ray_clear_does_not_modify_accumulated_votes(self) -> None:
+        # 裁剪完全落在累加器内和需要图外补零两条路径，清障都不能改原始票数。
+        m = self.build(True)
+        first = m.rasterize()
+        cleared = m.ray_cleared_cells
+        self.assertGreater(cleared, 0)
+        votes = m._acc_o.copy()
+        for extra in (None, np.array([[20.0, 20.0]]), None):
+            ng = m.rasterize(extra_xy=extra)
+            self.assertEqual(m.ray_cleared_cells, cleared)
+            np.testing.assert_array_equal(m._acc_o, votes)
+            if extra is None:
+                np.testing.assert_array_equal(ng.grid, first.grid)
+            else:
+                self.assertGreater(ng.grid.shape[0], first.grid.shape[0])
+
     def test_ray_clear_off_changes_nothing(self) -> None:
         m = self.build(False)
         ng = m.rasterize()
@@ -510,6 +526,17 @@ class RayClearTests(unittest.TestCase):
         self.assertEqual(value_at(ref, (1.65, 0.75)), FREE)       # 鬼影跟着挪了 0.5 m，仍被清掉
         self.assertGreaterEqual(int(m._ray_hit.min()), 0)
         self.assertGreaterEqual(int(m._ray_mis.min()), 0)
+
+    def test_ray_walk_votes_do_not_bridge_gaps_or_extreme_segments(self) -> None:
+        m = self._plane_grid(np.full((1, 8), 0.85))
+        m._ray_mis.fill(0)
+        scale = m.cfg.world_scale * m.cfg.res_m
+        left = np.array([[0.5, 0.5], [1.5, 0.5]]) * scale
+        right = np.array([[6.5, 0.5], [7.5, 0.5]]) * scale
+        bad = np.array([left[-1], [1e308, 0], right[0]])
+        with np.errstate(over="raise", invalid="raise"):
+            veto = m._ray_veto([left, bad, right])
+        np.testing.assert_array_equal(veto[0], [True, True, False, False, False, False, True, True])
 
     def test_ray_veto_requires_at_least_one_hit(self) -> None:
         # GM-2：全列 hit == 0（含 hit==0 且 mis==0 零看穿射线，或仅有 mis）不得否决障碍格。
@@ -1680,6 +1707,20 @@ class SharedRuleTests(unittest.TestCase):
         want = label_cells(c, base, n_g, n_o, o_n, o_m, g_n, o_mk)
         for a, b in zip(got, want):
             np.testing.assert_array_equal(a, b)
+
+    def test_sparse_quality_matches_full_grid_with_strided_votes(self) -> None:
+        # 模拟裁剪视图，特别覆盖空候选和近距票可独立判障的配置。
+        rng = np.random.default_rng(414)
+        shape = (41, 63)
+        votes = [rng.integers(0, 40, (41, 80)).astype(float)[:, 5:68] for _ in range(6)]
+        for density in (0.0, 0.07):
+            base = (rng.random(shape) < density).astype(np.uint8)
+            for cfg in (MapperConfig(), MapperConfig(q_near_pts=2), MapperConfig(q_tiers=False)):
+                got = KeyframeGridMapper(cfg)._by_quality(base, *votes)
+                want = label_cells(cfg, base, *votes)
+                for actual, expected in zip(got, want):
+                    self.assertEqual(actual.dtype, expected.dtype)
+                    np.testing.assert_array_equal(actual, expected)
 
     def test_base_occ_is_a_precondition_not_a_bonus(self) -> None:
         """``near`` 票再多，过不了 ``base_occ`` 也不得成障碍。
