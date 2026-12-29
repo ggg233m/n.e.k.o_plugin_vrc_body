@@ -58,7 +58,8 @@ from .nav_odometry import DeadReckoner, HeadingTrack
 from .nav_recording import SessionRecorder
 # 保持工具、服务及离线回放原有的 nav_online 导入入口。
 from .nav_sensors import (
-    C_BASE as C_BASE, OpenVRSensors, _SelfCapsule, _has_d3d_ptr, _mirror_error_types,
+    C_BASE as C_BASE, OpenVRSensors, _SelfCapsule, StereoCaptureRecovery,
+    _has_d3d_ptr as _has_d3d_ptr, _mirror_error_types,
     _steamvr_failed, _steamvr_preflight as _steamvr_preflight,
     build_self_hand_capsules_from_poses as build_self_hand_capsules_from_poses,
     clip_self_hand_points, hmd_to_base_rotation,
@@ -82,6 +83,11 @@ from policy_modes import (decide_localization,  # noqa: E402
 from .nav_loop import KeyframeFeatures, LoopCloser, LoopConfig, extract_features
 from .nav_memory import NavMemoryStore, SessionWriter, make_thumbnail
 from .nav_obb import PinholeIntrinsics
+from .nav_occlusion import OcclusionFrame, TurnOcclusionWindow
+from .nav_stereo_safety import (
+    CorridorCoords as _CorridorCoords, apply_mirror_limits, corridor_coords as _corridor_coords,
+    forward_floor_safe, local_clearance, near_obstacle, sampled_corridor as _sampled_corridor,
+)
 from .nav_prior import PriorConfig, PriorConsumer
 # 保留原有图层和图例导入入口，供 UI 契约测试和离线工具使用。
 from .nav_visualization import (
@@ -548,142 +554,13 @@ def _gray_pair(left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, np.ndar
     return cv2.cvtColor(left, cv2.COLOR_RGB2GRAY), cv2.cvtColor(right, cv2.COLOR_RGB2GRAY)
 
 
-_CorridorCoords = tuple[np.ndarray, np.ndarray, np.ndarray]
-
-
-def _corridor_coords(points_base: np.ndarray, r_ob: np.ndarray, cam_h: float,
-                     scale: float) -> _CorridorCoords | None:
-    """同一帧的前向距离、横向距离（左正，世界米）和离地高度（追踪米）。"""
-    if not len(points_base):
-        return None
-    fwd = np.array([r_ob[0, 0], r_ob[1, 0]], np.float32)
-    n = float(np.hypot(*fwd))
-    if n < 1e-6:
-        return None
-    fwd /= n
-    q = points_base @ np.asarray(r_ob, np.float32).T
-    along = (q[:, 0] * fwd[0] + q[:, 1] * fwd[1]) * scale
-    across = (-q[:, 0] * fwd[1] + q[:, 1] * fwd[0]) * scale
-    return along, across, q[:, 2] + cam_h
-
-
-def _sampled_corridor(points_base: np.ndarray, r_ob: np.ndarray, cam_h: float, scale: float,
-                       coords: _CorridorCoords | None = None) -> _CorridorCoords | None:
-    """净空和地面检测共用原来的抽稀规则。独立调用或非 float32 输入保留旧精度。"""
-    step = 4 if len(points_base) > 4000 else 1
-    if coords is not None and all(axis.dtype == np.float32 for axis in coords):
-        along, across, h = coords
-        return along[::step], across[::step], h[::step]
-    return _corridor_coords(np.asarray(points_base[::step], np.float32), r_ob, float(cam_h), float(scale))
-
-
-def near_obstacle(points_base: np.ndarray, r_ob: np.ndarray, *, cam_h: float, scale: float,
-                  ahead_m: float, half_width_m: float, ground_tol_m: float, top_m: float,
-                  min_pts: int, _coords: _CorridorCoords | None = None) -> tuple[bool, int]:
-    """当前双目帧里，正前方 ahead_m × 2·half_width_m（世界米）内的障碍点数。"""
-    if not len(points_base):
-        return False, 0
-    coords = _coords or _corridor_coords(points_base, r_ob, cam_h, scale)
-    if coords is None:
-        return False, 0
-    along, across, h = coords
-    hit = (along > 0.0) & (along < ahead_m) & (np.abs(across) < half_width_m) & (h > ground_tol_m) & (h < top_m)
-    count = int(np.count_nonzero(hit))
-    return count >= min_pts, count
-
-
-def local_clearance(
-    points_base: np.ndarray,
-    r_ob: np.ndarray,
-    *,
-    cam_h: float,
-    scale: float,
-    ground_tol_m: float,
-    top_m: float,
-    max_range_m: float = 2.8,
-    center_half_w_m: float = 0.35,
-    side_outer_w_m: float = 1.05,
-    min_pts: int = 12,
-    _coords: _CorridorCoords | None = None,
-) -> tuple[float, float, float]:
-    """从单帧双目点云（1/4 抽稀，~0.4 ms）计算中/左/右三条前向走廊的最近障碍距离（世界米）。
-
-    不依赖全局 SLAM 位姿，用于长距离航位漂移或回环跳变时做「提前渐变减速 + 往空旷侧轻柔绕偏」。
-    """
-    hi = float(max_range_m)
-    if len(points_base) < min_pts:
-        return hi, hi, hi
-    coords = _coords or _sampled_corridor(points_base, r_ob, cam_h, scale)
-    if coords is None:
-        return hi, hi, hi
-    along, across, h = coords
-    valid = (along > 0.02) & (along < hi) & (np.abs(across) < side_outer_w_m) & (h > ground_tol_m) & (h < top_m)
-    if np.count_nonzero(valid) < min_pts:
-        return hi, hi, hi
-    av = along[valid]
-    cv_a = across[valid]
-    # 抽稀后用下限阈值 5..min_pts 过滤单点飞噪
-    req = max(5, min_pts // 2)
-    side_in = max(0.18, float(center_half_w_m) - 0.04)
-    c_pts = av[np.abs(cv_a) <= center_half_w_m]
-    l_pts = av[(cv_a > side_in) & (cv_a <= side_outer_w_m)]
-    r_pts = av[(cv_a < -side_in) & (cv_a >= -side_outer_w_m)]
-    dc = float(np.percentile(c_pts, 8.0)) if len(c_pts) >= req else hi
-    dl = float(np.percentile(l_pts, 8.0)) if len(l_pts) >= req else hi
-    dr = float(np.percentile(r_pts, 8.0)) if len(r_pts) >= req else hi
-    return dc, dl, dr
-
-
-def forward_floor_safe(
-    points_base: np.ndarray,
-    r_ob: np.ndarray,
-    *,
-    cam_h: float,
-    scale: float,
-    ground_tol_m: float,
-    min_ahead_m: float = 0.8,
-    max_ahead_m: float = 2.4,
-    half_width_m: float = 0.35,
-    min_floor_pts: int = 80,
-    drop_tol_m: float = 0.65,
-    steep_drop_tol_m: float = 0.85,
-    _coords: _CorridorCoords | None = None,
-) -> tuple[bool, int, int, bool]:
-    """检测正前方走廊是否有连续平地以及是否存在明显陡降/悬崖。
-
-    返回 ``(floor_ok, floor_n, drop_n, steep_drop)``：
-    * ``floor_ok``：冷启动跨盲区前移的严格门控（需至少 ``min_floor_pts`` 个 ``|h| <= ground_tol_m`` 平地点，
-      且 ``h < -drop_tol_m`` 的下陷点占比不超过 8%）。默认 fail-closed（空帧/虚空/悬崖/水池均返回 False）。
-    * ``steep_drop``：常规巡航的保守急停门控（前方 ``[0.8, 2.0] m`` 内存在大量 ``h < -steep_drop_tol_m`` 陡降点
-      且多于平地点，用于刹停在真正悬崖/深坑前；平地与 ~0.35 m 浅台阶/水池不误触发）。
-    """
-    if len(points_base) < 12 or not (math.isfinite(cam_h) and math.isfinite(scale) and scale > 0.0):
-        return False, 0, 0, False
-    coords = _coords or _sampled_corridor(points_base, r_ob, cam_h, scale)
-    if coords is None:
-        return False, 0, 0, False
-    along, across, h = coords
-    corridor = (along >= min_ahead_m) & (along <= max_ahead_m) & (np.abs(across) <= half_width_m) & np.isfinite(h)
-    if not bool(corridor.any()):
-        return False, 0, 0, False
-    hm = h[corridor]
-    am = along[corridor]
-    floor_n = int(np.count_nonzero(np.abs(hm) <= ground_tol_m))
-    drop_n = int(np.count_nonzero(hm < -drop_tol_m))
-    floor_ok = (floor_n >= min_floor_pts) and (drop_n <= max(15, int(0.08 * (floor_n + drop_n))))
-    near_hm = hm[am <= min(max_ahead_m, 2.0)]
-    steep_n = int(np.count_nonzero(near_hm < -steep_drop_tol_m))
-    near_floor_n = int(np.count_nonzero(np.abs(near_hm) <= ground_tol_m))
-    steep_drop = (steep_n >= min_floor_pts) and (steep_n > near_floor_n)
-    return bool(floor_ok), floor_n, drop_n, bool(steep_drop)
-
-
 def _stereo_safety(
     pts: np.ndarray, r_ob: np.ndarray, cfg: OnlineNavConfig, *, cam_h: float, scale: float,
     stop_hw: float, mirror_clearance: tuple[float, float, float] | None,
+    _coords: _CorridorCoords | None = None,
 ) -> tuple[bool, int, tuple[float, float, float], tuple[bool, int, int, bool]]:
     """镜面裁剪后只投影一次，急停用全量点，净空与悬崖判断共用本帧的抽稀视图。"""
-    full = _corridor_coords(pts, r_ob, cam_h, scale)
+    full = _coords if _coords is not None else _corridor_coords(pts, r_ob, cam_h, scale)
     sampled = _sampled_corridor(pts, r_ob, cam_h, scale, full) if full is not None else None
     near, n = near_obstacle(
         pts, r_ob, cam_h=cam_h, scale=scale, ahead_m=cfg.stop_ahead_m,
@@ -693,10 +570,9 @@ def _stereo_safety(
         pts, r_ob, cam_h=cam_h, scale=scale, ground_tol_m=cfg.mapper.ground_tol_m,
         top_m=cfg.mapper.obst_top_m, center_half_w_m=stop_hw, _coords=sampled)
     if mirror_clearance is not None:
-        clr = (min(clr[0], mirror_clearance[0]), min(clr[1], mirror_clearance[1]), min(clr[2], mirror_clearance[2]))
-        if mirror_clearance[0] < cfg.stop_ahead_m:
-            near = True
-            n = max(n, cfg.stop_min_pts)
+        near, n, clr = apply_mirror_limits(
+            near, n, clr, mirror_clearance, ahead_m=cfg.stop_ahead_m, min_pts=cfg.stop_min_pts,
+        )
     fsafe = forward_floor_safe(
         pts, r_ob, cam_h=cam_h, scale=scale, ground_tol_m=cfg.mapper.ground_tol_m, _coords=sampled)
     return near, n, clr, fsafe
@@ -900,10 +776,8 @@ class OnlineNavigator:
         self._self_hand_culled_frames: int = 0
         self._self_hand_capsules_n: int = 0
         self._self_occlusion_filtered_frames: int = 0
-        self._self_whip_frames: int = 0
-        self._self_whip_since: float | None = None
-        self._self_side_whip_frames: int = 0
-        self._self_side_whip_since: float | None = None
+        self._front_whip = TurnOcclusionWindow()
+        self._side_whip = TurnOcclusionWindow()
         self._floor_safe: tuple[bool, int, int, bool] = (False, 0, 0, False)
         self._stereo_pts_snap: tuple[float, np.ndarray, tuple[float, float, float, int, int]] | None = None
         self._person_bboxes_fn: Callable[[], list[tuple[float, float, float, float]]] | None = getattr(self, "_person_bboxes_fn", None)
@@ -2817,14 +2691,16 @@ class OnlineNavigator:
         effective, mirror_clr, suppress_orb = self._apply_live_mirror_guard(
             pts, T, r_ob, stop_hw=stop_hw, scale=scale,
         )
+        cam_h = self._cam_h
+        coords = _corridor_coords(effective, r_ob, cam_h, scale)
         near, n, clr, floor = _stereo_safety(
-            effective, r_ob, cfg, cam_h=self._cam_h, scale=scale, stop_hw=stop_hw,
-            mirror_clearance=mirror_clr,
+            effective, r_ob, cfg, cam_h=cam_h, scale=scale, stop_hw=stop_hw,
+            mirror_clearance=mirror_clr, _coords=coords,
         )
         near, n, clr = self._filter_live_stereo_safety(
             raw_near=near, raw_pts=n, raw_clr=clr, tick=tick, pts_eff=effective, r_ob=r_ob,
             left_img=frame.pair[0], right_img=frame.pair[1], stop_hw=stop_hw, scale=scale,
-            self_culled=self_culled,
+            self_culled=self_culled, mirror_clearance=mirror_clr, _coords=coords, cam_h=cam_h,
         )
         return _LiveStereoSafety(effective, suppress_orb, near, n, clr, floor)
 
@@ -2872,6 +2748,12 @@ class OnlineNavigator:
         feat = extract_features(frame.pair[0], frame.disp, fx=frame.fx, cx=frame.cx, cy=frame.cy,
                                 baseline_m=frame.baseline_m, orb=orb, max_depth_m=cfg.max_depth_m)
         return orb, feat
+
+    def _report_baseline_mismatch(self, bl: dict[str, Any], gen: int, stop_ev: threading.Event) -> None:
+        if bl["ok"] is False:
+            self._fail_if_current("baseline_mismatch", RuntimeError(
+                f"measured {bl['measured_m']} m, expected {bl['expected_m']}±{bl['tol_m']} m "
+                "(SteamVR 注册的 AnyaDance 驱动不是自编版？)"), gen, stop_ev)
 
     def _perception_loop(self, gen: int | None = None, stop_ev: threading.Event | None = None,
                          stereo_q: queue.Queue[Any] | None = None,
@@ -2937,10 +2819,7 @@ class OnlineNavigator:
                     or c.stereo_backend == "las2" or self.policy_frames or self.share_vision
                     or sem_active)
         read_rgb = raw_read_rgb if (need_rgb and has_rgb) else None
-        if bl["ok"] is False:
-            self._fail_if_current("baseline_mismatch", RuntimeError(
-                f"measured {bl['measured_m']} m, expected {bl['expected_m']}±{bl['tol_m']} m "
-                "(SteamVR 注册的 AnyaDance 驱动不是自编版？)"), gen, stop_ev)
+        self._report_baseline_mismatch(bl, gen, stop_ev)
         rec = self.recorder
         # 关键帧拍上的全部设备位姿 → devices.jsonl（只在录制时）。必须在感知线程读：
         # `_poses` 是本拍 hmd_rotation() 刚填的，与同拍双目帧同一时刻；交给双目线程就晚了。
@@ -2979,87 +2858,21 @@ class OnlineNavigator:
         last_yaw_off = 0.0
         reloc_probe_at = -math.inf
         prev_tick = -math.inf
-        none_streak = 0
-        rebuild_attempts = 0
-        dev_rebuild_attempts = 0
-        needs_device_recreate = False
-        reported_unavailable = False
-        reported_cap = {False: False, True: False}
+        recovery = StereoCaptureRecovery(
+            sensors, max_rebuilds=_STEREO_MAX_REBUILDS, max_device_rebuilds=_STEREO_MAX_DEVICE_REBUILDS,
+            report=lambda where, error: self._fail_if_current(where, error, gen, stop_ev),
+        )
 
-        def _sensors_has_null_device() -> bool:
-            if not (hasattr(sensors, "_device") and hasattr(sensors, "_context")):
-                return False
-            return not (_has_d3d_ptr(getattr(sensors, "_device", None))
-                        and _has_d3d_ptr(getattr(sensors, "_context", None)))
-
-        def _attempt_stereo_rebuild(*, recreate_device: bool, reason: str,
-                                    exc: BaseException | None = None) -> bool:
-            nonlocal none_streak, rebuild_attempts, dev_rebuild_attempts, needs_device_recreate
-            nonlocal reported_unavailable, matcher
+        def _attempt_stereo_rebuild(*, reason: str, recreate_device: bool = False,
+                                    exc: BaseException | None = None) -> None:
+            nonlocal matcher
             if self._is_stale(gen, stop_ev):
-                return False
-            if not recreate_device and (needs_device_recreate or _sensors_has_null_device()):
-                recreate_device = True
-            if recreate_device:
-                needs_device_recreate = True
-            rebuild_fn = getattr(sensors, "rebuild_eyes", None)
-            if not callable(rebuild_fn):
-                if not reported_unavailable:
-                    reported_unavailable = True
-                    self._fail_if_current(
-                        "stereo_capture",
-                        exc if exc is not None else RuntimeError(f"{reason}; rebuild_eyes unavailable"),
-                        gen, stop_ev,
-                    )
-                return False
-            cap = _STEREO_MAX_DEVICE_REBUILDS if recreate_device else _STEREO_MAX_REBUILDS
-            used = dev_rebuild_attempts if recreate_device else rebuild_attempts
-            if used >= cap:
-                if not reported_cap[recreate_device]:
-                    reported_cap[recreate_device] = True
-                    self._fail_if_current(
-                        "stereo_rebuild",
-                        RuntimeError(
-                            f"{reason}; rebuild cap exhausted ({used}/{cap}, recreate_device={recreate_device})"
-                        ),
-                        gen, stop_ev,
-                    )
-                return False
-            if recreate_device:
-                dev_rebuild_attempts += 1
-            else:
-                rebuild_attempts += 1
-            try:
-                ok = bool(rebuild_fn(recreate_device=recreate_device))
-            except Exception as rb_exc:  # noqa: BLE001
-                if _sensors_has_null_device():
-                    needs_device_recreate = True
-                self._fail_if_current(
-                    "stereo_rebuild",
-                    RuntimeError(
-                        f"{reason}; rebuild_eyes(recreate_device={recreate_device}) raised: "
-                        f"{type(rb_exc).__name__}: {rb_exc}"
-                    ),
-                    gen, stop_ev,
-                )
-                return False
+                return
+            if not recovery.attempt(reason=reason, recreate_device=recreate_device, exc=exc):
+                return
+            # 重建可能阻塞，旧会话返回后不能读取新内参或发布状态。
             if self._is_stale(gen, stop_ev):
-                return False
-            if not ok:
-                if _sensors_has_null_device():
-                    needs_device_recreate = True
-                self._fail_if_current(
-                    "stereo_rebuild",
-                    RuntimeError(f"{reason}; rebuild_eyes(recreate_device={recreate_device}) failed"),
-                    gen, stop_ev,
-                )
-                return False
-            if recreate_device:
-                needs_device_recreate = _sensors_has_null_device()
-            elif _sensors_has_null_device():
-                needs_device_recreate = True
-            none_streak = 0
-            reported_unavailable = False
+                return
             matcher = None
             new_bl_raw = float(sensors.baseline_m)
             new_bl_finite = round(new_bl_raw, 4) if math.isfinite(new_bl_raw) else None
@@ -3070,7 +2883,7 @@ class OnlineNavigator:
             sz = getattr(sensors, "size", None)
             with self._state_lock:
                 if self._is_stale(gen, stop_ev):
-                    return False
+                    return
                 prev_sz = self._sensor_info.get("size") if isinstance(self._sensor_info, dict) else None
                 self._stereo_none_streak = 0
                 self._stereo_rebuilds += 1
@@ -3082,11 +2895,8 @@ class OnlineNavigator:
                     "baseline_m": new_bl_finite,
                 }
                 self._baseline_check = new_bl
-            if new_bl["ok"] is False:
-                self._fail_if_current("baseline_mismatch", RuntimeError(
-                    f"measured {new_bl['measured_m']} m, expected {new_bl['expected_m']}±{new_bl['tol_m']} m "
-                    "(SteamVR 注册的 AnyaDance 驱动不是自编版？)"), gen, stop_ev)
-            return True
+            self._report_baseline_mismatch(new_bl, gen, stop_ev)
+
         crashed = False
         try:
             for _tk in pacer.ticks():
@@ -3225,34 +3035,27 @@ class OnlineNavigator:
                                 pair = sensors.read_stereo()
                         except Exception as exc:  # noqa: BLE001
                             dev_removed_cls, desc_changed_cls = _mirror_error_types()
-                            if isinstance(exc, dev_removed_cls):
-                                if self._is_stale(gen, stop_ev):
-                                    break
+                            if not isinstance(exc, (dev_removed_cls, desc_changed_cls)):
+                                raise
+                            if self._is_stale(gen, stop_ev):
+                                break
+                            removed = isinstance(exc, dev_removed_cls)
+                            if removed:
                                 hr = getattr(exc, "hr", None)
                                 reason_code = getattr(exc, "reason", None)
                                 hr_s = f"0x{int(hr) & 0xFFFFFFFF:08x}" if isinstance(hr, int) else repr(hr)
                                 rs_s = (f"0x{int(reason_code) & 0xFFFFFFFF:08x}"
                                         if isinstance(reason_code, int) else repr(reason_code))
-                                _attempt_stereo_rebuild(
-                                    recreate_device=True,
-                                    reason=f"D3D11 device removed (hr={hr_s}, reason={rs_s}): {exc}",
-                                    exc=exc,
-                                )
-                                continue
-                            if isinstance(exc, desc_changed_cls):
-                                if self._is_stale(gen, stop_ev):
-                                    break
-                                _attempt_stereo_rebuild(
-                                    recreate_device=False,
-                                    reason=f"mirror descriptor changed: {exc}",
-                                    exc=exc,
-                                )
-                                continue
-                            raise
+                                reason = f"D3D11 device removed (hr={hr_s}, reason={rs_s}): {exc}"
+                            else:
+                                reason = f"mirror descriptor changed: {exc}"
+                            _attempt_stereo_rebuild(recreate_device=removed, reason=reason, exc=exc)
+                            continue
                         if self._is_stale(gen, stop_ev):
                             break
                         if pair is None:
-                            none_streak += 1
+                            recovery.none_streak += 1
+                            none_streak = recovery.none_streak
                             with self._state_lock:
                                 if self._is_stale(gen, stop_ev):
                                     break
@@ -3260,13 +3063,10 @@ class OnlineNavigator:
                             thresh = max(1, int(_STEREO_NONE_REBUILD_THRESHOLD))
                             if none_streak >= thresh and none_streak % thresh == 0:
                                 _attempt_stereo_rebuild(
-                                    recreate_device=needs_device_recreate or _sensors_has_null_device(),
                                     reason=f"stereo read returned None {none_streak} times consecutively",
                                 )
                             continue
-                        if none_streak != 0 or reported_unavailable:
-                            none_streak = 0
-                            reported_unavailable = False
+                        if recovery.recovered():
                             with self._state_lock:
                                 if self._is_stale(gen, stop_ev):
                                     break
@@ -7508,6 +7308,9 @@ class OnlineNavigator:
         stop_hw: float,
         scale: float,
         self_culled: int = 0,
+        mirror_clearance: tuple[float, float, float] | None = None,
+        _coords: _CorridorCoords | None = None,
+        cam_h: float | None = None,
     ) -> tuple[bool, int, tuple[float, float, float]]:
         """非对称防抖 + 近障触发诊断采样：
         - 触发近障/极窄前方保持 0 ms 单帧即停（绝不延迟急停）；
@@ -7516,6 +7319,7 @@ class OnlineNavigator:
         """
         c = self.cfg
         dc_raw = float(raw_clr[0]) if len(raw_clr) > 0 else 9.9
+        front_was_clear = not raw_near and dc_raw >= 0.65
         dl_raw = float(raw_clr[1]) if len(raw_clr) > 1 else 9.9
         dr_raw = float(raw_clr[2]) if len(raw_clr) > 2 else 9.9
         with self._state_lock:
@@ -7523,295 +7327,81 @@ class OnlineNavigator:
             prev_dc_pre = float(self._clearance[0]) if len(self._clearance) > 0 else 9.9
             prev_dl_pre = float(self._clearance[1]) if len(self._clearance) > 1 else 9.9
             prev_dr_pre = float(self._clearance[2]) if len(self._clearance) > 2 else 9.9
-        # 自身贴镜穿模过滤（发丝/贝雷帽檐/底边衣领/转身甩发糊镜/极小高分噪点）：
-        # 仅在 >=0.28 m 真实障碍区无足够实体点时触发，并按剔除贴镜自遮挡点后的剩余点云重新计算
-        # near_obstacle 与 local_clearance——若发丝背后确有真墙/家具（如 0.55 m），仍 0 ms 照常急停。
+        cam_h = self._cam_h if cam_h is None else cam_h
         self_occ_reason: str | None = None
         side_occ_reasons: list[str] = []
-        img_h = int(left_img.shape[0]) if hasattr(left_img, "shape") and len(left_img.shape) >= 2 else 0
-        img_size = int(getattr(left_img, "size", 0) or 0)
-        info_i = self._sensor_info or {}
-        fx_i, cy_i = info_i.get("fx"), info_i.get("cy")
-        head_pitch_deg_f = math.degrees(math.asin(max(-1.0, min(1.0, float(r_ob[2, 0])))))
-        need_coords = bool(raw_near or dc_raw < 0.65 or min(dl_raw, dr_raw) < 0.50)
-        coords_full = _corridor_coords(pts_eff, r_ob, self._cam_h, scale) if need_coords else None
-        hit_mask: np.ndarray | None = None
-        if coords_full is not None and (raw_near or dc_raw < 0.65):
-            along_f, across_f, h_f = coords_full
-            hit_mask = (
-                (along_f > 0.0)
-                & (along_f < float(c.stop_ahead_m))
-                & (np.abs(across_f) < float(stop_hw))
-                & (h_f > float(c.mapper.ground_tol_m))
-                & (h_f < float(c.mapper.obst_top_m))
-            )
-            n_hit_f = int(np.count_nonzero(hit_mask))
-            if n_hit_f > 0:
-                za_f = along_f[hit_mask]
-                ha_f = h_f[hit_mask]
-                ca_f = across_f[hit_mask]
-                z_p05, z_p50, z_p95 = (float(v) for v in np.percentile(za_f, (5, 50, 95)))
-                h_p05, h_p50, h_p95 = (float(v) for v in np.percentile(ha_f, (5, 50, 95)))
-                c_p05, c_p50, c_p95 = (float(v) for v in np.percentile(ca_f, (5, 50, 95)))
-                bottom_frac = 0.0
-                # 自身遮挡的几何只统计贴镜近簇（<0.40 m）；远于 0.40 m 的点必须保留给真墙/家具复检。
-                # 旧逻辑要求 >=0.28 m 的远点少于 40 才允许分类，衣服/头发一宽就绕过所有自遮挡规则。
-                hit_idx = np.flatnonzero(hit_mask)
-                near_idx = hit_idx[along_f[hit_idx] < 0.40]
-                n_near = int(len(near_idx))
-                if n_near > 0:
-                    za_n = along_f[near_idx]
-                    ha_n = h_f[near_idx]
-                    ca_n = across_f[near_idx]
-                    z_n50 = float(np.percentile(za_n, 50))
-                    z_n95 = float(np.percentile(za_n, 95))
-                    h_n05, h_n50, h_n95 = (float(v) for v in np.percentile(ha_n, (5, 50, 95)))
-                    c_n05, c_n50, c_n95 = (float(v) for v in np.percentile(ca_n, (5, 50, 95)))
-                    h_n_span = h_n95 - h_n05
-                    c_n_span = c_n95 - c_n05
-                    above_eye = ha_n >= (float(self._cam_h) + 0.02)
-                    n_above = int(np.count_nonzero(above_eye))
-                    wall_span_above = 0.0
-                    if n_above >= int(c.stop_min_pts):
-                        wall_span_above = float(np.percentile(ca_n[above_eye], 95) - np.percentile(ca_n[above_eye], 5))
-                    wall_above_broad = bool(n_above >= int(c.stop_min_pts) and wall_span_above >= 0.18)
-                    if (
-                        img_h >= 200
-                        and isinstance(fx_i, (int, float)) and isinstance(cy_i, (int, float))
-                        and math.isfinite(float(fx_i)) and math.isfinite(float(cy_i))
-                    ):
-                        xyz_h = pts_eff[near_idx]
-                        valid_x = xyz_h[:, 0] > 1e-4
-                        if np.any(valid_x):
-                            v_px = float(cy_i) - xyz_h[valid_x, 2] * (float(fx_i) / xyz_h[valid_x, 0])
-                            bottom_frac = float(np.mean(v_px >= (0.78 * float(img_h))))
-                    # 1) 自身头部附件：贴镜、围绕眼平、垂直/横向跨度有限的宽条也归为自遮挡。
-                    #    旧规则要求 |across_p50|>=0.13 且 c_span<0.18，居中的刘海/帽檐/长鬓发全部漏掉。
-                    if (
-                        n_near >= int(c.stop_min_pts)
-                        and z_n50 < 0.30
-                        and h_n_span < 0.32
-                        and c_n_span < 0.42
-                        and h_n05 > float(self._cam_h) - 0.35
-                        # 正中间 |across|<0.13m 只有在整簇高于眼平时才按帽檐/发丝剔除；
-                        # 眼平正中的真实遮挡仍保留 0ms 急停。
-                        and (abs(c_n50) >= 0.13 or h_n05 > float(self._cam_h) + 0.04)
-                    ):
-                        self_occ_reason = "self_hair_cluster"
-                    # 2) 自己躯干/衣服/手臂残点：贴镜、低于眼平、竖向是人体局部高度而非通高墙，
-                    #    且本帧确实被自身手/臂/躯干胶囊剔过大量点；若近场眼平以上已有横向连续的
-                    #    真墙（wall_above_broad），绝不套用本规则。
-                    elif (
-                        n_near >= max(120, int(c.stop_min_pts))
-                        and z_n50 < 0.34
-                        and h_n95 < float(self._cam_h) - 0.04
-                        and h_n_span < 0.78
-                        and bottom_frac >= 0.35
-                        # 自身被剔点数必须至少与残余近点同量级：手/臂/躯干胶囊已经证明画面主体是自身；
-                        # 只有少量手部剔除、其余全是真实矮桌/墙面时不能启用该分支。
-                        and int(self_culled) >= max(int(c.stop_min_pts), n_near)
-                        and not wall_above_broad
-                    ):
-                        self_occ_reason = "self_body_occlusion"
-                    # 3) 平视时画面最底衣领/领结/胸口条带（保留原更保守分支）。
-                    elif (
-                        z_n50 < 0.34
-                        and head_pitch_deg_f > -18.0
-                        and bottom_frac >= 0.85
-                        and h_n95 < float(self._cam_h) - 0.08
-                        and c_n_span < 0.22
-                        and not wall_above_broad
-                    ):
-                        self_occ_reason = "self_bottom_collar"
-                    # 4) 转身中 PhysBones 甩发糊镜（< 0.22 m 贴眼，|yaw_rate|>=40°/s，上一帧开阔，封顶 <=4 帧/0.45 s）
-                    elif (
-                        z_n50 < 0.22
-                        and abs(float(self._last_yaw_rate_dps)) >= 40.0
-                        and (
-                            (self._self_whip_frames == 0 and not prev_near_pre and prev_dc_pre >= 0.85)
-                            or (
-                                self._self_whip_frames > 0
-                                and self._self_whip_frames < 4
-                                and self._self_whip_since is not None
-                                and (tick - self._self_whip_since) < 0.45
-                            )
-                        )
-                    ):
-                        self_occ_reason = "self_turn_hair_whip"
-                    # 5) 高分双目极稀疏噪点（>=10 万像素画面内 <140 点且全在 <0.32 m 或前方净空 >=0.70 m）
-                    elif img_size >= 100_000 and raw_pts < 140 and (dc_raw >= 0.70 or z_p95 < 0.32):
-                        self_occ_reason = "sparse_near_speck"
-        if self_occ_reason == "self_turn_hair_whip":
-            if self._self_whip_frames == 0:
-                self._self_whip_since = tick
-            self._self_whip_frames += 1
-        elif not raw_near and dc_raw >= 0.65:
-            self._self_whip_frames = 0
-            self._self_whip_since = None
-
-        pts_cur = pts_eff
-        coords_cur = coords_full
-        filtered_this_frame = False
-        if self_occ_reason is not None and hit_mask is not None and coords_full is not None:
-            along_f, across_f, h_f = coords_full
-            # 命中中前自遮挡时，同步剥离同一高度带、肩宽内（|across|<0.55 m）的贴镜侧向延伸残点，
-            # 防止只删了 ±0.26 m 却把发丝/肩袖残端留在 dl/dr（0.14–0.34 m）引发 local_avoid 猛向另一侧闪躲。
-            if self_occ_reason == "sparse_near_speck":
-                strip_mask = hit_mask
-            elif self_occ_reason == "self_hair_cluster":
-                strip_mask = (hit_mask & (along_f < 0.40)) | (
-                    (along_f > 0.0) & (along_f < 0.36) & (np.abs(across_f) < 0.55)
-                    & (h_f > float(self._cam_h) - 0.38) & (h_f < float(c.mapper.obst_top_m))
-                )
-            elif self_occ_reason in ("self_body_occlusion", "self_bottom_collar"):
-                strip_mask = (hit_mask & (along_f < 0.40)) | (
-                    (along_f > 0.0) & (along_f < 0.40) & (np.abs(across_f) < 0.55)
-                    & (h_f > float(c.mapper.ground_tol_m)) & (h_f < float(self._cam_h) - 0.04)
-                )
-            elif self_occ_reason == "self_turn_hair_whip":
-                strip_mask = (hit_mask & (along_f < 0.40)) | (
-                    (along_f > 0.0) & (along_f < 0.34) & (np.abs(across_f) < 0.55)
-                    & (h_f > float(c.mapper.ground_tol_m)) & (h_f < float(c.mapper.obst_top_m))
-                )
-            else:
-                strip_mask = hit_mask & (along_f < 0.40)
-            keep_m = ~strip_mask
-            pts_cur = pts_eff[keep_m]
-            coords_cur = (along_f[keep_m], across_f[keep_m], h_f[keep_m])
-            raw_near, raw_pts = near_obstacle(
-                pts_cur, r_ob, cam_h=self._cam_h, scale=scale, ahead_m=float(c.stop_ahead_m),
-                half_width_m=stop_hw, ground_tol_m=float(c.mapper.ground_tol_m),
-                top_m=float(c.mapper.obst_top_m), min_pts=int(c.stop_min_pts),
-                _coords=coords_cur,
-            )
-            raw_clr = local_clearance(
-                pts_cur, r_ob, cam_h=self._cam_h, scale=scale,
-                ground_tol_m=float(c.mapper.ground_tol_m), top_m=float(c.mapper.obst_top_m),
-                center_half_w_m=stop_hw,
-            )
-            dc_raw = float(raw_clr[0]) if len(raw_clr) > 0 else 9.9
-            dl_raw = float(raw_clr[1]) if len(raw_clr) > 1 else 9.9
-            dr_raw = float(raw_clr[2]) if len(raw_clr) > 2 else 9.9
-            filtered_this_frame = True
-
-        # 左右走廊独立贴镜自遮挡/飞噪过滤（仅修正 local_clearance 的 dl/dr，绝不改动中前 near_obstacle 急停）：
-        # 覆盖“正前 dc=2.8 m 开阔，但一缕侧发/衣领/摆臂/高分极稀疏飞噪扫入 |across|∈(0.22,0.55] 把 dl 或 dr 砸成 0.14 m”的场景。
+        frame = None
+        coords_full = None
+        hit_mask = None
         side_whip_used = False
-        if coords_cur is not None and len(pts_cur) > 0 and min(dl_raw, dr_raw) < 0.50:
-            along_s, across_s, h_s = coords_cur
-            side_in = max(0.18, float(stop_hw) - 0.04)
-            side_strip_mask = np.zeros(len(pts_cur), dtype=bool)
-            for side_name, side_clr, prev_side_clr in (("left", dl_raw, prev_dl_pre), ("right", dr_raw, prev_dr_pre)):
-                if side_clr >= 0.50:
-                    continue
-                if side_name == "left":
-                    lat_m = (across_s > side_in) & (across_s <= 1.05)
-                else:
-                    lat_m = (across_s < -side_in) & (across_s >= -1.05)
-                side_near_m = (
-                    (along_s > 0.02)
-                    & (along_s < 0.42)
-                    & lat_m
-                    & (h_s > float(c.mapper.ground_tol_m))
-                    & (h_s < float(c.mapper.obst_top_m))
+        filtered_this_frame = False
+        if raw_near or dc_raw < 0.65 or min(dl_raw, dr_raw) < 0.50:
+            head_pitch_deg_f = math.degrees(math.asin(max(-1.0, min(1.0, float(r_ob[2, 0])))))
+            frame = OcclusionFrame(
+                cfg=c, cam_h=cam_h, stop_hw=stop_hw, tick=tick, pitch_deg=head_pitch_deg_f,
+                yaw_rate_dps=float(self._last_yaw_rate_dps), self_culled=int(self_culled),
+                img_h=int(left_img.shape[0]) if hasattr(left_img, "shape") and len(left_img.shape) >= 2 else 0,
+                img_size=int(getattr(left_img, "size", 0) or 0), info=self._sensor_info or {},
+            )
+            coords_full = _coords if _coords is not None else _corridor_coords(pts_eff, r_ob, cam_h, scale)
+            pts_cur, coords_cur = pts_eff, coords_full
+            if coords_full is not None and (raw_near or dc_raw < 0.65):
+                hit_mask = frame.front_hits(coords_full)
+                self_occ_reason = frame.front_reason(
+                    pts_eff, coords_full, hit_mask, raw_pts=raw_pts, dc_raw=dc_raw, whip=self._front_whip,
+                    was_clear=not prev_near_pre and prev_dc_pre >= 0.85,
                 )
-                s_idx = np.flatnonzero(side_near_m)
-                n_s = int(len(s_idx))
-                if n_s == 0:
-                    continue
-                za_s = along_s[s_idx]
-                ha_s = h_s[s_idx]
-                ca_s = across_s[s_idx]
-                z_s50 = float(np.percentile(za_s, 50))
-                h_s05, h_s95 = (float(v) for v in np.percentile(ha_s, (5, 95)))
-                c_s05, c_s50, c_s95 = (float(v) for v in np.percentile(ca_s, (5, 50, 95)))
-                h_s_span = h_s95 - h_s05
-                c_s_span = c_s95 - c_s05
-                n_s_above = int(np.count_nonzero(ha_s >= (float(self._cam_h) + 0.02)))
-                n_s_below_chest = int(np.count_nonzero(ha_s <= (float(self._cam_h) - 0.50)))
-                side_full_wall = bool(n_s_above >= int(c.stop_min_pts) and n_s_below_chest >= 60)
-                side_bottom_frac = 0.0
-                if (
-                    img_h >= 200
-                    and isinstance(fx_i, (int, float)) and isinstance(cy_i, (int, float))
-                    and math.isfinite(float(fx_i)) and math.isfinite(float(cy_i))
-                ):
-                    xyz_s = pts_cur[s_idx]
-                    valid_sx = xyz_s[:, 0] > 1e-4
-                    if np.any(valid_sx):
-                        v_spx = float(cy_i) - xyz_s[valid_sx, 2] * (float(fx_i) / xyz_s[valid_sx, 0])
-                        side_bottom_frac = float(np.mean(v_spx >= (0.78 * float(img_h))))
-                s_reason: str | None = None
-                if img_size >= 100_000 and n_s < 180:
-                    s_reason = "side_sparse_speck"
-                elif not side_full_wall and abs(c_s50) < 0.55:
-                    if (
-                        z_s50 < 0.32
-                        and h_s_span < 0.36
-                        and c_s_span < 0.32
-                        and h_s05 > float(self._cam_h) - 0.35
-                        and n_s_below_chest < 60
-                    ):
-                        s_reason = "side_self_hair"
-                    elif (
-                        z_s50 < 0.36
-                        and h_s95 < float(self._cam_h) - 0.04
-                        and n_s_above < int(c.stop_min_pts)
-                        and (
-                            (head_pitch_deg_f > -18.0 and side_bottom_frac >= 0.72 and h_s_span < 0.45 and c_s_span < 0.32)
-                            or (int(self_culled) >= max(int(c.stop_min_pts), n_s // 2) and h_s_span < 0.78)
-                        )
-                    ):
-                        s_reason = "side_self_body"
-                    elif (
-                        z_s50 < 0.26
-                        and abs(float(self._last_yaw_rate_dps)) >= 40.0
-                        and (
-                            (self._self_side_whip_frames == 0 and prev_side_clr >= 0.85)
-                            or (
-                                self._self_side_whip_frames > 0
-                                and self._self_side_whip_frames < 4
-                                and self._self_side_whip_since is not None
-                                and (tick - self._self_side_whip_since) < 0.45
-                            )
-                        )
-                    ):
-                        s_reason = "side_turn_hair_whip"
-                        side_whip_used = True
-                if s_reason is not None:
-                    side_occ_reasons.append(f"{side_name}:{s_reason}")
-                    if s_reason == "side_sparse_speck":
-                        side_strip_mask |= side_near_m
-                    else:
-                        side_strip_mask |= (side_near_m & (np.abs(across_s) < 0.55))
-            if np.any(side_strip_mask):
-                pts_side_rem = pts_cur[~side_strip_mask]
-                side_clr_new = local_clearance(
-                    pts_side_rem, r_ob, cam_h=self._cam_h, scale=scale,
-                    ground_tol_m=float(c.mapper.ground_tol_m), top_m=float(c.mapper.obst_top_m),
-                    center_half_w_m=stop_hw,
+                if self_occ_reason is not None:
+                    keep = frame.front_keep(coords_full, hit_mask, self_occ_reason)
+                    pts_cur = pts_eff[keep]
+                    coords_cur = tuple(axis[keep] for axis in coords_full)
+                    # 先过滤再抽稀。保留急停的全量复核，净空仍按剩余点数决定是否抽稀。
+                    raw_near, raw_pts = near_obstacle(
+                        pts_cur, r_ob, cam_h=cam_h, scale=scale, ahead_m=float(c.stop_ahead_m),
+                        half_width_m=stop_hw, ground_tol_m=float(c.mapper.ground_tol_m),
+                        top_m=float(c.mapper.obst_top_m), min_pts=int(c.stop_min_pts), _coords=coords_cur,
+                    )
+                    raw_clr = local_clearance(
+                        pts_cur, r_ob, cam_h=cam_h, scale=scale, center_half_w_m=stop_hw,
+                        ground_tol_m=float(c.mapper.ground_tol_m), top_m=float(c.mapper.obst_top_m),
+                        _coords=_sampled_corridor(pts_cur, r_ob, cam_h, scale, coords_cur),
+                    )
+                    dl_raw, dr_raw = float(raw_clr[1]), float(raw_clr[2])
+                    filtered_this_frame = True
+            if coords_cur is not None and len(pts_cur) and min(dl_raw, dr_raw) < 0.50:
+                side_mask, side_occ_reasons, side_whip_used = frame.side_mask(
+                    pts_cur, coords_cur, left=dl_raw, right=dr_raw, prev_left=prev_dl_pre,
+                    prev_right=prev_dr_pre, whip=self._side_whip,
                 )
-                # 仅更新左右侧净空，保留中前 dc_raw / raw_near 严格不变
-                raw_clr = (float(raw_clr[0]), float(side_clr_new[1]), float(side_clr_new[2]))
-                dl_raw, dr_raw = raw_clr[1], raw_clr[2]
-                filtered_this_frame = True
-
-        if side_whip_used:
-            if self._self_side_whip_frames == 0:
-                self._self_side_whip_since = tick
-            self._self_side_whip_frames += 1
-        elif min(dl_raw, dr_raw) >= 0.65:
-            self._self_side_whip_frames = 0
-            self._self_side_whip_since = None
-
+                if np.any(side_mask):
+                    remaining = pts_cur[~side_mask]
+                    side_clr = local_clearance(
+                        remaining, r_ob, cam_h=cam_h, scale=scale, center_half_w_m=stop_hw,
+                        ground_tol_m=float(c.mapper.ground_tol_m), top_m=float(c.mapper.obst_top_m),
+                    )
+                    raw_clr = (float(raw_clr[0]), float(side_clr[1]), float(side_clr[2]))
+                    dl_raw, dr_raw = raw_clr[1], raw_clr[2]
+                    filtered_this_frame = True
+        # 中路窗口使用过滤前的输入，两侧窗口使用复核后的侧向净空。
+        self._front_whip.update(
+            tick, used=self_occ_reason == "self_turn_hair_whip",
+            clear=front_was_clear,
+        )
+        self._side_whip.update(tick, used=side_whip_used, clear=min(dl_raw, dr_raw) >= 0.65)
         if filtered_this_frame:
+            raw_near, raw_pts, raw_clr = apply_mirror_limits(
+                raw_near, raw_pts, raw_clr, mirror_clearance,
+                ahead_m=c.stop_ahead_m, min_pts=c.stop_min_pts,
+            )
+            dc_raw = float(raw_clr[0])
             with self._state_lock:
                 self._self_occlusion_filtered_frames += 1
 
         # 仅把集中在相机附近的近距点标成待确认，绝不据此丢点、放行平移或屏蔽陡降。
         # 新的一次遮挡立即采样，避免沿用前一次障碍的分类。
         start_near = raw_near and self._near_eye_since is None and not self._near
-        if (raw_near or dc_raw < 0.35 or self_occ_reason is not None or bool(side_occ_reasons)) and (start_near or tick - self._near_diag_last_t >= 0.18):
+        needs_diag = raw_near or dc_raw < 0.35 or self_occ_reason is not None or bool(side_occ_reasons)
+        if frame is not None and needs_diag and (start_near or tick - self._near_diag_last_t >= 0.18):
             self._near_diag_last_t = tick
             try:
                 lg, rg = _gray_pair(left_img, right_img)
@@ -7825,53 +7415,17 @@ class OnlineNavigator:
                 "raw_clr": [round(float(v), 3) for v in raw_clr[:3]],
                 "lr_ok": bool(lr_ok),
                 "lr_ncc": round(float(lr_ncc), 3),
-                "head_pitch_deg": round(head_pitch_deg_f, 1),
-                "yaw_rate_dps": round(float(self._last_yaw_rate_dps), 1),
+                "head_pitch_deg": round(frame.pitch_deg, 1),
+                "yaw_rate_dps": round(frame.yaw_rate_dps, 1),
                 "self_hand_culled_pts": int(self_culled),
             }
             if self_occ_reason is not None:
                 diag["self_occlusion_filtered"] = self_occ_reason
             if side_occ_reasons:
                 diag["side_self_occlusion_filtered"] = side_occ_reasons
-            coords = coords_full if coords_full is not None else _corridor_coords(pts_eff, r_ob, self._cam_h, scale)
-            eye_level = False
-            if coords is not None:
-                along, across, h = coords
-                hit = (
-                    (along > 0.0)
-                    & (along < float(c.stop_ahead_m))
-                    & (np.abs(across) < float(stop_hw))
-                    & (h > float(c.mapper.ground_tol_m))
-                    & (h < float(c.mapper.obst_top_m))
-                )
-                n_hit = int(np.count_nonzero(hit))
-                if n_hit > 0:
-                    za = along[hit]
-                    ha = h[hit]
-                    ca = across[hit]
-                    diag["z_p05_p50_p95"] = [round(float(v), 3) for v in np.percentile(za, (5, 50, 95))]
-                    diag["h_p05_p50_p95"] = [round(float(v), 3) for v in np.percentile(ha, (5, 50, 95))]
-                    diag["across_p50_m"] = round(float(np.median(ca)), 3)
-                    diag["sub_25cm_frac"] = round(float(np.mean(za < 0.25)), 3)
-                    eye_level = bool(
-                        raw_near and n_hit >= c.stop_min_pts
-                        and np.mean((za < .35) & (np.abs(ha - self._cam_h) < .42)) >= .85
-                    )
-                    diag["eye_level_cluster"] = eye_level
-                    # 记录两眼命中范围，便于把近障与画面里的遮挡对齐，不新增截屏或推理。
-                    info = self._sensor_info or {}
-                    fx, cx, cy, baseline = (info.get(k) for k in ("fx", "cx", "cy", "baseline_m"))
-                    if all(isinstance(a, (int, float)) and math.isfinite(a) for a in (fx, cx, cy, baseline)):
-                        xyz = pts_eff[hit]
-                        xyz = xyz[xyz[:, 0] > 1e-4]
-                        if len(xyz):
-                            k = fx / xyz[:, 0]
-                            v = cy - xyz[:, 2] * k
-                            for eye, off in (("left", 0.), ("right", baseline)):
-                                u = cx - (xyz[:, 1] + off) * k
-                                diag[eye + "_hit_xyxy_px"] = [
-                                    round(float(a)) for a in (u.min(), v.min(), u.max(), v.max())
-                                ]
+            eye_level = coords_full is not None and frame.add_diagnostics(
+                diag, pts_eff, coords_full, hit_mask, raw_near,
+            )
             with self._state_lock:
                 if eye_level:
                     if self._near_eye_since is None:

@@ -4520,6 +4520,27 @@ class Batch3OnlineFixesTest(unittest.TestCase):
         self.assertEqual(nav_s.status()["stereo_none_streak"], 0)
         self.assertEqual(nav_s.status()["errors"], [])
 
+    def test_st5_stop_during_rebuild_discards_new_calibration(self) -> None:
+        class _StopOnRebuild(FakeSensors):
+            def read_stereo(self):
+                return None
+
+            def rebuild_eyes(self, *, recreate_device: bool = False) -> bool:
+                self.baseline_m = 0.9
+                nav._stop.set()
+                return True
+
+        sensors = _StopOnRebuild()
+        nav = Batch0OnlineFixesTest._make_nav(sensors_factory=lambda: sensors, clock=lambda: 0.9)
+        with mock.patch.object(nav_online, "Pacer", Batch0OnlineFixesTest._fake_pacer([1.0, 1.1])), \
+             mock.patch.object(nav_online, "_STEREO_NONE_REBUILD_THRESHOLD", 1):
+            nav._perception_loop()
+        self.assertTrue(nav._stop.is_set())
+        self.assertEqual(sensors.baseline_m, 0.9)
+        self.assertEqual(nav._sensor_info, {"size": [720, 405]})
+        self.assertEqual(nav.status()["stereo_rebuilds"], 0)
+        self.assertEqual(nav.status()["errors"], [])
+
     def test_st5_stereo_worker_recreates_matcher_on_shape_or_fx_change(self) -> None:
         import queue
 

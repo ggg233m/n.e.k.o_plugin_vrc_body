@@ -100,6 +100,72 @@ def _mirror_error_types() -> tuple[type[BaseException], type[BaseException]]:
     return dev_removed, desc_changed
 
 
+class StereoCaptureRecovery:
+    """单次采集会话的恢复状态。重建镜像与重建设备分别限次，成功也不返还次数。"""
+
+    def __init__(self, sensors: Any, *, max_rebuilds: int, max_device_rebuilds: int,
+                 report: Callable[[str, BaseException], None]) -> None:
+        self._sensors = sensors
+        self._report = report
+        self._limits = {False: max_rebuilds, True: max_device_rebuilds}
+        self._attempts = {False: 0, True: 0}
+        self._reported_cap: set[bool] = set()
+        self._reported_unavailable = False
+        self._needs_device = False
+        self.none_streak = 0
+
+    def recovered(self) -> bool:
+        """收到有效帧或重建成功后清除连续失败，返回是否需要同步状态。"""
+        if not self.none_streak and not self._reported_unavailable:
+            return False
+        self.none_streak = 0
+        self._reported_unavailable = False
+        return True
+
+    def _null_device(self) -> bool:
+        sensors = self._sensors
+        if not (hasattr(sensors, "_device") and hasattr(sensors, "_context")):
+            return False
+        return not (_has_d3d_ptr(sensors._device) and _has_d3d_ptr(sensors._context))
+
+    def attempt(self, *, reason: str, recreate_device: bool = False, exc: BaseException | None = None) -> bool:
+        """只在感知线程调用。设备丢失后，即使下一次只有空帧，也必须先恢复设备。"""
+        recreate_device = recreate_device or self._needs_device or self._null_device()
+        self._needs_device = recreate_device
+        rebuild = getattr(self._sensors, "rebuild_eyes", None)
+        if not callable(rebuild):
+            if not self._reported_unavailable:
+                self._reported_unavailable = True
+                error = exc if exc is not None else RuntimeError(f"{reason}; rebuild_eyes unavailable")
+                self._report("stereo_capture", error)
+            return False
+        used, cap = self._attempts[recreate_device], self._limits[recreate_device]
+        if used >= cap:
+            if recreate_device not in self._reported_cap:
+                self._reported_cap.add(recreate_device)
+                self._report("stereo_rebuild", RuntimeError(
+                    f"{reason}; rebuild cap exhausted ({used}/{cap}, recreate_device={recreate_device})"
+                ))
+            return False
+        self._attempts[recreate_device] += 1
+        try:
+            ok = bool(rebuild(recreate_device=recreate_device))
+        except Exception as err:  # noqa: BLE001
+            ok = False
+            detail = f"raised: {type(err).__name__}: {err}"
+        else:
+            detail = "failed"
+        if not ok:
+            self._needs_device = recreate_device or self._null_device()
+            self._report("stereo_rebuild", RuntimeError(
+                f"{reason}; rebuild_eyes(recreate_device={recreate_device}) {detail}"
+            ))
+            return False
+        self._needs_device = self._null_device()
+        self.recovered()
+        return True
+
+
 def _validate_stereo_eye_pair(left: Any, right: Any, *, mirror_mod: Any = None) -> None:
     """ST-8：校验左右镜像眼纹理指针互异且 staging 尺寸一致（跳过未暴露两属性的测试桩）。"""
     if (getattr(left, "texture_ptr", None) is None
