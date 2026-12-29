@@ -6,6 +6,7 @@ import pytest
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.nav_avoidance import adjust_cruise, can_clear_after_pivot
+from neko_anyadance_body.backend.nav_escape import EscapeWait
 from neko_anyadance_body.backend.nav_grid import FREE, OCC, GridMeta, NavGrid
 
 
@@ -20,6 +21,19 @@ def test_pivot_clear_requires_alignment_and_checks_new_obstacles():
     assert can_clear_after_pivot(ng, pos, 0.0, math.radians(-80))
     ng.grid[ng.to_cell((2.45, 2.0))] = OCC
     assert not can_clear_after_pivot(ng, pos, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("timeout", [4.0, 6.0])
+def test_escape_wait_needs_both_publication_and_keyframe(timeout):
+    wait = EscapeWait(since=10.0, updates=4, keyframe=7)
+    options = {"timeout": timeout, "reason": "wait"}
+    # 旧图重规划和单独更新帧号都不能提前解除等待。
+    for updates, kf in [(4, 7), (5, 6)]:
+        step = wait.step(10.0 + timeout, updates, kf, **options)
+        assert step is not None and step.info["state"] == "wait_map"
+        assert step.forward == step.turn_rate == 0.0
+    assert wait.step(10.1, 5, 7, **options) is None
+    assert wait.step(10.01 + timeout, 4, 6, **options) is None
 
 
 @pytest.mark.parametrize("remaining, expected", [(None, 0.28), (0.81, 0.28), (0.80, 0.10), (0.35, 0.10)])

@@ -7285,7 +7285,6 @@ def test_social_follow_companion_loop_hysteresis_facing_reacquire_and_act(
     import json
     import math
     import threading
-    import time
     from types import SimpleNamespace
     from backend.nav_grid import FREE, UNK, GridMeta, NavGrid
     from backend.nav_online import OnlineNavConfig, OnlineNavigator
@@ -7419,8 +7418,20 @@ def test_social_follow_companion_loop_hysteresis_facing_reacquire_and_act(
     players_state["visible"] = [{"id": "avatar:session:1", "tag": "Alice", "dist_m": 1.4, "bearing_deg": 5.0, "xy_m": [8.8, 2.0]}]
     pose_xy[:] = [7.4, 2.0]; pose_th[0] = 0.0
 
+    # 单独跑用例时，首次查询空间状态可能比一拍更久。等真实目标装入后才执行唯一一次控制。
+    goal_ready = threading.Event()
+    follow_player = nav.follow_player
+
+    def _follow_and_notify(*args, **kwargs):
+        result = follow_player(*args, **kwargs)
+        goal_ready.set()
+        return result
+
+    monkeypatch.setattr(nav, "follow_player", _follow_and_notify)
+
     def _tick_once_bg() -> None:
-        time.sleep(0.06)
+        if not goal_ready.wait(timeout=3.0):
+            return
         clk[0] = 118.0; nav._stereo_at = clk[0]
         nav._control_tick(clk[0])
 

@@ -2313,6 +2313,50 @@ def _job(kf_kind: str | None, seq: int = 0) -> tuple:
 
 
 class StereoKeyframeTest(unittest.TestCase):
+    def test_relocation_publishes_frame_without_semantics(self) -> None:
+        nav = Harness().nav
+        nav._semantic = None
+        nav._respawn_reloc_pending = True
+        nav._respawn_reloc_since = 9.0
+        nav._stop.clear()
+        pose = np.eye(4)
+        offset = np.array([0.2, 0.0, 0.0])
+        loops = mock.Mock()
+        loops.relocalize.return_value = {"a": 0, "inliers": 36, "yaw_offset_rad": 0.3}
+        loops.attach_relocalized.return_value = True
+        loops.pose.return_value = pose
+        loops.poses.return_value = {1: pose}
+        loops.offset.return_value = offset
+        loops.status.return_value = {}
+        nav.loops = loops
+        nav.mapper = mock.MagicMock()
+        nav.mapper.__len__.return_value = 1
+        nav.mapper.update_poses.return_value = 0.0
+        nav.mapper.cam_h = 1.6
+        # 旧格式只有前九个字段，复位成功后也必须走正常发布，不能只更新重生状态。
+        frame = (1, np.zeros((2, 3)), pose, 2.5, object(), 10.0, False, None, None)
+        nav._pending.append(("kf", frame))
+        event = mock.Mock()
+
+        def wait_once(timeout=None):
+            if event.wait.call_count > 1:
+                nav._stop.set()
+            return True
+
+        event.wait.side_effect = wait_once
+        with mock.patch.object(nav.session, "compute", return_value={"info": {}}), \
+             mock.patch.object(nav.session, "apply") as apply, \
+             mock.patch.object(nav, "_est", return_value={"state": "unknown"}), \
+             mock.patch.object(nav, "_snapshot_height_layers", return_value=(None, None)), \
+             mock.patch.object(nav, "_update_coverage"):
+            nav._mapping_loop(gen=nav._gen, stop_ev=nav._stop, map_ev=event)
+        self.assertFalse(nav._errors, nav._errors)
+        apply.assert_called_once()
+        self.assertEqual(nav._last_respawn["last_reason"], "ok")
+        self.assertEqual(nav._map_published_kf, 1)
+        self.assertAlmostEqual(nav._map_observation.yaw, 0.3)
+        np.testing.assert_allclose(nav._offset, offset)
+
     def test_relocation_probes_and_rejected_poses_do_not_advance_policy(self) -> None:
         nav = Harness().nav
         policy = KeyframePolicy(nav.cfg)
