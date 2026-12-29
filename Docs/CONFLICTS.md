@@ -130,13 +130,13 @@
 ➡ **约定**：第三义一律称**「地点记忆」**，**不要用"world model"**。
 （`SLAM代码地图.md` §四 已记过前两义的重名，第三义是新增的。）
 
-### C8 —— 工具数量（**2026-09-30 更正；2026-12-22 复核：22 定义 / 13 注册**）
+### C8 —— 工具数量（**2026-09-30 更正；2026-12-30 复核：24 定义 / 5 注册**）
 
 | 说法 | 状态 |
 |---|---|
 | A：`tool_defs.py` 只有 4 个工具（差距清单）／"二十来个工具"（旧 ROADMAP） | 均不准确 |
 | B（**2026-09-29 原判，已在数量上出错**）：**20 个**已注册工具 | ❌ 20 是 `tool_defs.py` 的**定义数**，不是注册数 |
-| **C（现行，2026-12-22 复核）：`tool_defs.py` 定义 22 条；注册给主 LLM 的只有 `@llm_tool` 的 13 条** | ✅ 代码实测（`__init__.py` 13 处装饰器；2026-12-20 `a5a4466` 新增 `vrc_nav_brief`、`vrc_nav_act`） |
+| **C（2026-12-22 口径，已被 2026-12-30 复核取代）：`tool_defs.py` 定义 22 条；注册给主 LLM 的只有 `@llm_tool` 的 13 条** | ⚠️ 历史口径（当时 `__init__.py` 13 处装饰器；2026-12-20 `a5a4466` 新增 `vrc_nav_brief`、`vrc_nav_act`） |
 
 **13 条给主 LLM**：`body_gesture`、`body_express`、`body_stop`、`body_status`、`world_observe`、
 `vrc_vision_frame`、`vrc_semantic_commit`、`body_turn`、`body_chatbox`、`vrc_autonomy_goal`、`vrc_wander_step`、
@@ -167,12 +167,19 @@
 > （根 README 的「安全与运行约束」一节写对了，见 **C17**）。
 
 ➡ **B 胜但需按 C 修正数量。** **不要从文档抄工具清单**，直接读 `tool_defs.py` **并查 `@llm_tool`**；
-**再判断某动作 agent 能不能做，要查它在 `_DEBUG_COMMAND_NAMES`（`__init__.py:160-177`）还是 `_PANEL_SWITCH_NAMES` 里**。
+**再判断某动作 agent 能不能做，要查它在 `_DEBUG_COMMAND_NAMES` 还是 `_PANEL_SWITCH_NAMES` 里（两者都定义在 `__init__.py`，不要抄行号）**。
 
 > 📌 **2026-12-22 复核**：旧的“20 条定义里没有任何地图 / 地点工具”已失效。新增的两条 `@llm_tool` 地图工具为：
 > - `vrc_nav_brief`：一跳读取 NavMesh 全局简报（地标、玩家名单、可选 3D SoM/俯视图、历史记忆检索）；
 > - `vrc_nav_act`：`goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`。
 > 非 `@llm_tool` 的 9 条仍按上表拆分（`debug_command` 4、`panel_command` 5）。`instructions.py:3` 注释仍自称“11 个工具”，该注释尚未随 13 个注册工具更新；**计数以 `__init__.py` 的 13 个 `@llm_tool` 为准**。
+
+> 📌 **2026-12-30 复核（现行）**：2026-12-23 `21c7717` 收口主对话工具面后——
+> - 主 LLM 只剩 **5 个 `@llm_tool`**：`body_goal`、`body_stop`、`body_turn`、`body_look`、`body_chatbox`（`tests/test_smoke.py` 的 `test_instructions_never_name_a_tool_the_main_model_cannot_call` 钉死 live 集合）。
+> - `tool_defs.py` 定义 **24 条**；上面「13 条」「另 9 条」两张表均作废。
+> - 共用入口现为 `_DEBUG_COMMAND_NAMES` **18 项**与 `_PANEL_SWITCH_NAMES` **20 项**（以 `__init__.py` 代码为准）；`debug_command` 4 / `panel_command` 5 的旧拆分作废。
+> - `vrc_nav_brief` / `vrc_nav_act` 的方法体与 `GET /worldmodel/navmesh/brief`、`POST /worldmodel/navmesh/act` 接口仍在，但**不在 `@llm_tool`、`_DEBUG_COMMAND_NAMES`、`_PANEL_SWITCH_NAMES` 任何枚举里**——主模型与 Agent 当前不能直接调用；在线 NavMesh 的主模型路径是 `body_goal` 委派中层大脑（2026-12-30 决定不加回 debug 枚举）。
+> - `instructions.py:3` 的「11 个工具」注释已于 2026-12-30 随本次清理改为 5。
 
 ### C9 —— ⚠️ `cam_h`：**未定案的数被两份文档当成定案值用**
 

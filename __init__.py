@@ -3750,7 +3750,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 self.logger.debug("NavMesh image push failed: %s", exc)
         return out, pushed
 
-    # 底层 NavMesh 简报保留给 debug_command 与中层大脑；主模型用 live_state + body_look。
+    # 底层 NavMesh 简报方法体保留（2026-12-23 收口后不在 @llm_tool / debug_command / panel_command 枚举里）；
+    # 主模型用 live_state + body_look，经 body_goal 委派中层大脑，后端接口为 GET /worldmodel/navmesh/brief。
     async def vrc_nav_brief(
         self,
         *,
@@ -3784,7 +3785,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             return Ok(clean)
         return Ok(res)
 
-    # 底层单步 NavMesh 动作保留给 debug_command 与中层大脑；主模型统一通过 body_goal 委派。
+    # 底层单步 NavMesh 动作方法体保留（同样不在任何注册枚举里）；主模型统一通过 body_goal 委派中层大脑。
     async def vrc_nav_act(
         self,
         *,

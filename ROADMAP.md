@@ -1,5 +1,10 @@
 # 路线图
 
+> ## 🟠 2026-12-30 状态补丁（与下文及 12-22 补丁冲突时以本节为准）
+>
+> - **主 LLM 工具面收口（2026-12-23 `21c7717`）**：`@llm_tool` 只剩 5 个——`body_goal`、`body_stop`、`body_turn`、`body_look`、`body_chatbox`。下文出现的 `vrc_nav_brief` / `vrc_nav_act` 不再是主模型工具（方法与 `/worldmodel/navmesh/brief|act` HTTP 接口仍在，主模型经 `body_goal` 委派中层大脑）；见 `Docs/CONFLICTS.md` C8 与 `Docs/NavMesh-Agent工具面与当前能力（现行）.md` 顶部补丁。
+> - **统一运动控制器**：`2026-12-28` `1756da8` 起 `goto` / `goto_relative` 默认走 `backend/locomotion.py::LocomotionController`（`unified`；可用 `VRC_NAVMESH_LOCOMOTION_MODE` 切 `legacy`/`shadow`）；见 `Docs/ARDY接入与VMC回退（现行）.md` 的 2026-12-30 补记。
+
 > ## 🟠 2026-12-22 状态补丁（与下文冲突时以本节为准）
 >
 > **本文件的主体撰写于 2026-09/10 月，以下是历史决策快照，不是当前实现清单。** 2026-10–12 月的代码与专题文档已经超过了下文多处状态；阅读前先看这张更正表：
@@ -228,7 +233,7 @@
 
 ### P1 — LLM 地图工具（✅ 2026-12-19 已落地；以下是 10 月旧方案）
 
-**2026-12-22 状态**：已落地 `vrc_nav_brief` / `vrc_nav_act`（`goto` 支持 3D SoM 标号、地标词、区域、前沿、方向、玩家；`find_and_goto`、`follow`、`approach_player`、`explore`、`cancel`），并已注册进 LLM 工具面。见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)。下面是 10 月的旧提案，`vrc_map_status` 等具体名称未被采用，仅作历史保留。
+**2026-12-22 状态**：已落地 `vrc_nav_brief` / `vrc_nav_act`（`goto` 支持 3D SoM 标号、地标词、区域、前沿、方向、玩家；`find_and_goto`、`follow`、`approach_player`、`explore`、`cancel`），并已注册进 LLM 工具面（**2026-12-23 收口后主模型不再直接持有这两个工具，改经 `body_goal` 委派中层大脑；见顶部 2026-12-30 补丁**）。见 [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md)。下面是 10 月的旧提案，`vrc_map_status` 等具体名称未被采用，仅作历史保留。
 
 最小集：`vrc_map_status` / `vrc_whereami` / `vrc_place_list` / `vrc_goto_prepare|confirm|cancel`。
 

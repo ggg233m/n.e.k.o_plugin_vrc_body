@@ -527,8 +527,10 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 * 地图：`nav_mapping.KeyframeGridMapper` 按关键帧融合双目点云，三态 free / occupied / unknown；
   unknown 永远不当作可通行。`[navmesh]` 的 `stereo_backend` 默认 `las2`，缺 `.venv_las`/XPU/
   权重或加载失败时回退 `sgbm`（见下文「LAS2 双目后端」）。
-* 控制：基础入口 `goto`（地图系 `x/y`）、`explore`（前沿探索）、`cancel`；另有面向 Agent 的
-  `vrc_nav_brief` / `vrc_nav_act` 高层封装（见下）。未 arm、双目或位姿过期、其它自主目标在执行时
+* 控制：基础入口 `goto`（地图系 `x/y`）、`explore`（前沿探索）、`cancel`；另有
+  `GET /worldmodel/navmesh/brief` / `POST /worldmodel/navmesh/act` 高层接口（见下；插件方法体
+  `vrc_nav_brief` / `vrc_nav_act` 在 2026-12-23 收口后未注册进任何工具/调试枚举，主模型经
+  `body_goal` 委派中层大脑）。未 arm、双目或位姿过期、其它自主目标在执行时
   一律不动；双目断了就停（没有近距急停不能盲走）。
 * 记忆与语义：`[navmesh.memory]` 按世界保存关键帧记忆并默认开启；`[navmesh.semantic]` 为默认关闭的
   在线增量 3D 语义 OBB / 云端 VLM 层（在 `/navmesh` 页按需开启）。VLM 输出默认只走软代价、不直接写
@@ -539,10 +541,12 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 
 #### Agent 工具面与新增接口
 
-插件侧把在线建图同时暴露为 LLM 工具：`vrc_nav_brief`（`GET /worldmodel/navmesh/brief`，一跳读取
-地标、玩家名单、可选 3D SoM/俯视图与历史记忆检索）和 `vrc_nav_act`（`POST /worldmodel/navmesh/act`，
-统一 `goto` / `find_and_goto` / `follow` / `approach_player` / `explore` / `cancel`；支持 `mark`、
-`query`、`zone`、`frontier`、`direction`、`player` 等定位）。参数、权限与终态见
+后端提供在线建图接口：`GET /worldmodel/navmesh/brief`（一跳读取地标、玩家名单、可选 3D SoM/俯视图与
+历史记忆检索）与 `POST /worldmodel/navmesh/act`（统一 `goto` / `find_and_goto` / `follow` /
+`approach_player` / `explore` / `cancel`；支持 `mark`、`query`、`zone`、`frontier`、`direction`、`player`
+等定位）。2026-12-23 收口主对话工具面后，插件侧主模型改由 `body_goal` 委派中层大脑调用这些接口；
+`__init__.py` 的 `vrc_nav_brief` / `vrc_nav_act` 方法体仍在，但不在 `@llm_tool`、`debug_command`、
+`panel_command` 任何枚举里（2026-12-30 复核），Agent 当前不能直接调。参数、权限与终态见
 [NavMesh Agent 工具面与当前能力（现行）](../Docs/NavMesh-Agent工具面与当前能力（现行）.md)。
 
 其它读接口：
@@ -552,8 +556,12 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 写接口：
 `POST /worldmodel/navmesh/{start,stop,goto,goto_relative,goto_landmark,goto_frontier,goto_zone}`、
 `POST /worldmodel/navmesh/{explore,find_and_goto,follow,act,cancel}`、
-`POST /worldmodel/navmesh/memory/{update,delete,prune}`，以及 LAS2 的
-`POST /worldmodel/navmesh/las2/restart`、`POST /worldmodel/navmesh/las2/aoti/build`。
+`POST /worldmodel/navmesh/memory/{update,delete,prune}`，LAS2 的
+`POST /worldmodel/navmesh/las2/restart`、`POST /worldmodel/navmesh/las2/aoti/build`，以及运动控制模式
+`POST /worldmodel/navmesh/locomotion_mode`（带 `mode` 切换 `legacy`/`shadow`/`unified`、不带则读状态；
+仅静止无目标时允许切换）、`POST /worldmodel/navmesh/locomotion_rollback`（回退 `legacy`）。
+启动默认模式由环境变量 `VRC_NAVMESH_LOCOMOTION_MODE` 决定，默认 `unified`
+（`backend/locomotion.py::LocomotionController`；`goto`/`goto_relative` 由它接管限速与收步）。
 3D 语义 OBB / 云端 VLM 的环境变量（`G6_VLM_*`、`OPENAI_*`、`VRC_SEMANTIC_VLM_*` 或根 `.env`）、
 限流与危险区护栏见 [在线 3D 语义 OBB 与云端 VLM 运维（现行）](../Docs/在线3D语义OBB与云端VLM运维（现行）.md)。
 
@@ -561,7 +569,7 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 
 独立后端在非 dry-run 时默认启动 `backend/vrchat_log.py::VRChatLogWatcher`，只读尾随 VRChat 的
 `output_log_*.txt`（`VRC_LOG_DIR` 可覆盖目录，`VRC_DISABLE_LOG_WATCHER=1` 可关闭）。它维护
-`vrchat:player:<id>` 实体、切房清理和 `vrchat_log` 来源水位，供 `vrc_nav_brief`、镜面倒影/幽灵
+`vrchat:player:<id>` 实体、切房清理和 `vrchat_log` 来源水位，供 NavMesh `brief` 接口、镜面倒影/幽灵
 玩家过滤等消费。日志目录不存在或 VRChat 未运行时只会是 inactive，不影响视觉链路；状态见
 `GET /worldmodel/navmesh` 的 `vrchat_log`。
 

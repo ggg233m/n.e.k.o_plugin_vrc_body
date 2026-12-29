@@ -4,6 +4,8 @@
 > 本文只描述当前工作树里已经存在的 ARDY 接入，不重述 12 月 20–21 日的逐次调参过程。**代码是最终真值**；关键证据文件与符号已写在正文中。
 > 相关入口：`config.py` 的 `ArdyMotionConfig` / `PluginConfig.from_mapping`、`backend/ardy_bridge.py` 的 `ArdyMotionBridge` / `CompositeIdleSource` / `compile_motion_directive`、`backend/ardy_retarget.py` 的 `ArdyRetargeter` / `assess_chunk_health`、`backend/service.py` 的 `ardy_status` / `ardy_set_enabled` / `ardy_set_prompt` / `ardy_reset` / `semantic_express` / `_ardy_motion_context`、`backend/process.py` 的 `/ardy/*` 路由、`scheduler.py` 的 `BodyScheduler._sample_idle_relay`、`tool_defs.py` 的 `BODY_EXPRESS.motion_prompt`。
 
+> 📌 **2026-12-30 补记（统一运动控制器）**：`1756da8`（12-28）起，NavMesh 的 `goto` / `goto_relative` 默认走统一 `LocomotionController`（`backend/locomotion.py`，`legacy` / `shadow` / `unified`，默认 `unified`；环境变量 `VRC_NAVMESH_LOCOMOTION_MODE`，运行中 `POST /worldmodel/navmesh/locomotion_mode`、`POST /worldmodel/navmesh/locomotion_rollback`）。该控制器接管普通定点移动的限速、停距、收步与转身，`backend/ardy_footwork.py` 负责停步落脚锚定与过渡；§三 描述的 `_step_ardy_vel_drive`（50Hz 根速度→摇杆）与 `CompositeIdleSource` 仍是 ARDY 在线时的姿态/根速度来源，但不再独占导航输出。细节见 [导航与ARDY运动控制改造计划（2026-12-27）](导航与ARDY运动控制改造计划（2026-12-27）.md) 的实施状态块与 `backend/README.md`。
+
 ## 一、当前定位与安全边界
 
 - **默认关闭**。`ArdyMotionConfig.enabled = False`，`plugin.toml` 也没有随包写 `[ardy]` 段。显式开启后，ARDY 才作为**待机/行走/表达的主生成源**接入；关闭、离线、尚未就绪或数据过期时，`CompositeIdleSource` 自动回退到原来的 **N.E.K.O VMC 待机中转**。
