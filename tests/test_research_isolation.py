@@ -61,6 +61,12 @@ class ResearchIsolationTest(unittest.TestCase):
                     and node.right.value == "research"
                 ):
                     hits.append(f"{path.relative_to(ROOT)}:{node.lineno} path / 'research'")
+                elif (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value.replace("\\", "/").startswith("research/")
+                ):
+                    hits.append(f"{path.relative_to(ROOT)}:{node.lineno} str {node.value!r}")
         self.assertEqual(hits, [])
 
     def test_research_excluded_from_package(self):

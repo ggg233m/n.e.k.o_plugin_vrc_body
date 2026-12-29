@@ -4522,43 +4522,6 @@ def test_geodesic_and_frontiers_fast_matches_heapq_and_edges() -> None:
     assert fs_fast == fs_ref
 
 
-def test_dsh_nav_ctl_forwards_goal_snapped_m(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """dsh_nav_ctl goto-landmark --wait 应透出后端返回的 goal_snapped_m。"""
-    import importlib.util
-    import json
-    from pathlib import Path
-
-    spec = importlib.util.spec_from_file_location(
-        "dsh_nav_ctl_under_test", Path("research/tools/dsh_nav_ctl.py")
-    )
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    class _FakeCli:
-        def __init__(self, resp: dict) -> None:
-            self._resp = resp
-
-        def post(self, path: str, body: dict) -> dict:
-            assert path == "/worldmodel/navmesh/goto_landmark"
-            return dict(self._resp)
-
-    monkeypatch.setattr(mod, "_resolve_endpoint", lambda *a, **kw: ("http://127.0.0.1:1", "tok"))
-    monkeypatch.setattr(mod, "_wait_loop", lambda *a, **kw: {"ok": True, "reason": "arrived"})
-    for resp, expected in [
-        ({"ok": True, "landmark": {"entity_id": "e1"}, "goal_xy_m": [1.0, 2.0], "goal_snapped_m": 0.301}, 0.301),
-        ({"ok": True, "landmark": {"entity_id": "e1"}, "goal_xy_m": [1.0, 2.0]}, None),
-    ]:
-        monkeypatch.setattr(mod, "NavClient", lambda *a, _r=resp, **kw: _FakeCli(_r))
-        rc = mod.main(["goto-landmark", "--id", "e1", "--wait"])
-        assert rc == 0
-        payload = json.loads(capsys.readouterr().out)
-        if expected is None:
-            assert "goal_snapped_m" not in payload
-        else:
-            assert payload["goal_snapped_m"] == expected
-
-
 def test_loop_closer_stationary_chain_resists_stretch() -> None:
     """原地静止边（path==0 且 Δdr==0）应刚性锚定，不再被跨段回环拉成 0.5–0.9 m 重影条。"""
     from backend.nav_loop import LoopCloser, LoopConfig, _Loop
@@ -4933,9 +4896,8 @@ def test_schedule_semantic_save_and_kf_slow_event(tmp_path: Path, monkeypatch: p
     assert slow[0]["seg"]["xs"] >= 200.0
 
 
-def test_blind_spot_exit_wait_map_and_dsh_ctl_grace(monkeypatch: pytest.MonkeyPatch) -> None:
-    """脱盲缓行结束后等待含脱盲帧的新 map_updates 才解除 wait_map；dsh_nav_ctl 在脱盲后 12 s 宽限期内不误取消。"""
-    import importlib.util
+def test_blind_spot_exit_wait_map() -> None:
+    """脱盲缓行结束后等待含脱盲帧的新 map_updates 才解除 wait_map。"""
     from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
 
     moves: list[tuple[float, int]] = []
@@ -4996,60 +4958,6 @@ def test_blind_spot_exit_wait_map_and_dsh_ctl_grace(monkeypatch: pytest.MonkeyPa
     nav._stereo_at = 27.5
     nav._control_tick(27.5)
     assert nav._last_step["state"] == "blocked"
-
-    # dsh_nav_ctl._wait_loop 宽限窗校验
-    spec = importlib.util.spec_from_file_location("dsh_nav_ctl_grace_test", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    def _run_wait(seq: list[tuple[float, dict]]):
-        idx = {"i": 0}
-        cancelled = {"n": 0}
-        class _Cli:
-            def get(self, _path):
-                i = min(idx["i"], len(seq) - 1)
-                idx["i"] += 1
-                return seq[i][1]
-            def post(self, _path, _body):
-                cancelled["n"] += 1
-                return {"ok": True}
-        monkeypatch.setattr(mod.time, "monotonic", lambda: seq[min(max(idx["i"] - 1, 0), len(seq) - 1)][0])
-        monkeypatch.setattr(mod.time, "sleep", lambda _dt: None)
-        res = mod._wait_loop(_Cli(), timeout_s=40.0, poll_s=0.25, stall_s=30.0, blocked_s=4.0, auto_cancel=True)
-        return res, cancelled["n"]
-
-    def _st(mode, state, reason, x=0.0):
-        return {"running": True, "mode": mode, "pose": {"xy_m": [x, 0.0], "theta_rad": 0.0},
-                "last_step": {"state": state, "reason": reason}, "last_plan": {}, "semantic": {}}
-
-    # 脱盲缓行后 6 s 都在 start_unknown，第 7 s 恢复 following 并完成 -> 不应被 4 s blocked_s 误取消
-    res_ok, n_c = _run_wait([
-        (0.0, _st("explore", "blind_spot_exit", "start_unknown", 0.0)),
-        (1.0, _st("explore", "blind_spot_exit", "start_unknown", 1.7)),
-        (2.0, _st("explore", "blocked", "start_unknown", 1.7)),
-        (7.0, _st("explore", "blocked", "start_unknown", 1.7)),
-        (8.0, _st("explore", "following", "ok", 2.0)),
-        (9.0, _st("done", "done", "no_frontier", 3.0)),
-    ])
-    assert res_ok["ok"] is True and n_c == 0
-
-    # 超过 12 s 宽限 + 4 s blocked_s 仍 blocked -> 正常取消
-    res_fail, n_c2 = _run_wait([
-        (0.0, _st("explore", "blind_spot_exit", "start_unknown", 1.7)),
-        (10.0, _st("explore", "blocked", "start_unknown", 1.7)),
-        (12.5, _st("explore", "blocked", "start_unknown", 1.7)),
-        (17.0, _st("explore", "blocked", "start_unknown", 1.7)),
-    ])
-    assert res_fail["ok"] is False and res_fail["done_reason"] == "blocked:start_unknown" and n_c2 == 1
-
-    # 仅原地 start_unknown_scan 未真正走出去 -> 不给 12 s 宽限，按正常 4 s 取消
-    res_scan, n_c3 = _run_wait([
-        (0.0, _st("explore", "stalled_scan", "start_unknown_scan", 0.0)),
-        (1.0, _st("explore", "blocked", "start_unknown", 0.0)),
-        (5.5, _st("explore", "blocked", "start_unknown", 0.0)),
-    ])
-    assert res_scan["ok"] is False and res_scan["done_reason"] == "blocked:start_unknown" and n_c3 == 1
 
 
 def test_mapper_perf_ground_cache_subcell_dirty_and_tight_sync_acc(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5289,9 +5197,9 @@ def test_path_follower_query_progress_and_speed_scale() -> None:
     assert out["forward"] == pytest.approx(0.5, abs=1e-3)
 
 
-def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """major_frontiers 去重/避黑名单、list_frontiers/goto_frontier（含回环锚点平移）、annotate=True 俯视图与 dsh_nav_ctl overview。"""
-    import base64, importlib.util, json
+def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """major_frontiers 去重/避黑名单、list_frontiers/goto_frontier（含回环锚点平移）与 annotate=True 俯视图。"""
+    import base64
     from types import SimpleNamespace
     import cv2
     from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
@@ -5369,7 +5277,7 @@ def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, c
     assert got_calls[0][0] == pytest.approx(f1_orig[0] + 1.5, abs=0.02)
     assert got_calls[0][1] == pytest.approx(f1_orig[1] - 0.5, abs=0.02)
 
-    # 3) SessionWriter.status() 暴露 world_id（<world_id>/sessions/<sid>），dsh_nav_ctl overview 优先用 world_id 并支持回退查 memory
+    # 3) SessionWriter.status() 暴露 world_id（<world_id>/sessions/<sid>）
     from backend.nav_memory import NavMemoryStore, world_dir_name
     store = NavMemoryStore(tmp_path / "mem")
     w_sess, why = store.begin({"world_key": "wrld_t", "world_name": "T", "world_source": "manual_id"}, {})
@@ -5383,44 +5291,10 @@ def test_multimodal_frontiers_annotated_grid_and_goto_frontier(tmp_path: Path, c
     finally:
         store.end(None)
 
-    spec = importlib.util.spec_from_file_location("dsh_ctl_mm", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    png_b64 = ann_v.pop("png_base64")
-    thumb_worlds: list[str] = []
-    def _fake_get(self, path, params=None, **kw):
-        if path == "/worldmodel/navmesh/memory":
-            return {"world_list": [{"world_key": "wrld_t", "world_id": want_wid}]}
-        return {
-            "running": True, "pose": {"xy_m": [0.0, 0.0], "theta_rad": 0.0},
-            "last_plan": {"grid": {"observed_free_m2": 100.0}},
-            "memory": {"world_key": "wrld_t", "session_id": "s1"},  # 模拟旧后端缺 world_id 触发回退
-            "grid_png_base64": png_b64, "grid_meta": ann_v,
-        }
-    monkeypatch.setattr(ctl.NavClient, "get", _fake_get)
-    monkeypatch.setattr(
-        ctl.NavClient, "get_bytes",
-        lambda self, path, params=None, **kw: (thumb_worlds.append(str((params or {}).get("world"))), b"\xff\xd8\xfffake")[1],
-    )
-    out_png = tmp_path / "ov.png"
-    tdir = tmp_path / "thumbs"
-    rc = ctl.main(["overview", "--out", str(out_png), "--thumbs-dir", str(tdir)])
-    assert rc == 0 and out_png.exists() and out_png.stat().st_size > 1000
-    assert thumb_worlds and all(w == want_wid for w in thumb_worlds)
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ok"] is True and len(payload["frontiers"]) == len(ann_v["frontiers"])
-    assert any(Path(p).exists() for p in payload["thumbs"].values())
-    monkeypatch.setattr(ctl.NavClient, "post", lambda self, path, body=None, **kw: {
-        "ok": True, "mode": "goto_frontier", "frontier": {"id": body["id"]}, "goal_xy_m": [1.0, 2.0],
-    })
-    assert ctl.main(["goto-frontier", "F2"]) == 0
-    assert json.loads(capsys.readouterr().out)["frontier"]["id"] == "F2"
 
-
-def test_recall_keyframes_landmark_frontier_xy_and_history(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """recall_keyframes 支持地标/查询/前沿（含回环锚点）/坐标（朝向优先+视角去重）/帧号、历史场次 semantic_obbs.json 与 CLI 下载。"""
-    import importlib.util, json, time
+def test_recall_keyframes_landmark_frontier_xy_and_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """recall_keyframes 支持地标/查询/前沿（含回环锚点）/坐标（朝向优先+视角去重）/帧号与历史场次 semantic_obbs.json。"""
+    import json, time
     from types import SimpleNamespace
     from backend.nav_memory import NavMemoryStore, world_dir_name
     from backend.nav_online import OnlineNavConfig, OnlineNavigator
@@ -5521,22 +5395,6 @@ def test_recall_keyframes_landmark_frontier_xy_and_history(tmp_path: Path, capsy
     assert "world=" + wid in r_hist["keyframes"][0]["thumb_url"]
     r_xy_h = svc.navmesh_recall_keyframes(x=3.0, y=0.0, include_history=True)
     assert r_xy_h.get("history_skipped_reason") == "different_session_frames"
-
-    # 4) dsh_nav_ctl recall-kf --out-dir 下载 JPEG，landmarks 精简输出含 best_kf
-    spec = importlib.util.spec_from_file_location("dsh_ctl_rc", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    comp = ctl._compact_landmarks({"available": True, "entities": [
-        {"entity_id": "e1", "label": "snowman", "kf_ids": [1, 3], "best_kf_id": 3, "center_map_world": [1, 2, 0]},
-    ]}, 10)
-    assert comp["entities"][0]["best_kf"] == 3
-    monkeypatch.setattr(ctl.NavClient, "get", lambda self, path, params=None, **kw: r_hist)
-    monkeypatch.setattr(ctl.NavClient, "get_bytes", lambda self, path, params=None, **kw: b"\xff\xd8\xffok")
-    odir = tmp_path / "rec"
-    assert ctl.main(["recall-kf", "-q", "christmas tree", "--history", "--out-dir", str(odir)]) == 0
-    out_j = json.loads(capsys.readouterr().out)
-    assert out_j["ok"] is True and Path(out_j["keyframes"][0]["path"]).exists()
 
 
 def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5678,9 +5536,9 @@ def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) ->
         assert nav._layer_snap["bands"].flags.writeable is False
 
 
-def test_no_landmark_zones_goto_relative_and_clamp(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """无地标导航：open_zones(origin+Z#)、clamp_ray_to_center、goto_relative、goto --clamp、权威空 thumb_ids 与 CLI。"""
-    import importlib.util, json
+def test_no_landmark_zones_goto_relative_and_clamp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """无地标导航：open_zones(origin+Z#)、clamp_ray_to_center、goto_relative、goto --clamp 与权威空 thumb_ids。"""
+    import json
     from types import SimpleNamespace
     from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
     from backend.nav_mapping import clamp_ray_to_center, open_zones
@@ -5776,30 +5634,10 @@ def test_no_landmark_zones_goto_relative_and_clamp(tmp_path: Path, capsys: pytes
     rc_sh = svc.navmesh_recall_keyframes(zone_id="origin", include_history=True)
     assert rc_sh.get("history_skipped_reason") == "different_session_frames"
 
-    # dsh_nav_ctl CLI 接线
-    spec = importlib.util.spec_from_file_location("dsh_ctl_zn", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    calls: list[tuple[str, str, object]] = []
-    monkeypatch.setattr(ctl.NavClient, "get", lambda self, p, params=None, **kw: (calls.append(("GET", p, params)) or {"ok": True, "zones": []}))
-    monkeypatch.setattr(ctl.NavClient, "post", lambda self, p, body=None, **kw: (calls.append(("POST", p, body)) or {"ok": True}))
-    assert ctl.main(["zones", "--limit", "4"]) == 0
-    assert ctl.main(["goto-zone", "origin"]) == 0
-    assert ctl.main(["goto-dir", "--dir", "left", "4.5"]) == 0
-    assert ctl.main(["goto", "10", "20", "--clamp"]) == 0
-    assert ctl.main(["recall-kf", "--zone", "Z1"]) == 0
-    capsys.readouterr()
-    assert calls[0][:2] == ("GET", "/worldmodel/navmesh/zones")
-    assert calls[1] == ("POST", "/worldmodel/navmesh/goto_zone", {"id": "origin"})
-    assert calls[2] == ("POST", "/worldmodel/navmesh/goto_relative", {"dist_m": 4.5, "direction": "left"})
-    assert calls[3] == ("POST", "/worldmodel/navmesh/goto", {"x": 10.0, "y": 20.0, "clamp": True})
-    assert calls[4][1] == "/worldmodel/navmesh/recall_kf" and calls[4][2]["zone"] == "Z1"
 
-
-def test_spatial_context_digest_cache_split_and_query_rag(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """通用 L0 空间上下文：static/dynamic 分层保 KV cache、不重复跑前沿、历史标签缓存、query RAG 与 CLI。"""
-    import importlib.util, json
+def test_spatial_context_digest_cache_split_and_query_rag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """通用 L0 空间上下文：static/dynamic 分层保 KV cache、不重复跑前沿、历史标签缓存与 query RAG。"""
+    import json
     from types import SimpleNamespace
     from unittest import mock
     import backend.nav_memory as nm_mod
@@ -5881,17 +5719,6 @@ def test_spatial_context_digest_cache_split_and_query_rag(tmp_path: Path, capsys
     assert len(c_sofa["matched_landmarks"]) == 1 and "MATCH(sofa)" in c_sofa["dynamic_text"]
     c_snow = svc.navmesh_context(query="snowman")
     assert len(c_snow["matched_history"]) == 1 and "MATCH_PAST:" in c_snow["dynamic_text"]
-
-    # CLI context --text 与 JSON
-    spec = importlib.util.spec_from_file_location("dsh_ctl_ctx", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    got_q: list[object] = []
-    monkeypatch.setattr(ctl.NavClient, "get", lambda self, p, params=None, **kw: (got_q.append((p, params)) or {"text": "HI_CTX"}))
-    assert ctl.main(["context", "-q", "sofa", "--text"]) == 0
-    assert "HI_CTX" in capsys.readouterr().out
-    assert got_q[0][0] == "/worldmodel/navmesh/context" and got_q[0][1]["q"] == "sofa"
 
 
 def test_s11_isolated_pocket_context_and_legend_fit() -> None:
@@ -6230,7 +6057,6 @@ def test_s12_semantic_rebuild_unlocked_and_loop_mapper_coalesce(monkeypatch: pyt
 
 def test_s12_pivot_no_jitter_and_explore_saturation(monkeypatch: pytest.MonkeyPatch) -> None:
     """回归 s12 复盘：avoid_pivot 与 local_obstacle_turn 在 20° 边界不打架；探索长尾饱和收敛及大边界放行。"""
-    import importlib.util
     from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
     import backend.nav_mapping as nm_mod
     from backend.nav_mapping import Frontier, KeyframeGridMapper, MapperConfig, NavSession
@@ -6352,25 +6178,11 @@ def test_s12_pivot_no_jitter_and_explore_saturation(monkeypatch: pytest.MonkeyPa
     sess.goto((6.0, 5.0))
     assert sess._exp_sat_dist_m == 0.0 and sess._exp_sat_free_m2 is None
 
-    # (f) dsh_nav_ctl.wait_for_nav 识别 explore_saturated 为 ok=True
-    spec = importlib.util.spec_from_file_location("dsh_ctl_sat", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    cli = type("_C", (), {"get": lambda self, p, **kw: {
-        "running": True, "mode": "done", "pose": {"xy_m": [5.0, 5.0], "theta_rad": 0.0},
-        "last_step": {"state": "explore_done", "reason": "explore_saturated"},
-        "last_plan": {"reason": "explore_saturated"},
-    }})()
-    wr = ctl._wait_loop(cli, timeout_s=5.0, poll_s=0.25, stall_s=10.0)
-    assert wr["ok"] is True and wr["done_reason"] == "explore_saturated"
-
 
 def test_scene_understanding_step1_summaries_tiers_and_zone_semantics(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """场景理解第 1 步：scene_summary/note 入库落盘、major/prop 实体分级、Z# 区域语义摘要与 context/CLI 降噪。"""
-    import importlib.util
+    """场景理解第 1 步：scene_summary/note 入库落盘、major/prop 实体分级、Z# 区域语义摘要与 context 降噪。"""
     from types import SimpleNamespace
     from backend.nav_grid import FREE, UNK, GridMeta, NavGrid
     from backend.nav_obb import PinholeIntrinsics
@@ -6510,29 +6322,11 @@ def test_scene_understanding_step1_summaries_tiers_and_zone_semantics(
     sl_maj = nav.semantic_landmarks(include_props=False)
     assert [e["entity_id"] for e in sl_maj["entities"]] == ["ent_m1", "ent_m2"]
 
-    # CLI landmarks --major-only 透传 include_props=0 且输出含 tier/note
-    spec = importlib.util.spec_from_file_location("dsh_ctl_s1", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    got_p: list[object] = []
-    monkeypatch.setattr(
-        ctl.NavClient, "get",
-        lambda self, p, params=None, **kw: (got_p.append((p, params)) or {
-            "available": True, "revision": 3, "entities": fake_ents[2:], "frontiers": [], "active_landmark": None,
-        }),
-    )
-    assert ctl.main(["landmarks", "--major-only"]) == 0
-    out_cli = __import__("json").loads(capsys.readouterr().out)
-    assert got_p[0][1]["include_props"] == "0"
-    assert out_cli["entities"][0]["tier"] == "major" and out_cli["entities"][0]["note"] == "large canvas"
-
 
 def test_scene_understanding_step2_players_and_step3_v4_affordances_bumps(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """场景理解第 2+3 步：双目 3D 玩家测距桥接与动态过滤、v4 room_zone/affordances/INTERACT 与物理碰壁记忆。"""
-    import importlib.util
     import json
     import math
     import threading
@@ -6780,23 +6574,6 @@ def test_scene_understanding_step2_players_and_step3_v4_affordances_bumps(
     sit_loaded = sm_loaded.list_landmarks(affordance="sit")
     assert len(sit_loaded) == 1 and sit_loaded[0]["affordances"] == ["sit"]
 
-    # CLI landmarks -a sit 透传 affordance 并输出 aff
-    spec = importlib.util.spec_from_file_location("dsh_ctl_s23", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    got_p: list[object] = []
-    monkeypatch.setattr(
-        ctl.NavClient, "get",
-        lambda self, p, params=None, **kw: (got_p.append((p, params)) or {
-            "available": True, "revision": 5, "entities": fake_ents[:1], "frontiers": [], "active_landmark": None,
-        }),
-    )
-    assert ctl.main(["landmarks", "-a", "sit"]) == 0
-    out_cli = json.loads(capsys.readouterr().out)
-    assert got_p[0][1]["affordance"] == "sit"
-    assert out_cli["entities"][0]["aff"] == ["sit"]
-
     # 4) Step 3B: NavSession 物理碰壁升级、刷写 OCC 与穿行证伪自清
     m = KeyframeGridMapper(MapperConfig(res_m=0.1, world_scale=1.0))
     # 注入一个平地关键帧使 rasterize 有可用 FREE 区域
@@ -7026,11 +6803,10 @@ def test_s13_fixes_player_fp_gate_interact_trim_backswing_and_hard_sat(
 
 
 def test_llm_fast_loop_som_brief_events_find_and_goto_act(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """高层 LLM 低延迟闭环：第一人称 3D SoM 标注与 #1 导航、brief 一跳包与 KV Cache、事件流长轮询、find_and_goto 无缝衔接与 navmesh_act 回执。"""
     import base64
-    import importlib.util
     import json
     import threading
     import time
@@ -7254,47 +7030,11 @@ def test_llm_fast_loop_som_brief_events_find_and_goto_act(
     assert act_sync["ok"] is True and act_sync["async"] is False and act_sync["done_reason"] == "landmark_arrived"
     assert "receipt" in act_sync and act_sync["receipt"]["som_frame"]["available"] is True
 
-    # 6) CLI 新子命令（snap --annotate / brief / act / find-goto）落盘图片不泄 base64
-    spec = importlib.util.spec_from_file_location("dsh_ctl_fast", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    som_b64 = som["data_base64"]
-    monkeypatch.setattr(ctl.NavClient, "get", lambda self, p, params=None, **kw: (
-        {"ok": True, "available": True, "data_base64": som_b64, "marks": som["marks"]}
-        if p == "/worldmodel/navmesh/som"
-        else {"ok": True, "static_rev": "abc", "prompt_text": "P", "som_frame": {"available": True, "data_base64": som_b64, "marks": som["marks"]}}
-    ))
-    monkeypatch.setattr(ctl.NavClient, "post", lambda self, p, body=None, **kw: {
-        "ok": True, "done_reason": "landmark_arrived",
-        "receipt": {"som_frame": {"available": True, "data_base64": som_b64, "marks": som["marks"]}},
-    })
-    som_p1 = tmp_path / "som1.jpg"
-    assert ctl.main(["snap", "--annotate", "--out", str(som_p1)]) == 0
-    j1 = json.loads(capsys.readouterr().out)
-    assert som_p1.exists() and "data_base64" not in j1 and j1["marks"][0]["mark"] == "#1"
-
-    som_p2 = tmp_path / "som2.jpg"
-    assert ctl.main(["brief", "--since-rev", "abc", "--som-out", str(som_p2)]) == 0
-    j2 = json.loads(capsys.readouterr().out)
-    assert som_p2.exists() and "data_base64" not in j2["som_frame"]
-
-    som_p3 = tmp_path / "som3.jpg"
-    assert ctl.main(["act", "goto", "--mark", "#1", "--wait-s", "5", "--som-out", str(som_p3)]) == 0
-    j3 = json.loads(capsys.readouterr().out)
-    assert som_p3.exists() and "data_base64" not in j3["receipt"]["som_frame"]
-
-    som_p4 = tmp_path / "som4.jpg"
-    assert ctl.main(["find-goto", "-a", "mirror", "--wait", "--som-out", str(som_p4)]) == 0
-    j4 = json.loads(capsys.readouterr().out)
-    assert som_p4.exists() and j4["done_reason"] == "landmark_arrived"
-
 
 def test_social_follow_companion_loop_hysteresis_facing_reacquire_and_act(
-    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """社交跟随 10 Hz 闭环：空房拒收、社交距离滞回防抖、停驻自动面向、拐角追寻与离屏方向扫视找回、超时丢失与 approach_once。"""
-    import importlib.util
     import json
     import math
     import threading
@@ -7454,20 +7194,6 @@ def test_social_follow_companion_loop_hysteresis_facing_reacquire_and_act(
     th_ap.join(timeout=2.0)
     assert r_ap["ok"] is True and r_ap["done_reason"] == "player_approached"
     assert nav._follow_goal is None and "receipt" in r_ap
-
-    # 5) CLI follow 与 act follow 路由校验
-    spec = importlib.util.spec_from_file_location("dsh_ctl_flw", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    posted: list[tuple[str, object]] = []
-    monkeypatch.setattr(ctl.NavClient, "post", lambda self, p, body=None, **kw: (posted.append((p, body)) or {"ok": True, "mode": "follow_player"}))
-    assert ctl.main(["follow", "Alice", "--stop-dist", "1.8"]) == 0
-    _ = json.loads(capsys.readouterr().out)
-    assert posted[-1][0] == "/worldmodel/navmesh/follow" and posted[-1][1]["target"] == "Alice"
-    assert ctl.main(["act", "follow", "--player", "P1", "--wait-s", "0"]) == 0
-    _ = json.loads(capsys.readouterr().out)
-    assert posted[-1][0] == "/worldmodel/navmesh/act" and posted[-1][1]["action"] == "follow" and posted[-1][1]["player"] == "P1"
 
 
 def test_mirror_plane_guard_barrier_clipping_clearance_reflection_and_standoff() -> None:
@@ -7773,27 +7499,6 @@ def test_backend_vrchat_log_watcher_solo_gate_both_images_and_thin_shell(tmp_pat
     monkeypatch.setattr(nav, "grid_view", lambda **kw: {"available": True, "png_base64": base64.b64encode(b"fakepng").decode("ascii")})
     br_both = svc.navmesh_brief(with_image="both")
     assert br_both["som_frame"]["available"] is True and br_both["overview"]["available"] is True
-
-    # 4) dsh_nav_ctl.py _compact_status 透出 mirror_guard/follow_goal/vrchat_log & --som-out + --ov-out 走 both
-    spec = importlib.util.spec_from_file_location("dsh_ctl_vl", Path("research/tools/dsh_nav_ctl.py"))
-    assert spec and spec.loader
-    ctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ctl)
-    comp = ctl._compact_status({
-        "running": True,
-        "mode": "idle",
-        "mirror_guard": {"active_mirrors": 1, "points_clipped": 42},
-        "follow_goal": {"state": "holding", "tag": "Alice"},
-        "vrchat_log": {"active": True, "other_players_count": 1},
-    })
-    assert comp["mirror_guard"]["active_mirrors"] == 1
-    assert comp["follow_goal"]["state"] == "holding"
-    assert comp["vrchat_log"]["active"] is True
-    got_calls: list[tuple[str, object]] = []
-    monkeypatch.setattr(ctl.NavClient, "get", lambda self, p, params=None, **kw: (got_calls.append((p, params)) or {"ok": True}))
-    assert ctl.main(["brief", "--som-out", str(tmp_path / "a.jpg"), "--ov-out", str(tmp_path / "b.png")]) == 0
-    _ = json.loads(capsys.readouterr().out)
-    assert got_calls[-1][0] == "/worldmodel/navmesh/brief" and got_calls[-1][1]["with_image"] == "both"
 
     # 5) RemoteNavmesh 并发 HTTP 转发代理
     bc = BackendClient({}, tmp_path, state_dir=tmp_path)
