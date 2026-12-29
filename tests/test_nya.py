@@ -7,10 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body import nya as nya_module
+from neko_anyadance_body.backend import nya as nya_module
 from neko_anyadance_body.config import PluginConfig
 from neko_anyadance_body.model import neutral_frame
-from neko_anyadance_body.nya import ClipLibrary, parse_nya, sample_clip
+from neko_anyadance_body.backend.nya import ClipLibrary, parse_nya, sample_clip
 
 
 ROOT = Path(__file__).resolve().parents[1]

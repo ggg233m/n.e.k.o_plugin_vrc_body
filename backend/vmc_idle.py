@@ -9,8 +9,8 @@ import threading
 import time
 from typing import Any, Iterable
 
-from .config import BodyProfile, VmcIdleConfig
-from .model import (
+from ..config import BodyProfile, VmcIdleConfig
+from ..model import (
     IDENTITY_QUAT,
     LEFT_CANONICAL_QUAT,
     RIGHT_CANONICAL_QUAT,
@@ -21,7 +21,7 @@ from .model import (
     Vec3,
     normalized_quat,
 )
-from .osc import MAX_OSC_PACKET_BYTES, OscProtocolError, decode_osc_packet
+from ..osc import MAX_OSC_PACKET_BYTES, OscProtocolError, decode_osc_packet
 
 
 @dataclass(frozen=True)

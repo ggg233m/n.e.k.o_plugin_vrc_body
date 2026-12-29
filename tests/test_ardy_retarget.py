@@ -20,7 +20,7 @@ from neko_anyadance_body.backend.ardy_retarget import (
     rotmat_to_yxz_euler_deg,
     sample_chunk_at,
 )
-from neko_anyadance_body import vmd_bake as _vmd_bake
+from neko_anyadance_body.backend import vmd_bake as _vmd_bake
 from neko_anyadance_body.config import BodyProfile, SafetyConfig
 from neko_anyadance_body.model import (
     DEVICE_IDS,

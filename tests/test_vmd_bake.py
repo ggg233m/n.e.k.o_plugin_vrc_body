@@ -7,8 +7,8 @@ import unittest
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.config import PluginConfig
-from neko_anyadance_body.nya import parse_nya
-from neko_anyadance_body.vmd_bake import convert_solved_file, retarget_solved_document
+from neko_anyadance_body.backend.nya import parse_nya
+from neko_anyadance_body.backend.vmd_bake import convert_solved_file, retarget_solved_document
 
 
 def _joint(position: list[float]) -> dict[str, list[float]]:

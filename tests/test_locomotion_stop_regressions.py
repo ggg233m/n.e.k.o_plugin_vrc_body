@@ -520,7 +520,7 @@ def test_world_scale_aligns_root_velocities_and_chase_waypoints():
 def test_scheduler_hmd_pivot_eliminates_off_center_orbit_without_double_pivoting_handoff():
     """偏心转身的枢轴补偿有绝对上限、逐帧连续、handoff 不重复补偿，且不再靠行走平移回中。"""
     from neko_anyadance_body.config import PluginConfig
-    from neko_anyadance_body.scheduler import BodyScheduler
+    from neko_anyadance_body.backend.scheduler import BodyScheduler
 
     now = [100.0]
     sched = BodyScheduler(PluginConfig(), clock=lambda: now[0])

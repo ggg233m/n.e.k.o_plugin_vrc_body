@@ -35,7 +35,7 @@ import numpy as np
 
 from research.tools.stereo_scale_calibration import _OSC_PREFIX, OscRecorder  # noqa: F401  （也负责包路径引导）
 from neko_anyadance_body.config import DriverLogConfig, SafetyConfig
-from neko_anyadance_body.driver_log import DriverLogListener
+from neko_anyadance_body.backend.driver_log import DriverLogListener
 from neko_anyadance_body.model import DeviceState
 from neko_anyadance_body.osc import decode_osc_packet
 from neko_anyadance_body.protocol import encode_head_frame

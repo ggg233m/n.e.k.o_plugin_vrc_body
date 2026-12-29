@@ -10,8 +10,8 @@ import unittest
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.config import PluginConfig
 from neko_anyadance_body.model import neutral_frame
-from neko_anyadance_body.nya import ClipLibrary
-from neko_anyadance_body.scheduler import BodyScheduler, advance_deadline
+from neko_anyadance_body.backend.nya import ClipLibrary
+from neko_anyadance_body.backend.scheduler import BodyScheduler, advance_deadline
 
 
 class FakeTransport:

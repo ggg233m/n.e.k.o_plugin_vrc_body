@@ -110,7 +110,7 @@ body_express(intent="celebrate", side="both", intensity=0.7)
 | **Hosted 插件**<br>（宿主进程内）<br>`__init__.py`、`tool_defs.py`、`ui/panel.tsx`、`chatbox_relay.py`、`frame_budget.py`、`instructions.py` | LLM 工具的 schema 与参数校验；两个入口的注册与权限（`panel_command` 的面板专属开关、`debug_command` 的 agent 可用命令）；系统提示注入；Hosted TSX 调试面板；拉起并监督后端进程、维护 IPC；把后端的世界 delta 与取证图片转成宿主的 `push_message`；聊天框转发（轮询宿主对话存储）；取图预算（`frame_max_per_minute`） |
 | **独立后端**<br>（自己的进程）<br>`backend/service.py`、`process.py`、`vision.py`、`world_state.py`、`navigator.py`、`nav_*.py`、`ardy_*.py`、`vrchat_log.py` | `BodyScheduler` 与 AnyaDance UDP 发送（120 Hz）、VMC 待机中转与 ARDY 动作桥接（默认关闭；启用且可用时优先，失败回退 VMC）、VRChat OSC 收发、驱动遥测、控制器输入、动作片段加载；视觉采集与本地检测；VRChat 日志追踪；世界状态与持久化；自主导航（`LocalNavigator`）；在线建图（含按需 3D 语义 OBB）与跨会话记忆；Web 控制台与全部 HTTP 接口 |
 
-判断依据是**生命周期，不是文件位置**：需要跨插件重载存活、或要长期跑 120 Hz 与端口监听的东西放后端；要用宿主 API（`push_message`、对话存储、调试面板、工具注册）的只能在插件侧。所以 `scheduler.py` / `osc.py` / `vmc_idle.py` / `driver_log.py` / `host_vmc.py` / `nya.py` 这些模块虽然躺在插件包里，运行时却由对面的 `backend/adapters.py` 实例化 —— **换宿主项目时只需要替换这一个适配器**，`service.py` 与视觉/世界/建图各模块都不用动。
+判断依据是**生命周期，不是文件位置**：需要跨插件重载存活、或要长期跑 120 Hz 与端口监听的东西放后端；要用宿主 API（`push_message`、对话存储、调试面板、工具注册）的只能在插件侧。所以 `backend/scheduler.py` / `osc.py` / `backend/vmc_idle.py` / `backend/driver_log.py` / `backend/host_vmc.py` / `backend/nya.py` 这些模块中除共用 `osc.py` 外，均已收归 `backend/` 并由 `backend/adapters.py` 实例化 —— **换宿主项目时只需要替换这一个适配器**，`service.py` 与视觉/世界/建图各模块都不用动。
 
 ### 独立后端的控制台
 
@@ -411,10 +411,10 @@ debug_command(command="body_vrchat_input", arguments={action="use", side="right"
 
 动作选片不再有独立的枚举/播放工具：`body_express` 命中 `motions/catalog.json` 时直接播放对应片段，面板只保留目录诊断。播放默认把片段第一帧 HMD 的 X/Z 对齐到当前姿态；`body_stop()` 与 `body_stop(scope="action")` 可随时中断。
 
-`vmd_bake.py` 提供离线烘焙命令。它让 Blender/MMD Tools 完成真实骨架的 FK、IK 和约束求值，再复用 AnyaDance 的六设备重定向算法生成 `.nya`，不会在插件实时调度线程中运行：
+`backend/vmd_bake.py` 提供离线烘焙命令。它让 Blender/MMD Tools 完成真实骨架的 FK、IK 和约束求值，再复用 AnyaDance 的六设备重定向算法生成 `.nya`，不会在插件实时调度线程中运行：
 
 ```text
-python vmd_bake.py --vmd <动作.vmd> --model <模型.pmx> --blender <blender.exe> --export-script <blender_export_mmd.py> --mmd-tools <mmd_tools目录> --target-height 1.50 --body-width-scale 1.0 --leg-length-scale 1.0 --hand-reach-scale 1.22 --hip-height-offset 0.0 --output motions/<名称>.nya
+python backend/vmd_bake.py --vmd <动作.vmd> --model <模型.pmx> --blender <blender.exe> --export-script <blender_export_mmd.py> --mmd-tools <mmd_tools目录> --target-height 1.50 --body-width-scale 1.0 --leg-length-scale 1.0 --hand-reach-scale 1.22 --hip-height-offset 0.0 --output motions/<名称>.nya
 ```
 
 比例参数用于离线适配目标 Avatar：`target-height` 控制总体身高，`body-width-scale` 调整手脚相对身体中心的横向宽度，`leg-length-scale` 改变上半身相对脚底的高度，`hand-reach-scale` 控制手掌目标相对肩部的伸展，`hip-height-offset` 做最后的髋部高度微调。默认值等价于 AnyaDance 原始重定向。

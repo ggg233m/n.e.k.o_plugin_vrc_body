@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.motion_catalog import MotionCatalog
+from neko_anyadance_body.backend.motion_catalog import MotionCatalog
 
 
 class MotionCatalogTests(unittest.TestCase):

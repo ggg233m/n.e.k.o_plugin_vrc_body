@@ -21,7 +21,7 @@ _RECORDER_DIR = (Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_RECORDER_DIR))
 
 import route_v2  # noqa: E402
-from neko_anyadance_body.driver_log import (  # noqa: E402
+from neko_anyadance_body.backend.driver_log import (  # noqa: E402
     ActionLogRecorder,
     VideoTimebase,
     load_action_timeline,

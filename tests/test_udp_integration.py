@@ -7,7 +7,7 @@ import unittest
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.config import PluginConfig
-from neko_anyadance_body.scheduler import BodyScheduler
+from neko_anyadance_body.backend.scheduler import BodyScheduler
 
 
 class UdpIntegrationTests(unittest.TestCase):

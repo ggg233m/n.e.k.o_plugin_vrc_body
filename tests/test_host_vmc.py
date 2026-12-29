@@ -5,7 +5,7 @@ import unittest
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.config import VmcIdleConfig
-from neko_anyadance_body.host_vmc import HostVmcController, _normalize_base_url
+from neko_anyadance_body.backend.host_vmc import HostVmcController, _normalize_base_url
 
 
 class FakeRequester:

@@ -12,7 +12,7 @@ from neko_anyadance_body.backend.autonomy import AutonomyRuntime
 from neko_anyadance_body.backend.vision import OpenAICompatibleSemanticBackend
 from neko_anyadance_body.backend.world_state import WorldStateStore
 from neko_anyadance_body.config import PluginConfig
-from neko_anyadance_body.scheduler import BodyScheduler
+from neko_anyadance_body.backend.scheduler import BodyScheduler
 
 
 class _Transport:

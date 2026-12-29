@@ -14,9 +14,9 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Mapping, Optional, Protocol
 
-from .behavior import BehaviorStateMachine, expression_admission
-from .config import PluginConfig
-from .model import (
+from ..behavior import BehaviorStateMachine, expression_admission
+from ..config import PluginConfig
+from ..model import (
     CONTROLLER_IDS,
     ControllerInputOverlay,
     FrameState,
@@ -24,7 +24,7 @@ from .model import (
     neutralize_inputs,
 )
 from .nya import NyaClip, sample_clip
-from .motion import (
+from ..motion import (
     GESTURE_DURATIONS,
     apply_hand_pose,
     arm_pose_target,
@@ -35,7 +35,7 @@ from .motion import (
     reach_target,
     smoothstep,
 )
-from .protocol import encode_frame, encode_head_frame, validate_frame
+from ..protocol import encode_frame, encode_head_frame, validate_frame
 from .expression_motion import (
     EXPRESSION_GESTURES,
     ExpressionOverlay,

@@ -69,6 +69,14 @@ _FORBIDDEN_RELATIVE_PREFIXES: tuple[str, ...] = (
     ".backend.ardy_",
     ".backend.blackboard",
     ".backend.executive",
+    ".backend.scheduler",
+    ".backend.driver_log",
+    ".backend.vmc_idle",
+    ".backend.host_vmc",
+    ".backend.nya",
+    ".backend.motion_catalog",
+    ".backend.expression_motion",
+    ".backend.vmd_bake",
 )
 
 

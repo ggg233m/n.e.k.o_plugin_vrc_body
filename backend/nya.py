@@ -13,11 +13,11 @@ import threading
 import time
 from typing import Any
 
-from .config import PluginConfig
-from .model import CONTROLLER_IDS, DEVICE_IDS, ControllerState, DeviceState, FrameState, normalized_quat
+from ..config import PluginConfig
+from ..model import CONTROLLER_IDS, DEVICE_IDS, ControllerState, DeviceState, FrameState, normalized_quat
 from .motion_catalog import MotionCatalog
-from .motion import interpolate_frame
-from .protocol import validate_frame
+from ..motion import interpolate_frame
+from ..protocol import validate_frame
 
 FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
 WINDOWS_INVALID_NAME_CHARS = set('<>:"/\\|?*')

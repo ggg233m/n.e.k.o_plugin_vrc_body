@@ -24,7 +24,7 @@ from unittest import mock
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.service import BackendService
 from neko_anyadance_body.config import PluginConfig
-from neko_anyadance_body.driver_log import ActionTimeline, load_action_timeline
+from neko_anyadance_body.backend.driver_log import ActionTimeline, load_action_timeline
 
 REPO = Path(__file__).resolve().parents[1]
 

@@ -9,12 +9,12 @@ from __future__ import annotations
 
 from ..behavior import resolve_expression
 from ..config import PluginConfig
-from ..driver_log import ActionTimeline, DriverLogListener
-from ..host_vmc import HostVmcController
-from ..nya import ClipLibrary
+from .driver_log import ActionTimeline, DriverLogListener
+from .host_vmc import HostVmcController
+from .nya import ClipLibrary
 from ..osc import VrchatOscBridge
-from ..scheduler import BodyCommand, BodyScheduler
-from ..vmc_idle import VmcIdleRelay
+from .scheduler import BodyCommand, BodyScheduler
+from .vmc_idle import VmcIdleRelay
 
 __all__ = [
     "BodyCommand",

@@ -5,7 +5,7 @@ import unittest
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.config import DriverLogConfig
-from neko_anyadance_body.driver_log import DriverLogListener, parse_driver_log_event
+from neko_anyadance_body.backend.driver_log import DriverLogListener, parse_driver_log_event
 
 
 # Copied from AnyaDance docs/protocol.md so the parser stays aligned with the

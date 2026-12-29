@@ -1342,7 +1342,7 @@ def test_atomic_yaw_handoff_bridge_composite_and_scheduler_end_to_end():
     (including across dual-chunk crossfade) and zero double-application."""
     from neko_anyadance_body.backend.ardy_retarget import _quat_angle_deg
     from neko_anyadance_body.config import PluginConfig
-    from neko_anyadance_body.scheduler import BodyScheduler
+    from neko_anyadance_body.backend.scheduler import BodyScheduler
 
     now = [100.0]
 

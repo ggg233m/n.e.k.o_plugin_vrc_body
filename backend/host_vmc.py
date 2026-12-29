@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from .config import VmcIdleConfig
+from ..config import VmcIdleConfig
 
 
 JsonRequest = Callable[[str, str, dict[str, Any] | None, str | None], dict[str, Any]]

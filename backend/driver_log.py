@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from .config import DriverLogConfig
+from ..config import DriverLogConfig
 
 #: 本模块 *_monotonic 字段实际来自哪个时钟。
 #: 故意保留 time.monotonic，与 backend/nav_online 等不同域。VideoTimebase 的 anchor

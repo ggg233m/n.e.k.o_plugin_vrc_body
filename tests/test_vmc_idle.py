@@ -10,7 +10,7 @@ from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.config import BodyProfile, VmcIdleConfig
 from neko_anyadance_body.model import LEFT_CANONICAL_QUAT, RIGHT_CANONICAL_QUAT
 from neko_anyadance_body.osc import encode_osc_message
-from neko_anyadance_body.vmc_idle import VmcIdleRelay, _quat_multiply
+from neko_anyadance_body.backend.vmc_idle import VmcIdleRelay, _quat_multiply
 from neko_anyadance_body.backend import service as service_module
 
 

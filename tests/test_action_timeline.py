@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.driver_log import (
+from neko_anyadance_body.backend.driver_log import (
     ActionLogRecorder,
     ActionTimeline,
     VideoTimebase,
@@ -91,7 +91,7 @@ class ListenerActionSinkTests(unittest.TestCase):
 
     def _listener(self, sink):
         from neko_anyadance_body.config import DriverLogConfig
-        from neko_anyadance_body.driver_log import DriverLogListener
+        from neko_anyadance_body.backend.driver_log import DriverLogListener
         return DriverLogListener(DriverLogConfig(enabled=False), on_action=sink)
 
     def test_action_event_reaches_sink_and_is_counted(self) -> None:

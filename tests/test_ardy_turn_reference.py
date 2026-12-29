@@ -18,7 +18,7 @@ from neko_anyadance_body.backend.ardy_retarget import ArdyRetargeter, rotate_fra
 from neko_anyadance_body.config import BodyProfile, PluginConfig, SafetyConfig
 from neko_anyadance_body.model import neutral_frame
 from neko_anyadance_body.protocol import validate_frame
-from neko_anyadance_body.scheduler import BodyScheduler
+from neko_anyadance_body.backend.scheduler import BodyScheduler
 
 
 def _scheduler(yaw=0.0, offset=(0., 0.)):

@@ -65,7 +65,7 @@ if "neko_anyadance_body" not in sys.modules:
     _pkg.__path__ = [str(REPO)]  # type: ignore[attr-defined]
     sys.modules["neko_anyadance_body"] = _pkg
 
-from neko_anyadance_body.driver_log import (  # noqa: E402
+from neko_anyadance_body.backend.driver_log import (  # noqa: E402
     ActionLogRecorder,
     ActionTimeline,
     VideoTimebase,

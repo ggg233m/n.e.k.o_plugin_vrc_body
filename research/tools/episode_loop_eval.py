@@ -489,7 +489,7 @@ def load_route_history(action_log: Path, episodes) -> list[dict]:
         mod = types.ModuleType("neko_anyadance_body")
         mod.__path__ = [str(pkg)]              # type: ignore[attr-defined]
         sys.modules["neko_anyadance_body"] = mod
-    from neko_anyadance_body.driver_log import (  # noqa: PLC0415
+    from neko_anyadance_body.backend.driver_log import (  # noqa: PLC0415
         episode_action_summary, load_action_timeline)
 
     tb, rows = load_action_timeline(action_log)
