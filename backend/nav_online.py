@@ -16,7 +16,6 @@
 """
 from __future__ import annotations
 
-import base64
 import contextlib
 import copy
 import inspect
@@ -43,6 +42,8 @@ import numpy as np
 # 读数台阶 16.000 ms。两者叠加让 pose_hz=20 的循环实测只有 16.1 Hz（gap p50 62 ms）。
 # Pacer 用绝对截止点 + time.sleep（高精度 waitable timer，不受 tick 影响）+ 1.5 ms
 # 自旋收尾，实测 |err|p99 = 0.014 ms、spin_frac 2.32%。详见 backend/pacing.py。
+from . import nav_avoidance, nav_map_snapshot, nav_spatial
+from .nav_map_snapshot import MapObservation as _MapObservation
 from .nav_dashboard import DashboardAutoClose
 from .nav_follow import wrap as _wrap
 from .nav_grid import FREE, OCC, UNK
@@ -61,8 +62,6 @@ from .nav_sensors import (
 )
 from .locomotion import (
     ArrivalConfirmationTracker,
-    CRUISE_FLOOR_MIN_REMAIN_M,
-    CRUISE_MIN_FORWARD_AXIS,
     MotionFeedbackSample,
     NAV_INTENT_TTL_S,
     NavLocomotionSnapshot,
@@ -80,13 +79,19 @@ from policy_modes import (decide_localization,  # noqa: E402
 from .nav_loop import KeyframeFeatures, LoopCloser, LoopConfig, extract_features
 from .nav_memory import NavMemoryStore, SessionWriter, make_thumbnail
 from .nav_obb import PinholeIntrinsics
-from .nav_prior import L_FREE, L_OCC, PriorConfig, PriorConsumer
+from .nav_prior import PriorConfig, PriorConsumer
+# 保留原有图层和图例导入入口，供 UI 契约测试和离线工具使用。
+from .nav_visualization import (
+    GridAnnotations, encode_grid_view, render_grid_layer,
+    _BAND_COLORS as _BAND_COLORS, _BAND_COLORS_RGB as _BAND_COLORS_RGB,
+    _GRID_LAYERS as _GRID_LAYERS, _PRIOR_COLORS as _PRIOR_COLORS, _ramp_layer as _ramp_layer,
+)
 from .nav_semantic import IncrementalSemanticMap, SemanticConfig
 from .nav_semantic_vlm import SemanticVlmWorker, VlmCallable, is_dark_frame, resolve_vlm_config
 from .nav_xsession import XSessionConfig, XSessionTracker, align_into_auto, align_world_tree
 from .nav_mapping import (
     KeyframeGridMapper, MapperConfig, NavSession, clamp_ray_to_center,
-    frontiers, major_frontiers, open_zones, stereo_points,
+    frontiers, stereo_points,
 )
 from .pacing import Gate, Pacer, sleep_until
 from .stereo_backend import (StereoBusy, StereoWorkerError, close_las2, las2_aoti_build_start,
@@ -392,31 +397,6 @@ class RateMeter:
 
     def samples(self) -> int:
         return len(self._t)
-
-
-@dataclass(frozen=True)
-class _MapObservation:
-    """地图实际包含的最新关键帧。重规划不能把旧观测的时间和里程刷新。"""
-
-    kf: int
-    at_s: float
-    dist_m: float
-    yaw: float
-
-    def forward_cap(self, now: float, dist_m: float, kf_dist_m: float) -> float | None:
-        # 时间和里程都超限才降速。静止补帧、纯转向和回环平移不增加 OSC 里程。
-        age = now - self.at_s
-        moved = dist_m - self.dist_m
-        budget = max(0.8, 2.0 * kf_dist_m)
-        if not (math.isfinite(age) and math.isfinite(moved) and age > 0.6 and moved > budget):
-            return None
-        # 把下一段同等延迟内的行程压回预算，保留缓行能力，决不抬高本来更低的速度；
-        # 刚越过里程预算的前 0.18 m 线性斜坡切入，消除单拍关键帧边界上的巡航阶跃顿挫。
-        raw_cap = max(0.55, budget / age)
-        ramp_frac = min(1.0, (moved - budget) / 0.18)
-        if ramp_frac >= 1.0:
-            return raw_cap
-        return raw_cap + (1.0 - ramp_frac) * max(0.0, 1.25 - raw_cap)
 
 
 class KeyframePolicy:
@@ -1165,7 +1145,7 @@ class OnlineNavigator:
         self._cov: dict[str, Any] | None = None
         self._cov_at = -math.inf
         self._cov_hist: deque = deque(maxlen=c.cov_hist_len)
-        self._cov_png: tuple[int, str | None] | None = None
+        self._cov_png = nav_map_snapshot.CoveragePngCache()
         # 高度分带/表面层快照（mapping 线程在 _nav_lock 内随 session.apply 原子发布，HTTP 线程只读引用）。
         self._band_snap: dict[str, Any] | None = None
         self._layer_snap: dict[str, Any] | None = None
@@ -4428,16 +4408,17 @@ class OnlineNavigator:
             return base
         with self._state_lock:
             near = self._near or (c.local_avoid and self._clearance[0] < 2.2)
-        turned = abs(math.degrees(_wrap(pending.yaw - prev.yaw))) >= c.kf_turn_deg * 0.5
-        if near or turned or state in ("turning", "blind_spot_exit", "obstacle_escape", "wait_map"):
-            return 0.0
-        # 用相邻观测的实际里程估速，不受地图平移校正和线程排队时间影响。
-        dt = pending.at_s - prev.at_s
-        moved = pending.dist_m - prev.dist_m
-        if dt <= 0.0 or moved <= 0.0:
-            return base
-        # 直行最多多等半个关键帧间距，常规刷新无需比控制周期更密。
-        return min(base, max(1.0 / c.control_hz, 0.5 * c.kf_dist_m * dt / moved))
+        return pending.refresh_interval(prev, near=near, state=state, base=base,
+                                        kf_turn_deg=c.kf_turn_deg, kf_dist_m=c.kf_dist_m,
+                                        control_hz=c.control_hz)
+
+    def _refresh_map_backlog(self, gen: int, stop_ev: threading.Event) -> int | None:
+        """只发布当前建图线程的积压量，过期线程返回 None。"""
+        with self._state_lock:
+            if self._is_stale(gen, stop_ev):
+                return None
+            self._map_backlog_seen = sum(1 for kind, _ in self._pending if kind == "kf")
+            return self._map_backlog_seen
 
     def _mapping_loop_body(self, gen: int, stop_ev: threading.Event,
                            map_ev: threading.Event) -> None:
@@ -5005,9 +4986,7 @@ class OnlineNavigator:
                     if wait > 0.0 and not bypass:
                         # 节流中：不等下一个关键帧，时间一到就补这次更新（不 set map_ev，避免空转）。
                         timeout = min(timeout, wait)
-                        with self._state_lock:
-                            if not self._is_stale(gen, stop_ev):
-                                self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
+                        self._refresh_map_backlog(gen, stop_ev)
                     else:
                         if elapsed < c.map_min_interval_s:
                             self._map_throttle_skips += 1
@@ -5029,18 +5008,9 @@ class OnlineNavigator:
                         if self._is_stale(gen, stop_ev):
                             return
                         now_snap = self._clock()
-                        ng_cur = res.get("ng") if isinstance(res, dict) else None
-                        cur_shape = None if ng_cur is None else getattr(getattr(ng_cur, "grid", None), "shape", None)
-                        prev_bg = None if self._layer_snap is None else self._layer_snap.get("bands")
-                        shape_changed = bool(
-                            cur_shape is not None and prev_bg is not None
-                            and getattr(prev_bg, "ndim", 0) == 3 and prev_bg.shape[1:] != cur_shape
-                        )
-                        need_layers = (
-                            self._layer_snap is None
-                            or loop_updated
-                            or (shape_changed and (now_snap - self._layer_view_at) <= 10.0)
-                            or (not backlogged and (now_snap - self._layer_snap_at) >= 1.5)
+                        need_layers = nav_map_snapshot.needs_height_refresh(
+                            res, self._layer_snap, now_snap=now_snap, view_at=self._layer_view_at,
+                            snap_at=self._layer_snap_at, loop_updated=loop_updated, backlogged=backlogged,
                         )
                         update_layers = False
                         band_snap = self._band_snap
@@ -5054,21 +5024,9 @@ class OnlineNavigator:
                                 self._fail_if_current("height_layers", exc, gen, stop_ev)
                                 band_snap, layer_snap = None, None
                                 update_layers = True
-                        try:
-                            walked_snap = tuple(self.mapper.walked())
-                            ws_snap = float(self.mapper.cfg.world_scale)
-                            kf_poses_snap = {
-                                int(k_id): (
-                                    float(T_k[0, 3]) * ws_snap,
-                                    float(T_k[1, 3]) * ws_snap,
-                                    math.atan2(float(T_k[1, 0]), float(T_k[0, 0])),
-                                )
-                                for k_id, T_k in self.mapper._pose.items()
-                                if k_id not in self.mapper._outlier_keys and self.mapper._pose_usable(k_id)
-                            }
-                            thumb_kfs_snap = frozenset(self._thumb_kfs)
-                        except Exception:  # noqa: BLE001 - 标注快照失败不阻断主图发布
-                            walked_snap, kf_poses_snap, thumb_kfs_snap = (), {}, frozenset()
+                        walked_snap, kf_poses_snap, thumb_kfs_snap = nav_map_snapshot.annotation_data(
+                            self.mapper, self._thumb_kfs,
+                        )
                         if self._is_stale(gen, stop_ev):
                             return
                         lm_need_fallback = False
@@ -5157,11 +5115,9 @@ class OnlineNavigator:
                         # 而 20261029_060258 实测每批平均只有 3.23 帧 < 上限 4 ⇒ **永不触发**，
                         # map_throttle_skips 全程 0。真实积压信号是「这一轮处理完后队列里还有」。
                         # 与批次上限无关：只要有帧在等，节流就没有意义。
-                        with self._state_lock:
-                            if self._is_stale(gen, stop_ev):
-                                return
-                            backlog = sum(1 for kd, _it in self._pending if kd == "kf")
-                            self._map_backlog_seen = backlog
+                        backlog = self._refresh_map_backlog(gen, stop_ev)
+                        if backlog is None:
+                            return
                         if backlog > 0:
                             map_ev.set()
                         cov_hull = 0
@@ -5172,14 +5128,10 @@ class OnlineNavigator:
                             self._update_coverage(res)
                             self._cov_at = last_update
                 elif not self._is_stale(gen, stop_ev):
-                    with self._state_lock:
-                        if not self._is_stale(gen, stop_ev):
-                            self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
+                    self._refresh_map_backlog(gen, stop_ev)
             except Exception as exc:  # noqa: BLE001
                 self._fail_if_current("mapping", exc, gen, stop_ev)
-                with self._state_lock:
-                    if not self._is_stale(gen, stop_ev):
-                        self._map_backlog_seen = sum(1 for kd, _it in self._pending if kd == "kf")
+                self._refresh_map_backlog(gen, stop_ev)
 
     def _request_map_update(self) -> None:
         with self._state_lock:
@@ -5238,247 +5190,194 @@ class OnlineNavigator:
             self._halt(force=True)
             return None
 
-    def _control_tick(self, tick: float) -> None:
-        c = self.cfg
-        with self._nav_lock:
-            mode = self.session.mode
-            avoid_gen = self._avoid_reset_gen
-            act_snap = self._active_landmark
-        if avoid_gen != self._avoid_seen_gen:
-            self._reset_avoid()
-            self._avoid_seen_gen = avoid_gen
-        # 这些分支能直接发转向或提前返回，必须抢在它们之前撤回上一目标的轴和转向。
-        early_handover = not self.drive_enabled or self._respawn_reloc_pending or self._follow_goal is not None
-        if early_handover and self._dispatch_unified_control(None) is None:
-            return
-        # VLA 是独立控制器时，navmesh 只保留感知/近距安全数据，不执行 A*、
-        # PathFollower 或 turn_rate。否则 A* 会从另一条线程继续发转向，
-        # 形成两个控制源互相覆盖。
-        if not self.drive_enabled:
-            self._drive_block = None
-            self._reset_avoid()
-            self._last_step = {
-                "state": "external_policy",
-                "reason": "external_policy_owner",
-                "forward": 0.0,
-                "turn_rate": 0.0,
-            }
-            return
-        if self._fall_active:
-            self._drive_block = "falling"
+    def _stereo_block_reason(self, tick: float, stereo_at: float | None, stale_s: float) -> str | None:
+        # Dashboard 遮挡镜像眼时优先报告遮挡。双目断流后失去近距急停能力，禁止盲走。
+        if self._dashboard_visible:
+            return "dashboard_visible"
+        # 两个时间戳都来自 perf_counter，截断负值只为处理本拍内刚发布的观测。
+        if stereo_at is None or max(0.0, tick - stereo_at) > stale_s:
+            return "stereo_stale"
+        return None
+
+    def _tick_respawn_relocation(self, tick: float, c: OnlineNavConfig) -> None:
+        block = self._drive_block_reason()
+        with self._state_lock:
+            stereo_at = self._stereo_at
+        if block is None:
+            block = self._stereo_block_reason(tick, stereo_at, c.stereo_stale_s)
+        if block is not None:
+            self._drive_block = block
             self._reset_avoid()
             self._halt()
             return
-        if self._respawn_reloc_pending:
-            block = self._drive_block_reason()
+        if (tick - self._respawn_reloc_since) >= 14.0:
             with self._state_lock:
-                stereo_at = self._stereo_at
-            if block is None and self._dashboard_visible:
-                block = "dashboard_visible"
-            if block is None and (stereo_at is None or max(0.0, tick - stereo_at) > c.stereo_stale_s):
-                block = "stereo_stale"
-            if block is not None:
-                self._drive_block = block
-                self._reset_avoid()
-                self._halt()
-                return
-            if (tick - self._respawn_reloc_since) >= 14.0:
-                with self._state_lock:
-                    self._respawn_reloc_pending = False
-                    self._respawn_reloc_failed = True
-                    self._reloc_fail_dist0 = float(self.dr.dist_m)
-                    self._reloc_fail_probes_after_move = 0
-                    self._reloc_fail_manual_dragged = False
-                    self._last_respawn = {**(self._last_respawn or {}), "state": "failed"}
-                self._drive_block = "respawn_reloc_failed"
-                self._reset_avoid()
-                self._halt()
-                return
-            scan_rad = math.radians(30.0)
-            self._drive_block = None
-            with self._nav_lock:
-                self._last_step = {
-                    "state": "relocalizing",
-                    "reason": "respawn_reloc",
-                    "forward": 0.0,
-                    "turn_rate": round(scan_rad, 3),
-                }
-            self._moving = True
-            self._send_turn(30.0 / c.control_hz)
-            return
-        if self._respawn_reloc_failed and mode not in ("idle", "done"):
+                self._respawn_reloc_pending = False
+                self._respawn_reloc_failed = True
+                self._reloc_fail_dist0 = float(self.dr.dist_m)
+                self._reloc_fail_probes_after_move = 0
+                self._reloc_fail_manual_dragged = False
+                self._last_respawn = {**(self._last_respawn or {}), "state": "failed"}
             self._drive_block = "respawn_reloc_failed"
             self._reset_avoid()
             self._halt()
             return
-        if self._follow_goal is not None:
-            if self._tick_follow_player(tick):
-                return
+        scan_rad = math.radians(30.0)
+        self._drive_block = None
+        with self._nav_lock:
+            self._last_step = {
+                "state": "relocalizing",
+                "reason": "respawn_reloc",
+                "forward": 0.0,
+                "turn_rate": round(scan_rad, 3),
+            }
+        self._moving = True
+        self._send_turn(30.0 / c.control_hz)
+
+    def _tick_idle(self, mode: str, act_snap: dict[str, Any] | None, c: OnlineNavConfig) -> None:
+        # goto 到达后 NavSession 会切回 "idle"（"done" 仅用于 explore 无 frontier）；
+        # 用 _last_step["state"] 区分真到达 vs goal_anchor_lost（后者同样回 idle）。
+        if act_snap is not None:
             with self._nav_lock:
-                mode = self.session.mode
-        if mode in ("idle", "done"):
-            # goto 到达后 NavSession 会切回 "idle"（"done" 仅用于 explore 无 frontier）；
-            # 用 _last_step["state"] 区分真到达 vs goal_anchor_lost（后者同样回 idle）。
-            if act_snap is not None:
-                with self._nav_lock:
-                    if self.session.mode not in ("idle", "done") or self._active_landmark is not act_snap:
-                        return
-                    act = self._active_landmark
-                    if act is not None and act.get("state") == "approaching":
-                        last_st = str((self._last_step or {}).get("state") or "")
-                        if last_st not in ("arrived", "align_landmark"):
-                            act["state"] = "aborted"
-                            if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
-                                self._find_goal["state"] = "aborted"
-                            self._emit_nav_event("aborted", {
-                                "reason": str(last_st or "aborted"),
-                                "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
-                            })
-                        else:
-                            block = self._drive_block_reason()
-                            est = self._est()
-                            self._drive_block = block
-                            if block is None and est.get("state") == "localized":
-                                ex, ey = float(act["entity_xy_world"][0]), float(act["entity_xy_world"][1])
-                                px, py = float(est["xy"][0]), float(est["xy"][1])
-                                tgt_yaw = (math.atan2(ey - py, ex - px)
-                                           if math.hypot(ex - px, ey - py) > 0.25
-                                           else math.radians(float(act["view_yaw_deg"])))
-                                err_deg = math.degrees(_wrap(tgt_yaw - float(est["theta"])))
-                                if abs(err_deg) <= 12.0:
-                                    act["state"] = "arrived"
-                                    if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
-                                        self._find_goal["state"] = "arrived"
-                                    self._last_step = {
-                                        "state": "arrived",
-                                        "reason": str(act["label"]),
-                                        "forward": 0.0,
-                                        "turn_rate": 0.0,
-                                    }
-                                    self._emit_nav_event("arrived", {
-                                        "reason": "landmark_arrived",
-                                        "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
-                                        "xy_m": [round(px, 2), round(py, 2)],
-                                    })
-                                else:
-                                    step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
-                                    self._send_turn(step_deg)
-                                    self._last_step = {"state": "align_landmark", "reason": str(act["label"]),
-                                                       "forward": 0.0,
-                                                       "turn_rate": round(math.radians(step_deg * c.control_hz), 3)}
-                                    return
-                            elif block is not None:
-                                act["state"] = "arrived_view"
-                                if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
-                                    self._find_goal["state"] = "arrived"
-                                self._last_step = {
-                                    "state": "arrived_view",
-                                    "reason": str(act["label"]),
-                                    "forward": 0.0,
-                                    "turn_rate": 0.0,
-                                }
-                                self._emit_nav_event("arrived_view", {
-                                    "reason": str(block),
-                                    "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
-                                })
-            if act_snap is None and self._route_look_at is not None:
-                with self._nav_lock:
-                    rl = self._route_look_at
-                    if self.session.mode not in ("idle", "done") or rl is None:
-                        return
-                    rl_last_st = str((self._last_step or {}).get("state") or "")
-                    if rl_last_st not in ("arrived", "align_route"):
-                        self._route_look_at = None
+                if self.session.mode not in ("idle", "done") or self._active_landmark is not act_snap:
+                    return
+                act = self._active_landmark
+                if act is not None and act.get("state") == "approaching":
+                    last_st = str((self._last_step or {}).get("state") or "")
+                    if last_st not in ("arrived", "align_landmark"):
+                        act["state"] = "aborted"
+                        if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
+                            self._find_goal["state"] = "aborted"
+                        self._emit_nav_event("aborted", {
+                            "reason": str(last_st or "aborted"),
+                            "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
+                        })
                     else:
                         block = self._drive_block_reason()
                         est = self._est()
                         self._drive_block = block
-                        if block is None and est.get("state") == "localized" and est.get("xy") is not None:
+                        if block is None and est.get("state") == "localized":
+                            ex, ey = float(act["entity_xy_world"][0]), float(act["entity_xy_world"][1])
                             px, py = float(est["xy"][0]), float(est["xy"][1])
-                            if rl.get("xy_world") is not None:
-                                lx, ly = float(rl["xy_world"][0]), float(rl["xy_world"][1])
-                                tgt_yaw = (
-                                    math.atan2(ly - py, lx - px)
-                                    if math.hypot(lx - px, ly - py) > 0.20
-                                    else float(est["theta"])
-                                )
-                            elif rl.get("yaw_deg") is not None:
-                                tgt_yaw = math.radians(float(rl["yaw_deg"]))
-                            else:
-                                tgt_yaw = float(est["theta"])
+                            tgt_yaw = (math.atan2(ey - py, ex - px)
+                                       if math.hypot(ex - px, ey - py) > 0.25
+                                       else math.radians(float(act["view_yaw_deg"])))
                             err_deg = math.degrees(_wrap(tgt_yaw - float(est["theta"])))
                             if abs(err_deg) <= 12.0:
-                                self._route_look_at = None
+                                act["state"] = "arrived"
+                                if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
+                                    self._find_goal["state"] = "arrived"
                                 self._last_step = {
                                     "state": "arrived",
-                                    "reason": "route_arrived",
+                                    "reason": str(act["label"]),
                                     "forward": 0.0,
                                     "turn_rate": 0.0,
                                 }
                                 self._emit_nav_event("arrived", {
-                                    "reason": "route_arrived",
+                                    "reason": "landmark_arrived",
+                                    "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
                                     "xy_m": [round(px, 2), round(py, 2)],
                                 })
                             else:
-                                step_deg = max(-55.0 / c.control_hz, min(55.0 / c.control_hz, err_deg))
-                                self._moving = True
+                                step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
                                 self._send_turn(step_deg)
-                                self._last_step = {
-                                    "state": "align_route",
-                                    "reason": "route_look_at",
-                                    "forward": 0.0,
-                                    "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
-                                }
+                                self._last_step = {"state": "align_landmark", "reason": str(act["label"]),
+                                                   "forward": 0.0,
+                                                   "turn_rate": round(math.radians(step_deg * c.control_hz), 3)}
                                 return
-                        else:
-                            self._route_look_at = None
-            if mode == "done":
-                with self._nav_lock:
-                    cur_sgen = int(getattr(self.session, "_gen", 0))
-                    if self._explore_done_emitted_gen != cur_sgen:
-                        self._explore_done_emitted_gen = cur_sgen
-                        done_why = str((self.session.last or {}).get("reason") or "no_frontier")
-                        if self._find_goal is not None and self._find_goal.get("state") == "searching":
-                            self._find_goal["state"] = "not_found"
-                            self._emit_nav_event("target_not_found", {
-                                "reason": done_why,
-                                "query": self._find_goal.get("query"),
-                                "affordance": self._find_goal.get("affordance"),
-                                "category": self._find_goal.get("category"),
+                        elif block is not None:
+                            act["state"] = "arrived_view"
+                            if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
+                                self._find_goal["state"] = "arrived"
+                            self._last_step = {
+                                "state": "arrived_view",
+                                "reason": str(act["label"]),
+                                "forward": 0.0,
+                                "turn_rate": 0.0,
+                            }
+                            self._emit_nav_event("arrived_view", {
+                                "reason": str(block),
+                                "landmark": {"entity_id": act.get("entity_id"), "label": act.get("label")},
                             })
-                        self._emit_nav_event("explore_done", {"reason": done_why})
-            self._drive_block = None
-            self._reset_avoid()
+        if act_snap is None and self._route_look_at is not None:
             with self._nav_lock:
-                _idle_last_st = str((self._last_step or {}).get("state") or "")
-            self._halt(soft=bool(mode == "done" or _idle_last_st in ("arrived", "arrived_view", "explore_done")))
-            return
-        block = self._drive_block_reason()
-        est = self._est()
-        with self._state_lock:
-            stereo_at, near, clr, fsafe = self._stereo_at, self._near, self._clearance, self._floor_safe
-            defer_pivot = self._near_defer_pivot
-        if block is None and est.get("state") != "localized":
-            block = est.get("reason", "pose_stale")
-        # 同 _est()：max(0.0, ...) 只保证报告值为非负，**不**能让跨域错误触发出停车。
-        # 安全性来自 tick 与 _stereo_at 同域（都是 Pacer 的 Tick.actual / perf_counter）。
-        if block is None and self._dashboard_visible:
-            # SteamVR Dashboard 遮挡镜像眼，暂停自主移动且不误报 stereo_stale。
-            block = "dashboard_visible"
-        if block is None and (stereo_at is None or max(0.0, tick - stereo_at) > c.stereo_stale_s):
-            # 双目断了就没有近距急停，不能盲走。
-            block = "stereo_stale"
-        self._drive_block = block
-        if block is not None:
-            self._reset_avoid()
-            self._halt()
-            return
-        dc, dl, dr = clr
-        floor_ok, _floor_n, drop_n, steep_drop = fsafe
-        cur_xy = (float(est["xy"][0]), float(est["xy"][1])) if est.get("xy") is not None else None
-        _th_raw = est.get("theta")
-        th_cur = float(_th_raw) if (_th_raw is not None and math.isfinite(float(_th_raw))) else None
-        v_cur = float(np.hypot(*self.dr._v)) if c.local_avoid else 0.0
+                rl = self._route_look_at
+                if self.session.mode not in ("idle", "done") or rl is None:
+                    return
+                rl_last_st = str((self._last_step or {}).get("state") or "")
+                if rl_last_st not in ("arrived", "align_route"):
+                    self._route_look_at = None
+                else:
+                    block = self._drive_block_reason()
+                    est = self._est()
+                    self._drive_block = block
+                    if block is None and est.get("state") == "localized" and est.get("xy") is not None:
+                        px, py = float(est["xy"][0]), float(est["xy"][1])
+                        if rl.get("xy_world") is not None:
+                            lx, ly = float(rl["xy_world"][0]), float(rl["xy_world"][1])
+                            tgt_yaw = (
+                                math.atan2(ly - py, lx - px)
+                                if math.hypot(lx - px, ly - py) > 0.20
+                                else float(est["theta"])
+                            )
+                        elif rl.get("yaw_deg") is not None:
+                            tgt_yaw = math.radians(float(rl["yaw_deg"]))
+                        else:
+                            tgt_yaw = float(est["theta"])
+                        err_deg = math.degrees(_wrap(tgt_yaw - float(est["theta"])))
+                        if abs(err_deg) <= 12.0:
+                            self._route_look_at = None
+                            self._last_step = {
+                                "state": "arrived",
+                                "reason": "route_arrived",
+                                "forward": 0.0,
+                                "turn_rate": 0.0,
+                            }
+                            self._emit_nav_event("arrived", {
+                                "reason": "route_arrived",
+                                "xy_m": [round(px, 2), round(py, 2)],
+                            })
+                        else:
+                            step_deg = max(-55.0 / c.control_hz, min(55.0 / c.control_hz, err_deg))
+                            self._moving = True
+                            self._send_turn(step_deg)
+                            self._last_step = {
+                                "state": "align_route",
+                                "reason": "route_look_at",
+                                "forward": 0.0,
+                                "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
+                            }
+                            return
+                    else:
+                        self._route_look_at = None
+        if mode == "done":
+            with self._nav_lock:
+                cur_sgen = int(getattr(self.session, "_gen", 0))
+                if self._explore_done_emitted_gen != cur_sgen:
+                    self._explore_done_emitted_gen = cur_sgen
+                    done_why = str((self.session.last or {}).get("reason") or "no_frontier")
+                    if self._find_goal is not None and self._find_goal.get("state") == "searching":
+                        self._find_goal["state"] = "not_found"
+                        self._emit_nav_event("target_not_found", {
+                            "reason": done_why,
+                            "query": self._find_goal.get("query"),
+                            "affordance": self._find_goal.get("affordance"),
+                            "category": self._find_goal.get("category"),
+                        })
+                    self._emit_nav_event("explore_done", {"reason": done_why})
+        self._drive_block = None
+        self._reset_avoid()
+        with self._nav_lock:
+            _idle_last_st = str((self._last_step or {}).get("state") or "")
+        self._halt(soft=bool(mode == "done" or _idle_last_st in ("arrived", "arrived_view", "explore_done")))
+
+    def _update_avoid_stop(
+        self, tick: float, c: OnlineNavConfig, *,
+        v_cur: float, cur_xy: tuple[float, float] | None,
+        clearance: tuple[float, float, float], near: bool, steep_drop: bool, defer_pivot: bool,
+    ) -> tuple[float, bool, bool]:
+        """更新急停、转向锁和振荡计数，返回停距、当前急停状态及本拍是否刚解除急停。"""
+        dc, dl, dr = clearance
         # 按当前速度动态拉长急停距离（高速 ~1.6 m，低速 0.70 m），并加 0.20 m 释放滞回防停-走抖动。
         dyn_stop = max(c.stop_ahead_m, 0.45 + 0.30 * v_cur) if c.local_avoid else c.stop_ahead_m
         prev_stopped = self._avoid_stopped
@@ -5530,6 +5429,123 @@ class OnlineNavigator:
             near_eff = bool(near)
             self._reset_avoid()
         released_near = bool(c.local_avoid and prev_stopped and not near_eff)
+        return dyn_stop, near_eff, released_near
+
+    def _update_legacy_arrival(
+        self, tick: float, goal_id: int, nav_snap: NavLocomotionSnapshot, *, in_goal_tol: bool,
+    ) -> None:
+        """旧版和影子模式共用同一份位姿、里程和地图修正信息判断是否停稳。"""
+        if in_goal_tol:
+            feedback_fn = self._motion_feedback_fn
+            if feedback_fn is None:
+                return
+            try:
+                fb_sample, axes_zero_now = feedback_fn()
+            except Exception:
+                fb_sample = MotionFeedbackSample(available=False, reason="feedback_read_error")
+                axes_zero_now = False
+        else:
+            # 离开容差时即使没有运动反馈也要重置停稳计时。
+            fb_sample = MotionFeedbackSample(available=False, reason="left_tolerance")
+            axes_zero_now = True
+        arr_res = self._arrival_tracker.update(
+            now_s=tick,
+            goal_id=goal_id,
+            in_goal_tol=in_goal_tol,
+            axes_zero=bool(axes_zero_now),
+            feedback=fb_sample,
+            pose_xy_m=nav_snap.pose_xy_m,
+            pose_at_s=nav_snap.pose_at_s,
+            pose_stale=nav_snap.pose_stale,
+            grounded=nav_snap.grounded,
+            falling=nav_snap.falling,
+            airborne=nav_snap.airborne,
+            odometry_m=nav_snap.odometry_m,
+            map_shift_rev=nav_snap.map_shift_rev,
+        )
+        if not in_goal_tol:
+            return
+        if arr_res.status == "arrived":
+            self.confirm_goal_arrived(
+                goal_id,
+                first_tol_to_settled_m=arr_res.first_tol_to_settled_m,
+                first_tol_odometry_m=arr_res.first_tol_odometry_m,
+                first_tol_map_correction_m=arr_res.first_tol_map_correction_m,
+            )
+        elif arr_res.status == "unconfirmed":
+            self.abort_goal_unconfirmed(goal_id, arr_res.reason or "settle_timeout")
+
+    def _control_tick(self, tick: float) -> None:
+        c = self.cfg
+        with self._nav_lock:
+            mode = self.session.mode
+            avoid_gen = self._avoid_reset_gen
+            act_snap = self._active_landmark
+        if avoid_gen != self._avoid_seen_gen:
+            self._reset_avoid()
+            self._avoid_seen_gen = avoid_gen
+        # 这些分支能直接发转向或提前返回，必须抢在它们之前撤回上一目标的轴和转向。
+        early_handover = not self.drive_enabled or self._respawn_reloc_pending or self._follow_goal is not None
+        if early_handover and self._dispatch_unified_control(None) is None:
+            return
+        # VLA 是独立控制器时，navmesh 只保留感知/近距安全数据，不执行 A*、
+        # PathFollower 或 turn_rate。否则 A* 会从另一条线程继续发转向，
+        # 形成两个控制源互相覆盖。
+        if not self.drive_enabled:
+            self._drive_block = None
+            self._reset_avoid()
+            self._last_step = {
+                "state": "external_policy",
+                "reason": "external_policy_owner",
+                "forward": 0.0,
+                "turn_rate": 0.0,
+            }
+            return
+        if self._fall_active:
+            self._drive_block = "falling"
+            self._reset_avoid()
+            self._halt()
+            return
+        if self._respawn_reloc_pending:
+            self._tick_respawn_relocation(tick, c)
+            return
+        if self._respawn_reloc_failed and mode not in ("idle", "done"):
+            self._drive_block = "respawn_reloc_failed"
+            self._reset_avoid()
+            self._halt()
+            return
+        if self._follow_goal is not None:
+            if self._tick_follow_player(tick):
+                return
+            with self._nav_lock:
+                mode = self.session.mode
+        if mode in ("idle", "done"):
+            self._tick_idle(mode, act_snap, c)
+            return
+        block = self._drive_block_reason()
+        est = self._est()
+        with self._state_lock:
+            stereo_at, near, clr, fsafe = self._stereo_at, self._near, self._clearance, self._floor_safe
+            defer_pivot = self._near_defer_pivot
+        if block is None and est.get("state") != "localized":
+            block = est.get("reason", "pose_stale")
+        if block is None:
+            block = self._stereo_block_reason(tick, stereo_at, c.stereo_stale_s)
+        self._drive_block = block
+        if block is not None:
+            self._reset_avoid()
+            self._halt()
+            return
+        dc, dl, dr = clr
+        floor_ok, _floor_n, drop_n, steep_drop = fsafe
+        cur_xy = (float(est["xy"][0]), float(est["xy"][1])) if est.get("xy") is not None else None
+        _th_raw = est.get("theta")
+        th_cur = float(_th_raw) if (_th_raw is not None and math.isfinite(float(_th_raw))) else None
+        v_cur = float(np.hypot(*self.dr._v)) if c.local_avoid else 0.0
+        dyn_stop, near_eff, released_near = self._update_avoid_stop(
+            tick, c, v_cur=v_cur, cur_xy=cur_xy, clearance=clr, near=near,
+            steep_drop=steep_drop, defer_pivot=defer_pivot,
+        )
         with self._nav_lock:
             is_plain_goto = bool(
                 mode == "goto"
@@ -5604,13 +5620,10 @@ class OnlineNavigator:
                 # 刚通过 pivot 把障碍转出检测锥：仅在 pivot 有效窗内（<= 2.6 s）、前方已建栅格无 OCC、
                 # 且朝向未与 A* 路径大角度背离（<= 80°）时，才锁定 1.0 s 短暂直行切过障碍边缘，
                 # 防止 _stall_scan 转头正对墙体后被 avoid_clear 盲推进 OCC。
-                ahead_ok = (ng_cur is None or (cur_xy is not None and th_cur is not None
-                            and self._grid_ahead_clear_of_occ(ng_cur, cur_xy, th_cur)))
-                err_ok = (goal_err_rad is None or abs(goal_err_rad) <= math.radians(80.0))
                 if (self._avoid_pivot_used and (tick - self._avoid_pivot_since) <= 2.6
                         and dc >= dyn_stop + 0.20 and not steep_drop
                         and tick >= self._avoid_osc_cooldown_until
-                        and ahead_ok and err_ok):
+                        and nav_avoidance.can_clear_after_pivot(ng_cur, cur_xy, th_cur, goal_err_rad)):
                     self._avoid_clear_until = tick + 1.0
                     self._avoid_clear_dir = self._avoid_pivot_sign
                     self._avoid_clear_xy = cur_xy
@@ -5635,7 +5648,7 @@ class OnlineNavigator:
                 if th_b is not None and math.isfinite(float(th_b)):
                     with self._nav_lock:
                         ng_b = self.session.ng
-                    grid_floor_ok = self._cold_start_grid_floor_ahead(ng_b, cur_xy, float(th_b))
+                    grid_floor_ok = nav_avoidance.cold_start_grid_floor_ahead(ng_b, cur_xy, float(th_b))
             if not near_eff and dc >= 1.5 and min(dl, dr) >= 0.45 and (floor_ok or grid_floor_ok) and not steep_drop:
                 if self._blind_exit_origin is None:
                     self._blind_exit_origin = cur_xy
@@ -5720,7 +5733,7 @@ class OnlineNavigator:
                 and not self._is_airborne(tick) and self._vert_grounded is not False
                 and cur_xy is not None and th_cur is not None):
             esc_kind = "start_too_narrow" if "narrow" in str(out.get("reason") or "") else "start_obstacle"
-            esc_tgt = self._grid_escape_heading(ng_cur, cur_xy, 2.5)
+            esc_tgt = nav_avoidance.grid_escape_heading(ng_cur, cur_xy, 2.5)
             esc_yaw = esc_tgt[0] if esc_tgt is not None else None
             if self._obs_esc_scan_since == -math.inf:
                 self._obs_esc_scan_since = tick
@@ -5734,7 +5747,7 @@ class OnlineNavigator:
             grid_floor_ok_e = False
             if (not floor_ok and drop_n == 0 and not steep_drop
                     and not near_eff and dc >= 1.5 and min(dl, dr) >= 0.40):
-                grid_floor_ok_e = self._cold_start_grid_floor_ahead(ng_cur, cur_xy, th_cur)
+                grid_floor_ok_e = nav_avoidance.cold_start_grid_floor_ahead(ng_cur, cur_xy, th_cur)
             if near_center and self._obs_esc_origin is not None:
                 self._obs_esc_used = True
                 self._obs_esc_done_at = tick
@@ -5744,7 +5757,7 @@ class OnlineNavigator:
                 self._request_map_update()
             elif (not near_eff and dc >= 1.15 and min(dl, dr) >= 0.40
                   and (floor_ok or grid_floor_ok_e) and not steep_drop
-                  and yaw_ok and self._grid_ahead_safe_for_escape(ng_cur, cur_xy, th_cur)):
+                  and yaw_ok and nav_avoidance.grid_ahead_safe_for_escape(ng_cur, cur_xy, th_cur)):
                 if self._obs_esc_origin is None:
                     self._obs_esc_origin = cur_xy
                     self._obs_esc_since = tick
@@ -5849,15 +5862,12 @@ class OnlineNavigator:
                 if math.hypot(cur_xy[0] - self._avoid_clear_xy[0], cur_xy[1] - self._avoid_clear_xy[1]) >= 0.50:
                     self._avoid_clear_until = -math.inf
                     in_clear = False
-            if in_clear and out.get("state") in ("following", "turning"):
-                still_ok = (not steep_drop
-                            and (ng_cur is None or (cur_xy is not None and th_cur is not None
-                                 and self._grid_ahead_clear_of_occ(ng_cur, cur_xy, th_cur)))
-                            and (goal_err_rad is None or abs(goal_err_rad) <= math.radians(80.0)))
-                if not still_ok:
-                    self._avoid_clear_until = -math.inf
-                    in_clear = False
-            if in_clear and out.get("state") in ("following", "turning"):
+            if in_clear and st_out in ("following", "turning") and (
+                steep_drop or not nav_avoidance.can_clear_after_pivot(ng_cur, cur_xy, th_cur, goal_err_rad)
+            ):
+                self._avoid_clear_until = -math.inf
+                in_clear = False
+            if in_clear and st_out in ("following", "turning"):
                 # 脱困切过窗口：即使 PathFollower 要求原地 turning 往回拐，也先向前缓行半步、
                 # 并禁止朝刚绕开的障碍侧回转，直到该侧也空旷或已前进 0.50 m。
                 forward = float(np.clip(max(forward, 0.35), 0.35, 0.50))
@@ -5866,47 +5876,10 @@ class OnlineNavigator:
                     turn_rate = 0.0
                 step_info["avoid_clear"] = True
             elif forward > 0.0 and not near_eff:
-                # P0: 将 0.28 最低前进轴限制在巡航段（remain > 0.80 m），抵近终点段放开以便按停距提前制动。
-                rem_out = out.get("remaining_m")
-                in_cruise_floor = (
-                    rem_out is None
-                    or not math.isfinite(float(rem_out))
-                    or float(rem_out) > CRUISE_FLOOR_MIN_REMAIN_M
+                forward, turn_rate, self._avoid_bias_ema = nav_avoidance.adjust_cruise(
+                    forward, turn_rate, remaining_m=out.get("remaining_m"), clearance=clr,
+                    dyn_stop=dyn_stop, bias_ema=self._avoid_bias_ema, step_info=step_info,
                 )
-                walk_floor = min(forward, CRUISE_MIN_FORWARD_AXIS) if in_cruise_floor else 0.0
-                if dc < 2.2:
-                    slow = float(np.clip((dc - dyn_stop) / max(0.45, 2.2 - dyn_stop), 0.25, 1.0))
-                    forward = max(walk_floor, forward * slow)
-                    step_info["avoid_slow"] = round(slow, 2)
-                # 窄通道限速（两侧余隙最大值 1.5 -> 0.8 m 线性过渡到 0.45，避免硬阶跃与反复停-走）
-                side_max = max(dl, dr) if (math.isfinite(dl) and math.isfinite(dr)) else math.inf
-                if side_max < 1.5:
-                    frac = float(np.clip((side_max - 0.8) / (1.5 - 0.8), 0.0, 1.0))
-                    narrow_cap = 0.45 + (1.0 - 0.45) * frac
-                    if forward > narrow_cap:
-                        forward = max(walk_floor, narrow_cap)
-                        step_info["avoid_narrow"] = True
-                # 2.0 m 内或真正贴身（<0.62 m）窄侧距内：用较平缓的 EMA 居中，
-                # 避免单帧侧向毛刺（旧 0.45 权重 1 帧即冲过 0.30 触发急躲）或 0.7–0.95 m 远的路边家具引发无故左右闪避。
-                narrow = (dl < 1.2 and dr < 1.2)
-                side_min = min(dl, dr)
-                diff_thr = 0.24 if narrow else 0.35
-                front_open = (dc >= 2.0)
-                side_trigger_m = 0.62 if front_open else 0.95
-                if (dc < 2.0 or side_min < side_trigger_m) and abs(dl - dr) > diff_thr:
-                    if front_open:
-                        closeness = float(np.clip((side_trigger_m - side_min) / max(0.25, side_trigger_m - 0.18), 0.0, 0.85))
-                        bias_gain = 0.55
-                    else:
-                        closeness = float(np.clip((2.0 - min(dc, side_min + 0.65)) / 1.35, 0.2, 1.0))
-                        bias_gain = 0.75
-                    raw_bias = float(np.clip((dl - dr) / 1.00, -1.0, 1.0)) * closeness
-                    self._avoid_bias_ema = 0.72 * self._avoid_bias_ema + 0.28 * raw_bias
-                    max_tr = math.radians(65.0)
-                    turn_rate = float(np.clip(turn_rate + self._avoid_bias_ema * bias_gain, -max_tr, max_tr))
-                    step_info["avoid_turn"] = round(turn_rate, 3)
-                else:
-                    self._avoid_bias_ema *= 0.5
             elif near_eff and v_cur < 1.5 and (near or dc < dyn_stop + 0.05):
                 pivot_can_run = (
                     not self._avoid_waiting_near and tick >= self._avoid_osc_cooldown_until
@@ -6041,54 +6014,10 @@ class OnlineNavigator:
         # P0 两阶段到达确认（旧版/影子模式同样生效）：进入容差后先保留目标停稳，确认后才清目标并发一次 arrived。
         if is_plain_goto and st_out == "arriving":
             self._halt(soft=bool(not near_eff and not steep_drop))
-            if self._motion_feedback_fn is not None:
-                try:
-                    fb_sample, axes_zero_now = self._motion_feedback_fn()
-                except Exception:
-                    fb_sample = MotionFeedbackSample(available=False, reason="feedback_read_error")
-                    axes_zero_now = False
-                arr_res = self._arrival_tracker.update(
-                    now_s=tick,
-                    goal_id=goal_id_cur,
-                    in_goal_tol=True,
-                    axes_zero=bool(axes_zero_now),
-                    feedback=fb_sample,
-                    pose_xy_m=nav_snap.pose_xy_m,
-                    pose_at_s=nav_snap.pose_at_s,
-                    pose_stale=nav_snap.pose_stale,
-                    grounded=nav_snap.grounded,
-                    falling=nav_snap.falling,
-                    airborne=nav_snap.airborne,
-                    odometry_m=nav_snap.odometry_m,
-                    map_shift_rev=nav_snap.map_shift_rev,
-                )
-                if arr_res.status == "arrived":
-                    self.confirm_goal_arrived(
-                        goal_id_cur,
-                        first_tol_to_settled_m=arr_res.first_tol_to_settled_m,
-                        first_tol_odometry_m=arr_res.first_tol_odometry_m,
-                        first_tol_map_correction_m=arr_res.first_tol_map_correction_m,
-                    )
-                elif arr_res.status == "unconfirmed":
-                    self.abort_goal_unconfirmed(goal_id_cur, arr_res.reason or "settle_timeout")
+            self._update_legacy_arrival(tick, goal_id_cur, nav_snap, in_goal_tol=True)
             return
-        elif is_plain_goto and self._arrival_tracker.active:
-            # 曾进入容差后离开：通知确认器重置本轮停稳计时并触发短路径重验
-            self._arrival_tracker.update(
-                now_s=tick,
-                goal_id=goal_id_cur,
-                in_goal_tol=False,
-                axes_zero=True,
-                feedback=MotionFeedbackSample(available=False, reason="left_tolerance"),
-                pose_xy_m=nav_snap.pose_xy_m,
-                pose_at_s=nav_snap.pose_at_s,
-                pose_stale=nav_snap.pose_stale,
-                grounded=nav_snap.grounded,
-                falling=nav_snap.falling,
-                airborne=nav_snap.airborne,
-                odometry_m=nav_snap.odometry_m,
-                map_shift_rev=nav_snap.map_shift_rev,
-            )
+        if is_plain_goto and self._arrival_tracker.active:
+            self._update_legacy_arrival(tick, goal_id_cur, nav_snap, in_goal_tol=False)
 
         # 旧版/影子模式短步门控：在 0.30..0.65 m 内若因高避障偏置关闭路点且短路径未通过校验，禁止退回无终点巡航推杆
         if is_plain_goto and forward > 0.0 and ng_cur is not None:
@@ -7110,10 +7039,8 @@ class OnlineNavigator:
         block = self._drive_block_reason()
         with self._state_lock:
             stereo_at, clr = self._stereo_at, self._clearance
-        if block is None and self._dashboard_visible:
-            block = "dashboard_visible"
-        if block is None and (stereo_at is None or max(0.0, tick - stereo_at) > c.stereo_stale_s):
-            block = "stereo_stale"
+        if block is None:
+            block = self._stereo_block_reason(tick, stereo_at, c.stereo_stale_s)
         if block is not None:
             self._drive_block = block
             self._reset_avoid()
@@ -7624,11 +7551,11 @@ class OnlineNavigator:
             best_f = None
             best_d = 999.0
             for fid, fr in f_choices.items():
-                gx, gy = self._resolve_kf_anchor(fr, kf_poses)
+                gx, gy = nav_spatial.resolve_kf_anchor(fr, kf_poses)
                 dd = math.hypot(gx - here[0], gy - here[1])
                 if dd < best_d:
                     best_d = dd
-                    d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
+                    d_lbl, b_deg = nav_spatial.bearing_label(here, theta, (gx, gy))
                     best_f = f"{fid}:{dd:.1f}m {d_lbl or ''}({b_deg}d)"
             if best_f:
                 right_parts.append(best_f)
@@ -7714,7 +7641,7 @@ class OnlineNavigator:
         if here is not None and z_choices:
             z_list = []
             for zid, z in z_choices.items():
-                gx, gy = self._resolve_kf_anchor(z, kf_poses)
+                gx, gy = nav_spatial.resolve_kf_anchor(z, kf_poses)
                 dd = math.hypot(gx - here[0], gy - here[1])
                 if dd >= 1.0:
                     z_list.append((dd, zid, z.get("room_zone")))
@@ -7726,7 +7653,7 @@ class OnlineNavigator:
         if here is not None and f_choices:
             f_list = []
             for fid, fr in f_choices.items():
-                gx, gy = self._resolve_kf_anchor(fr, kf_poses)
+                gx, gy = nav_spatial.resolve_kf_anchor(fr, kf_poses)
                 f_list.append((math.hypot(gx - here[0], gy - here[1]), fid))
             if f_list:
                 f_list.sort()
@@ -7734,55 +7661,6 @@ class OnlineNavigator:
         if not opts:
             opts.append({"action": "explore", "reason": "resume_frontier_exploration"})
         return opts[:4]
-
-    @staticmethod
-    def _bearing_label(here: tuple[float, float], theta: float | None,
-                       target: tuple[float, float]) -> tuple[str | None, int | None]:
-        """将目标点相对当前位姿朝向转为 8 方位标签（左手顺时针为负、逆时针左转为正）与整数度。"""
-        if theta is None or not math.isfinite(float(theta)):
-            return None, None
-        dx = float(target[0]) - float(here[0])
-        dy = float(target[1]) - float(here[1])
-        if dx * dx + dy * dy <= 1e-9:
-            return "front", 0
-        rel = (math.atan2(dy, dx) - float(theta) + math.pi) % (2.0 * math.pi) - math.pi
-        deg = int(round(math.degrees(rel)))
-        sectors = ("front", "front-left", "left", "back-left", "back", "back-right", "right", "front-right")
-        idx = int(math.floor((math.degrees(rel) + 22.5) / 45.0)) % 8
-        return sectors[idx], deg
-
-    @staticmethod
-    def _pick_frontier_thumb_kf(gx: float, gy: float,
-                                kf_poses: dict[int, tuple[float, float, float]],
-                                thumb_kfs: frozenset[int],
-                                *, authoritative: bool = False) -> int | None:
-        """选一张离目标 0.6–8.0 m 且朝向该目标的已存缩略图关键帧（无朝向匹配时回退最近缩略图帧）。"""
-        if not kf_poses:
-            return None
-        if authoritative:
-            pool = [(k, p) for k, p in kf_poses.items() if k in thumb_kfs]
-        else:
-            pool = [(k, p) for k, p in kf_poses.items() if k in thumb_kfs] if thumb_kfs else list(kf_poses.items())
-        if not pool:
-            return None
-        best_k: int | None = None
-        best_s = -1.0
-        near_k: int | None = None
-        near_d = 8.0
-        for k, (kx, ky, kyaw) in pool:
-            dx, dy = gx - kx, gy - ky
-            d = math.hypot(dx, dy)
-            if d < near_d:
-                near_d = d
-                near_k = k
-            if 0.6 <= d <= 8.0:
-                ca = (dx * math.cos(kyaw) + dy * math.sin(kyaw)) / d
-                if ca > 0.35:
-                    s = ca / (abs(d - 2.5) + 1.0)
-                    if s > best_s:
-                        best_s = s
-                        best_k = k
-        return best_k if best_k is not None else near_k
 
     def _build_frontier_list(
         self, ng: Any, here: tuple[float, float], theta: float | None, *,
@@ -7794,57 +7672,11 @@ class OnlineNavigator:
             kf_poses = self._kf_poses_snap
             thumb_kfs = self._thumb_kfs_snap
         mem = self._mem
-        tid_fn = getattr(mem, "thumb_ids", None)
-        thumb_auth = callable(tid_fn)
-        if thumb_auth:
-            thumb_kfs = tid_fn()
-        picked, total_raw, blacklisted = major_frontiers(
-            ng, here, theta=theta, blacklist=bl_snap, limit=max(1, min(16, int(limit))),
+        thumb_kfs, thumb_auth = nav_spatial.thumbnail_ids(mem, thumb_kfs)
+        items, total_raw, blacklisted, choices = nav_spatial.build_frontiers(
+            ng, here, theta, limit=limit, bl_snap=bl_snap, kf_poses=kf_poses,
+            thumb_kfs=thumb_kfs, thumb_auth=thumb_auth, semantic=self._semantic,
         )
-        sm = self._semantic
-        ents: list[dict[str, Any]] = []
-        if sm is not None:
-            try:
-                ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
-            except Exception:  # noqa: BLE001
-                ents = []
-        items: list[dict[str, Any]] = []
-        choices: dict[str, dict[str, Any]] = {}
-        for idx, (fr, lu, _le, cl, _sc) in enumerate(picked, 1):
-            fid = f"F{idx}"
-            gx, gy = float(fr.goal_xy_m[0]), float(fr.goal_xy_m[1])
-            near_lbl: str | None = None
-            near_d = 5.0
-            near_is_major = False
-            for e in ents:
-                cw = e.get("center_map_world")
-                if not cw or len(cw) < 2:
-                    continue
-                d = math.hypot(float(cw[0]) - gx, float(cw[1]) - gy)
-                if d >= 5.0:
-                    continue
-                is_maj = e.get("tier") != "prop"
-                if (is_maj and not near_is_major) or (is_maj == near_is_major and d < near_d):
-                    near_d = d
-                    near_is_major = is_maj
-                    near_lbl = f"{e.get('label', '?')} ({d:.1f}m)"
-            d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
-            tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
-            anc_kf, anc_local = self._make_kf_anchor(gx, gy, kf_poses)
-            rec = {
-                "id": fid,
-                "goal_xy_m": [round(gx, 2), round(gy, 2)],
-                "dist_m": round(float(fr.path_dist_m), 2),
-                "dir": d_lbl,
-                "bearing_deg": b_deg,
-                "size_m": round(float(fr.size_m), 2),
-                "unk_m2": round(float(lu), 1),
-                "clearance_m": round(float(cl), 2),
-                "near": near_lbl,
-                "thumb_kf": tkf,
-            }
-            items.append(rec)
-            choices[fid] = {**rec, "anchor_kf": anc_kf, "anchor_local": anc_local}
         with self._nav_lock:
             self._frontier_rev += 1
             rev = self._frontier_rev
@@ -7881,42 +7713,6 @@ class OnlineNavigator:
             "blacklisted": blacklisted,
             "frontiers": items,
         }
-
-    @staticmethod
-    def _make_kf_anchor(
-        gx: float, gy: float, kf_poses: dict[int, tuple[float, float, float]],
-    ) -> tuple[int | None, tuple[float, float] | None]:
-        """将世界坐标挂靠到最近关键帧水平局部系，使回环挪动后仍能跟踪目标。"""
-        if not kf_poses:
-            return None, None
-        anc_kf = min(kf_poses, key=lambda k: math.hypot(kf_poses[k][0] - gx, kf_poses[k][1] - gy))
-        kx, ky, kyaw = kf_poses[anc_kf]
-        ddx, ddy = gx - kx, gy - ky
-        ck, sk = math.cos(kyaw), math.sin(kyaw)
-        return int(anc_kf), (ck * ddx + sk * ddy, -sk * ddx + ck * ddy)
-
-    @staticmethod
-    def _resolve_kf_anchor(
-        entry: dict[str, Any], kf_poses: dict[int, tuple[float, float, float]],
-    ) -> tuple[float, float]:
-        gx, gy = float(entry["goal_xy_m"][0]), float(entry["goal_xy_m"][1])
-        anc_kf = entry.get("anchor_kf")
-        anc_local = entry.get("anchor_local")
-        if anc_kf is not None and anc_local is not None and int(anc_kf) in kf_poses:
-            kx, ky, kyaw = kf_poses[int(anc_kf)]
-            lx, ly = float(anc_local[0]), float(anc_local[1])
-            ck, sk = math.cos(kyaw), math.sin(kyaw)
-            return kx + ck * lx - sk * ly, ky + sk * lx + ck * ly
-        return gx, gy
-
-    @staticmethod
-    def _normalize_zone_id(zone_id: str) -> str:
-        raw = str(zone_id or "").strip().upper()
-        if raw in ("ORIGIN", "SPAWN", "START", "ORG", "S"):
-            return "origin"
-        if raw.isdigit():
-            return f"Z{raw}"
-        return raw
 
     def estimate_bbox_world(
         self,
@@ -7971,7 +7767,7 @@ class OnlineNavigator:
                         dy_c = float(np.median(sel[:, 1]))
                         dist_m = math.hypot(dx_c, dy_c)
                         b_deg = int(round(math.degrees(math.atan2(dy_c, dx_c))))
-                        d_lbl = self._bearing_label((0.0, 0.0), 0.0, (dx_c, dy_c))[0]
+                        d_lbl = nav_spatial.bearing_label((0.0, 0.0), 0.0, (dx_c, dy_c))[0]
                         xy_w: list[float] | None = None
                         if here is not None and theta is not None:
                             ct, st_v = math.cos(theta), math.sin(theta)
@@ -7989,7 +7785,7 @@ class OnlineNavigator:
         cx_n = 0.5 * (x1 + x2)
         b_deg = int(round((0.5 - cx_n) * float(fov_h_deg)))
         b_rad = math.radians(b_deg)
-        d_lbl = self._bearing_label((0.0, 0.0), 0.0, (math.cos(b_rad), math.sin(b_rad)))[0]
+        d_lbl = nav_spatial.bearing_label((0.0, 0.0), 0.0, (math.cos(b_rad), math.sin(b_rad)))[0]
         return {
             "dist_m": None,
             "dir": d_lbl,
@@ -8007,125 +7803,11 @@ class OnlineNavigator:
             kf_poses = self._kf_poses_snap
             thumb_kfs = self._thumb_kfs_snap
         mem = self._mem
-        tid_fn = getattr(mem, "thumb_ids", None)
-        thumb_auth = callable(tid_fn)
-        if thumb_auth:
-            thumb_kfs = tid_fn()
-        sm = self._semantic
-        ents: list[dict[str, Any]] = []
-        kf_sums: dict[int, str] = {}
-        kf_rzs: dict[int, str] = {}
-        if sm is not None:
-            try:
-                ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
-            except Exception:  # noqa: BLE001
-                ents = []
-            ks_fn = getattr(sm, "keyframe_summaries", None)
-            if callable(ks_fn):
-                try:
-                    kf_sums = dict(ks_fn() or {})
-                except Exception:  # noqa: BLE001
-                    kf_sums = {}
-            rz_fn = getattr(sm, "keyframe_room_zones", None)
-            if callable(rz_fn):
-                try:
-                    kf_rzs = dict(rz_fn() or {})
-                except Exception:  # noqa: BLE001
-                    kf_rzs = {}
-
-        def _pick_nearest_kf_val(tbl: dict[int, str], gx: float, gy: float, tkf: int | None, max_len: int) -> str | None:
-            if not tbl:
-                return None
-            val: str | None = None
-            if tkf is not None and int(tkf) in tbl:
-                val = tbl[int(tkf)]
-            else:
-                best_d = 5.0
-                for k_s, txt_s in tbl.items():
-                    kp = kf_poses.get(int(k_s))
-                    if kp is None or not txt_s:
-                        continue
-                    dk = math.hypot(float(kp[0]) - gx, float(kp[1]) - gy)
-                    if dk < best_d:
-                        best_d = dk
-                        val = txt_s
-            return " ".join(str(val).strip().split())[:max_len] if val else None
-
-        def _zone_semantics(gx: float, gy: float, tkf: int | None) -> tuple[str | None, list[str], str | None, str | None]:
-            maj: list[tuple[float, int, str, str]] = []
-            prp: list[tuple[float, int, str, str]] = []
-            for e in ents:
-                cw = e.get("center_map_world")
-                if not cw or len(cw) < 2:
-                    continue
-                d = math.hypot(float(cw[0]) - gx, float(cw[1]) - gy)
-                if d >= 6.0:
-                    continue
-                item = (d, -len(e.get("kf_ids") or ()), str(e.get("entity_id") or ""), str(e.get("label") or "?"))
-                if e.get("tier") != "prop":
-                    maj.append(item)
-                else:
-                    prp.append(item)
-            pool = maj if maj else prp
-            pool.sort()
-            near_lbl = f"{pool[0][3]} ({pool[0][0]:.1f}m)" if pool else None
-            top_lbls: list[str] = []
-            seen_low: set[str] = set()
-            for d, _nk, _eid, lb in pool:
-                if d > 5.0 and top_lbls:
-                    break
-                key = lb.strip().lower()
-                if key and key not in seen_low:
-                    seen_low.add(key)
-                    top_lbls.append(lb.strip())
-                    if len(top_lbls) >= 3:
-                        break
-            z_sum = _pick_nearest_kf_val(kf_sums, gx, gy, tkf, 100)
-            z_rz = _pick_nearest_kf_val(kf_rzs, gx, gy, tkf, 32)
-            return near_lbl, top_lbls, z_sum, z_rz
-
-        items: list[dict[str, Any]] = []
-        choices: dict[str, dict[str, Any]] = {}
-
-        def _add_zone(
-            zid: str, kind: str, gx: float, gy: float, cl_v: float,
-            anchors: dict[int, tuple[float, float, float]],
-        ) -> None:
-            d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy))
-            tkf = self._pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
-            anc_kf, anc_local = self._make_kf_anchor(gx, gy, anchors)
-            z_near, z_lms, z_sum, z_rz = _zone_semantics(gx, gy, tkf)
-            rec = {
-                "id": zid,
-                "kind": kind,
-                "goal_xy_m": [round(gx, 2), round(gy, 2)],
-                "dist_m": round(math.hypot(gx - here[0], gy - here[1]), 2),
-                "dir": d_lbl,
-                "bearing_deg": b_deg,
-                "clearance_m": round(cl_v, 2),
-                "near": z_near,
-                "room_zone": z_rz,
-                "landmarks": z_lms,
-                "summary": z_sum,
-                "thumb_kf": tkf,
-            }
-            items.append(rec)
-            choices[zid] = {**rec, "anchor_kf": anc_kf, "anchor_local": anc_local}
-
-        excl: list[tuple[float, float]] = [(float(p[0]), float(p[1])) for p in exclude_xy]
-        if kf_poses:
-            k_orig = min(kf_poses)
-            ox, oy, _ = kf_poses[k_orig]
-            sn = ng.snap_to_center((ox, oy), 1.0)
-            gx, gy = (float(ng.to_world(sn[0])[0]), float(ng.to_world(sn[0])[1])) if sn is not None else (float(ox), float(oy))
-            cl_v = float(ng.clearance[sn[0]]) if sn is not None else 0.0
-            # 出生点始终跟随最早的关键帧，不能改挂到吸附后较近的其他帧。
-            _add_zone("origin", "origin", gx, gy, cl_v, {k_orig: kf_poses[k_orig]})
-            excl.append((gx, gy))
-        for idx, ((gx, gy), cl_v) in enumerate(
-            open_zones(ng, here, limit=max(1, min(16, int(limit))), exclude_xy=excl), 1,
-        ):
-            _add_zone(f"Z{idx}", "open_space", gx, gy, cl_v, kf_poses)
+        thumb_kfs, thumb_auth = nav_spatial.thumbnail_ids(mem, thumb_kfs)
+        items, choices = nav_spatial.build_zones(
+            ng, here, theta, limit=limit, exclude_xy=exclude_xy, kf_poses=kf_poses,
+            thumb_kfs=thumb_kfs, thumb_auth=thumb_auth, semantic=self._semantic,
+        )
         with self._nav_lock:
             self._zone_rev += 1
             rev = self._zone_rev
@@ -8166,7 +7848,7 @@ class OnlineNavigator:
         """导航到出生点 ``origin`` 或编号空旷区 ``Z1..Zk``（支持 ``origin/spawn/S`` 或 ``Z1/1``）。"""
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
-        zid = self._normalize_zone_id(zone_id)
+        zid = nav_spatial.normalize_zone_id(zone_id)
         with self._nav_lock:
             empty = not self._zone_choices
         if empty:
@@ -8177,7 +7859,7 @@ class OnlineNavigator:
             avail = list(self._zone_choices.keys())
         if entry is None:
             return {"ok": False, "reason": "zone_not_found", "id": zid, "available_ids": avail}
-        gx, gy = self._resolve_kf_anchor(entry, kf_poses)
+        gx, gy = nav_spatial.resolve_kf_anchor(entry, kf_poses)
         res = self.goto(gx, gy, _goal_kind="zone")
         summary = {k: v for k, v in entry.items() if k not in ("anchor_kf", "anchor_local")}
         return {**res, "mode": "goto_zone", "zone": summary}
@@ -8195,7 +7877,7 @@ class OnlineNavigator:
             avail = sorted(self._frontier_choices.keys())
         if entry is None:
             return {"ok": False, "reason": "frontier_not_found", "id": fid, "available_ids": avail}
-        gx, gy = self._resolve_kf_anchor(entry, kf_poses)
+        gx, gy = nav_spatial.resolve_kf_anchor(entry, kf_poses)
         res = self.goto(gx, gy, _goal_kind="frontier")
         summary = {k: v for k, v in entry.items() if k not in ("anchor_kf", "anchor_local")}
         return {**res, "mode": "goto_frontier", "frontier": summary}
@@ -8215,23 +7897,14 @@ class OnlineNavigator:
         require_thumb: bool = True,
     ) -> dict[str, Any]:
         """按本场地标/文本/编号前沿/空旷区路点/世界坐标或帧号召回 Top-K 关键帧（仅读已发布快照，不碰活 mapper）。"""
-        import urllib.parse as _up
-
-        lim = max(1, min(12, int(limit)))
-        rad = max(0.5, min(50.0, float(radius_m))) if math.isfinite(float(radius_m)) else 8.0
         with self._nav_lock:
             kf_poses = self._kf_poses_snap
             thumb_kfs = self._thumb_kfs_snap
             choices = self._frontier_choices
             z_choices = self._zone_choices
         mem = self._mem
-        tid_fn = getattr(mem, "thumb_ids", None)
-        thumb_auth = callable(tid_fn)
-        if thumb_auth:
-            thumb_kfs = tid_fn()
+        thumb_kfs, thumb_auth = nav_spatial.thumbnail_ids(mem, thumb_kfs)
         mem_st = mem.status() if mem is not None else {}
-        world_id = mem_st.get("world_id") or mem_st.get("world_key")
-        session_id = mem_st.get("session_id")
         est = self._est()
         here = (
             (float(est["xy"][0]), float(est["xy"][1]))
@@ -8239,218 +7912,21 @@ class OnlineNavigator:
             else None
         )
 
-        def _thumb_ok(k: int) -> bool:
-            if thumb_auth:
-                return int(k) in thumb_kfs
-            return (int(k) in thumb_kfs) if thumb_kfs else (session_id is not None and world_id is not None)
+        def load_zones() -> nav_spatial.Choices:
+            self.list_zones()
+            with self._nav_lock:
+                return self._zone_choices
 
-        def _thumb_url(k: int) -> str | None:
-            if not (world_id and session_id):
-                return None
-            return "/worldmodel/navmesh/memory/thumb?" + _up.urlencode(
-                {"world": str(world_id), "session": str(session_id), "k": int(k)}
-            )
-
-        def _make_item(
-            k: int, *, target_xy: tuple[float, float] | None = None, entity: dict[str, Any] | None = None,
-        ) -> dict[str, Any]:
-            ki = int(k)
-            pose = kf_poses.get(ki)
-            xy_m = [round(pose[0], 2), round(pose[1], 2)] if pose is not None else None
-            yaw_r = round(pose[2], 3) if pose is not None else None
-            dist_t = None
-            fcos = None
-            if pose is not None and target_xy is not None:
-                dx, dy = float(target_xy[0]) - pose[0], float(target_xy[1]) - pose[1]
-                d = math.hypot(dx, dy)
-                dist_t = round(d, 2)
-                if d > 1e-6:
-                    fcos = round((dx * math.cos(pose[2]) + dy * math.sin(pose[2])) / d, 3)
-            has_t = _thumb_ok(ki)
-            rec: dict[str, Any] = {
-                "k": ki,
-                "world_id": world_id,
-                "session_id": session_id,
-                "source": "current",
-                "xy_m": xy_m,
-                "yaw_rad": yaw_r,
-                "dist_to_target_m": dist_t,
-                "facing_cos": fcos,
-                "has_thumb": bool(has_t),
-                "thumb_url": _thumb_url(ki),
-            }
-            if entity is not None:
-                rec["entity_id"] = entity.get("entity_id")
-                rec["label"] = entity.get("label")
-                rec["category"] = entity.get("category")
-            return rec
-
-        def _diverse_pick(cands: list[tuple[float, int, dict[str, Any] | None]],
-                          target_xy: tuple[float, float] | None, *, force_first: int | None = None) -> list[dict[str, Any]]:
-            # 按分数降序，结合位移 >=0.5 m 或朝向差 >=25° 去重，避免返回 3 张几乎同视角帧。
-            ranked = sorted(cands, key=lambda it: it[0], reverse=True)
-            picked: list[dict[str, Any]] = []
-            used_k: set[int] = set()
-            used_poses: list[tuple[float, float, float]] = []
-
-            def _accept(ki: int, ent: dict[str, Any] | None, ignore_div: bool = False) -> bool:
-                if ki in used_k:
-                    return False
-                if require_thumb and not _thumb_ok(ki):
-                    return False
-                pose = kf_poses.get(ki)
-                if (not ignore_div) and pose is not None and used_poses:
-                    for ux, uy, uyaw in used_poses:
-                        if math.hypot(pose[0] - ux, pose[1] - uy) < 0.5:
-                            dyaw = abs((pose[2] - uyaw + math.pi) % (2.0 * math.pi) - math.pi)
-                            if dyaw < math.radians(25.0):
-                                return False
-                used_k.add(ki)
-                if pose is not None:
-                    used_poses.append(pose)
-                picked.append(_make_item(ki, target_xy=target_xy, entity=ent))
-                return True
-
-            if force_first is not None:
-                for _sc, ki, ent in ranked:
-                    if ki == int(force_first):
-                        _accept(ki, ent, ignore_div=True)
-                        break
-            for _sc, ki, ent in ranked:
-                if len(picked) >= lim:
-                    break
-                _accept(ki, ent, ignore_div=False)
-            if len(picked) < lim:
-                for _sc, ki, ent in ranked:
-                    if len(picked) >= lim:
-                        break
-                    _accept(ki, ent, ignore_div=True)
-            return picked
-
-        def _pose_cands(tx: float, ty: float, entity: dict[str, Any] | None = None) -> list[tuple[float, int, dict[str, Any] | None]]:
-            out_c: list[tuple[float, int, dict[str, Any] | None]] = []
-            for ki, (kx, ky, kyaw) in kf_poses.items():
-                dx, dy = tx - kx, ty - ky
-                d = math.hypot(dx, dy)
-                if d > rad:
-                    continue
-                ca = (dx * math.cos(kyaw) + dy * math.sin(kyaw)) / d if d > 1e-6 else 1.0
-                sc = (ca + 0.35) / (abs(d - 2.5) + 1.0)
-                if ca < -0.2:
-                    sc *= 0.25
-                out_c.append((sc, ki, entity))
-            return out_c
-
-        if kf_id is not None:
-            ki = int(kf_id)
-            return {
-                "ok": True, "mode": "kf", "world_id": world_id, "session_id": session_id,
-                "target": {"kf_id": ki}, "keyframes": [_make_item(ki)],
-            }
-
-        if entity_id or (query and str(query).strip()):
-            sm = self._semantic
-            if sm is None:
-                return {
-                    "ok": False, "mode": "landmark", "reason": f"semantic_inactive:{self._semantic_reason}",
-                    "world_id": world_id, "session_id": session_id, "keyframes": [],
-                }
-            if entity_id:
-                eid_s = str(entity_id).strip()
-                all_e = list(sm.list_landmarks(include_neighbors=False, include_overhead=True) or ())
-                matched = [e for e in all_e if str(e.get("entity_id") or "") == eid_s]
-                target_info: dict[str, Any] = {"entity_id": eid_s}
-            else:
-                q_s = str(query).strip()
-                matched = list(sm.query_landmark(
-                    q_s, ref_xy_world=here, include_neighbors=False, include_overhead=True,
-                ) or ())
-                target_info = {"query": q_s}
-            if not matched:
-                return {
-                    "ok": True, "mode": "landmark", "reason": "landmark_not_found",
-                    "world_id": world_id, "session_id": session_id, "target": target_info, "keyframes": [],
-                }
-            cands_l: list[tuple[float, int, dict[str, Any] | None]] = []
-            first_bk: int | None = None
-            cw0 = matched[0].get("center_map_world")
-            txy = (float(cw0[0]), float(cw0[1])) if cw0 and len(cw0) >= 2 else None
-            for e_idx, e in enumerate(matched[:6]):
-                bk = e.get("best_kf_id")
-                klist: list[int] = []
-                if bk is not None:
-                    bki = int(bk)
-                    klist.append(bki)
-                    if first_bk is None:
-                        first_bk = bki
-                for raw_k in reversed(e.get("kf_ids") or ()):
-                    ki = int(raw_k)
-                    if ki not in klist:
-                        klist.append(ki)
-                for r_i, ki in enumerate(klist):
-                    cands_l.append((10.0 - e_idx * 1.5 - r_i * 0.25, ki, e))
-            return {
-                "ok": True, "mode": "landmark", "world_id": world_id, "session_id": session_id,
-                "target": target_info, "keyframes": _diverse_pick(cands_l, txy, force_first=first_bk),
-            }
-
-        if frontier_id and str(frontier_id).strip():
-            fid = str(frontier_id).strip().upper()
-            if fid.isdigit():
-                fid = f"F{fid}"
-            entry = choices.get(fid)
-            if entry is None:
-                return {
-                    "ok": False, "mode": "frontier", "reason": "frontier_not_found",
-                    "id": fid, "available_ids": sorted(choices.keys()),
-                    "world_id": world_id, "session_id": session_id, "keyframes": [],
-                }
-            gx, gy = self._resolve_kf_anchor(entry, kf_poses)
-            tkf = entry.get("thumb_kf")
-            cands_f = _pose_cands(gx, gy)
-            if tkf is not None and all(ki != int(tkf) for _, ki, _ in cands_f):
-                cands_f.append((9.0, int(tkf), None))
-            return {
-                "ok": True, "mode": "frontier", "world_id": world_id, "session_id": session_id,
-                "target": {"frontier_id": fid, "goal_xy_m": [round(gx, 2), round(gy, 2)]},
-                "keyframes": _diverse_pick(cands_f, (gx, gy), force_first=None if tkf is None else int(tkf)),
-            }
-
-        if zone_id and str(zone_id).strip():
-            zid = self._normalize_zone_id(zone_id)
-            if not z_choices:
-                self.list_zones()
-                with self._nav_lock:
-                    z_choices = self._zone_choices
-            entry_z = z_choices.get(zid)
-            if entry_z is None:
-                return {
-                    "ok": False, "mode": "zone", "reason": "zone_not_found",
-                    "id": zid, "available_ids": list(z_choices.keys()),
-                    "world_id": world_id, "session_id": session_id, "keyframes": [],
-                }
-            gx, gy = self._resolve_kf_anchor(entry_z, kf_poses)
-            tkf = entry_z.get("thumb_kf")
-            cands_z = _pose_cands(gx, gy)
-            if tkf is not None and all(ki != int(tkf) for _, ki, _ in cands_z):
-                cands_z.append((9.0, int(tkf), None))
-            return {
-                "ok": True, "mode": "zone", "world_id": world_id, "session_id": session_id,
-                "target": {"zone_id": zid, "goal_xy_m": [round(gx, 2), round(gy, 2)]},
-                "keyframes": _diverse_pick(cands_z, (gx, gy), force_first=None if tkf is None else int(tkf)),
-            }
-
-        if x is not None and y is not None:
-            tx, ty = float(x), float(y)
-            if not (math.isfinite(tx) and math.isfinite(ty)):
-                return {"ok": False, "mode": "xy", "reason": "x_y_must_be_finite", "keyframes": []}
-            return {
-                "ok": True, "mode": "xy", "world_id": world_id, "session_id": session_id,
-                "target": {"xy_m": [round(tx, 2), round(ty, 2)], "radius_m": round(rad, 2)},
-                "keyframes": _diverse_pick(_pose_cands(tx, ty), (tx, ty)),
-            }
-
-        return {"ok": False, "reason": "target_required", "keyframes": []}
+        snapshot = nav_spatial.SpatialSnapshot(
+            poses=kf_poses, frontiers=choices, zones=z_choices, here=here,
+            memory_status=mem_st, semantic=self._semantic,
+        )
+        return nav_spatial.recall_keyframes(
+            snapshot, thumb_kfs=thumb_kfs, thumb_auth=thumb_auth,
+            semantic_reason=self._semantic_reason, load_zones=load_zones,
+            entity_id=entity_id, query=query, frontier_id=frontier_id, zone_id=zone_id,
+            x=x, y=y, kf_id=kf_id, radius_m=radius_m, limit=limit, require_thumb=require_thumb,
+        )
 
     def spatial_context(
         self,
@@ -8468,14 +7944,6 @@ class OnlineNavigator:
         仅读取已发布快照，不触碰活 ``mapper``；当已有 ``_zone_choices`` / ``_frontier_choices`` 且
         ``refresh_lists=False`` 时直接复用并按当前关键帧位姿重算锚点（避免每轮聊天重跑 Dijkstra）。
         """
-        import zlib
-
-        def _num_key(entry: dict[str, Any]) -> tuple[int, str]:
-            eid = str(entry.get("id") or "")
-            if len(eid) >= 2 and eid[1:].isdigit():
-                return int(eid[1:]), eid
-            return 999, eid
-
         with self._nav_lock:
             ng = self.session.ng
             mode = str(self.session.mode)
@@ -8487,9 +7955,6 @@ class OnlineNavigator:
             follow_g = dict(self._follow_goal) if isinstance(self._follow_goal, dict) else None
         mem = self._mem
         mem_st = mem.status() if mem is not None else {}
-        world_id = mem_st.get("world_id") or mem_st.get("world_key")
-        world_key = mem_st.get("world_key") or world_id or "unknown"
-        session_id = mem_st.get("session_id")
         est = self._est()
         loc_ok = est.get("state") == "localized" and est.get("xy") is not None
         here = (float(est["xy"][0]), float(est["xy"][1])) if loc_ok else None
@@ -8513,273 +7978,16 @@ class OnlineNavigator:
                 f_choices = dict(self._frontier_choices)
                 z_choices = dict(self._zone_choices)
 
-        lp_grid = last_plan.get("grid") if isinstance(last_plan.get("grid"), dict) else {}
-        free_m2 = float(lp_grid.get("observed_free_m2") or 0.0)
-        free_bucket = int(round(free_m2 / 10.0) * 10)
-
-        _TAIL_STOPS = frozenset({"a", "an", "the", "and", "or", "with", "of", "in", "on", "to", "by", "at", "for", "from", "near", "along"})
-
-        def _clean_lbl(s: Any, max_len: int = 24, *, drop_tail_stop: bool = False) -> str:
-            raw = " ".join(str(s or "").strip().split())
-            clean = "".join(ch for ch in raw if 32 <= ord(ch) < 127).strip()
-            if len(clean) <= max_len:
-                return clean
-            cut = clean[:max_len]
-            if clean[max_len].isalnum() and " " in cut:
-                trimmed = cut.rsplit(" ", 1)[0].rstrip(",;:- ")
-                if len(trimmed) >= max(4, max_len // 3):
-                    cut = trimmed
-            cut = cut.rstrip(",;:- ")
-            if drop_tail_stop:
-                words = cut.split()
-                while len(words) > 2 and words[-1].rstrip(".,;:").lower() in _TAIL_STOPS:
-                    words.pop()
-                cut = " ".join(words).rstrip(",;:- ")
-            return cut.strip()
-
-        sm = self._semantic
-        ents: list[dict[str, Any]] = []
-        kf_sums_ctx: dict[int, str] = {}
-        if sm is not None:
-            try:
-                ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
-            except Exception:  # noqa: BLE001
-                ents = []
-            ks_fn = getattr(sm, "keyframe_summaries", None)
-            if callable(ks_fn):
-                try:
-                    kf_sums_ctx = dict(ks_fn() or {})
-                except Exception:  # noqa: BLE001
-                    kf_sums_ctx = {}
-
-        # ---- 慢变 static_text（不含相对当前位姿的距离/朝向，便于宿主守住 Prompt Cache）----
-        major_cnt = sum(1 for e in ents if e.get("tier") != "prop")
-        prop_cnt = len(ents) - major_cnt
-        ent_tag = f"entities={len(ents)}(major={major_cnt})" if prop_cnt > 0 else f"entities={len(ents)}"
-        z_ordered = sorted(
-            z_choices.values(),
-            key=lambda e: (0 if e.get("kind") == "origin" else 1, *_num_key(e)),
-        )[: max(1, int(zone_limit)) + 1]
-        z_static_parts: list[str] = []
-        scene_parts: list[str] = []
-        seen_scene: set[str] = set()
-        for z in z_ordered:
-            zid = "ORG" if z.get("kind") == "origin" else str(z.get("id") or "?")
-            z_rz_s = _clean_lbl(z.get("room_zone"), 22)
-            z_head = f"{zid}[{z_rz_s}]" if z_rz_s else zid
-            z_lms = [lb for lb in (_clean_lbl(x, 24) for x in (z.get("landmarks") or ())) if lb][:3]
-            if z_lms:
-                picked_lms: list[str] = []
-                for lb in z_lms:
-                    cand = ", ".join(picked_lms + [lb])
-                    if not picked_lms or len(cand) <= 54:
-                        picked_lms.append(lb)
-                    else:
-                        break
-                z_desc = ", ".join(picked_lms)
-            else:
-                near_raw = z.get("near")
-                near_base = re.sub(r"\s*\(\d+(?:\.\d+)?m\)\s*$", "", str(near_raw)).strip() if near_raw else ""
-                z_desc = (_clean_lbl(near_base, 24) if near_base else "") or ("start" if zid == "ORG" else "open")
-            z_static_parts.append(f"{z_head}({z_desc})")
-            z_sum_s = _clean_lbl(z.get("summary"), 78, drop_tail_stop=True)
-            if z_sum_s and z_sum_s.lower() not in seen_scene and len(scene_parts) < 2:
-                seen_scene.add(z_sum_s.lower())
-                scene_parts.append(f"{zid}: {z_sum_s}")
-        if not scene_parts and kf_sums_ctx:
-            latest_k = max(kf_sums_ctx)
-            latest_s = _clean_lbl(kf_sums_ctx.get(latest_k), 96, drop_tail_stop=True)
-            if latest_s:
-                scene_parts.append(latest_s)
-        _aff_pri = {"portal": 0, "mirror": 1, "door": 2, "screen": 3, "sit": 4, "interact": 5}
-        inter_cands = [
-            e for e in ents
-            if e.get("tier") != "prop" and isinstance(e.get("affordances"), (list, tuple)) and len(e["affordances"]) > 0
-        ]
-        inter_cands.sort(key=lambda e: (
-            min((_aff_pri.get(str(a), 9) for a in (e.get("affordances") or ())), default=9),
-            -len(e.get("kf_ids") or ()),
-            str(e.get("entity_id") or ""),
-        ))
-        interact_parts: list[str] = []
-        interact_items: list[dict[str, Any]] = []
-        for e in inter_cands[:8]:
-            lbl_i = _clean_lbl(e.get("label"), 20) or "?"
-            eid_i = str(e.get("entity_id") or "")
-            affs_i = [str(a) for a in (e.get("affordances") or ()) if str(a)][:2]
-            if affs_i:
-                interact_parts.append(f"{lbl_i}[{','.join(affs_i)}]({eid_i})")
-                interact_items.append({"id": eid_i, "label": lbl_i, "affordances": affs_i})
-        past_clean = sorted({lb for lb in (_clean_lbl(x, 24).lower() for x in past_labels) if lb})[:16]
-        static_lines = [
-            f"[MAP world={_clean_lbl(world_key, 32)} free~={free_bucket}m2 {ent_tag}]",
-        ]
-        if z_static_parts:
-            static_lines.append("ZONES: " + " | ".join(z_static_parts))
-        if interact_parts:
-            static_lines.append("INTERACT: " + " | ".join(interact_parts))
-        if scene_parts:
-            static_lines.append("SCENE: " + " | ".join(scene_parts))
-        if past_clean:
-            static_lines.append("PAST: " + ", ".join(past_clean))
-        static_text = "\n".join(static_lines)
-        static_rev = f"{zlib.crc32(static_text.encode('utf-8')) & 0xFFFFFFFF:08x}"
-
-        # ---- 快变 dynamic_text（每轮 user 消息附带）----
-        def _compass_of(rad: float | None) -> str:
-            if rad is None:
-                return "?"
-            deg = math.degrees(rad) % 360.0
-            names = ("E", "NE", "N", "NW", "W", "SW", "S", "SE")
-            return f"{names[int(math.floor((deg + 22.5) / 45.0)) % 8]}({int(round(math.degrees(rad)))}deg)"
-
-        mode_s = mode
-        if follow_g is not None and follow_g.get("state") not in ("arrived", "lost", "cancelled"):
-            mode_s = f"follow->{_clean_lbl(follow_g.get('tag'), 18)}({follow_g.get('state')})"
-        elif mode == "goto" and active_lm and active_lm.get("label"):
-            mode_s = f"goto->{_clean_lbl(active_lm.get('label'), 20)}"
-        pose_s = f"({here[0]:.1f},{here[1]:.1f}) facing={_compass_of(theta)}" if here is not None else "unlocalized"
-
-        zones_rel: list[dict[str, Any]] = []
-        closest_zone_s = ""
-        for z in z_ordered:
-            gx, gy = self._resolve_kf_anchor(z, kf_poses)
-            d_m = round(math.hypot(gx - here[0], gy - here[1]), 1) if here is not None else None
-            d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy)) if here is not None else (None, None)
-            zones_rel.append({
-                "id": z.get("id"), "kind": z.get("kind"),
-                "goal_xy_m": [round(gx, 2), round(gy, 2)],
-                "dist_m": d_m, "dir": d_lbl, "bearing_deg": b_deg,
-                "near": z.get("near"),
-                "room_zone": z.get("room_zone"),
-                "landmarks": list(z.get("landmarks") or ()),
-                "summary": z.get("summary"),
-            })
-        if zones_rel and here is not None:
-            cz = min((z for z in zones_rel if z["dist_m"] is not None), key=lambda z: z["dist_m"], default=None)
-            if cz is not None:
-                closest_zone_s = f" | near={cz['id']}({cz['dist_m']:.1f}m)"
-
-        dyn_lines = [f"[NOW] {mode_s} | pose={pose_s}{closest_zone_s} | free={free_m2:.1f}m2"]
-
-        near_items: list[dict[str, Any]] = []
-        near_props_omitted = 0
-        if here is not None and ents:
-            rad_n = max(1.0, min(30.0, float(near_m)))
-            scored_maj: list[tuple[float, dict[str, Any]]] = []
-            scored_prp: list[tuple[float, dict[str, Any]]] = []
-            for e in ents:
-                cw = e.get("center_map_world")
-                if not cw or len(cw) < 2:
-                    continue
-                d = math.hypot(float(cw[0]) - here[0], float(cw[1]) - here[1])
-                if d <= rad_n:
-                    if e.get("tier") != "prop":
-                        scored_maj.append((d, e))
-                    else:
-                        scored_prp.append((d, e))
-            scored_maj.sort(key=lambda it: (it[0], str(it[1].get("entity_id") or "")))
-            scored_prp.sort(key=lambda it: (it[0], str(it[1].get("entity_id") or "")))
-            lim_n = max(1, min(20, int(near_limit)))
-            chosen = scored_maj[:lim_n] if scored_maj else scored_prp[:lim_n]
-            near_props_omitted = len(scored_prp) if scored_maj else max(0, len(scored_prp) - len(chosen))
-            by_dir: dict[str, list[str]] = {}
-            for d, e in chosen:
-                cw = e["center_map_world"]
-                d_lbl, b_deg = self._bearing_label(here, theta, (float(cw[0]), float(cw[1])))
-                lbl = _clean_lbl(e.get("label"), 20) or "?"
-                eid = str(e.get("entity_id") or "")
-                near_items.append({
-                    "id": eid, "label": lbl, "tier": str(e.get("tier") or "major"),
-                    "dist_m": round(d, 1), "dir": d_lbl, "bearing_deg": b_deg,
-                })
-                by_dir.setdefault(d_lbl or "near", []).append(f"{lbl} {d:.1f}m({eid})")
-            if by_dir:
-                tail_p = f" (+{near_props_omitted} props)" if near_props_omitted > 0 else ""
-                dyn_lines.append(f"NEAR(<={rad_n:.0f}m): " + " | ".join(
-                    f"{sec} {', '.join(vs)}" for sec, vs in by_dir.items()
-                ) + tail_p)
-
-        if zones_rel and here is not None:
-            zr_parts = [
-                f"{'ORG' if z['kind'] == 'origin' else z['id']} {z['dist_m']:.1f}m {z['dir'] or ''}".strip()
-                for z in zones_rel if z["dist_m"] is not None
-            ]
-            if zr_parts:
-                dyn_lines.append("ZONES_REL: " + " | ".join(zr_parts))
-
-        frontiers_rel: list[dict[str, Any]] = []
-        f_ordered = sorted(f_choices.values(), key=_num_key)[: max(1, int(frontier_limit))]
-        for fr in f_ordered:
-            gx, gy = self._resolve_kf_anchor(fr, kf_poses)
-            d_m = round(math.hypot(gx - here[0], gy - here[1]), 1) if here is not None else fr.get("dist_m")
-            d_lbl, b_deg = self._bearing_label(here, theta, (gx, gy)) if here is not None else (fr.get("dir"), fr.get("bearing_deg"))
-            frontiers_rel.append({
-                "id": fr.get("id"), "goal_xy_m": [round(gx, 2), round(gy, 2)],
-                "dist_m": d_m, "dir": d_lbl, "bearing_deg": b_deg, "unk_m2": fr.get("unk_m2"),
-            })
-        if frontiers_rel and here is not None:
-            fr_parts = [
-                f"{f['id']} {f['dist_m']:.1f}m {f['dir'] or ''}(unk {f.get('unk_m2', 0)}m2)".strip()
-                for f in frontiers_rel if f["dist_m"] is not None
-            ]
-            if fr_parts:
-                dyn_lines.append("FRONTIERS: " + " | ".join(fr_parts))
-        elif mode == "done":
-            dyn_lines.append("FRONTIERS: none (explored)")
-
-        matched_lm: list[dict[str, Any]] = []
-        matched_kf: list[dict[str, Any]] = []
-        q_s = str(query or "").strip()
-        if q_s and sm is not None:
-            try:
-                hits = list(sm.query_landmark(q_s, ref_xy_world=here, include_neighbors=False, include_overhead=True) or ())
-                for e in hits[:3]:
-                    cw = e.get("center_map_world") or []
-                    d_m = None
-                    d_lbl = None
-                    if here is not None and len(cw) >= 2:
-                        d_m = round(math.hypot(float(cw[0]) - here[0], float(cw[1]) - here[1]), 1)
-                        d_lbl, _ = self._bearing_label(here, theta, (float(cw[0]), float(cw[1])))
-                    matched_lm.append({
-                        "id": e.get("entity_id"), "label": _clean_lbl(e.get("label"), 24),
-                        "tier": str(e.get("tier") or "major"),
-                        "affordances": list(e.get("affordances") or ()),
-                        "note": _clean_lbl(e.get("note"), 48) or None,
-                        "dist_m": d_m, "dir": d_lbl, "best_kf": e.get("best_kf_id"),
-                    })
-                rc = self.recall_keyframes(query=q_s, limit=3)
-                matched_kf = list(rc.get("keyframes") or ())
-            except Exception:  # noqa: BLE001
-                pass
-        if matched_lm:
-            dyn_lines.append(f"MATCH({_clean_lbl(q_s, 18)}): " + " | ".join(
-                f"{m['label']}({m['id']}) {m['dist_m']}m {m['dir'] or ''}".strip() for m in matched_lm
-            ))
-
-        dynamic_text = "\n".join(dyn_lines)
-        return {
-            "available": bool(ng is not None and loc_ok),
-            "running": bool(self.running),
-            "mode": mode,
-            "world": world_id,
-            "world_key": world_key,
-            "session": session_id,
-            "static_rev": static_rev,
-            "static_text": static_text,
-            "dynamic_text": dynamic_text,
-            "text": f"{static_text}\n{dynamic_text}",
-            "pose": None if here is None else {"xy_m": [round(here[0], 2), round(here[1], 2)],
-                                               "theta_rad": None if theta is None else round(theta, 3)},
-            "observed_free_m2": round(free_m2, 1),
-            "near_landmarks": near_items,
-            "near_props_omitted": near_props_omitted,
-            "interactive_landmarks": interact_items,
-            "zones": zones_rel,
-            "frontiers": frontiers_rel,
-            "matched_landmarks": matched_lm,
-            "matched_keyframes": matched_kf,
-        }
+        snapshot = nav_spatial.SpatialSnapshot(
+            poses=kf_poses, frontiers=f_choices, zones=z_choices, here=here,
+            memory_status=mem_st, semantic=self._semantic,
+        )
+        return nav_spatial.build_context(
+            snapshot, mode=mode, last_plan=last_plan, active_lm=active_lm, follow_g=follow_g,
+            theta=theta, available=ng is not None and loc_ok, running=bool(self.running),
+            recall=self.recall_keyframes, query=query, near_m=near_m, near_limit=near_limit,
+            zone_limit=zone_limit, frontier_limit=frontier_limit, past_labels=past_labels,
+        )
 
     # ---- 外部控制头（VLA 头 A）的输入口 ----
     def policy_frame(self) -> tuple[np.ndarray, float] | None:
@@ -10160,187 +9368,21 @@ class OnlineNavigator:
 
     # ---- 覆盖可视化（纯显示）----
     def _update_coverage(self, res: dict[str, Any]) -> None:
-        """建图线程内（apply 之后、_nav_lock 之外）算覆盖伴生快照：粗格分类 + 走过 hull + 诚实指标。
-
-        分类规则（粗格，0.30 m 追踪格）：occ=黑（障碍叠加）；hull 内 total==0 = 信息洞·未观测（亮紫红）；
-        total>0 且 near==0 = 信息洞·只远看（橙）；0<near<cov_sparse_pts = 融合洞提示（黄）；
-        near≥cov_sparse_pts = 高质量（绿）；hull 外未观测 = 深灰（不算洞，不把没走过的世界报成欠账）。
-        纯显示：这里出任何异常只记进快照，不许拖垮建图线程。"""
-        t0 = time.perf_counter()
+        """在建图线程锁外生成覆盖快照。仅完整结果可见，显示故障不阻断导航。"""
         try:
-            cc = self.mapper.coverage_counts()
-            ng = res["ng"]
-            if cc is None:
-                return
-            c = self.cfg
-            g = ng.grid                       # 行 0 = +y 最大（显示布局）
-            h, w = g.shape
-            m = ng.meta
-            res_m, s = m.resolution_m, m.world_scale
-            f = max(1, int(round(c.cov_coarse_m / res_m)))
-            Hc, Wc = -(-h // f), -(-w // f)
-            # 累加器布局 → 主格布局窗口裁剪（与 rasterize 同一套对齐；主格行 0 = min y）。
-            near = np.zeros((h, w))
-            far = np.zeros((h, w))
-            (x0, y0), (Ha, Wa) = cc["lo"], cc["near"].shape
-            lx, ly = int(round(m.origin_xy_m[0] / res_m)), int(round(m.origin_xy_m[1] / res_m))
-            ox0, oy0 = max(lx, x0), max(ly, y0)
-            ox1, oy1 = min(lx + w, x0 + Wa), min(ly + h, y0 + Ha)
-            if ox1 > ox0 and oy1 > oy0:
-                near[oy0 - ly:oy1 - ly, ox0 - lx:ox1 - lx] = cc["near"][oy0 - y0:oy1 - y0, ox0 - x0:ox1 - x0]
-                far[oy0 - ly:oy1 - ly, ox0 - lx:ox1 - lx] = cc["far"][oy0 - y0:oy1 - y0, ox0 - x0:ox1 - x0]
-
-            def pool(a: np.ndarray) -> np.ndarray:
-                # 细格 → 粗格求和池化（观测是加性量）；补零到 f 的倍数。
-                pad_h, pad_w = Hc * f - h, Wc * f - w
-                if pad_h or pad_w:
-                    a = np.pad(a, ((0, pad_h), (0, pad_w)))
-                return a.reshape(Hc, f, Wc, f).sum(axis=(1, 3))
-
-            # 转到显示布局（行 0 = +y 最大），与 g 一致。
-            near_c, far_c = pool(near)[::-1], pool(far)[::-1]
-            occ_c = pool((g[::-1] == OCC).astype(np.float64))[::-1] > 0.5
-            # hull = 走过折线（OSC 门控，walked() 按 _ver 缓存）按 cov_hull_m 半径膨胀的粗格掩码。
-            cw = c.cov_coarse_m * s           # 粗格世界米
-            ox, oy = m.origin_xy_m[0], m.origin_xy_m[1]
-            cov_polys: list[np.ndarray] = []
-            for poly in self.mapper.walked():
-                p = np.asarray(poly, float)
-                if p.ndim != 2 or len(p) < 2 or p.shape[1] < 2:
-                    continue
-                cols = np.floor((p[:, 0] / s - ox) / c.cov_coarse_m).astype(np.int32)
-                rows = (Hc - 1 - np.floor((p[:, 1] / s - oy) / c.cov_coarse_m).astype(np.int32))
-                cov_polys.append(np.column_stack((cols, rows)).reshape(-1, 1, 2))
-            hull = np.zeros((Hc, Wc), np.uint8)
-            thick = max(1, int(round(2 * c.cov_hull_m / cw)))
-            if cov_polys:
-                cv2.polylines(hull, cov_polys, False, 1, thick)
-            hullb = hull > 0
-            total_c = near_c + far_c
-            cls = np.zeros((Hc, Wc), np.uint8)
-            cls[total_c > 0] = 1                                  # 只远看
-            cls[(near_c > 0) & (near_c < c.cov_sparse_pts)] = 2   # 近看但稀
-            cls[near_c >= c.cov_sparse_pts] = 3                   # 高质量
-            cls[(total_c == 0) & hullb] = 4                       # 信息洞·未观测
-            hull_cells = int(hullb.sum())
-            observed_cells = int((hullb & (total_c > 0)).sum())
-            coverage_ratio = observed_cells / hull_cells if hull_cells else 0.0
-            near_ratio = float((hullb & (near_c > 0)).sum()) / hull_cells if hull_cells else 0.0
-            # frontier 边界（细格、模式无关）：观测 free 紧挨 unknown。
-            touch = cv2.dilate((g == UNK).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-            frontier_cells = int(((g == FREE) & touch).sum())
-            self._cov_hist.append({
-                "t_s": round(self._clock() - (self._started_at if self._started_at is not None else self._clock()), 1),
-                "coverage_ratio": round(coverage_ratio, 3), "near_ratio": round(near_ratio, 3),
-                "frontier_cells": frontier_cells})
-            img = np.full((Hc, Wc, 3), 60, np.uint8)              # hull 外未观测 = 深灰
-            for v, col in ((1, (0, 140, 255)), (2, (0, 215, 255)), (3, (60, 180, 75)), (4, (255, 0, 255))):
-                img[cls == v] = col
-            img[occ_c] = (0, 0, 0)
-            # 走过中心线（浅蓝）+ 当前位姿（红）+ 目标（绿），与 grid_view 同色约定。
-            if cov_polys:
-                cv2.polylines(img, cov_polys, False, (255, 190, 120), 1)
-            est = self._est()
-            if est.get("state") == "localized":
-                cc_r, cc_c = self._world_to_cov_cell(est["xy"], m, c.cov_coarse_m, Hc)
-                cv2.circle(img, (cc_c, cc_r), 2, (0, 0, 255), -1)
-            goal = self.session.goal_xy()
-            if goal is not None:
-                gg_r, gg_c = self._world_to_cov_cell(goal, m, c.cov_coarse_m, Hc)
-                cv2.circle(img, (gg_c, gg_r), 2, (0, 200, 0), -1)
-            self._cov = {
-                "available": True, "seq": self._map_updates,
-                "metrics": {
-                    "hull_cells": hull_cells, "observed_cells": observed_cells,
-                    "coverage_ratio": round(coverage_ratio, 3), "near_ratio": round(near_ratio, 3),
-                    "hull_m2": round(hull_cells * cw * cw, 1), "observed_m2": round(observed_cells * cw * cw, 1),
-                    "hole_cells": int((hullb & (total_c == 0)).sum()),
-                    "far_only_cells": int((hullb & (total_c > 0) & (near_c == 0)).sum()),
-                    "frontier_cells": frontier_cells,
-                    "frontier_goals": res["info"].get("frontiers"),
-                    "keyframes": self._keyframes, "map_updates": self._map_updates,
-                    "near_m": float(cc["cov_near_m"]), "coarse_m": float(c.cov_coarse_m),
-                    "cov_ms": round((time.perf_counter() - t0) * 1000.0, 2)},
-                "grid": {"rows": int(Hc), "cols": int(Wc),
-                         "origin_xy_track_m": [float(m.origin_xy_m[0]), float(m.origin_xy_m[1])],
-                         "resolution_track_m": float(c.cov_coarse_m), "world_scale": float(s),
-                         "frame": "nav_map_xy_world_m"},
-                "trend": list(self._cov_hist),
-                "img": img}
+            cov = nav_map_snapshot.build_coverage(
+                self.mapper, res, self.cfg, history=self._cov_hist, map_updates=self._map_updates,
+                keyframes=self._keyframes, started_at=self._started_at, clock=self._clock,
+                estimate=self._est, goal_xy=self.session.goal_xy,
+            )
+            if cov is not None:
+                self._cov = cov
         except Exception as exc:  # noqa: BLE001 - 显示功能不出现在建图线程的错误里
             self._cov = {"available": False, "seq": self._map_updates,
                          "error": f"{type(exc).__name__}: {exc}"}
 
-    @staticmethod
-    def _world_to_cov_cell(xy_world: Sequence[float], meta: Any, coarse_m: float,
-                           rows: int) -> tuple[int, int]:
-        x = xy_world[0] / meta.world_scale - meta.origin_xy_m[0]
-        y = xy_world[1] / meta.world_scale - meta.origin_xy_m[1]
-        return rows - 1 - int(math.floor(y / coarse_m)), int(math.floor(x / coarse_m))
-
     def _snapshot_height_layers(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """建图线程内（compute 之后、_nav_lock 之外）构建不可变高度分带/表面层快照。
-
-        HTTP 侧（``status`` / ``grid_view``）仅读发布后的快照引用，绝不碰活 ``mapper``。
-        """
-        mcfg = getattr(self.mapper, "cfg", None)
-        if not getattr(mcfg, "hi_bands", False):
-            return None, None
-        obst_top_m = float(mcfg.obst_top_m)
-        hi_band_top_m = float(mcfg.hi_band_top_m)
-        bc = self.mapper.band_counts()
-        edges: tuple[float, ...] = ()
-        band_snap: dict[str, Any] | None = None
-        if bc is not None:
-            edges = tuple(float(v) for v in bc["edges_m"])
-            bands: dict[str, dict[str, int]] = {}
-            for name in ("below", "lo", "mid", "hi"):
-                a = bc[name]
-                bands[name] = {"cells": int((a > 0.5).sum()), "points": int(a.sum())}
-            band_snap = {
-                "edges_m": list(edges),
-                "res_m": float(bc["res_m"]),
-                "bands": bands,
-                "obst_top_m": obst_top_m,
-            }
-        surface_entry: dict[str, np.ndarray] | None = None
-        sc_fn = getattr(self.mapper, "surface_counts", None)
-        cut_fn = getattr(self.mapper, "_cut_acc", None)
-        if callable(sc_fn) and callable(cut_fn):
-            sc = sc_fn()
-            if sc is not None:
-                # 仅裁 n / sum_h 并算 mean_h，跳过 surface_grid 多余的 sum_h2 与 sd_h sqrt 及额外拷贝。
-                n = cut_fn(sc["n"])
-                sum_h = cut_fn(sc["sum_h"])
-                nz = n > 0.5
-                mean_h = np.where(nz, sum_h / np.where(nz, n, 1.0), np.nan)
-                mean_h.setflags(write=False)
-                n.setflags(write=False)
-                surface_entry = {"mean_h": mean_h, "n": n}
-        else:
-            sg = self.mapper.surface_grid()
-            if sg is not None:
-                mean_h = np.array(sg["mean_h"], copy=True)
-                n = np.array(sg["n"], copy=True)
-                mean_h.setflags(write=False)
-                n.setflags(write=False)
-                surface_entry = {"mean_h": mean_h, "n": n}
-        bg = self.mapper.band_grid()
-        bands_arr: np.ndarray | None = None
-        if bg is not None:
-            if isinstance(bg, np.ndarray):
-                bands_arr = bg if (bg.base is None and bg.flags.writeable) else bg.copy()
-            else:
-                bands_arr = np.stack(bg)
-            bands_arr.setflags(write=False)
-        layer_snap = {
-            "surface": surface_entry,
-            "bands": bands_arr,
-            "edges_m": edges,
-            "hi_band_top_m": hi_band_top_m,
-            "obst_top_m": obst_top_m,
-        }
-        return band_snap, layer_snap
+        return nav_map_snapshot.snapshot_height_layers(self.mapper)
 
     def _band_summary(self) -> dict[str, Any] | None:
         """高度分带的**摘要**（仅读建图线程发布的快照，不碰活 ``mapper``）。
@@ -10359,301 +9401,8 @@ class OnlineNavigator:
         }
 
     def coverage_view(self) -> dict[str, Any] | None:
-        """覆盖快照（HTTP 线程只读 mapping 线程产出的整 dict 引用）；PNG 按快照代数惰性编码缓存。"""
-        cov = self._cov
-        if cov is None:
-            return None
-        out = {k: v for k, v in cov.items() if k != "img"}
-        img = cov.get("img")
-        if isinstance(img, np.ndarray):
-            seq = cov["seq"]
-            if self._cov_png is None or self._cov_png[0] != seq:
-                ok, buf = cv2.imencode(".png", img)
-                png = base64.b64encode(buf.tobytes()).decode("ascii") if ok else None
-                self._cov_png = (seq, png)
-            out["grid"]["png_base64"] = self._cov_png[1]
-        return out
-
-    @staticmethod
-    def _grid_ahead_clear_of_occ(
-        ng: Any,
-        cur_xy: tuple[float, float],
-        theta: float,
-        dists: tuple[float, ...] = (0.25, 0.45, 0.65, 0.85),
-        lats: tuple[float, ...] = (-0.22, 0.0, 0.22),
-    ) -> bool:
-        """检查 ``cur_xy`` 沿 ``theta`` 前方矩形走廊内已建栅格是否无 ``OCC``（无栅格时保守返回 ``False``）。"""
-        if ng is None or not hasattr(ng, "grid") or not hasattr(ng, "to_cell") or not hasattr(ng, "inside"):
-            return False
-        g = ng.grid
-        fx, fy = math.cos(theta), math.sin(theta)
-        rx, ry = -fy, fx
-        for d in dists:
-            for lat in lats:
-                rc = ng.to_cell((float(cur_xy[0]) + fx * d + rx * lat,
-                                 float(cur_xy[1]) + fy * d + ry * lat))
-                if ng.inside(rc) and int(g[rc[0], rc[1]]) == OCC:
-                    return False
-        return True
-
-    @staticmethod
-    def _grid_escape_heading(
-        ng: Any,
-        cur_xy: tuple[float, float],
-        max_search_m: float = 2.5,
-    ) -> tuple[float, float] | None:
-        """返回从 ``cur_xy`` 指向最近可走 ``center`` 格的 ``(yaw_rad, dist_m)``；超出半径返回 ``None``。"""
-        if ng is None or not hasattr(ng, "snap_to_center") or not hasattr(ng, "to_world"):
-            return None
-        sn = ng.snap_to_center(cur_xy, max_search_m)
-        if sn is None:
-            return None
-        wx, wy = ng.to_world(sn[0])
-        dx, dy = float(wx) - float(cur_xy[0]), float(wy) - float(cur_xy[1])
-        dist = math.hypot(dx, dy)
-        if dist <= 0.05:
-            return None
-        return math.atan2(dy, dx), dist
-
-    @staticmethod
-    def _grid_ahead_safe_for_escape(ng: Any, cur_xy: tuple[float, float], theta: float) -> bool:
-        """``start_obstacle / start_too_narrow`` 脱困门控：允许从已身处 ``OCC`` 边缘向外走出，但必须朝向 ``FREE`` 且更靠近 ``center``。"""
-        if ng is None or not hasattr(ng, "grid") or not hasattr(ng, "to_cell") or not hasattr(ng, "inside"):
-            return False
-        g = ng.grid
-        fx, fy = math.cos(theta), math.sin(theta)
-        rx, ry = -fy, fx
-        seen_free = False
-        free_cnt = 0
-        for d in (0.35, 0.65, 0.95, 1.25):
-            row_occ = False
-            for lat in (-0.18, 0.0, 0.18):
-                rc = ng.to_cell((float(cur_xy[0]) + fx * d + rx * lat,
-                                 float(cur_xy[1]) + fy * d + ry * lat))
-                if not ng.inside(rc):
-                    continue
-                v = int(g[rc[0], rc[1]])
-                if v == OCC:
-                    row_occ = True
-                elif v == FREE and lat == 0.0:
-                    free_cnt += 1
-            if seen_free and row_occ:
-                return False
-            if not row_occ and free_cnt > 0:
-                seen_free = True
-        if not seen_free:
-            return False
-        if hasattr(ng, "snap_to_center"):
-            sn_now = ng.snap_to_center(cur_xy, 2.5)
-            if sn_now is not None:
-                step_xy = (float(cur_xy[0]) + fx * 0.45, float(cur_xy[1]) + fy * 0.45)
-                sn_next = ng.snap_to_center(step_xy, 2.5)
-                if sn_next is None or float(sn_next[1]) >= float(sn_now[1]) - 0.10:
-                    return False
-        return True
-
-    @staticmethod
-    def _cold_start_grid_floor_ahead(ng: Any, cur_xy: tuple[float, float], theta: float) -> bool:
-        """纯色/发光无纹理出生点（如平滑蓝色光板）的保守脱盲回退：
-
-        当双目因缺纹理凑不够 ``forward_floor_safe`` 的 80 个近距平地点、但 ``drop_n == 0`` 且无障碍时，
-        仅当已建三态栅格在正前方 ``1.0–3.0 m × ±0.2 m`` 内无任何 ``OCC``，且在盲区外
-        ``1.8–3.0 m`` 已观测到足够多 ``FREE`` 地面（``>= 4/12`` 且 ``>= 2`` 落在 ``>= 2.2 m``）才放行。
-        真悬崖/虚空/浅池外侧为 ``UNK`` 或有下陷点，仍严格返回 ``False``。
-        """
-        if ng is None or not hasattr(ng, "grid") or not hasattr(ng, "to_cell"):
-            return False
-        g = ng.grid
-        fx, fy = math.cos(theta), math.sin(theta)
-        rx, ry = -fy, fx
-        free_n = 0
-        far_free_n = 0
-        for d in (1.0, 1.4, 1.8, 2.2, 2.6, 3.0):
-            for lat in (-0.2, 0.0, 0.2):
-                wx = float(cur_xy[0]) + fx * d + rx * lat
-                wy = float(cur_xy[1]) + fy * d + ry * lat
-                rc = ng.to_cell((wx, wy))
-                if not ng.inside(rc):
-                    continue
-                v = int(g[rc[0], rc[1]])
-                if v == OCC:
-                    return False
-                if d >= 1.8 and v == FREE:
-                    free_n += 1
-                    if d >= 2.2:
-                        far_free_n += 1
-        return free_n >= 4 and far_free_n >= 2
-
-    def _render_annotated_grid(
-        self,
-        base_bgr: np.ndarray,
-        ng: Any,
-        est: dict[str, Any],
-        contract: Any,
-        goal: tuple[float, float] | None,
-        walked_snap: tuple[np.ndarray, ...],
-        frontiers_list: list[dict[str, Any]],
-        rev: int,
-        zones_list: Sequence[dict[str, Any]] = (),
-    ) -> tuple[np.ndarray, int]:
-        """在 2D 栅格底图上放大并叠加多模态 LLM 可读标注（2 m 格网、朝向箭头、轨迹、地标、F1..Fk 前沿）。"""
-        H, W = base_bgr.shape[:2]
-        scale = max(2, min(4, int(math.ceil(720.0 / max(H, W, 1)))))
-        up = cv2.resize(base_bgr, (W * scale, H * scale), interpolation=cv2.INTER_NEAREST)
-        pad_t, pad_b, pad_l, pad_r = 24, 26, 44, 16
-        canvas = np.full((H * scale + pad_t + pad_b, W * scale + pad_l + pad_r, 3), (36, 36, 40), np.uint8)
-        canvas[pad_t:pad_t + H * scale, pad_l:pad_l + W * scale] = up
-        cH, cW = canvas.shape[:2]
-
-        m = ng.meta
-        cw = max(float(m.cell_world_m), 1e-6)
-        ox_w = float(m.origin_xy_m[0]) * float(m.world_scale)
-        oy_w = float(m.origin_xy_m[1]) * float(m.world_scale)
-
-        def w2px(wx: float, wy: float) -> tuple[int, int]:
-            cf = (wx - ox_w) / cw
-            rf = H - (wy - oy_w) / cw
-            return pad_l + int(round(cf * scale)), pad_t + int(round(rf * scale))
-
-        # 2 m 世界米格网线（半透明）+ 边缘刻度
-        overlay = canvas.copy()
-        x_lo, x_hi = ox_w, ox_w + W * cw
-        y_lo, y_hi = oy_w, oy_w + H * cw
-        step_m = 2.0
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        gx0 = math.ceil(x_lo / step_m) * step_m
-        gx = gx0
-        while gx <= x_hi + 1e-6:
-            px, _ = w2px(gx, y_lo)
-            if pad_l <= px <= pad_l + W * scale:
-                cv2.line(overlay, (px, pad_t), (px, pad_t + H * scale), (125, 130, 140), 1)
-                if int(round(gx)) % 4 == 0 or (x_hi - x_lo) <= 16.0:
-                    cv2.putText(canvas, f"{int(round(gx))}", (max(2, px - 10), pad_t - 6),
-                                font, 0.36, (210, 210, 215), 1, cv2.LINE_AA)
-            gx += step_m
-        gy = math.ceil(y_lo / step_m) * step_m
-        while gy <= y_hi + 1e-6:
-            _, py = w2px(x_lo, gy)
-            if pad_t <= py <= pad_t + H * scale:
-                cv2.line(overlay, (pad_l, py), (pad_l + W * scale, py), (125, 130, 140), 1)
-                if int(round(gy)) % 4 == 0 or (y_hi - y_lo) <= 16.0:
-                    cv2.putText(canvas, f"{int(round(gy))}", (4, min(cH - pad_b, py + 4)),
-                                font, 0.36, (210, 210, 215), 1, cv2.LINE_AA)
-            gy += step_m
-        cv2.addWeighted(overlay, 0.30, canvas, 0.70, 0.0, canvas)
-        cv2.rectangle(canvas, (pad_l, pad_t), (pad_l + W * scale - 1, pad_t + H * scale - 1), (110, 110, 120), 1)
-
-        # 走过轨迹（青色）与当前 A* 路径（亮蓝橙）
-        for poly in walked_snap:
-            if poly.ndim == 2 and len(poly) >= 2:
-                pts = np.array([w2px(float(p[0]), float(p[1])) for p in poly], np.int32)
-                cv2.polylines(canvas, [pts.reshape(-1, 1, 2)], False, (220, 175, 60), 2, cv2.LINE_AA)
-        if contract is not None and contract.accepted and len(contract.waypoints_xy_m) >= 2:
-            pts = np.array([w2px(float(p[0]), float(p[1])) for p in contract.waypoints_xy_m], np.int32)
-            cv2.polylines(canvas, [pts.reshape(-1, 1, 2)], False, (255, 130, 0), 2, cv2.LINE_AA)
-
-        placed: list[tuple[int, int, int, int]] = []
-
-        def _overlaps(box: tuple[int, int, int, int]) -> bool:
-            x0, y0, x1, y1 = box
-            return any(not (x1 < bx0 or x0 > bx1 or y1 < by0 or y0 > by1) for bx0, by0, bx1, by1 in placed)
-
-        def _draw_pill(cx: int, cy: int, text: str, bg: tuple[int, int, int],
-                       fg: tuple[int, int, int] = (255, 255, 255), fscale: float = 0.42,
-                       thick: int = 1, force: bool = False) -> bool:
-            (tw, th), _ = cv2.getTextSize(text, font, fscale, thick)
-            bx0 = max(pad_l + 1, min(cW - pad_r - tw - 7, cx - tw // 2 - 3))
-            by0 = max(pad_t + 1, min(cH - pad_b - th - 7, cy - th // 2 - 3))
-            box = (bx0, by0, bx0 + tw + 6, by0 + th + 6)
-            if not force and _overlaps(box):
-                return False
-            cv2.rectangle(canvas, (box[0], box[1]), (box[2], box[3]), bg, -1)
-            cv2.rectangle(canvas, (box[0], box[1]), (box[2], box[3]), (245, 245, 245), 1)
-            cv2.putText(canvas, text, (bx0 + 3, by0 + th + 2), font, fscale, fg, thick, cv2.LINE_AA)
-            placed.append(box)
-            return True
-
-        # 编号大前沿 F1..Fk（最高优先级，强制绘制避免被地标遮挡）
-        for fr in frontiers_list:
-            px, py = w2px(float(fr["goal_xy_m"][0]), float(fr["goal_xy_m"][1]))
-            cv2.circle(canvas, (px, py), 7, (0, 120, 255), -1, cv2.LINE_AA)
-            cv2.circle(canvas, (px, py), 7, (255, 255, 255), 1, cv2.LINE_AA)
-            _draw_pill(px, py - 16, str(fr["id"]), (0, 95, 220), (255, 255, 255), fscale=0.50, thick=1, force=True)
-
-        # 出生点 ORG 与已探空旷区中心 Z1..Zk（菱形标记；优先四向避重，绝不遮挡 F1..Fk）
-        for zn in zones_list:
-            px, py = w2px(float(zn["goal_xy_m"][0]), float(zn["goal_xy_m"][1]))
-            is_org = zn.get("kind") == "origin"
-            diam = np.array([[px, py - 7], [px + 7, py], [px, py + 7], [px - 7, py]], np.int32)
-            fill = (180, 60, 180) if is_org else (150, 145, 20)
-            cv2.fillPoly(canvas, [diam], fill, cv2.LINE_AA)
-            cv2.polylines(canvas, [diam], True, (255, 255, 255), 1, cv2.LINE_AA)
-            tag = "ORG" if is_org else str(zn["id"])
-            for ox_p, oy_p in ((0, 16), (0, -16), (26, 0), (-26, 0)):
-                if _draw_pill(px + ox_p, py + oy_p, tag, fill, (255, 255, 255), fscale=0.44, thick=1, force=False):
-                    break
-            else:
-                if is_org:
-                    _draw_pill(px, py - 16, tag, fill, (255, 255, 255), fscale=0.44, thick=1, force=True)
-
-        # Top 16 地面语义地标（带标签避重）
-        sm = self._semantic
-        if sm is not None:
-            try:
-                ents = list(sm.list_landmarks(include_neighbors=False, include_overhead=False) or ())
-                ents.sort(key=lambda e: (0 if e.get("tier") != "prop" else 1, -len(e.get("kf_ids") or ()), str(e.get("entity_id") or "")))
-                for e in ents[:16]:
-                    fp = e.get("footprint_map_world")
-                    if isinstance(fp, (list, tuple)) and len(fp) >= 3:
-                        fpts = np.array([w2px(float(p[0]), float(p[1])) for p in fp], np.int32)
-                        cv2.polylines(canvas, [fpts.reshape(-1, 1, 2)], True, (70, 165, 230), 1, cv2.LINE_AA)
-                    cw_pt = e.get("center_map_world")
-                    if not cw_pt or len(cw_pt) < 2:
-                        continue
-                    lx, ly = w2px(float(cw_pt[0]), float(cw_pt[1]))
-                    raw_lbl = str(e.get("label") or "")
-                    lbl = "".join(ch for ch in raw_lbl if 32 <= ord(ch) < 127).strip()[:22]
-                    if lbl:
-                        _draw_pill(lx, ly, lbl, (55, 70, 85), (235, 240, 245), fscale=0.40, thick=1, force=False)
-            except Exception:  # noqa: BLE001
-                pass
-
-        # 当前目标（绿点）与机器人位姿 + 朝向箭头（红点 + 黄箭头）
-        if goal is not None:
-            px, py = w2px(float(goal[0]), float(goal[1]))
-            cv2.circle(canvas, (px, py), 6, (0, 210, 0), -1, cv2.LINE_AA)
-            cv2.circle(canvas, (px, py), 6, (255, 255, 255), 1, cv2.LINE_AA)
-        if est.get("state") == "localized" and est.get("xy") is not None:
-            rx, ry = w2px(float(est["xy"][0]), float(est["xy"][1]))
-            th_raw = est.get("theta")
-            if th_raw is not None and math.isfinite(float(th_raw)):
-                th = float(th_raw)
-                ax = rx + int(round(math.cos(th) * 26.0))
-                ay = ry - int(round(math.sin(th) * 26.0))
-                cv2.arrowedLine(canvas, (rx, ry), (ax, ay), (20, 20, 20), 4, cv2.LINE_AA, tipLength=0.35)
-                cv2.arrowedLine(canvas, (rx, ry), (ax, ay), (0, 210, 255), 2, cv2.LINE_AA, tipLength=0.35)
-            cv2.circle(canvas, (rx, ry), 7, (0, 0, 235), -1, cv2.LINE_AA)
-            cv2.circle(canvas, (rx, ry), 7, (255, 255, 255), 2, cv2.LINE_AA)
-
-        # 底部图例（含方向与单位说明，避免与顶部 x 刻度重叠；窄竖图按画布宽缩字号并按实测字宽微调防裁切）
-        legend = f"Red+Arrow=You  Green=Goal  F1..Fk=Frontiers(rev {rev})  ORG/Z1..Zk=Zones  Cyan=Walked  Grid=2m  |  N(+y) E(+x) unit:m"
-        avail_w = max(40, cW - 16)
-
-        def _fit_legend(txt: str) -> tuple[float, int]:
-            (w0, _), _ = cv2.getTextSize(txt, font, 0.39, 1)
-            sc = 0.39 if w0 <= avail_w else max(0.24, 0.39 * avail_w / max(w0, 1))
-            wt = cv2.getTextSize(txt, font, sc, 1)[0][0]
-            while sc > 0.24 and wt > avail_w:
-                sc = max(0.24, round(sc - 0.01, 3))
-                wt = cv2.getTextSize(txt, font, sc, 1)[0][0]
-            return sc, wt
-
-        lscale, ltw = _fit_legend(legend)
-        if ltw > avail_w:
-            legend = f"Red=You Green=Goal F#=Frontier(r{rev}) ORG/Z#=Zone Grid=2m N(+y) E(+x) m"
-            lscale, _ = _fit_legend(legend)
-        cv2.putText(canvas, legend, (8, cH - 8), font, lscale, (225, 230, 235), 1, cv2.LINE_AA)
-        return canvas, scale
+        """按图像惰性编码，只在响应副本中添加 PNG。"""
+        return self._cov_png.view(self._cov)
 
     def grid_view(self, layer: str = "tristate", annotate: bool = False) -> dict[str, Any] | None:
         """当前栅格的 base64 PNG（一格一像素，第 0 行 = 北/+y 最大）+ 像素↔导航系世界米的换算。
@@ -10675,32 +9424,14 @@ class OnlineNavigator:
             ng = self.session.ng
             if ng is None:
                 return None
-            g = ng.grid
-            if layer == "tristate":
-                img = np.full(g.shape + (3,), 90, np.uint8)
-                img[g == FREE] = (170, 170, 170)
-                img[g == OCC] = (0, 0, 0)
-                img[ng.center] = (255, 255, 255)
-                ramp: dict[str, Any] = {}
-            elif layer == "prior":
-                img, ramp = self._prior_layer(ng, g)
-            elif layer == "surface":
-                img, ramp = self._surface_layer(ng, g)
-            elif layer == "bands":
-                img, ramp = self._band_layer(ng, g)
-            elif layer == "clearance":
-                img, ramp = _ramp_layer(ng.clearance, float(np.nanmax(ng.clearance) or 0.0),
-                                        lambda v: np.isfinite(v), 0.0, 1.0, "m")
-                img[~ng.center] = (90, 90, 90)
-            else:
-                raise ValueError(f"layer 只能是 {_GRID_LAYERS}，收到 {layer!r}")
+            if layer in ("surface", "bands"):
+                self._layer_view_at = self._clock()
+            img, ramp = render_grid_layer(ng, layer, prior=self._prior, layer_snap=self._layer_snap)
             contract = self.session.contract
             goal = self.session.goal_xy()
             walked_snap = self._walked_snap if annotate else ()
         est = self._est()
-        frontiers_list: list[dict[str, Any]] | None = None
-        f_rev: int | None = None
-        ann_scale: int | None = None
+        annotations = None
         if annotate:
             if est.get("state") == "localized" and est.get("xy") is not None:
                 here_xy = (float(est["xy"][0]), float(est["xy"][1]))
@@ -10718,176 +9449,8 @@ class OnlineNavigator:
             else:
                 frontiers_list, f_rev = [], self._frontier_rev
                 zones_list, z_rev = [], self._zone_rev
-            img, ann_scale = self._render_annotated_grid(
-                img, ng, est, contract, goal, walked_snap, frontiers_list, f_rev, zones_list=zones_list,
-            )
-        else:
-            if contract is not None and contract.accepted and len(contract.waypoints_xy_m) >= 2:
-                pts = np.array([ng.to_cell(p)[::-1] for p in contract.waypoints_xy_m], np.int32)
-                cv2.polylines(img, [pts.reshape(-1, 1, 2)], False, (255, 120, 0), 1)
-            if goal is not None:
-                r, cc = ng.to_cell(goal)
-                cv2.circle(img, (cc, r), 2, (0, 200, 0), -1)
-            if est.get("state") == "localized":
-                r, cc = ng.to_cell(est["xy"])
-                cv2.circle(img, (cc, r), 2, (0, 0, 255), -1)
-        ok, buf = cv2.imencode(".png", img)
-        if not ok:
-            return None
-        m = ng.meta
-        out_view: dict[str, Any] = {
-            "png_base64": base64.b64encode(buf.tobytes()).decode("ascii"),
-            "rows": int(g.shape[0]), "cols": int(g.shape[1]),
-            "layer": layer, "ramp": ramp,
-            # 列 c、行 r 的格中心：x = (ox + (c+0.5)·res)·s，y = (oy + (rows−1−r+0.5)·res)·s
-            "origin_xy_track_m": [float(m.origin_xy_m[0]), float(m.origin_xy_m[1])],
-            "resolution_track_m": float(m.resolution_m), "world_scale": float(m.world_scale),
-            "frame": "nav_map_xy_world_m",
-        }
-        if annotate:
-            out_view["annotated"] = True
-            out_view["scale"] = ann_scale
-            out_view["image_size"] = [int(img.shape[1]), int(img.shape[0])]
-            out_view["frontiers"] = frontiers_list
-            out_view["frontier_revision"] = f_rev
-            out_view["zones"] = zones_list
-            out_view["zone_revision"] = z_rev
-        return out_view
-
-    # ---- 深度/高度相关图层（只读旁路，不参与任何判定）----
-    def _prior_layer(self, ng, g) -> tuple[np.ndarray, dict[str, Any]]:
-        """世界先验（P0.3b）在本场会话帧的投影。**只显示，不参与任何判定**。
-
-        配色只说一件事："这些格是先验补的，还是 live 自己看的"——
-        亮绿/亮红 = 先验**真写进去了**（当时那格是 unknown，见 ``PriorOverlay.applied_mask``）；
-        暗绿/暗红 = 先验有意见但 live 已有证据（或走廊规则挡下）⇒ 没被采纳。
-        底图与三态同色，切回 tristate 就能看纯 live，两层对一眼就知道先验补得对不对。
-        """
-        img = np.full(g.shape + (3,), 90, np.uint8)
-        img[g == FREE] = (170, 170, 170)
-        img[g == OCC] = (0, 0, 0)
-        info: dict[str, Any] = {"available": False, "reason": "no_prior"}
-        if self._prior is None:
-            info["reason"] = "disabled"
-            return img, info
-        ovl, pst = self._prior.view()
-        if ovl is None:
-            info["reason"] = str(pst.get("state") or "no_prior")
-            return img, info
-        row, col, inb = ovl.cells_of(ng)
-        applied = ovl.applied_mask
-        if applied is None or len(applied) != len(ovl.labels):
-            # 还没跑过 apply_into（正常路径不会发生：compute 先叠加再 build）⇒ 只画位置不置色。
-            applied = np.zeros(len(ovl.labels), bool)
-        sel = np.flatnonzero(inb)
-        rs, cs = row[inb], col[inb]
-        lab, app = ovl.labels[inb], applied[inb]
-        for is_occ in (False, True):
-            want = (lab == (L_OCC if is_occ else L_FREE))
-            img[rs[want & app], cs[want & app]] = _PRIOR_COLORS[("occ" if is_occ else "free")]
-            img[rs[want & ~app], cs[want & ~app]] = _PRIOR_COLORS[("occ_ignored" if is_occ
-                                                                   else "free_ignored")]
-        info = {"available": True, "cells_in_crop": int(len(sel)),
-                "applied_free": int((lab[app] == L_FREE).sum()),
-                "applied_occ": int((lab[app] == L_OCC).sum()),
-                "not_applied": int((~app).sum()),
-                "state": str(pst.get("state") or ""),
-                "base_sid": (pst.get("prior") or {}).get("base_sid")}
-        return img, info
-
-    def _surface_layer(self, ng, g) -> tuple[np.ndarray, dict[str, Any]]:
-        """头顶那张**面**的离地高（仅读建图线程发布的快照）。用 ``surface_grid`` 的均值 —— 注意它系统性偏高约 0.1 m
-        （见 ``Docs/建图实测能力边界（2026-10-05）.md` §二），**只用于肉眼找结构，不当米制**。"""
-        self._layer_view_at = self._clock()
-        snap = self._layer_snap
-        sg = None if snap is None else snap.get("surface")
-        if sg is None:
-            return np.full(g.shape + (3,), 90, np.uint8), {"available": False,
-                                                          "reason": "hi_bands_disabled"}
-        mean_h = sg["mean_h"]
-        n = sg["n"]
-        if mean_h.shape != g.shape or n.shape != g.shape:
-            return np.full(g.shape + (3,), 90, np.uint8), {"available": False,
-                                                          "reason": "snapshot_stale"}
-        hi = float(snap["hi_band_top_m"])
-        img, ramp = _ramp_layer(mean_h, hi, lambda v: np.isfinite(v) & (v > -1.0),
-                                0.0, hi, "m")
-        img[n <= 0.5] = (60, 60, 60)          # 没观测到面
-        ramp.update({"available": True, "field": "surface_mean_h", "above_m": float(snap["obst_top_m"])})
-        return img, ramp
-
-    def _band_layer(self, ng, g) -> tuple[np.ndarray, dict[str, Any]]:
-        """四条高度带里点数最多的那条（仅读建图线程发布的快照）。**不替上层下"这是障碍还是楼板"的结论** ——
-        那个要带内高度聚类（``surface_counts`` docstring 原话），尚未做。"""
-        self._layer_view_at = self._clock()
-        snap = self._layer_snap
-        bg = None if snap is None else snap.get("bands")
-        if bg is None:
-            return np.full(g.shape + (3,), 90, np.uint8), {"available": False,
-                                                          "reason": "hi_bands_disabled"}
-        if bg.ndim != 3 or bg.shape[1:] != g.shape:
-            return np.full(g.shape + (3,), 90, np.uint8), {"available": False,
-                                                          "reason": "snapshot_stale"}
-        dom = np.argmax(bg, axis=0)
-        any_pts = bg.max(axis=0) > 0.5
-        img = np.full(g.shape + (3,), 55, np.uint8)
-        for i, col in enumerate(_BAND_COLORS):
-            img[(dom == i) & any_pts] = col
-        edges = snap.get("edges_m") or ()
-        return img, {"available": True, "field": "dominant_height_band",
-                     # ⚠️ 图例要用 **RGB**（前端写 background:rgb(...)），图里要用 BGR ——
-                     # 同一份意图导出两套，见 _BAND_COLORS_RGB 的注释。
-                     "bands": [{"name": n, "rgb": list(c)}
-                               for n, c in zip(("below", "lo", "mid", "hi"), _BAND_COLORS_RGB)],
-                     "edges_m": [float(v) for v in edges]}
-
-
-# ---- 栅格底图图层 ----
-# 为什么不加"地面高度"层：在线 mapper 每格只留 7 个数（4 个分带计数 + 3 个矩），
-# **没有逐格的地面高度**。要它就得给热路径加累加器（`_kf_base` 每帧多两次 bincount），
-# 而本轮改动先走"零热路径"路线。⇒ 现有四层里，深度信息最直接的是 `surface`
-# （头顶 obst_top_m 之上那张面的绝对高度）—— 那是天花板/楼板的高度，不是脚下。
-_GRID_LAYERS = ("tristate", "prior", "surface", "bands", "clearance")
-
-# 四条高度带（below=地面以下 / lo=2~hi_band / mid / hi）的配色，顺序与
-# ``MapperConfig`` 里 hb 的赋值顺序一致（nav_mapping.py:568-574）。
-# below 用**冷色**：它代表"地面以下有东西"，是坑的候选，必须一眼能挑出来。
-#
-# ⚠️ 颜色有**两个口径**，写成一份必错（2026-10-06 修）：
-#   * 图里的像素走 ``np 数组 → cv2.imencode`` ⇒ OpenCV 认 **BGR**；
-#   * 图例（``_band_layer`` 回给前端的 ``rgb``）走 CSS ``background:rgb(...)`` ⇒ 认 **RGB**。
-# 原来只有一份 RGB 意图，被当成 BGR 画进图里 ⇒ "below 冷色"实际显示成红，而且**图例与图不一致**。
-# 现在意图只写一份（RGB），画图时取反：改动只此一处。
-_BAND_COLORS_RGB = ((60, 60, 255), (40, 190, 255), (60, 210, 90), (40, 70, 240))
-_BAND_COLORS = tuple(c[::-1] for c in _BAND_COLORS_RGB)      # BGR，只给 cv2 用
-
-#: ``prior`` 图层的四色。⚠️ **BGR**：整条链是 ``np 数组 → cv2.imencode``，OpenCV 认的是 BGR，
-#: 写成 RGB 会把红画成蓝（灰阶色调掩盖了这个坑，彩色的那几层才碰得到）。
-#: UI 图例写 ``#rrggbb``（石绿/红/暗绿/暗红），两边必须成对改。
-_PRIOR_COLORS = {
-    "free": (150, 225, 150),          # #96e196 先验补 free（真写进去了）
-    "occ": (60, 60, 225),             # #e13c3c 先验补 障碍
-    "free_ignored": (110, 160, 110),  # #6ea06e 先验说 free，但 live 已有证据 ⇒ 没采纳
-    "occ_ignored": (50, 50, 130),     # #823232 先验说障碍，但 live 已有证据 ⇒ 没采纳
-}
-
-
-def _ramp_layer(field: np.ndarray, vmax: float, valid, vmin: float, top: float,
-                unit: str) -> tuple[np.ndarray, dict[str, Any]]:
-    """标量场 → 热力图。范围**固定**（不从数据取分位），这样帧与帧之间颜色可比。
-
-    ⚠️ NaN/Inf 必须在**转 uint8 之前**清掉：``(NaN*255).astype(uint8)`` 在 numpy 里是
-    未定义行为（实测会打 ``invalid value encountered in cast`` 警告并写出垃圾像素）。
-    做法是先按掩码把无效格压到 ``vmin``，再 clip、再转 —— 这样后面那句
-    ``img[~ok] = 灰`` 只是"把无效格显式涂灰"，不再承担修正垃圾的责任。
-    """
-    f = np.asarray(field, np.float32)
-    ok = np.asarray(valid(f), bool)
-    safe = np.where(ok, f, np.float32(vmin))
-    t = np.clip((safe - vmin) / max(top - vmin, 1e-9), 0, 1)
-    img = cv2.applyColorMap((t * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
-    img[~ok] = (70, 70, 70)
-    return img, {"available": True, "vmin": vmin, "vmax": top, "unit": unit,
-                 "data_max": (round(float(np.max(np.where(ok, f, -np.inf))), 3)
-                              if ok.any() else None),
-                 "valid_cells": int(ok.sum())}
+            annotations = GridAnnotations(frontiers_list, f_rev, zones_list, z_rev)
+        return encode_grid_view(
+            img, ng, layer, ramp, est, contract=contract, goal=goal, walked_snap=walked_snap,
+            annotations=annotations, semantic=self._semantic,
+        )

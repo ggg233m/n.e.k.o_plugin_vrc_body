@@ -683,6 +683,32 @@ class ControlTickTest(unittest.TestCase):
         self.assertEqual(h.nav._drive_block, "stereo_stale")
         self.assertEqual(h.moves, [])
 
+    def test_stereo_block_priority_across_control_modes(self) -> None:
+        # 双目已过期时，先保留外部禁行原因，其次报告遮挡。持续禁行只停车一次。
+        for mode in ("explore", "follow", "respawn"):
+            for armed, dashboard, expected in (
+                (False, True, "autonomy_not_armed"),
+                (True, True, "dashboard_visible"),
+                (True, False, "stereo_stale"),
+            ):
+                with self.subTest(mode=mode, reason=expected):
+                    h = Harness(armed=armed)
+                    self.prime(h, stereo_age=5.0)
+                    nav = h.nav
+                    nav._moving = True
+                    nav._dashboard_visible = dashboard
+                    if mode == "respawn":
+                        nav._respawn_reloc_pending = True
+                        nav._respawn_reloc_since = nav._pose_at
+                    elif mode == "follow":
+                        nav._follow_goal = {"state": "following"}
+                    else:
+                        nav.session.explore()
+                    nav._control_tick(nav._pose_at)
+                    nav._control_tick(nav._pose_at + 0.05)
+                    self.assertEqual(nav._drive_block, expected)
+                    self.assertEqual((h.moves, h.turns, h.stops), ([], [], 1))
+
     def test_stale_pose_blocks(self) -> None:
         h = Harness()
         self.prime(h)
@@ -2115,6 +2141,26 @@ class CoverageViewTest(unittest.TestCase):
         h = Harness()
         self.assertIsNone(h.nav.coverage_view())
         self.assertIsNone(h.nav.grid_view())          # 既有行为不受影响
+
+    def test_coverage_png_does_not_mutate_published_grid(self) -> None:
+        nav = Harness().nav
+        nav._cov = {"seq": 1, "grid": {"rows": 3}, "img": np.zeros((3, 4, 3), np.uint8)}
+        with mock.patch.object(cv2, "imencode", wraps=cv2.imencode) as encode:
+            first = nav.coverage_view()
+            second = nav.coverage_view()
+            self.assertEqual(first, second)
+            self.assertEqual(encode.call_count, 1)
+        self.assertEqual(nav._cov["grid"], {"rows": 3})
+        self.assertIsNot(first["grid"], second["grid"])
+
+    def test_coverage_png_reused_sequence_after_restart(self) -> None:
+        nav = Harness().nav
+        # 上一会话仍在编码时，新会话可以从同一序号开始发布不同图像。
+        nav._cov = {"seq": 1, "grid": {}, "img": np.zeros((3, 4, 3), np.uint8)}
+        first = nav.coverage_view()
+        nav._cov = {"seq": 1, "grid": {}, "img": np.full((3, 4, 3), 255, np.uint8)}
+        second = nav.coverage_view()
+        self.assertNotEqual(first["grid"]["png_base64"], second["grid"]["png_base64"])
 
     def test_coverage_metrics(self) -> None:
         h = Harness(armed=False, vz=0.5)
