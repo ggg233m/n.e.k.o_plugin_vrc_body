@@ -119,7 +119,7 @@ def _boolean(name: str, value: Any) -> bool:
 #
 # 必须分开的直接原因：debug_command 是「N.E.K.O Agent 与 Hosted UI 共用」的入口，
 # getattr 派发且拿不到调用方身份，而 Agent 侧只传裸 plugin_args。把 vrc_autonomy_arm
-# 留在共用表里，等于 Agent 可以自己给自己授权自主移动，plugin.toml 的
+# 留在共用表里，等于 Agent 可以自己给自己授权自主移动，后端的
 # manual_arm = true 和「请用户去调试台启用」那条规则就都被绕过了。
 #
 # body_stop 默认留在 debug_command：急停是降权，Agent 能踩刹车通常是好事。
@@ -2299,7 +2299,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             "只有用户能操作的能力开关：身体输出启停与复位、立即急停与「是否允许模型急停」、"
             "自主移动授权、视觉采集启停、聊天框转发、重新校准 VMC 静止基准、ARDY 全身动作开关与重置。"
             "metadata.agent_auto=False 使本入口对 Agent 自动路由不可见且不可分派——"
-            "这是 plugin.toml 的 manual_arm=true 在插件侧的落点，也是「这次急停是用户"
+            "这是后端 manual_arm=true 在插件侧的落点，也是「这次急停是用户"
             "下的」唯一不可伪造的来源，不要绕开它。"
         ),
         metadata={"agent_auto": False},

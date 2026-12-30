@@ -1,5 +1,17 @@
 # N.E.K.O 一键安装包
 
+## 轻量插件与独立服务（推荐）
+
+1. 在 VRC Body 仓库根目录运行 `python -m backend --open-ui`，记录服务的地址和令牌。
+2. 按[构建说明](packaging/README.md)生成轻量包，或在 N.E.K.O 插件管理面板直接导入已有的 `*-thin-shell.neko-plugin`。
+3. 将插件的 `[backend]` 中的 `url` 和 `token` 设为服务的实际值，也可以在启动宿主前设置 `NEKO_VRC_BODY_BACKEND_URL` 和 `NEKO_VRC_BODY_BACKEND_TOKEN`。启动插件后从面板检查连接。
+
+轻量插件只依赖宿主 SDK 和 Python 标准库。模型、驱动和运行配置均由[独立服务](backend/README.md)管理。停止插件会断开连接，服务继续运行。
+
+## 兼容全量包
+
+以下说明适用于 `*-windows-x64-py311-profile-safe.neko-plugin`。默认仍连接外部服务，沿用旧版托管方式时将插件的 `backend.mode` 设为 `managed`。
+
 在目标电脑的 N.E.K.O 插件管理面板选择「导入」，选择发行的 `.neko-plugin` 文件，确认安装，然后启动插件。
 不需要手动解压或运行 pip。包内带人物检测模型和第三方 Python 依赖，不包含 API 密钥、本机设置或世界记忆。
 

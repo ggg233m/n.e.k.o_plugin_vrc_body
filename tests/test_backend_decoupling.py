@@ -82,9 +82,11 @@ class BodyConfigTests(unittest.TestCase):
         self.assertEqual(cfg.vision.semantic_backend, "none")
         self.assertTrue(cfg.autonomy.manual_arm)
         self.assertEqual(cfg.rate_hz, 120)
-        legacy = tomllib.loads((ROOT / "plugin.toml").read_text(encoding="utf-8"))
-        self.assertTrue(BodyConfig.from_mapping(legacy).vmc_idle.manage_host_output)
-        self.assertEqual(PluginConfig.from_mapping(legacy).backend.mode, "external")
+        manifest = tomllib.loads((_bootstrap.PLUGIN_ROOT / "plugin.toml").read_text(encoding="utf-8"))
+        self.assertTrue(BodyConfig.from_mapping({"vmc_idle": {"manage_host_output": True}}).vmc_idle.manage_host_output)
+        self.assertEqual(PluginConfig.from_mapping(manifest).backend.mode, "external")
+        self.assertFalse((ROOT / "plugin.toml").exists())
+        self.assertFalse((ROOT / "__init__.py").exists())
 
     def test_only_missing_body_file_can_fall_back_to_old_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -268,6 +270,25 @@ class BackendDecouplingTests(unittest.TestCase):
             finally:
                 live.stop()
 
+    def test_independent_plugin_export_overrides_only_connection_fields(self) -> None:
+        mod = _load_sync_shell()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            dest = Path(tmp) / "export"
+            mod.export_shell(ROOT, source)
+            original = (source / "plugin.toml").read_bytes()
+            url = "http://127.0.0.1:49000"
+            token = 'custom"token\\test'
+            mod.export_shell(source, dest, url=url, token=token)
+            expected = tomllib.loads(original.decode("utf-8"))
+            expected["backend"].update(url=url, token=token)
+            self.assertEqual(tomllib.loads((dest / "plugin.toml").read_text("utf-8")), expected)
+            self.assertEqual((source / "plugin.toml").read_bytes(), original)
+            for overlap in (source, source.parent, source / "nested"):
+                with self.subTest(overlap=overlap), self.assertRaisesRegex(ValueError, "重叠"):
+                    mod.export_shell(source, overlap)
+            self.assertEqual((source / "plugin.toml").read_bytes(), original)
+
     def test_sync_shell_exports_pure_stdlib_thin_plugin_shell(self) -> None:
         mod = _load_sync_shell()
         with tempfile.TemporaryDirectory() as tmp:
@@ -282,7 +303,7 @@ class BackendDecouplingTests(unittest.TestCase):
             self.assertEqual(summary["backend_url"], "http://127.0.0.1:48912")
             self.assertEqual(summary["py_files"], sum(name.endswith(".py") for name in mod.SHELL_FILES))
             manifest = tomllib.loads((dest / "plugin.toml").read_text(encoding="utf-8"))
-            source = tomllib.loads((ROOT / "plugin.toml").read_text(encoding="utf-8"))
+            source = tomllib.loads((_bootstrap.PLUGIN_ROOT / "plugin.toml").read_text(encoding="utf-8"))
             self.assertEqual(source["plugin"], manifest["plugin"])
             self.assertEqual(source["plugin_runtime"], manifest["plugin_runtime"])
             self.assertEqual(PluginConfig.from_mapping(source), PluginConfig.from_mapping(manifest))

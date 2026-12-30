@@ -13,7 +13,7 @@
   直接启动开发后端；完全省略配置时也默认使用该安全模式。
 - `standalone_ui/` 是后端自己托管的零构建 Web 控制台。它不依赖 N.E.K.O UI，
   可以查看视觉/稳定 ID/导航状态、手动授权与提交目标，并保存独立运行覆盖配置。
-- 根目录的 [body_client.py](../body_client.py) 由接入端使用，通过 HTTP 和 SSE 访问后端。
+- N.E.K.O 插件的 [body_client.py](../integrations/neko/body_client.py) 位于插件目录，通过 HTTP 和 SSE 访问后端。
 - `debug_cli.py` 是不依赖 SDK 的实时调试命令行，可以读取状态、注入世界观测、
   提交动作、创建高层计划、注入反馈和停止后端。
 - `cognition.py` 保存有界的观测、状态新鲜度/置信度、严格计划 JSON 和执行反馈；
@@ -83,7 +83,7 @@
 - `backend/config.py` 的 `BodyConfig` 只负责身体服务参数。根目录的 `plugin_config.py` 单独校验连接、聊天转发、取图预算和工具参数。服务令牌由 `--token` 指定，省略时随机生成。
 - 默认接收外部 VMC 流，不调用宿主 API。需要自动管理 N.E.K.O 输出时，设置 `[vmc_idle]` 下的 `manage_host_output = true`。
 - 默认 `vision.semantic_backend = "none"`。配置 `main_llm` 后由客户端领取并回传语义任务，配置 `openai_compatible` 后由后端按需调用模型。已有本地覆盖优先。该选项不控制 LAS2 或行动大脑。
-- 如需临时沿用完整旧参数，使用 `python -m backend --config-file plugin.toml`。旧版插件的托管子进程仍沿用 `backend/process.py --config-json ...`。
+- 如需临时沿用完整旧参数，使用 `python -m backend --config-file <旧全量包路径>/plugin.toml`。旧版插件的托管子进程仍沿用 `backend/process.py --config-json ...`。
 
 启动日志会输出形如 `http://127.0.0.1:48912/#token=...` 的控制台地址。token 放在
 URL fragment 中，不会作为 HTTP 请求参数发送；页面只把它保存在当前浏览器会话，
@@ -547,7 +547,7 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 历史记忆检索）与 `POST /worldmodel/navmesh/act`（统一 `goto` / `find_and_goto` / `follow` /
 `approach_player` / `explore` / `cancel`；支持 `mark`、`query`、`zone`、`frontier`、`direction`、`player`
 等定位）。2026-12-23 收口主对话工具面后，插件侧主模型改由 `body_goal` 委派中层大脑调用这些接口；
-`__init__.py` 的 `vrc_nav_brief` / `vrc_nav_act` 方法体仍在，但不在 `@llm_tool`、`debug_command`、
+[插件入口](../integrations/neko/__init__.py) 的 `vrc_nav_brief` / `vrc_nav_act` 方法体仍在，但不在 `@llm_tool`、`debug_command`、
 `panel_command` 任何枚举里（2026-12-30 复核），Agent 当前不能直接调。参数、权限与终态见
 [NavMesh Agent 工具面与当前能力（现行）](../Docs/NavMesh-Agent工具面与当前能力（现行）.md)。
 

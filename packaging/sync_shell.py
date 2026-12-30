@@ -35,10 +35,12 @@ SHELL_FILES: tuple[str, ...] = (
     "tool_defs.py",
     "world_salience.py",
     "plugin.toml",
+    "pyproject.toml",
+    "ui/panel.tsx",
     "LICENSE",
 )
 
-SHELL_OPTIONAL_DIRS: tuple[str, ...] = ("ui",)
+PLUGIN_DIR = Path("integrations") / "neko"
 
 # 绝不允许混入轻量插件外壳的后端/重依赖路径前缀或模块名。
 _FORBIDDEN_IMPORTS: frozenset[str] = frozenset({
@@ -54,46 +56,29 @@ _FORBIDDEN_IMPORTS: frozenset[str] = frozenset({
     "winrt",
 })
 
-# 只保留接入端读取的参数。旧全量包仍使用原始清单。
-_SHELL_OPTIONS = {
-    "backend": ("mode", "url", "token", "health_timeout_s"),
-    "chatbox_relay": ("enabled", "poll_interval_s", "max_count", "max_chars", "include_speaker"),
-    "vision": ("frame_max_per_minute",),
-    "motion": ("default_duration_ms",),
-    "safety": ("max_action_duration_ms",),
-    "input": ("primary",),
-    "vrchat_osc": ("enabled", "input_pulse_ms"),
-}
-
 
 def _shell_manifest(toml_text: str, *, url: str | None, token: str | None) -> str:
-    """原样保留宿主元数据和多行工具定义，按白名单重建其余标量配置。"""
-    source = tomllib.loads(toml_text)
-    # 清单的 plugin 和 plugin_runtime 表可能包含数组表及内联对象。
-    blocks = re.split(r"(?m)(?=^\[+[a-zA-Z_])", toml_text)
-    metadata = [block.rstrip() for block in blocks if re.match(r"^\[+(?:plugin|plugin_runtime)[.\]]", block)]
-    result = ["\n\n".join(metadata)]
-    for section, keys in _SHELL_OPTIONS.items():
-        opts = dict(source.get(section, {}))
-        if section == "backend":
-            opts["mode"] = "external"
-            opts["url"] = url if url is not None else opts.get("url", "http://127.0.0.1:48912")
-            opts["token"] = token if token is not None else opts.get("token", "dev")
-        # 这些选项均为字符串、布尔值和数字，使用带转义的 TOML 基本字符串。
-        lines = [f"{key} = {json.dumps(opts[key], ensure_ascii=False, allow_nan=False)}"
-                 for key in keys if key in opts]
-        if lines:
-            result.append("\n".join([f"[{section}]", *lines]))
-    text = "\n\n".join(result) + "\n"
-    manifest = tomllib.loads(text)
-    for key in ("plugin", "plugin_runtime"):
-        if manifest.get(key) != source.get(key):
-            raise ValueError(f"导出插件清单时丢失元数据 {key}")
-    return text
+    """导出时只修改副本中的连接选项，保留工具声明和注释。"""
+    expected = tomllib.loads(toml_text)
+    changes = {"url": url, "token": token}
+    for key, value in changes.items():
+        if value is None:
+            continue
+        expected["backend"][key] = value
+        replacement = json.dumps(value, ensure_ascii=False)
+        # 替换范围限制在 [backend]，避免改动其他同名键。
+        pattern = rf"(?m)(^\[backend\]\s*\n(?:^(?!\[).*\n)*?^{key}\s*=\s*).*$"
+        toml_text = re.sub(pattern, lambda match: match[1] + replacement, toml_text, count=1)
+    if tomllib.loads(toml_text) != expected:
+        raise ValueError("未能正确覆盖插件连接参数")
+    return toml_text
 
 
 def verify_shell_isolation(shell_dir: Path) -> dict[str, object]:
     """静态校验导出的插件外壳不含任何后端运行体或第三方重依赖导入。"""
+    for rel in SHELL_FILES:
+        if not (shell_dir / rel).is_file():
+            raise FileNotFoundError(f"插件缺少必要文件 {rel}")
     py_files = sorted(shell_dir.rglob("*.py"))
     if not py_files:
         raise RuntimeError(f"shell directory contains no python files: {shell_dir}")
@@ -129,9 +114,14 @@ def verify_shell_isolation(shell_dir: Path) -> dict[str, object]:
         raise RuntimeError("shell isolation violated:\n  " + "\n  ".join(violations))
 
     manifest = tomllib.loads((shell_dir / "plugin.toml").read_text(encoding="utf-8"))
+    project = tomllib.loads((shell_dir / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    if (project["name"], project["version"]) != (manifest["plugin"]["id"], manifest["plugin"]["version"]):
+        raise ValueError("插件项目名称或版本与 plugin.toml 不一致")
+    if project["dependencies"]:
+        raise ValueError("轻量插件不能引入服务端运行依赖")
     backend_cfg = manifest.get("backend") or {}
     if backend_cfg.get("mode") != "external":
-        raise RuntimeError(f"shell plugin.toml must set backend.mode='external', got {backend_cfg!r}")
+        raise RuntimeError("轻量插件要求 backend.mode 为 external")
 
     total_bytes = sum(p.stat().st_size for p in shell_dir.rglob("*") if p.is_file())
     return {
@@ -152,20 +142,20 @@ def export_shell(
     clean: bool = True,
 ) -> dict[str, object]:
     """将纯轻量插件外壳复制到 ``dest_dir`` 并执行隔离校验。"""
+    # 兼容原先传仓库根目录的调用，也允许直接从独立插件工程导出。
     source_root = source_root.resolve()
+    if (source_root / PLUGIN_DIR).is_dir():
+        source_root = (source_root / PLUGIN_DIR).resolve()
     dest_dir = dest_dir.resolve()
-    if dest_dir == source_root:
-        raise ValueError("dest_dir must not be the source repository root")
+    if dest_dir.is_relative_to(source_root) or source_root.is_relative_to(dest_dir):
+        raise ValueError("导出目录与插件源码目录不能重叠")
+    verify_shell_isolation(source_root)
     if clean and dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     for rel in SHELL_FILES:
         src = source_root / rel
-        if not src.exists():
-            if rel == "LICENSE":
-                continue
-            raise FileNotFoundError(f"required shell file missing: {src}")
         dst = dest_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         if rel == "plugin.toml":
@@ -177,32 +167,6 @@ def export_shell(
             dst.write_text(rewritten, encoding="utf-8")
         else:
             shutil.copy2(src, dst)
-
-    for rel_dir in SHELL_OPTIONAL_DIRS:
-        src_dir = source_root / rel_dir
-        if src_dir.is_dir():
-            dst_sub = dest_dir / rel_dir
-            shutil.copytree(
-                src_dir,
-                dst_sub,
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules"),
-            )
-
-    # 写一份极简零依赖 pyproject.toml，供宿主包工具识别元数据且不拉任何第三方依赖。
-    manifest = tomllib.loads((dest_dir / "plugin.toml").read_text(encoding="utf-8"))
-    plugin_meta = manifest.get("plugin") or {}
-    pkg_name = str(plugin_meta.get("id") or "neko_anyadance_body")
-    pkg_ver = str(plugin_meta.get("version") or "0.1.0")
-    (dest_dir / "pyproject.toml").write_text(
-        f'[project]\n'
-        f'name = "{pkg_name}"\n'
-        f'version = "{pkg_ver}"\n'
-        f'description = "Lightweight N.E.K.O plugin shell for standalone VRC Body backend"\n'
-        f'requires-python = ">=3.11"\n'
-        f'dependencies = []\n',
-        encoding="utf-8",
-    )
 
     return verify_shell_isolation(dest_dir)
 

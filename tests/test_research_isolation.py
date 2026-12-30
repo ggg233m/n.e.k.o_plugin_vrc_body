@@ -14,6 +14,7 @@ _RECORDER_MODULES = {p.stem for p in (ROOT / "research" / "recorder").glob("*.py
 
 def _runtime_files():
     yield from ROOT.glob("*.py")
+    yield from (ROOT / "integrations" / "neko").rglob("*.py")
     yield from (ROOT / "backend").rglob("*.py")
 
 
@@ -70,7 +71,7 @@ class ResearchIsolationTest(unittest.TestCase):
         self.assertEqual(hits, [])
 
     def test_research_excluded_from_package(self):
-        cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        cfg = tomllib.loads((ROOT / "integrations" / "neko" / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertIn("research", cfg["tool"]["neko"]["build"]["exclude_dirs"])
 
     def test_no_research_code_left_at_old_locations(self):

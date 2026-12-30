@@ -16,13 +16,13 @@ if not exist "%PYTHON_EXE%" (
 
 if not exist "%BUILD_SCRIPT%" (
     echo [错误] 找不到构建脚本: %BUILD_SCRIPT%
-    echo 请在插件根目录下运行此脚本
+    echo 请在 VRC Body 仓库根目录下运行此脚本
     exit /b 1
 )
 
 echo.
 echo ========================================
-echo N.E.K.O 插件一键打包
+echo N.E.K.O 兼容全量插件打包
 echo ========================================
 echo 宿主路径: %HOST_ROOT%
 echo Python:    %PYTHON_EXE%

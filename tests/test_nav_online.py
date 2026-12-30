@@ -1924,8 +1924,8 @@ class ConfigSurfaceTest(unittest.TestCase):
         c = OnlineNavConfig.from_plugin(config.BodyConfig.from_mapping({}).navmesh)
         self.assertEqual(c, OnlineNavConfig())
 
-    def test_plugin_toml_round_trip(self) -> None:
-        with (Path(__file__).resolve().parents[1] / "plugin.toml").open("rb") as fh:
+    def test_body_toml_round_trip(self) -> None:
+        with (Path(__file__).resolve().parents[1] / "body.toml").open("rb") as fh:
             nav = config.BodyConfig.from_mapping(tomllib.load(fh)).navmesh
         c = OnlineNavConfig.from_plugin(nav)
         self.assertEqual((c.world_scale, c.expected_baseline_m, c.mapper.range_m), (0.755, 0.126, 5.0))

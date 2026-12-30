@@ -28,12 +28,13 @@ def main() -> None:
     # onnxruntime 不进 vendor：与宿主自带的那份同时加载会让后加载的 DLL 初始化
     # 失败（1114）。这里模拟真实运行时，宿主 site-packages 排在 vendor 之后。
     sys.path.append(str(args.host_site_packages.resolve()))
-    for name in ("numpy", "PIL", "cv2", "dxcam", "websocket", "winrt.windows.graphics.capture"):
-        module = importlib.import_module(name)
-        assert Path(module.__file__).resolve().is_relative_to(root / "vendor"), name
+    # 与服务启动顺序一致，先加载推理库，避免 WinRT 图形扩展使 ORT 初始化失败。
     import onnxruntime
     assert not Path(onnxruntime.__file__).resolve().is_relative_to(root / "vendor"), \
         "onnxruntime 必须由宿主提供，vendor 内的副本会导致 DLL 冲突"
+    for name in ("numpy", "PIL", "cv2", "dxcam", "websocket", "winrt.windows.graphics.capture"):
+        module = importlib.import_module(name)
+        assert Path(module.__file__).resolve().is_relative_to(root / "vendor"), name
     import numpy as np
     detector_class = importlib.import_module("backend.local_perception").OpenVinoLocalDetector
     detector = detector_class(

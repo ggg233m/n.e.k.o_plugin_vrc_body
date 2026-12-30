@@ -497,7 +497,7 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
                   + (activeProvider ? `（${activeProvider}）` : runtimeName ? `（${runtimeName}）` : "")
                   + "——这是最可能的原因。请确认 onnxruntime-gpu / OpenVINO 已安装且被选中；"
                   + (detectorFallbacks.length ? "下方「检测器降级链」写明了它为什么没走加速器。" : "若从未探测过加速器，请检查配置里的 device 设置。")}
-              {" "}CPU 上还可以调大 plugin.toml 的 detector_interval_ms 来换取稳定，代价是检测变稀。
+              {" "}CPU 上还可以调大后端 body.toml 的 detector_interval_ms 来换取稳定，代价是检测变稀。
             </Alert>
           ) : null}
           {captureCandidateErrors.length ? (

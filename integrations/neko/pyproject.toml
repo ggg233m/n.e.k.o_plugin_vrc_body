@@ -1,0 +1,12 @@
+[project]
+name = "neko_anyadance_body"
+version = "0.13.30"
+description = "N.E.K.O 与独立 VRC Body 服务之间的桥接插件"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.neko.build]
+# 安装包保留运行源码、界面和模型，排除开发及本机运行数据。
+# research/ = 离线研究工具、录制器与其测试，运行时代码不得 import 它。
+exclude_dirs = [".trae", ".claude", ".codex_staging", ".tmp", "tmp", "tests", "memory", "packaging", "research", "tools", "las_ckpt"]
+exclude_files = [".git", "test_*.py", "backend.settings.json", "world_memory.json", "store.db", "setup_nvidia.ps1"]

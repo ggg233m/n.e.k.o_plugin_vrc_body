@@ -1,5 +1,26 @@
 # 发行包重建
 
+## 轻量插件（推荐）
+
+[integrations/neko/](../integrations/neko/) 是完整插件源码目录，可以直接交给宿主 SDK。以下命令在仓库根目录运行，打包时使用宿主 Python。导出默认会清空目标目录，请使用独立的输出目录。
+
+连接与工具参数由 `plugin_config.py` 解析，`body_client.py` 负责 HTTP 和 SSE。导出的清单仅保留插件元数据和桥接配置。整个 `backend/`、`body.toml`、模型和运行依赖都留在服务侧。旧目录如果含有残留的 Python 模块，隔离校验会阻止打包。
+
+```powershell
+# 导出到独立目录
+python packaging/sync_shell.py --dest build/neko_anyadance_body_shell
+# 用 N.E.K.O 官方打包器生成轻量安装包
+python packaging/sync_shell.py --build --host <N.E.K.O源码根目录>
+# 覆盖独立后端地址/令牌（写入导出外壳的 plugin.toml [backend]）
+python packaging/sync_shell.py --dest build/neko_anyadance_body_shell --url http://127.0.0.1:48912 --token dev
+```
+
+产出 `dist/neko_anyadance_body-<版本>-thin-shell.neko-plugin`。外壳只负责插件侧交互与工具面，完整后端按[服务说明](../backend/README.md)单独部署与启动。
+
+## 兼容全量包
+
+`build.bat` 调用 `build_neko.py`。脚本在临时目录合并插件、后端、模型和依赖，生成兼容清单及 `DEPENDENCIES.json`。临时清单保留旧托管模式的 VMC 输出和语义回传默认值，独立服务的 `body.toml` 保持不变。
+
 使用 Windows x64、Python 3.11 和可导入 N.E.K.O SDK 的宿主开发环境。
 先将 `uv.lock` 中的依赖同步到本项目 `vendor/`（不要安装到共享宿主环境）：
 
@@ -30,18 +51,3 @@ uv pip install --python <Python3.11路径> --target vendor --require-hashes --on
 
 `-I -S` 禁用用户目录和系统 site-packages；脚本随后只追加 `--host-site-packages` 指定的宿主目录。验证要求 numpy/PIL/cv2/dxcam/websocket/winrt 来自包内 `vendor/`，而 `onnxruntime` 必须来自宿主且不能出现在 vendor 中（两份 DLL 同时加载会冲突）。
 该验证不启动屏幕捕获，不输出设备控制指令；完成后停止测试后端。
-
-## 轻量插件外壳（thin-shell，2026-12-23 新增）
-
-`packaging/sync_shell.py` 导出 N.E.K.O 桥接插件。连接与工具参数由 `plugin_config.py` 解析，`body_client.py` 负责 HTTP 和 SSE。导出的清单仅保留插件元数据和桥接配置。整个 `backend/`、`body.toml`、模型和运行依赖都留在服务侧。旧目录如果含有残留的 Python 模块，隔离校验会阻止打包。
-
-```powershell
-# 导出到独立目录
-python packaging/sync_shell.py --dest build/neko_anyadance_body_shell
-# 用 N.E.K.O 官方打包器生成轻量安装包
-python packaging/sync_shell.py --build --host <N.E.K.O源码根目录>
-# 覆盖独立后端地址/令牌（写入导出外壳的 plugin.toml [backend]）
-python packaging/sync_shell.py --dest build/neko_anyadance_body_shell --url http://127.0.0.1:48912 --token dev
-```
-
-产出 `dist/neko_anyadance_body-<版本>-thin-shell.neko-plugin`。外壳只负责插件侧交互与工具面，完整后端仍按上文单独部署与启动。

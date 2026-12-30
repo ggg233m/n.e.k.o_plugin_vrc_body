@@ -6,7 +6,7 @@ import tomllib
 import unittest
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / "integrations" / "neko"
 
 
 class HostedUiTests(unittest.TestCase):
@@ -38,7 +38,7 @@ class HostedUiTests(unittest.TestCase):
     def test_capability_switches_are_panel_only_and_hidden_from_agent(self) -> None:
         # 这条测试锁的是一个安全边界，不只是形状：debug_command 是 Agent 与面板
         # 共用的入口，按 getattr 派发且拿不到调用方身份。开关留在那张表里，Agent
-        # 就能自己给自己授权自主移动，plugin.toml 的 manual_arm = true 会被绕过。
+        # 就能自己给自己授权自主移动，body.toml 的 manual_arm = true 会被绕过。
         # metadata.agent_auto=False 是宿主真正会执行的拦截（见宿主
         # brain/task_executor.py::_agent_visible_plugin_entries 与 _find_plugin_entry）。
         switches = self._command_tuple("_PANEL_SWITCH_NAMES")

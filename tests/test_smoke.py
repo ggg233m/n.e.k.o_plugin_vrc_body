@@ -19,17 +19,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class PluginSmokeTests(unittest.TestCase):
     def test_manifest_and_entry_class_match(self) -> None:
-        with (ROOT / "plugin.toml").open("rb") as handle:
+        with (_bootstrap.PLUGIN_ROOT / "plugin.toml").open("rb") as handle:
             manifest = tomllib.load(handle)
         plugin = manifest["plugin"]
         self.assertEqual(plugin["id"], "neko_anyadance_body")
         self.assertEqual(plugin["entry"], "plugin.plugins.neko_anyadance_body:NekoAnyadanceBodyPlugin")
         self.assertFalse(manifest["plugin_runtime"]["auto_start"])
         self.assertEqual(manifest["plugin_runtime"]["timeout"], 60.0)
-        self.assertEqual(manifest["vmc_idle"]["listen_port"], 39539)
-        self.assertTrue(manifest["vmc_idle"]["manage_host_output"])
+        self.assertNotIn("vmc_idle", manifest)
+        self.assertEqual(manifest["backend"]["mode"], "external")
+        self.assertTrue((_bootstrap.PLUGIN_ROOT / plugin["ui"]["panel"][0]["entry"]).is_file())
 
-        tree = ast.parse((ROOT / "__init__.py").read_text(encoding="utf-8"))
+        tree = ast.parse((_bootstrap.PLUGIN_ROOT / "__init__.py").read_text(encoding="utf-8"))
         classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
         self.assertIn("NekoAnyadanceBodyPlugin", classes)
 
@@ -107,7 +108,7 @@ class PluginSmokeTests(unittest.TestCase):
         # 注入的规则和工具 Schema 抢同一份注意力预算，而主模型只能看到 @llm_tool
         # 那一张表。规则里提一个它没有的工具名，就是在诱导它去调一个调不到的工具
         # ——这正是「tool 调用不积极」的成因之一，所以用测试钉住。
-        source = (ROOT / "__init__.py").read_text(encoding="utf-8")
+        source = (_bootstrap.PLUGIN_ROOT / "__init__.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         live: set[str] = set()
         for node in ast.walk(tree):

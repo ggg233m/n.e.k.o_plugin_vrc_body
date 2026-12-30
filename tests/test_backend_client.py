@@ -1631,7 +1631,9 @@ class BackendClientTests(unittest.TestCase):
             root,
         )
         try:
-            client.start(timeout_s=8.0)
+            # 模拟旧全量包安装后的布局，桥接客户端与 backend 目录同级。
+            with patch("neko_anyadance_body.body_client.__file__", str(root / "body_client.py")):
+                client.start(timeout_s=8.0)
             self.assertTrue(client.request("GET", "/health")["ok"])
             self.assertTrue(client.fast_request("GET", "/health")["ok"])
             fast_connection = client._fast_connection

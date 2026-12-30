@@ -12,9 +12,19 @@ VRC Body 是独立运行的 VRChat 身体服务。它管理感知、建图、导
 
 **已有部署升级**　新默认值只接收 VMC，且关闭依赖客户端的视觉语义任务。若继续使用 N.E.K.O 自动开启 VMC 和 T Pose 校准，在 `body.toml` 设置 `vmc_idle.manage_host_output = true`。若由插件回传语义结果，在控制台选择 `main_llm`。已有本地语义配置优先。更多选项见[独立后端说明](backend/README.md#脱离-neko-运行)。
 
+## 项目结构
+
+| 位置 | 职责 |
+| --- | --- |
+| [backend/](backend/) 和 [body.toml](body.toml) | 身体服务、控制台与运行配置。根目录的 `pyproject.toml` 和 `uv.lock` 管理服务依赖。 |
+| [integrations/neko/](integrations/neko/) | 独立的 N.E.K.O 插件工程，含入口、客户端、工具、面板、清单和自己的 `pyproject.toml`。 |
+| [packaging/](packaging/) | 导出轻量插件、组装旧版全量包和验证安装。 |
+
+新增宿主时，在 `integrations/<宿主名>/` 放置该宿主的接入代码，通过[后端接口](backend/README.md)调用服务。当前只提供 N.E.K.O 插件。
+
 ## 开发状态和相关文档
 
-- [N.E.K.O 宿主一键安装包说明](INSTALL.md)：导入 `.neko-plugin` 即可安装模型和包内运行依赖，不需要手动解压或运行 pip；ONNX Runtime 由宿主提供，见下文「安装与验证」。
+- [N.E.K.O 宿主一键安装包说明](INSTALL.md)：推荐使用轻量插件连接独立服务。兼容全量包另带模型和运行依赖。
 - 🔴 **[读文档前先读这个：Docs 索引与权威性](Docs/README.md)** —— `Docs/` 下**多数是日期化实验记录**，描述的是**当时**的代码，彼此存在互相冲突的陈述。该索引给出权威矩阵、冲突登记表与三层检索协议；**任何文档与代码不符时以代码为准**。
 - 🧭 **2026-12-22 现行专题**：[ARDY 接入与 VMC 回退（现行）](Docs/ARDY接入与VMC回退（现行）.md) · [NavMesh Agent 工具面与当前能力（现行）](Docs/NavMesh-Agent工具面与当前能力（现行）.md) · [在线 3D 语义 OBB 与云端 VLM 运维（现行）](Docs/在线3D语义OBB与云端VLM运维（现行）.md) · [VLA 当前路线与 G5 运行时（2026-12-22）](Docs/VLA当前路线与G5运行时（2026-12-22）.md) · [LAS2 XPU AOTI 加速包与 Level-Zero 崩溃根治（2026-12-22）](Docs/LAS2-XPU-AOTI加速包与LevelZero崩溃根治（2026-12-22）.md)
 - 🟢 **NVIDIA 显卡**：运行 `setup_nvidia.ps1` 一键装环境并自检，说明与验证边界见 [NVIDIA CUDA 移植（2026-12-24）](Docs/NVIDIA-CUDA移植（2026-12-24）.md)。
@@ -48,7 +58,7 @@ VRC Body 是独立运行的 VRChat 身体服务。它管理感知、建图、导
 - 用 `body_turn(degrees=360, wait_complete=true)` 执行并校验一次 360° 原地转向；它只证明转向完成，不会把沿途未送入 VLM 的画面伪装成“已经检查”。普通 Agent 的拒绝结果会提升为 failed run，避免 `accepted=false` 被宿主误说成动作完成。
 - 监听 VRChat 的 Avatar 切换和参数回传，把白名单动作状态加入 `body_status`。
 - 在 `idle` 状态，默认监听 N.E.K.O VMC 2.0 OSC，完成 Humanoid FK 后中转头、双手、髋和双脚六点姿态；启用 ARDY 时优先使用 ARDY 动作帧，ARDY 未就绪或断流时自动回退 VMC。
-- 单一发送线程以配置的发送频率向 `127.0.0.1:39570` 发送完整 UDP 帧，控制器叠加与六点姿态共用同一帧。`backend/config.py` 的 `[anyadance].rate_hz` 默认 60 Hz，**独立配置 `body.toml` 和旧清单 `plugin.toml` 均设为 120 Hz**。
+- 单一发送线程以配置的发送频率向 `127.0.0.1:39570` 发送完整 UDP 帧，控制器叠加与六点姿态共用同一帧。`backend/config.py` 的 `[anyadance].rate_hz` 默认 60 Hz，**独立配置 `body.toml` 设为 120 Hz**。
 
 > 本地避障是 2.5D 增量栅格（需双目深度可用、且本地导航已启用），只覆盖走过的地方，不承诺跨遮挡推理，“绕到墙后”会明确返回 `unsupported_spatial_navigation`。它只管**局部安全**；整图建图与跨会话记忆是另一条链路，见下方「在线建图与跨会话记忆」。
 
@@ -121,7 +131,7 @@ body_express(intent="celebrate", side="both", intensity=0.7)
 
 | 谁 | 负责什么 |
 |---|---|
-| **Hosted 插件**<br>（宿主进程内）<br>`__init__.py`、`tool_defs.py`、`ui/panel.tsx`、`chatbox_relay.py`、`frame_budget.py`、`instructions.py` | LLM 工具的 schema 与参数校验；两个入口的注册与权限（`panel_command` 的面板专属开关、`debug_command` 的 agent 可用命令）；系统提示注入；Hosted TSX 调试面板；维护到后端的连接；把后端的世界 delta 与取证图片转成宿主的 `push_message`；聊天框转发（轮询宿主对话存储）；取图预算（`frame_max_per_minute`） |
+| **Hosted 插件**<br>（宿主进程内）<br>`integrations/neko/` 下的 `__init__.py`、`tool_defs.py`、`ui/panel.tsx`、`chatbox_relay.py`、`frame_budget.py`、`instructions.py` | LLM 工具的 schema 与参数校验；两个入口的注册与权限（`panel_command` 的面板专属开关、`debug_command` 的 agent 可用命令）；系统提示注入；Hosted TSX 调试面板；维护到后端的连接；把后端的世界 delta 与取证图片转成宿主的 `push_message`；聊天框转发（轮询宿主对话存储）；取图预算（`frame_max_per_minute`） |
 | **独立后端**<br>（自己的进程）<br>`backend/service.py`、`process.py`、`vision.py`、`world_state.py`、`navigator.py`、`nav_*.py`、`ardy_*.py`、`vrchat_log.py` | `BodyScheduler` 与 AnyaDance UDP 发送（120 Hz）、VMC 待机中转与 ARDY 动作桥接（默认关闭；启用且可用时优先，失败回退 VMC）、VRChat OSC 收发、驱动遥测、控制器输入、动作片段加载；视觉采集与本地检测；VRChat 日志追踪；世界状态与持久化；自主导航（`LocalNavigator`）；在线建图（含按需 3D 语义 OBB）与跨会话记忆；Web 控制台与全部 HTTP 接口 |
 
 后端通过 `backend/service.py` 管理调度器、驱动和模型。接入端使用本机 HTTP 接口和 SSE 事件，无需导入这些运行模块。`body_client.py` 和 `plugin_config.py` 随轻量插件分发。轻量包不包含 `backend/`。手势与表情的可选值来自工具声明，测试会核对后端支持的名称。宿主特有的 VMC 自动管理由可选的 `backend/host_vmc.py` 提供。
@@ -274,7 +284,7 @@ revisit_ttl_s = 0.0
 
 ## ARDY 生成式全身动作（默认关闭）
 
-待机姿态由 `CompositeIdleSource` 统一选择来源：**显式启用且就绪的 ARDY 优先；ARDY 未启用、未就绪或断流时自动回退到 VMC**。ARDY 默认关闭（`backend/config.py` 的 `ArdyMotionConfig.enabled=false`，`plugin.toml` 当前没有 `[ardy]` 默认段），不会自动启动外部生成服务。
+待机姿态由 `CompositeIdleSource` 统一选择来源：**显式启用且就绪的 ARDY 优先；ARDY 未启用、未就绪或断流时自动回退到 VMC**。ARDY 默认关闭（`backend/config.py` 的 `ArdyMotionConfig.enabled=false`，`body.toml` 当前没有 `[ardy]` 默认段），不会自动启动外部生成服务。
 
 启用时在配置中提供 `[ardy]`（如 `enabled = true`、`service_url = "http://127.0.0.1:2346"`），或使用 `VRC_ARDY_ENABLED` / `VRC_ARDY_URL` 环境变量（后者覆盖服务地址）。`backend/ardy_bridge.py` 与 `backend/ardy_retarget.py` 把外部 ARDY Core40 的 27 关节动作经 CoreSkeleton27 重定向为 AnyaDance 六点帧，在待机、行走和表达时接管；`body_express(motion_prompt="...")` 在 ARDY 在线时优先走生成动作，否则回退到 VMD/程序化表达。服务未就绪、超时或断流时自动回退 VMC。
 
@@ -372,21 +382,21 @@ body_chatbox(text="你好", immediate=true)
 
 ## 安装与验证
 
-发行包（`dist/neko_anyadance_body-<版本>-windows-x64-py311-profile-safe.neko-plugin`）**当前仓库文件为 `0.13.30`，构建于 2026-09-18**，早于 11–12 月新增的 ARDY、LAS2 AOTI、在线 3D 语义 OBB 与统一运动控制器等源码能力；`2026-12-23` 另构建了 `dist/neko_anyadance_body-0.13.30-thin-shell.neko-plugin`（仅插件外壳，需配合独立后端，见 [发行包重建](packaging/README.md)）；全量安装版需按 [发行包重建](packaging/README.md) 重新构建并升级版本后才会包含这些能力。包内自带模型与第三方依赖，**使用者不需要手动装依赖或运行 pip**；`onnxruntime` 由 N.E.K.O 宿主提供，按设计不进入 `vendor/`（避免 DLL 冲突）。导入方式见 [N.E.K.O 宿主一键安装包说明](INSTALL.md)。包内 `DEPENDENCIES.json` 列出依赖版本，各依赖的许可保留在 `vendor/*.dist-info/`，包外 `.sha256` 用于校验下载完整性。
+推荐在仓库根目录使用宿主 Python 运行 `python packaging/sync_shell.py --build --host <N.E.K.O源码根目录>`，导入 `dist/*-thin-shell.neko-plugin`。启动独立服务并让两端的地址和令牌一致。详见[安装说明](INSTALL.md)。
 
-开发期用 N.E.K.O 仓库自带 CLI 对此目录执行检查与构建：
+开发时，用 N.E.K.O 仓库自带 CLI 对插件子目录执行检查与构建。
 
 ```powershell
 cd H:\AI\neko-music\N.E.K.O
-python -m plugin.neko_plugin_cli.cli check H:\AI\neko-music\vrc\pc-vr\n.e.k.o_plugin_vrc_body
-python -m plugin.neko_plugin_cli.cli build H:\AI\neko-music\vrc\pc-vr\n.e.k.o_plugin_vrc_body
+python -m plugin.neko_plugin_cli.cli check H:\AI\neko-music\vrc\pc-vr\n.e.k.o_plugin_vrc_body\integrations\neko
+python -m plugin.neko_plugin_cli.cli build H:\AI\neko-music\vrc\pc-vr\n.e.k.o_plugin_vrc_body\integrations\neko
 ```
 
-> ⚠️ 路径是**源码目录**，不是安装后的插件目录 `neko_anyadance_body`（那是 `plugin.toml` 的 `id`）。
+插件 ID 仍为 `neko_anyadance_body`，宿主安装目录沿用该名称。
 
 若系统 Python 缺少 N.E.K.O 宿主依赖，请使用该仓库配置的 `uv run python` 执行同样命令。
 
-**要出正式发行包，走 [发行包重建](packaging/README.md)**：先把 `uv.lock` 同步进本项目 `vendor/`（`uv export` 出锁文件，再 `uv pip install --target vendor --require-hashes`），然后跑 `packaging/build_neko.py --host <N.E.K.O源码根目录>`（`build.bat` 是它的本机一键封装）。只交付文件名带 `-profile-safe` 的包：它移除打包器自动生成、无业务参数的默认 profile 并重算 payload 哈希，避免旧宿主同名 profile 归属不明时导入失败。构建后可用 `packaging/verify_runtime.py --host-site-packages <宿主 venv 的 site-packages>` 在干净解释器里验证安装结果（不启采集、不输出控制指令；完整参数见 [发行包重建](packaging/README.md)）。换 Python 小版本或平台必须重建 `vendor/`，不要混用不同 ABI 的 `.pyd`。
+**兼容旧托管部署**　按[发行包重建](packaging/README.md)组装全量包。先把 `uv.lock` 同步进本项目 `vendor/`（`uv export` 出锁文件，再 `uv pip install --target vendor --require-hashes`），然后跑 `packaging/build_neko.py --host <N.E.K.O源码根目录>`（`build.bat` 是它的本机一键封装）。只交付文件名带 `-profile-safe` 的包：它移除打包器自动生成、无业务参数的默认 profile 并重算 payload 哈希，避免旧宿主同名 profile 归属不明时导入失败。构建后可用 `packaging/verify_runtime.py --host-site-packages <宿主 venv 的 site-packages>` 在干净解释器里验证安装结果（不启采集、不输出控制指令；完整参数见 [发行包重建](packaging/README.md)）。换 Python 小版本或平台必须重建 `vendor/`，不要混用不同 ABI 的 `.pyd`。
 
 ## 建议调用
 
