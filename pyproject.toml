@@ -26,6 +26,8 @@ dependencies = [
     "scipy>=1.13,<2",
     # backend/openvr_mirror.py 取 SteamVR 镜像双目（在线建图/急停），缺了就没有双目。
     "openvr>=1.26,<2; sys_platform == 'win32'",
+    # openvr 1.26.701 加载 DLL 时需要 pkg_resources，Python 3.12 新环境默认不提供。
+    "setuptools>=80.10.2,<82; sys_platform == 'win32'",
 ]
 
 [tool.pytest.ini_options]

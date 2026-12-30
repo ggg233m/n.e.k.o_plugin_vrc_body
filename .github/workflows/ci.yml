@@ -22,7 +22,7 @@ env:
 
 jobs:
   core-tests:
-    name: Core tests (Windows / py3.11)
+    name: Core tests (Windows / py3.12)
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -33,10 +33,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -46,6 +46,9 @@ jobs:
 
       - name: Install locked runtime dependencies
         run: uv sync --frozen --no-install-project --no-dev --python python
+
+      - name: Check OpenVR import
+        run: .venv\Scripts\python.exe -c "import openvr"
 
       - name: Install pytest
         run: uv pip install --python .venv\Scripts\python.exe "pytest>=8,<10"
