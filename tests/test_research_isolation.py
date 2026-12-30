@@ -14,6 +14,7 @@ _RECORDER_MODULES = {p.stem for p in (ROOT / "research" / "recorder").glob("*.py
 
 def _runtime_files():
     yield from ROOT.glob("*.py")
+    yield from (ROOT / "sdk" / "python").glob("*.py")
     yield from (ROOT / "integrations" / "neko").rglob("*.py")
     yield from (ROOT / "backend").rglob("*.py")
 

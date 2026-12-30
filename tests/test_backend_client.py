@@ -1023,7 +1023,7 @@ class BackendClientTests(unittest.TestCase):
             {},
             BytesIO(b'{"error":"ValueError: remove_source is required"}'),
         )
-        with patch("neko_anyadance_body.body_client.urlopen", side_effect=error):
+        with patch("neko_anyadance_body.vrc_body_sdk.urlopen", side_effect=error):
             with self.assertRaises(BackendRejected) as raised:
                 client.request("POST", "/world/ingest", {})
         self.assertEqual(raised.exception.status_code, 400)

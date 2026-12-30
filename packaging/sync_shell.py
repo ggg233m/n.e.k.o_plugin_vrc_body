@@ -27,6 +27,7 @@ import tomllib
 SHELL_FILES: tuple[str, ...] = (
     "__init__.py",
     "body_client.py",
+    "vrc_body_sdk.py",
     "chatbox_relay.py",
     "plugin_config.py",
     "frame_budget.py",
@@ -41,6 +42,27 @@ SHELL_FILES: tuple[str, ...] = (
 )
 
 PLUGIN_DIR = Path("integrations") / "neko"
+
+SDK_MODULE = Path("sdk/python/vrc_body_sdk.py")
+
+
+def plugin_sdk_source(root: Path) -> str:
+    """独立插件目录随附 SDK 的副本，唯一维护源在 sdk/python/。"""
+    return (
+        "# 由 packaging/sync_shell.py --sync-sdk 从 sdk/python/vrc_body_sdk.py 生成，请勿直接编辑。\n"
+        + (root / SDK_MODULE).read_text(encoding="utf-8")
+    )
+
+
+def sync_sdk(root: Path, *, check: bool = False) -> None:
+    target = root / PLUGIN_DIR / SDK_MODULE.name
+    expected = plugin_sdk_source(root)
+    if target.is_file() and target.read_text(encoding="utf-8") == expected:
+        return
+    if check:
+        raise ValueError("插件内 SDK 缺失或已过期，请执行 python packaging/sync_shell.py --sync-sdk")
+    target.write_text(expected, encoding="utf-8")
+
 
 # 绝不允许混入轻量插件外壳的后端/重依赖路径前缀或模块名。
 _FORBIDDEN_IMPORTS: frozenset[str] = frozenset({
@@ -145,6 +167,7 @@ def export_shell(
     # 兼容原先传仓库根目录的调用，也允许直接从独立插件工程导出。
     source_root = source_root.resolve()
     if (source_root / PLUGIN_DIR).is_dir():
+        sync_sdk(source_root, check=True)
         source_root = (source_root / PLUGIN_DIR).resolve()
     dest_dir = dest_dir.resolve()
     if dest_dir.is_relative_to(source_root) or source_root.is_relative_to(dest_dir):
@@ -184,9 +207,16 @@ def main() -> None:
     parser.add_argument("--build", action="store_true", help="使用 N.E.K.O 官方打包器生成轻量 .neko-plugin 包")
     parser.add_argument("--host", type=Path, default=None, help="N.E.K.O 宿主源码目录（--build 时必填）")
     parser.add_argument("--no-clean", action="store_true", help="保留目标目录中的已有无关文件")
+    parser.add_argument("--sync-sdk", action="store_true", help="只更新独立插件随附的 Python SDK 副本")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
+    if args.sync_sdk:
+        if args.dest or args.build or args.url is not None or args.token is not None or args.host or args.no_clean:
+            parser.error("--sync-sdk 需单独运行")
+        sync_sdk(root)
+        print(f"已同步 {root / PLUGIN_DIR / SDK_MODULE.name}")
+        return
     dest = args.dest if args.dest is not None else (root / "build" / "neko_anyadance_body_shell")
     summary = export_shell(
         root,

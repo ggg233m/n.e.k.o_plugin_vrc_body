@@ -7,6 +7,7 @@ unity_compile.log
 yui_npc_controller/
 dist/
 build/
+sdk/python/*.egg-info/
 *.neko-plugin
 store.db
 tmp/

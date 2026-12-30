@@ -6,7 +6,7 @@ import unittest
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.blackboard import BodyBlackboard, normalize_pose_snapshot
-from neko_anyadance_body.body_client import BackendClient, BackendEventStream
+from sdk.python.vrc_body_sdk import BackendClient, BackendEventStream
 from neko_anyadance_body.backend.process import BackendHttpServer, StandaloneConfigStore
 
 
@@ -72,10 +72,7 @@ class BlackboardAndSseTests(unittest.TestCase):
             if payload.get("tier") == "speak_worthy":
                 got_speak.set()
 
-        client = BackendClient(
-            {"backend": {"mode": "external", "url": f"http://127.0.0.1:{server.bound_port}", "token": "secret-tok"}},
-            ".",
-        )
+        client = BackendClient(f"http://127.0.0.1:{server.bound_port}", token="secret-tok")
         stream = BackendEventStream(client, _on_event)
         try:
             stream.start()

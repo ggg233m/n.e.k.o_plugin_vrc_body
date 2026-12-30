@@ -13,7 +13,7 @@
   直接启动开发后端；完全省略配置时也默认使用该安全模式。
 - `standalone_ui/` 是后端自己托管的零构建 Web 控制台。它不依赖 N.E.K.O UI，
   可以查看视觉/稳定 ID/导航状态、手动授权与提交目标，并保存独立运行覆盖配置。
-- N.E.K.O 插件的 [body_client.py](../integrations/neko/body_client.py) 位于插件目录，通过 HTTP 和 SSE 访问后端。
+- [Python SDK](../sdk/python/README.md) 通过 HTTP 和 SSE 访问后端。[N.E.K.O 适配器](../integrations/neko/body_client.py) 在此基础上处理宿主配置和旧版托管进程。
 - `debug_cli.py` 是不依赖 SDK 的实时调试命令行，可以读取状态、注入世界观测、
   提交动作、创建高层计划、注入反馈和停止后端。
 - `cognition.py` 保存有界的观测、状态新鲜度/置信度、严格计划 JSON 和执行反馈；

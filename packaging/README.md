@@ -4,7 +4,9 @@
 
 [integrations/neko/](../integrations/neko/) 是完整插件源码目录，可以直接交给宿主 SDK。以下命令在仓库根目录运行，打包时使用宿主 Python。导出默认会清空目标目录，请使用独立的输出目录。
 
-连接与工具参数由 `plugin_config.py` 解析，`body_client.py` 负责 HTTP 和 SSE。导出的清单仅保留插件元数据和桥接配置。整个 `backend/`、`body.toml`、模型和运行依赖都留在服务侧。旧目录如果含有残留的 Python 模块，隔离校验会阻止打包。
+连接与工具参数由 `plugin_config.py` 解析，`body_client.py` 适配旧版托管启动，HTTP 和 SSE 由 [Python SDK](../sdk/python/) 提供。导出的清单仅保留插件元数据和桥接配置。整个 `backend/`、`body.toml`、模型和运行依赖都留在服务侧。旧目录如果含有残留的 Python 模块，隔离校验会阻止打包。
+
+插件内的 `vrc_body_sdk.py` 由 `sdk/python/vrc_body_sdk.py` 生成。修改 SDK 后，在仓库根目录运行 `python packaging/sync_shell.py --sync-sdk`，并将两份改动一起提交。仓库打包和测试会检测副本是否过期。直接用宿主 CLI 打包插件子目录时使用现有副本。
 
 ```powershell
 # 导出到独立目录

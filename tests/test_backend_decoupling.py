@@ -4,13 +4,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
 import unittest
 from unittest.mock import patch
 
-from tests import _bootstrap  # noqa: F401
+from tests import _bootstrap
+from sdk.python import vrc_body_sdk as sdk
 from neko_anyadance_body.body_client import BackendClient
 from neko_anyadance_body.backend.process import standalone_config_path
 from neko_anyadance_body.plugin_config import BackendConnectionConfig, PluginConfig
@@ -170,6 +173,91 @@ class _MockExternalBackend:
         self._server.server_close()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+
+
+class PythonSdkTests(unittest.TestCase):
+    def test_sdk_imports_without_site_packages_or_project_root(self) -> None:
+        # 子进程只拿到待分发的模块，避免测试用的包别名掩盖跨目录依赖。
+        with tempfile.TemporaryDirectory() as tmp:
+            module = Path(tmp) / "vrc_body_sdk.py"
+            module.write_bytes((ROOT / "sdk/python/vrc_body_sdk.py").read_bytes())
+            subprocess.run(
+                [sys.executable, "-I", "-S", "-B", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); "
+                 "from vrc_body_sdk import BackendClient, BackendEventStream; "
+                 "BackendClient(token='test')", tmp],
+                cwd=tmp, check=True, timeout=10,
+            )
+
+    def test_https_sse_preserves_scheme_and_base_path(self) -> None:
+        client = sdk.BackendClient("https://example.invalid/body/", token="test")
+        stream = sdk.BackendEventStream(client, lambda *_: None)
+        with patch("http.client.HTTPSConnection") as secure, patch("http.client.HTTPConnection") as plain:
+            response = secure.return_value.getresponse.return_value
+            response.status = 200
+            # 连接到模拟的流末尾后停止，禁止第二轮重连。
+            response.readline.return_value = b""
+            with patch.object(stream._stop, "wait", side_effect=lambda **_: stream.stop()):
+                stream._run()
+            plain.assert_not_called()
+            secure.assert_called_once_with("example.invalid", 443, timeout=25.0)
+            self.assertEqual(secure.return_value.request.call_args.args[1], "/body/events/stream?cursor=0")
+
+    def test_sdk_ignores_plugin_environment_and_does_not_stop_shared_backend(self) -> None:
+        backend = _MockExternalBackend(token="only-sdk")
+        backend.start()
+        self.addCleanup(backend.stop)
+        with patch.dict("os.environ", {
+            "NEKO_VRC_BODY_BACKEND_MODE": "managed",
+            "NEKO_VRC_BODY_BACKEND_URL": "http://127.0.0.1:1",
+            "NEKO_VRC_BODY_BACKEND_TOKEN": "wrong",
+        }):
+            client = sdk.BackendClient(backend.url, token=backend.token)
+            self.addCleanup(client.stop)
+            self.assertEqual(backend.requests, [])
+            client.start()
+            self.assertTrue(client.connection_info()["reachable"])
+            self.assertIsNone(client.managed_pid)
+            self.assertTrue(client.fast_request("GET", "/health")["ok"])
+            client.stop()
+            self.assertFalse(backend.shutdown_called)
+            self.assertTrue(client.request("GET", "/health")["ok"])
+
+    def test_executive_source_is_chosen_by_client_or_call(self) -> None:
+        backend = _MockExternalBackend()
+        backend.start()
+        self.addCleanup(backend.stop)
+        with patch.dict("os.environ", {}, clear=True):
+            plugin = BackendClient({"backend": {"url": backend.url, "token": backend.token}}, ROOT)
+        for client, default in (
+            (sdk.BackendClient(backend.url, token=backend.token), "python"),
+            (sdk.BackendClient(backend.url, token=backend.token, source="demo"), "demo"),
+            (plugin, "neko"),
+        ):
+            self.addCleanup(client.stop)
+            for override in (None, "manual"):
+                with self.subTest(default=default, override=override):
+                    self.assertTrue(client.executive.submit_goal("test", source=override)["ok"])
+                    method, path, body = backend.requests[-1]
+                    self.assertEqual((method, path), ("POST", "/executive/goal"))
+                    self.assertEqual(body["source"], override or default)
+
+    def test_plugin_sdk_copy_matches_source_and_stale_export_is_blocked(self) -> None:
+        mod = _load_sync_shell()
+        mod.sync_sdk(ROOT, check=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / mod.SDK_MODULE
+            source.parent.mkdir(parents=True)
+            source.write_text("# SDK 测试模块\n", encoding="utf-8")
+            (root / mod.PLUGIN_DIR).mkdir(parents=True)
+            mod.sync_sdk(root)
+            mod.sync_sdk(root, check=True)
+            source.write_text("# 更新后的 SDK\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "--sync-sdk"):
+                mod.export_shell(root, root / "out")
+            mod.sync_sdk(root)
+            mod.sync_sdk(root, check=True)
 
 
 class BackendDecouplingTests(unittest.TestCase):

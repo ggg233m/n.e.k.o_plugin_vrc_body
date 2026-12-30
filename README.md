@@ -17,10 +17,11 @@ VRC Body 是独立运行的 VRChat 身体服务。它管理感知、建图、导
 | 位置 | 职责 |
 | --- | --- |
 | [backend/](backend/) 和 [body.toml](body.toml) | 身体服务、控制台与运行配置。根目录的 `pyproject.toml` 和 `uv.lock` 管理服务依赖。 |
-| [integrations/neko/](integrations/neko/) | 独立的 N.E.K.O 插件工程，含入口、客户端、工具、面板、清单和自己的 `pyproject.toml`。 |
+| [sdk/python/](sdk/python/) | 通用 Python SDK。封装 HTTP、SSE 事件和远程调用，只依赖 Python 标准库。 |
+| [integrations/neko/](integrations/neko/) | 独立的 N.E.K.O 插件工程，含入口、宿主配置、工具、面板和 SDK 副本。 |
 | [packaging/](packaging/) | 导出轻量插件、组装旧版全量包和验证安装。 |
 
-新增宿主时，在 `integrations/<宿主名>/` 放置该宿主的接入代码，通过[后端接口](backend/README.md)调用服务。当前只提供 N.E.K.O 插件。
+新增宿主时，在 `integrations/<宿主名>/` 放置该宿主的接入代码，Python 客户端可直接安装 [vrc-body-sdk](sdk/python/README.md)，其他语言可以使用[后端接口](backend/README.md)。当前只提供 N.E.K.O 插件。
 
 ## 开发状态和相关文档
 
@@ -134,7 +135,7 @@ body_express(intent="celebrate", side="both", intensity=0.7)
 | **Hosted 插件**<br>（宿主进程内）<br>`integrations/neko/` 下的 `__init__.py`、`tool_defs.py`、`ui/panel.tsx`、`chatbox_relay.py`、`frame_budget.py`、`instructions.py` | LLM 工具的 schema 与参数校验；两个入口的注册与权限（`panel_command` 的面板专属开关、`debug_command` 的 agent 可用命令）；系统提示注入；Hosted TSX 调试面板；维护到后端的连接；把后端的世界 delta 与取证图片转成宿主的 `push_message`；聊天框转发（轮询宿主对话存储）；取图预算（`frame_max_per_minute`） |
 | **独立后端**<br>（自己的进程）<br>`backend/service.py`、`process.py`、`vision.py`、`world_state.py`、`navigator.py`、`nav_*.py`、`ardy_*.py`、`vrchat_log.py` | `BodyScheduler` 与 AnyaDance UDP 发送（120 Hz）、VMC 待机中转与 ARDY 动作桥接（默认关闭；启用且可用时优先，失败回退 VMC）、VRChat OSC 收发、驱动遥测、控制器输入、动作片段加载；视觉采集与本地检测；VRChat 日志追踪；世界状态与持久化；自主导航（`LocalNavigator`）；在线建图（含按需 3D 语义 OBB）与跨会话记忆；Web 控制台与全部 HTTP 接口 |
 
-后端通过 `backend/service.py` 管理调度器、驱动和模型。接入端使用本机 HTTP 接口和 SSE 事件，无需导入这些运行模块。`body_client.py` 和 `plugin_config.py` 随轻量插件分发。轻量包不包含 `backend/`。手势与表情的可选值来自工具声明，测试会核对后端支持的名称。宿主特有的 VMC 自动管理由可选的 `backend/host_vmc.py` 提供。
+后端通过 `backend/service.py` 管理调度器、驱动和模型。接入端使用本机 HTTP 接口和 SSE 事件，无需导入这些运行模块。通用通信实现在 [vrc_body_sdk.py](sdk/python/vrc_body_sdk.py)。插件的 `body_client.py` 负责连接参数和旧版子进程托管，`plugin_config.py` 解析宿主配置。轻量包不包含 `backend/`。手势与表情的可选值来自工具声明，测试会核对后端支持的名称。宿主特有的 VMC 自动管理由可选的 `backend/host_vmc.py` 提供。
 
 ### 独立后端的控制台
 
