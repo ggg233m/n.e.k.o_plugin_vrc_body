@@ -666,12 +666,17 @@ CLUSTER_B = (12.0, 12.0)
 T_B = T_TRUE + np.array([1.5, 0.0])
 
 
-def two_clusters(n: int = 8, n_b: int | None = None, noise: float = 0.0):
-    """两片各自自洽、彼此不一致的约束集（模拟会话帧的局部形变，附顺序 new_dist_m）。"""
+def two_clusters(n: int = 8, n_b: int | None = None, noise: float = 0.0, *, a_weight: int = 1):
+    """两片各自自洽、彼此不一致的约束集（模拟会话帧的局部形变，附顺序 new_dist_m）。
+
+    等权时两片的初始残差都是 0.75 m，浮点舍入会影响分位数筛选。
+    测试局部核心时取 3:1，让 A 的初始残差为 0.375 m，稳定落在 0.5 m 容差内。
+    """
     nb = n if n_b is None else n_b
     ra, pna, poa = synth(n, center=CLUSTER_A, t_true=T_TRUE, k0=0, noise=noise)
     rb, pnb, pob = synth(nb, center=CLUSTER_B, t_true=T_B, k0=n, noise=noise)
     for i, rec in enumerate(ra):
+        rec["inliers"] *= a_weight
         rec["new_dist_m"] = float(i)
     for i, rec in enumerate(rb):
         rec["new_dist_m"] = float(n + i)
@@ -703,7 +708,7 @@ class TestPriorTiles(unittest.TestCase):
     def test_local_warp_is_rescued_tile_by_tile(self) -> None:
         """**这条是分片档存在的理由**：整图刚体对不上 ⇒ 全局拒，但对得上的那片照注。"""
         self.write_sample()
-        recs, pn, po = two_clusters()
+        recs, pn, po = two_clusters(a_weight=3)
         c = self.consumer(pn, po, cfg=PriorConfig(inject_free=True))
         c.add_constraints(recs)
         ovl = c.overlay()
@@ -713,6 +718,7 @@ class TestPriorTiles(unittest.TestCase):
         self.assertGreaterEqual(st["tiles"]["ok"], 1)
         # 全局 gauge 该报什么还报什么（现场要能看见"整图对不上"这个事实）
         self.assertIsNotNone(st["gauge"])
+        self.assertEqual(st["gauge"]["n_inlier"], 8)
         assert ovl is not None
         # 落在 A 片的格用 **A 的真值** gauge 投影（不是全局那个折中的刚体）
         self.assertTrue(np.allclose(ovl.xy_session, np.array(
@@ -748,7 +754,7 @@ class TestPriorTiles(unittest.TestCase):
     def test_tiles_off_keeps_the_global_refusal(self) -> None:
         """反向对照组：关掉分片就是原来的行为 —— 一格都不注入。"""
         self.write_sample()
-        recs, pn, po = two_clusters()
+        recs, pn, po = two_clusters(a_weight=3)
         c = self.consumer(pn, po, cfg=PriorConfig(tiles_enabled=False))
         c.add_constraints(recs)
         self.assertIsNone(c.overlay())

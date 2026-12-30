@@ -240,8 +240,9 @@ class StandaloneProjectTests(unittest.TestCase):
                 self.assertTrue(backend.info["offline"])
                 status, snapshot = _request(backend.port, "GET", "/config")
                 self.assertEqual(status, 200)
-                self.assertEqual(Path(snapshot["source"]), root / "body.toml")
-                self.assertEqual(Path(snapshot["settings_path"]), settings)
+                # Windows 的临时目录可能带有 8.3 短名，后端返回的是解析后的绝对路径。
+                self.assertEqual(Path(snapshot["source"]), (root / "body.toml").resolve())
+                self.assertEqual(Path(snapshot["settings_path"]), settings.resolve())
                 self.assertTrue(snapshot["editable"])
                 cfg = snapshot["active_config"]
                 self.assertEqual(cfg["vision"]["capture"], "openvr")
