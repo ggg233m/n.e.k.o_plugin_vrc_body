@@ -11,9 +11,10 @@ import unittest
 from unittest.mock import patch
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.backend.client import BackendClient
+from neko_anyadance_body.body_client import BackendClient
 from neko_anyadance_body.backend.process import standalone_config_path
-from neko_anyadance_body.config import BackendConnectionConfig, BodyConfig, PluginConfig
+from neko_anyadance_body.plugin_config import BackendConnectionConfig, PluginConfig
+from neko_anyadance_body.backend.config import BodyConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,13 +36,42 @@ class BodyConfigTests(unittest.TestCase):
         self.assertFalse(hasattr(parsed, "chatbox_relay"))
         self.assertFalse(parsed.vmc_idle.manage_host_output)
         self.assertEqual(parsed.vision.semantic_backend, "none")
-        self.assertEqual(PluginConfig.from_mapping({}).vision.semantic_backend, "main_llm")
+        self.assertFalse(hasattr(PluginConfig.from_mapping({}), "vision"))
         with self.assertRaisesRegex(ValueError, "backend.url"):
             PluginConfig.from_mapping(bridge)
         with self.assertRaisesRegex(ValueError, "chatbox_relay"):
             PluginConfig.from_mapping({"chatbox_relay": bridge["chatbox_relay"]})
         with self.assertRaisesRegex(ValueError, "motion.default_duration_ms"):
             BodyConfig.from_mapping({**bridge, "motion": {"default_duration_ms": -1}})
+
+    def test_bridge_validates_its_options_without_parsing_runtime_settings(self) -> None:
+        # 服务器才负责解析硬件和导航参数。错误的旧值不能让桥接端退回默认地址。
+        raw = {
+            "backend": {"url": "http://127.0.0.1:41000"},
+            "navmesh": {"unknown": True},
+            "vision": {"local_backend": "invalid", "frame_max_per_minute": 0},
+            "motion": {"default_duration_ms": 333},
+            "safety": {"max_action_duration_ms": 900},
+            "input": {"primary": "osc"},
+            "vrchat_osc": {"input_pulse_ms": 250},
+        }
+        parsed = PluginConfig.from_mapping(raw)
+        self.assertEqual(parsed.backend.url, "http://127.0.0.1:41000")
+        self.assertEqual(parsed.frame_max_per_minute, 0)
+        self.assertEqual(parsed.default_duration_ms, 333)
+        self.assertEqual(parsed.max_action_duration_ms, 900)
+        self.assertEqual(parsed.input_primary, "osc")
+        self.assertEqual(parsed.input_pulse_ms, 250)
+        self.assertFalse(issubclass(PluginConfig, BodyConfig))
+        for section, key, value in (
+            ("input", "primary", "unknown"),
+            ("vision", "frame_max_per_minute", 61),
+            ("motion", "default_duration_ms", 901),
+            ("vrchat_osc", "input_pulse_ms", 1),
+            ("safety", "max_action_duration_ms", 30001),
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                PluginConfig.from_mapping({**raw, section: {key: value}})
 
     def test_independent_defaults_and_legacy_opt_in(self) -> None:
         data = tomllib.loads((ROOT / "body.toml").read_text(encoding="utf-8"))
@@ -168,7 +198,7 @@ class BackendDecouplingTests(unittest.TestCase):
         backend = _MockExternalBackend(token="secret-dev")
         backend.start()
         try:
-            with patch("neko_anyadance_body.backend.client.subprocess.Popen", side_effect=AssertionError("must not spawn")):
+            with patch("neko_anyadance_body.body_client.subprocess.Popen", side_effect=AssertionError("must not spawn")):
                 client = BackendClient(
                     {"backend": {"mode": "external", "url": backend.url, "token": "secret-dev"}},
                     ROOT,
@@ -203,7 +233,7 @@ class BackendDecouplingTests(unittest.TestCase):
         port = probe_backend.port
         url = probe_backend.url
 
-        with patch("neko_anyadance_body.backend.client.subprocess.Popen", side_effect=AssertionError("must not spawn")):
+        with patch("neko_anyadance_body.body_client.subprocess.Popen", side_effect=AssertionError("must not spawn")):
             # Close before start so port is unreachable initially.
             probe_backend._server.server_close()
 
@@ -250,17 +280,33 @@ class BackendDecouplingTests(unittest.TestCase):
             )
             self.assertEqual(summary["backend_mode"], "external")
             self.assertEqual(summary["backend_url"], "http://127.0.0.1:48912")
-            self.assertGreaterEqual(summary["py_files"], 15)
-            # Thin shell must exclude backend runtime, models, and vendor binaries.
-            self.assertFalse((dest / "backend" / "service.py").exists())
-            self.assertFalse((dest / "backend" / "process.py").exists())
+            self.assertEqual(summary["py_files"], sum(name.endswith(".py") for name in mod.SHELL_FILES))
+            manifest = tomllib.loads((dest / "plugin.toml").read_text(encoding="utf-8"))
+            source = tomllib.loads((ROOT / "plugin.toml").read_text(encoding="utf-8"))
+            self.assertEqual(source["plugin"], manifest["plugin"])
+            self.assertEqual(source["plugin_runtime"], manifest["plugin_runtime"])
+            self.assertEqual(PluginConfig.from_mapping(source), PluginConfig.from_mapping(manifest))
+            self.assertEqual(set(manifest["vision"]), {"frame_max_per_minute"})
+            for section in ("anyadance", "vmc_idle", "body_profile", "navmesh", "driver_log", "clips"):
+                self.assertNotIn(section, manifest)
+            for old_name in ("behavior", "config", "motion", "model", "osc", "protocol"):
+                self.assertFalse((dest / f"{old_name}.py").exists())
             self.assertFalse((dest / "models").exists())
             self.assertFalse((dest / "vendor").exists())
-            self.assertTrue((dest / "backend" / "client.py").is_file())
+            self.assertTrue((dest / "body_client.py").is_file())
+            self.assertFalse((dest / "backend").exists())
             self.assertTrue((dest / "motion_tag_relay.py").is_file())
             self.assertTrue((dest / "ui" / "panel.tsx").is_file())
-            # Pure stdlib shell should stay well under 2 MB total.
             self.assertLess(summary["total_bytes"], 2 * 1024 * 1024)
+            # 旧目录残留与导入越界都要在打包前被拦住。
+            (dest / "osc.py").write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "osc.py"):
+                mod.verify_shell_isolation(dest)
+            (dest / "osc.py").unlink()
+            with (dest / "__init__.py").open("a", encoding="utf-8") as entry:
+                entry.write("\nfrom .backend.config import BodyConfig\n")
+            with self.assertRaisesRegex(RuntimeError, "backend.config"):
+                mod.verify_shell_isolation(dest)
 
 
 if __name__ == "__main__":

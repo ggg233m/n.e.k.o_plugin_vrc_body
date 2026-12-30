@@ -34,10 +34,7 @@ from .avatar_identity import AvatarIdentityRegistry
 from .world_state import stable_track_entity_id
 
 # 单一真值源：目标方位估计与 SLAM 内参、可通行扇区共用同一个相机视场。
-try:
-    from ..config import CAMERA_HORIZONTAL_FOV_DEG
-except ImportError:  # pragma: no cover - 直接以脚本方式导入本模块时
-    CAMERA_HORIZONTAL_FOV_DEG = 102.45
+from .config import CAMERA_HORIZONTAL_FOV_DEG
 
 
 # 可能被载入的 OpenMP 运行时。numpy 的 scipy-openblas 用 OpenMP 线程模型，

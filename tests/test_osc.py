@@ -12,9 +12,9 @@ from pathlib import Path
 from unittest import mock
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body import osc as osc_module
-from neko_anyadance_body.config import VrchatOscConfig
-from neko_anyadance_body.osc import (
+from neko_anyadance_body.backend import osc as osc_module
+from neko_anyadance_body.backend.config import VrchatOscConfig
+from neko_anyadance_body.backend.osc import (
     OscProtocolError,
     VrchatOscBridge,
     decode_osc_packet,

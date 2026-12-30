@@ -48,7 +48,7 @@ VRC Body 是独立运行的 VRChat 身体服务。它管理感知、建图、导
 - 用 `body_turn(degrees=360, wait_complete=true)` 执行并校验一次 360° 原地转向；它只证明转向完成，不会把沿途未送入 VLM 的画面伪装成“已经检查”。普通 Agent 的拒绝结果会提升为 failed run，避免 `accepted=false` 被宿主误说成动作完成。
 - 监听 VRChat 的 Avatar 切换和参数回传，把白名单动作状态加入 `body_status`。
 - 在 `idle` 状态，默认监听 N.E.K.O VMC 2.0 OSC，完成 Humanoid FK 后中转头、双手、髋和双脚六点姿态；启用 ARDY 时优先使用 ARDY 动作帧，ARDY 未就绪或断流时自动回退 VMC。
-- 单一发送线程以配置的发送频率向 `127.0.0.1:39570` 发送完整 UDP 帧，控制器叠加与六点姿态共用同一帧。`config.py` 的 `[anyadance].rate_hz` 默认 60 Hz，**独立配置 `body.toml` 和旧清单 `plugin.toml` 均设为 120 Hz**。
+- 单一发送线程以配置的发送频率向 `127.0.0.1:39570` 发送完整 UDP 帧，控制器叠加与六点姿态共用同一帧。`backend/config.py` 的 `[anyadance].rate_hz` 默认 60 Hz，**独立配置 `body.toml` 和旧清单 `plugin.toml` 均设为 120 Hz**。
 
 > 本地避障是 2.5D 增量栅格（需双目深度可用、且本地导航已启用），只覆盖走过的地方，不承诺跨遮挡推理，“绕到墙后”会明确返回 `unsupported_spatial_navigation`。它只管**局部安全**；整图建图与跨会话记忆是另一条链路，见下方「在线建图与跨会话记忆」。
 
@@ -124,7 +124,7 @@ body_express(intent="celebrate", side="both", intensity=0.7)
 | **Hosted 插件**<br>（宿主进程内）<br>`__init__.py`、`tool_defs.py`、`ui/panel.tsx`、`chatbox_relay.py`、`frame_budget.py`、`instructions.py` | LLM 工具的 schema 与参数校验；两个入口的注册与权限（`panel_command` 的面板专属开关、`debug_command` 的 agent 可用命令）；系统提示注入；Hosted TSX 调试面板；维护到后端的连接；把后端的世界 delta 与取证图片转成宿主的 `push_message`；聊天框转发（轮询宿主对话存储）；取图预算（`frame_max_per_minute`） |
 | **独立后端**<br>（自己的进程）<br>`backend/service.py`、`process.py`、`vision.py`、`world_state.py`、`navigator.py`、`nav_*.py`、`ardy_*.py`、`vrchat_log.py` | `BodyScheduler` 与 AnyaDance UDP 发送（120 Hz）、VMC 待机中转与 ARDY 动作桥接（默认关闭；启用且可用时优先，失败回退 VMC）、VRChat OSC 收发、驱动遥测、控制器输入、动作片段加载；视觉采集与本地检测；VRChat 日志追踪；世界状态与持久化；自主导航（`LocalNavigator`）；在线建图（含按需 3D 语义 OBB）与跨会话记忆；Web 控制台与全部 HTTP 接口 |
 
-后端通过 `backend/service.py` 管理调度器、驱动和模型。接入端使用本机 HTTP 接口和 SSE 事件，无需导入这些运行模块。`backend/client.py` 随轻量插件分发。宿主特有的 VMC 自动管理由可选的 `backend/host_vmc.py` 提供。
+后端通过 `backend/service.py` 管理调度器、驱动和模型。接入端使用本机 HTTP 接口和 SSE 事件，无需导入这些运行模块。`body_client.py` 和 `plugin_config.py` 随轻量插件分发。轻量包不包含 `backend/`。手势与表情的可选值来自工具声明，测试会核对后端支持的名称。宿主特有的 VMC 自动管理由可选的 `backend/host_vmc.py` 提供。
 
 ### 独立后端的控制台
 
@@ -256,7 +256,7 @@ max_session_mb = 512
 min_session_keyframes = 20
 pose_flush_s = 10
 
-[navmesh.semantic]              # 在线增量 3D 语义 OBB，默认关闭；完整键见 config.py / 专题文档
+[navmesh.semantic]              # 在线增量 3D 语义 OBB，默认关闭；完整键见 backend/config.py / 专题文档
 enabled = false
 max_in_flight = 6
 max_landmarks = 15
@@ -274,7 +274,7 @@ revisit_ttl_s = 0.0
 
 ## ARDY 生成式全身动作（默认关闭）
 
-待机姿态由 `CompositeIdleSource` 统一选择来源：**显式启用且就绪的 ARDY 优先；ARDY 未启用、未就绪或断流时自动回退到 VMC**。ARDY 默认关闭（`config.py` 的 `ArdyMotionConfig.enabled=false`，`plugin.toml` 当前没有 `[ardy]` 默认段），不会自动启动外部生成服务。
+待机姿态由 `CompositeIdleSource` 统一选择来源：**显式启用且就绪的 ARDY 优先；ARDY 未启用、未就绪或断流时自动回退到 VMC**。ARDY 默认关闭（`backend/config.py` 的 `ArdyMotionConfig.enabled=false`，`plugin.toml` 当前没有 `[ardy]` 默认段），不会自动启动外部生成服务。
 
 启用时在配置中提供 `[ardy]`（如 `enabled = true`、`service_url = "http://127.0.0.1:2346"`），或使用 `VRC_ARDY_ENABLED` / `VRC_ARDY_URL` 环境变量（后者覆盖服务地址）。`backend/ardy_bridge.py` 与 `backend/ardy_retarget.py` 把外部 ARDY Core40 的 27 关节动作经 CoreSkeleton27 重定向为 AnyaDance 六点帧，在待机、行走和表达时接管；`body_express(motion_prompt="...")` 在 ARDY 在线时优先走生成动作，否则回退到 VMD/程序化表达。服务未就绪、超时或断流时自动回退 VMC。
 

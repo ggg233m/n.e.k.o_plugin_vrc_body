@@ -13,7 +13,7 @@
   直接启动开发后端；完全省略配置时也默认使用该安全模式。
 - `standalone_ui/` 是后端自己托管的零构建 Web 控制台。它不依赖 N.E.K.O UI，
   可以查看视觉/稳定 ID/导航状态、手动授权与提交目标，并保存独立运行覆盖配置。
-- `client.py` 是插件侧的轻量 IPC 客户端和兼容代理层。
+- 根目录的 [body_client.py](../body_client.py) 由接入端使用，通过 HTTP 和 SSE 访问后端。
 - `debug_cli.py` 是不依赖 SDK 的实时调试命令行，可以读取状态、注入世界观测、
   提交动作、创建高层计划、注入反馈和停止后端。
 - `cognition.py` 保存有界的观测、状态新鲜度/置信度、严格计划 JSON 和执行反馈；
@@ -65,7 +65,7 @@
 （见 `process.py` 中 offline 分支）。用它启动后 `frames_captured` 恒为 0——那是
 视觉被关掉，不是采集坏了。验证采集时**不能带 `--offline`**。
 
-独立启动使用固定的 `vrc_body` 运行时命名空间，不执行仓库根目录的插件入口，也不需要 N.E.K.O SDK、插件工具定义或研究目录。根目录的配置、动作、姿态、协议与 OSC 模块仍是运行依赖。
+独立服务使用 `backend` 包。运行代码全部位于本目录，包括配置解析、动作、姿态、协议、OSC 和控制台。独立部署时带上根目录的 `body.toml`，根据启用的功能提供模型、动作资源和依赖。后端不导入仓库根目录的 Python 文件、插件 SDK 或研究目录。
 
 ## 实时开发
 
@@ -80,7 +80,7 @@
 - 模块入口等价于 `python backend/process.py --standalone`。直接运行旧脚本且不提供任何配置仍会进入离线模式。
 - 默认配置为 `<config-dir>/body.toml`。仅缺少该文件时兼容旧目录的 `plugin.toml` 并提示迁移。解析失败会停止启动。
 - 可用 `--config-file` 或 `--config-json` 指定另一份基础配置。独立模式再叠加 `<state-dir>/backend.settings.json`，最后应用 `--offline`。状态目录默认等于配置目录。实际来源可查看启动日志的 `config_source` 或 `GET /config` 的 `source`。
-- `BodyConfig` 忽略插件清单、客户端连接和聊天转发参数。`PluginConfig` 保留旧插件的校验逻辑。服务令牌由 `--token` 指定，省略时随机生成。
+- `backend/config.py` 的 `BodyConfig` 只负责身体服务参数。根目录的 `plugin_config.py` 单独校验连接、聊天转发、取图预算和工具参数。服务令牌由 `--token` 指定，省略时随机生成。
 - 默认接收外部 VMC 流，不调用宿主 API。需要自动管理 N.E.K.O 输出时，设置 `[vmc_idle]` 下的 `manage_host_output = true`。
 - 默认 `vision.semantic_backend = "none"`。配置 `main_llm` 后由客户端领取并回传语义任务，配置 `openai_compatible` 后由后端按需调用模型。已有本地覆盖优先。该选项不控制 LAS2 或行动大脑。
 - 如需临时沿用完整旧参数，使用 `python -m backend --config-file plugin.toml`。旧版插件的托管子进程仍沿用 `backend/process.py --config-json ...`。

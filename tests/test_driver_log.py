@@ -4,7 +4,7 @@ import json
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.config import DriverLogConfig
+from neko_anyadance_body.backend.config import DriverLogConfig
 from neko_anyadance_body.backend.driver_log import DriverLogListener, parse_driver_log_event
 
 

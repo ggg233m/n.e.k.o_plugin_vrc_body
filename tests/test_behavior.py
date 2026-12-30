@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.behavior import (
+from neko_anyadance_body.backend.behavior import (
     BehaviorStateMachine,
     EXPRESSION_INTENTS,
     expression_admission,

@@ -21,15 +21,15 @@ from neko_anyadance_body.backend.ardy_retarget import (
     sample_chunk_at,
 )
 from neko_anyadance_body.backend import vmd_bake as _vmd_bake
-from neko_anyadance_body.config import BodyProfile, SafetyConfig
-from neko_anyadance_body.model import (
+from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
+from neko_anyadance_body.backend.model import (
     DEVICE_IDS,
     IDENTITY_QUAT,
     LEFT_CANONICAL_QUAT,
     RIGHT_CANONICAL_QUAT,
     neutral_frame,
 )
-from neko_anyadance_body.protocol import validate_frame
+from neko_anyadance_body.backend.protocol import validate_frame
 
 
 def _rx(deg: float) -> np.ndarray:

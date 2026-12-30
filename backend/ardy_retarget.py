@@ -18,8 +18,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from ..config import BodyProfile, SafetyConfig
-from ..model import (
+from .config import BodyProfile, SafetyConfig
+from .model import (
     CONTROLLER_IDS,
     DEVICE_IDS,
     IDENTITY_QUAT,
@@ -33,7 +33,7 @@ from ..model import (
     neutral_frame,
     normalized_quat,
 )
-from ..motion import euler_rotation, quat_multiply, quat_slerp, smoothstep, vec_lerp
+from .motion import euler_rotation, quat_multiply, quat_slerp, smoothstep, vec_lerp
 
 
 CORE27_JOINT_NAMES: tuple[str, ...] = (

@@ -21,7 +21,7 @@ from unittest import mock
 import numpy as np
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body import config
+from neko_anyadance_body.backend import config
 from neko_anyadance_body.backend import nav_online, stereo_backend, stereo_worker
 from neko_anyadance_body.backend.nav_mapping import make_sgbm, stereo_disparity
 from neko_anyadance_body.backend.nav_online import OnlineNavConfig
@@ -75,13 +75,13 @@ class ImportIsolationTest(unittest.TestCase):
 class ConfigTest(unittest.TestCase):
     def test_default_and_override(self) -> None:
         self.assertEqual(OnlineNavConfig().stereo_backend, "las2")
-        nav = config.PluginConfig.from_mapping({"navmesh": {"stereo_backend": " LAS2 "}}).navmesh
+        nav = config.BodyConfig.from_mapping({"navmesh": {"stereo_backend": " LAS2 "}}).navmesh
         self.assertEqual(OnlineNavConfig.from_plugin(nav).stereo_backend, "las2")
 
     def test_rejects_unknown(self) -> None:
         for bad in ("crestereo", "", 3):
             with self.assertRaises(ValueError, msg=repr(bad)):
-                config.PluginConfig.from_mapping({"navmesh": {"stereo_backend": bad}})
+                config.BodyConfig.from_mapping({"navmesh": {"stereo_backend": bad}})
 
 
 class FallbackTest(unittest.TestCase):
@@ -233,7 +233,7 @@ class PrewarmTest(unittest.TestCase):
 
     def test_config_key(self) -> None:
         self.assertTrue(OnlineNavConfig().stereo_prewarm)
-        nav = config.PluginConfig.from_mapping({"navmesh": {"stereo_prewarm": False}}).navmesh
+        nav = config.BodyConfig.from_mapping({"navmesh": {"stereo_prewarm": False}}).navmesh
         self.assertFalse(OnlineNavConfig.from_plugin(nav).stereo_prewarm)
 
 class SubprocessBackendTest(unittest.TestCase):

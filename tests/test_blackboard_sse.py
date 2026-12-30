@@ -6,7 +6,7 @@ import unittest
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.blackboard import BodyBlackboard, normalize_pose_snapshot
-from neko_anyadance_body.backend.client import BackendClient, BackendEventStream
+from neko_anyadance_body.body_client import BackendClient, BackendEventStream
 from neko_anyadance_body.backend.process import BackendHttpServer, StandaloneConfigStore
 
 

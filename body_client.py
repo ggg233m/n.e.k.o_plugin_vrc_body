@@ -214,8 +214,11 @@ class BackendClient:
         encoded_config = base64.urlsafe_b64encode(
             json.dumps(self.config_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ).decode("ascii")
-        backend_dir = Path(__file__).resolve().parent
-        project_dir = backend_dir.parent
+        # 旧全量包仍支持托管启动。独立桥接包不携带运行时。
+        project_dir = Path(__file__).resolve().parent
+        backend_dir = project_dir / "backend"
+        if not (backend_dir / "process.py").is_file():
+            raise BackendUnavailable("轻量插件需要已独立启动的 VRC Body，请使用 external 模式")
         env = os.environ.copy()
         package_parent = str(project_dir.parent)
         old_pythonpath = env.get("PYTHONPATH", "")

@@ -33,12 +33,12 @@ if str(ROOT) not in sys.path:
 
 import numpy as np
 
-from research.tools.stereo_scale_calibration import _OSC_PREFIX, OscRecorder  # noqa: F401  （也负责包路径引导）
-from neko_anyadance_body.config import DriverLogConfig, SafetyConfig
-from neko_anyadance_body.backend.driver_log import DriverLogListener
-from neko_anyadance_body.model import DeviceState
-from neko_anyadance_body.osc import decode_osc_packet
-from neko_anyadance_body.protocol import encode_head_frame
+from research.tools.stereo_scale_calibration import _OSC_PREFIX, OscRecorder  # noqa: F401
+from backend.config import DriverLogConfig, SafetyConfig
+from backend.driver_log import DriverLogListener
+from backend.model import DeviceState
+from backend.osc import decode_osc_packet
+from backend.protocol import encode_head_frame
 
 S_WORLD = 0.755
 DRIVER_ADDR = ("127.0.0.1", 39570)

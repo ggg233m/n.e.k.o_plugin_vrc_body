@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.config import BodyProfile, SafetyConfig
+from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
 from neko_anyadance_body.backend.ardy_bridge import (
     ArdyMotionBridge,
     ArdyRuntimeSettings,
@@ -981,7 +981,7 @@ def test_p2_hard_stop_footdown_lands_swing_foot_within_250ms_under_gen_latency(
 def test_p1_branch_projection_respects_approved_velocity_scale():
     """被控制器限幅后，project_path_target_for_branch 按实际批准速度前推，不按未批准步幅过度前推。"""
     from neko_anyadance_body.backend.ardy_bridge import _MotionChunk
-    from neko_anyadance_body.model import neutral_frame
+    from neko_anyadance_body.backend.model import neutral_frame
 
     chunk = _MotionChunk(
         seq=1, prompt="walk", stabilize_mode="walking", fps=20.0,
@@ -2366,7 +2366,7 @@ def test_long_walk_routine_map_refresh_preserves_path_id_and_real_detour_branche
         NavSession,
         _paths_equivalent_ahead,
     )
-    from neko_anyadance_body.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
 
     # 1) NavSession.apply path_id 稳定性验证
     sess = NavSession(KeyframeGridMapper())
@@ -2473,8 +2473,8 @@ def test_locked_hands_unclasp_on_walk_and_calm_idle():
         MotionContext,
         _hands_locked_pose,
     )
-    from neko_anyadance_body.config import BodyProfile, SafetyConfig
-    from neko_anyadance_body.model import neutral_frame
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.model import neutral_frame
 
     eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     walk_pose = {
@@ -2572,7 +2572,7 @@ def test_curve_yaw_overshoot_retry_turn_takeover_and_turn_tail_exhausted():
         MotionContext,
         _pose_chase_yaw_metrics,
     )
-    from neko_anyadance_body.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
 
     eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 
@@ -2727,7 +2727,7 @@ def test_recovery_turn_keeps_turn_gen_and_turn_unclasp_and_trim_floor() -> None:
         ArdyRuntimeSettings,
         MotionContext,
     )
-    from neko_anyadance_body.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
 
     eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     idle_pose = {

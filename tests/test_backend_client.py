@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.autonomy import AutonomyRuntime
-from neko_anyadance_body.backend.client import (
+from neko_anyadance_body.body_client import (
     BackendClient,
     BackendRejected,
     BackendUnavailable,
@@ -24,7 +24,7 @@ from neko_anyadance_body.backend.client import (
     RemoteScheduler,
     RemoteVision,
 )
-from neko_anyadance_body.backend.process import runtime_package_name
+from neko_anyadance_body.backend import process
 from neko_anyadance_body.backend.direction_memory import SegmentOutcome
 from neko_anyadance_body.backend.service import BackendService, _effective_detector_interval_ms
 from neko_anyadance_body.backend.vision import VisionObservation
@@ -1023,7 +1023,7 @@ class BackendClientTests(unittest.TestCase):
             {},
             BytesIO(b'{"error":"ValueError: remove_source is required"}'),
         )
-        with patch("neko_anyadance_body.backend.client.urlopen", side_effect=error):
+        with patch("neko_anyadance_body.body_client.urlopen", side_effect=error):
             with self.assertRaises(BackendRejected) as raised:
                 client.request("POST", "/world/ingest", {})
         self.assertEqual(raised.exception.status_code, 400)
@@ -1871,16 +1871,9 @@ class BackendClientTests(unittest.TestCase):
 
 
 class RuntimePackageNameTests(unittest.TestCase):
-    def test_script_and_module_launch_ignore_repository_and_plugin_names(self) -> None:
-        for package in (None, "", "backend"):
-            with self.subTest(package=package):
-                self.assertEqual(runtime_package_name(package), "vrc_body")
-
-    def test_imported_backend_keeps_host_package_prefix(self) -> None:
-        self.assertEqual(
-            runtime_package_name("plugin.plugins.neko_anyadance_body.backend"),
-            "plugin.plugins.neko_anyadance_body",
-        )
+    def test_imported_backend_uses_the_same_service_module(self) -> None:
+        self.assertEqual(process.BACKEND_PACKAGE, "neko_anyadance_body.backend")
+        self.assertIs(process.BackendService, BackendService)
 
 
 if __name__ == "__main__":

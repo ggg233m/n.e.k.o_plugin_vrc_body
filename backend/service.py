@@ -3812,6 +3812,17 @@ class BackendService:
 
     def snapshot(self) -> dict[str, Any]:
         body, driver_log = self._body_and_driver_snapshot()
+        # 只公开控制面板用到的运行参数，客户端无需携带或猜测服务的配置。
+        cfg = self.config
+        body["runtime_config"] = {
+            "anyadance_target": f"{cfg.host}:{cfg.port}",
+            "rate_hz": cfg.rate_hz,
+            "prefer_vmd_expressions": cfg.behavior.prefer_vmd_expressions,
+            "vmc_idle_listen_address": f"{cfg.vmc_idle.listen_host}:{cfg.vmc_idle.listen_port}",
+            "osc_send_target": f"{cfg.vrchat_osc.send_host}:{cfg.vrchat_osc.send_port}",
+            "osc_listen_address": f"{cfg.vrchat_osc.listen_host}:{cfg.vrchat_osc.listen_port}",
+            "driver_log_address": f"{cfg.driver_log.multicast_group}:{cfg.driver_log.listen_port}",
+        }
         return {
             "body": body,
             "vrchat_osc": self.osc.snapshot() if self.osc else {"enabled": False},

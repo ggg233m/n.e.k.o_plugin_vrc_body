@@ -76,7 +76,7 @@ class StandaloneConfigStoreTests(unittest.TestCase):
                 store.save({"safety": {"max_y_m": 2.0}})
             with self.assertRaisesRegex(ValueError, "unsupported fields"):
                 store.save({"vision": {"api_key": "must-not-be-stored"}})
-            with self.assertRaisesRegex(ValueError, "http\(s\)"):
+            with self.assertRaisesRegex(ValueError, r"http\(s\)"):
                 store.save({"vision": {"semantic_endpoint": "file:///secret"}})
 
     def test_managed_mode_is_read_only(self) -> None:
@@ -556,7 +556,7 @@ class ScriptModeImportTests(unittest.TestCase):
 
     函数里的相对导入在包导入时正常、脚本直跑时抛 ``ImportError`` —— 而且只炸那一个
     HTTP 端点（2026-10-05 实况：``/worldmodel/navmesh`` 空回复 ⇒ navmesh 页面全空）。
-    用 AST 钉住：整份文件不允许出现相对导入；跨模块引用一律走模块级 importlib + PACKAGE_NAME。
+    用 AST 钉住：整份文件不允许出现相对导入；跨模块引用一律走模块级 importlib + BACKEND_PACKAGE。
     """
 
     def test_no_relative_imports_in_process_module(self) -> None:

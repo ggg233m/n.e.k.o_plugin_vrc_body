@@ -21,7 +21,7 @@ from neko_anyadance_body.backend.local_perception import (
     _load_labels,
     cap_openmp_threads,
 )
-from neko_anyadance_body.config import PluginConfig
+from neko_anyadance_body.backend.config import BodyConfig
 
 
 class LocalPerceptionTests(unittest.TestCase):
@@ -1243,7 +1243,7 @@ class LocalPerceptionTests(unittest.TestCase):
         self.assertTrue(st["device_fallbacks"][1].startswith("GPU:"))
 
     def test_config_exposes_explicit_model_and_degraded_fallback_options(self) -> None:
-        config = PluginConfig.from_mapping({
+        config = BodyConfig.from_mapping({
             "vision": {
                 "enabled": True,
                 "local_backend": "openvino",
@@ -1278,7 +1278,7 @@ class LocalPerceptionTests(unittest.TestCase):
         self.assertEqual(config.vision.identity_reid_model_similarity, 0.78)
 
     def test_config_reid_model_defaults(self) -> None:
-        config = PluginConfig.from_mapping({"vision": {"enabled": True}})
+        config = BodyConfig.from_mapping({"vision": {"enabled": True}})
         self.assertIsNone(config.vision.identity_reid_model_path)
         self.assertEqual(config.vision.identity_reid_model_similarity, 0.75)
 

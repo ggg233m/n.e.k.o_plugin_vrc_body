@@ -19,9 +19,9 @@ from neko_anyadance_body.backend.ardy_bridge import (
 )
 from neko_anyadance_body.backend.ardy_retarget import CORE27_NEUTRAL_JOINTS
 from neko_anyadance_body.backend.service import BackendService
-from neko_anyadance_body.config import BodyProfile, PluginConfig, SafetyConfig
-from neko_anyadance_body.model import FrameState, neutral_frame
-from neko_anyadance_body.protocol import validate_frame
+from neko_anyadance_body.backend.config import BodyProfile, BodyConfig, SafetyConfig
+from neko_anyadance_body.backend.model import FrameState, neutral_frame
+from neko_anyadance_body.backend.protocol import validate_frame
 
 
 def _ry(deg: float) -> list[list[float]]:
@@ -206,7 +206,7 @@ def test_ardy_bridge_prefetch_cutover_and_stale_fallback():
 
 
 def test_config_parses_and_validates_ardy_section():
-    cfg = PluginConfig.from_mapping({
+    cfg = BodyConfig.from_mapping({
         "ardy": {
             "enabled": True,
             "service_url": "http://127.0.0.1:2346",
@@ -222,7 +222,7 @@ def test_config_parses_and_validates_ardy_section():
     assert cfg.ardy.crossfade_ms == 250
 
     with pytest.raises(ValueError, match="ardy.service_url"):
-        PluginConfig.from_mapping({"ardy": {"service_url": "ftp://bad"}})
+        BodyConfig.from_mapping({"ardy": {"service_url": "ftp://bad"}})
 
 
 def test_backend_service_ardy_wiring_and_express_routing(tmp_path: Path):
@@ -1341,7 +1341,7 @@ def test_atomic_yaw_handoff_bridge_composite_and_scheduler_end_to_end():
     via FrameState.yaw_handoff_rad into BodyScheduler._yaw_rad with 0.0 deg SteamVR output discontinuity
     (including across dual-chunk crossfade) and zero double-application."""
     from neko_anyadance_body.backend.ardy_retarget import _quat_angle_deg
-    from neko_anyadance_body.config import PluginConfig
+    from neko_anyadance_body.backend.config import BodyConfig
     from neko_anyadance_body.backend.scheduler import BodyScheduler
 
     now = [100.0]
@@ -1383,7 +1383,7 @@ def test_atomic_yaw_handoff_bridge_composite_and_scheduler_end_to_end():
         clock=lambda: now[0],
     )
     composite = CompositeIdleSource(bridge, _FakeFallbackSource(), crossfade_ms=200, clock=lambda: now[0])
-    sched = BodyScheduler(PluginConfig(), idle_frame_source=composite, clock=lambda: now[0])
+    sched = BodyScheduler(BodyConfig(), idle_frame_source=composite, clock=lambda: now[0])
     sched._enabled = True
     sched._state = "idle"
 
@@ -1693,8 +1693,8 @@ def test_navigation_settle_inherits_only_until_expression(navigation, travel, mo
 def test_brake_output_cannot_restart_walk(tmp_path, monkeypatch, timed, sideways):
     """真实摇杆快照会包含自己的制动输出。仅隔离发包，不把快照替换成空字典。"""
     import time
-    from neko_anyadance_body.config import VrchatOscConfig
-    from neko_anyadance_body.osc import VrchatOscBridge
+    from neko_anyadance_body.backend.config import VrchatOscConfig
+    from neko_anyadance_body.backend.osc import VrchatOscBridge
 
     now = [100.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
@@ -2704,7 +2704,7 @@ def test_turning_onset_trim_and_fast_cutover_protect_lowering_hands():
     1) _turning_onset_offset_s 遇到前摇期间双手自然放下（>8 cm 位移）时不得跳帧裁掉放手过程；
     2) fast_cutover 在手部存在明显高度差时自动放宽融合时长（260-420 ms），不走 100 ms 暴力拽手。"""
     from neko_anyadance_body.backend.ardy_bridge import _MotionChunk, _turning_onset_offset_s
-    from neko_anyadance_body.model import neutral_frame
+    from neko_anyadance_body.backend.model import neutral_frame
 
     anchors = [(0.0, (0.0, 0.0))] * 24 + [(math.radians(5.0 * (i + 1)), (0.0, 0.0)) for i in range(16)]
     # 垂手静态待机 -> 正常裁掉 21 帧前摇

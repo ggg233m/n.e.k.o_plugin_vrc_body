@@ -13,7 +13,7 @@ import pytest
 from tests import _bootstrap  # noqa: F401
 from tests.test_locomotion_controller import _make_open_nav_grid, _load_replay_fixture
 from tests.test_scheduler import FakeTransport
-from neko_anyadance_body.config import BodyProfile, SafetyConfig
+from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
 from neko_anyadance_body.backend.scheduler import BodyScheduler
 from neko_anyadance_body.backend import ardy_bridge
 from neko_anyadance_body.backend.ardy_bridge import ArdyMotionBridge, ArdyRuntimeSettings, MotionContext

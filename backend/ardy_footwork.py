@@ -5,8 +5,8 @@ from dataclasses import dataclass, replace
 import math
 from typing import Any
 
-from ..model import DeviceState, FrameState, Quat, Vec3
-from ..motion import quat_multiply, quat_slerp, smoothstep, vec_lerp
+from .model import DeviceState, FrameState, Quat, Vec3
+from .motion import quat_multiply, quat_slerp, smoothstep, vec_lerp
 from .ardy_retarget import ArdyRetargeter, rotate_frame_yaw
 
 

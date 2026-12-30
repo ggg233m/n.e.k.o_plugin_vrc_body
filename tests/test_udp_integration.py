@@ -6,7 +6,7 @@ import time
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.config import PluginConfig
+from neko_anyadance_body.backend.config import BodyConfig
 from neko_anyadance_body.backend.scheduler import BodyScheduler
 
 
@@ -16,7 +16,7 @@ class UdpIntegrationTests(unittest.TestCase):
         receiver.bind(("127.0.0.1", 0))
         receiver.settimeout(1.0)
         port = receiver.getsockname()[1]
-        scheduler = BodyScheduler(PluginConfig(port=port))
+        scheduler = BodyScheduler(BodyConfig(port=port))
         scheduler.start()
         try:
             self.assertTrue(scheduler.submit("enable")["accepted"])

@@ -8,7 +8,7 @@ from unittest import mock
 import numpy as np
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body import config
+from neko_anyadance_body.backend import config
 from neko_anyadance_body.backend import openvr_source, vision
 from neko_anyadance_body.backend.world_state import WorldStateStore
 
@@ -94,6 +94,6 @@ class SharedEyeTests(unittest.TestCase):
             self.assertIsNone(h.nav.vision_sample())
 
     def test_old_config_migrates(self):
-        cfg = config.PluginConfig.from_mapping({"vision": {"source": "wgc", "capture": "wgc"}})
+        cfg = config.BodyConfig.from_mapping({"vision": {"source": "wgc", "capture": "wgc"}})
         self.assertEqual(cfg.vision.capture, "openvr")
         self.assertEqual(cfg.vision.source, "openvr")

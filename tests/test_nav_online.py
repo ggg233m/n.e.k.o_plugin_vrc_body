@@ -17,7 +17,7 @@ import numpy as np
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend import nav_online
-from neko_anyadance_body import config
+from neko_anyadance_body.backend import config
 from neko_anyadance_body.backend.nav_loop import LoopConfig
 from neko_anyadance_body.backend.nav_mapping import MapperConfig
 from neko_anyadance_body.backend.nav_prior import PriorConfig
@@ -144,7 +144,7 @@ class DeadReckonerTest(unittest.TestCase):
     def test_stereo_subprocess_default_is_on(self) -> None:
         """默认走独立推理进程：LAS2 的 torch.compile 不能跑在位姿线程所在的进程里。"""
         self.assertIs(OnlineNavConfig().stereo_subprocess, True)
-        nav = config.PluginConfig.from_mapping({"navmesh": {"stereo_subprocess": False}}).navmesh
+        nav = config.BodyConfig.from_mapping({"navmesh": {"stereo_subprocess": False}}).navmesh
         self.assertIs(OnlineNavConfig.from_plugin(nav).stereo_subprocess, False)
 
     def test_speed_scale_1_is_identity(self) -> None:
@@ -1921,17 +1921,17 @@ class ConfigSurfaceTest(unittest.TestCase):
             self.assertNotIn("world_scale", spec)
 
     def test_defaults_equal_backend_defaults(self) -> None:
-        c = OnlineNavConfig.from_plugin(config.PluginConfig.from_mapping({}).navmesh)
+        c = OnlineNavConfig.from_plugin(config.BodyConfig.from_mapping({}).navmesh)
         self.assertEqual(c, OnlineNavConfig())
 
     def test_plugin_toml_round_trip(self) -> None:
         with (Path(__file__).resolve().parents[1] / "plugin.toml").open("rb") as fh:
-            nav = config.PluginConfig.from_mapping(tomllib.load(fh)).navmesh
+            nav = config.BodyConfig.from_mapping(tomllib.load(fh)).navmesh
         c = OnlineNavConfig.from_plugin(nav)
         self.assertEqual((c.world_scale, c.expected_baseline_m, c.mapper.range_m), (0.755, 0.126, 5.0))
 
     def test_overrides_and_validation(self) -> None:
-        nav = config.PluginConfig.from_mapping({"navmesh": {
+        nav = config.BodyConfig.from_mapping({"navmesh": {
             "world_scale": 0.8, "kf_dist_m": 0.5, "stop_min_pts": 20, "loop_closure": False,
             "map_adaptive_refresh": False,
             "mapper": {"range_m": 4.0, "ray_clear": False}, "loop": {"min_inliers": 40},
@@ -1946,7 +1946,7 @@ class ConfigSurfaceTest(unittest.TestCase):
                     {"mapper": {"range_m": "far"}}, {"loop": {"min_inliers": 1.5}}, {"mapper": 3},
                     {"prior": {"max_pos_med_m": "tight"}}, {"prior": 1}):
             with self.assertRaises(ValueError, msg=str(bad)):
-                config.PluginConfig.from_mapping({"navmesh": bad})
+                config.BodyConfig.from_mapping({"navmesh": bad})
 
 
 class RecorderTest(unittest.TestCase):

@@ -33,7 +33,7 @@ uv pip install --python <Python3.11路径> --target vendor --require-hashes --on
 
 ## 轻量插件外壳（thin-shell，2026-12-23 新增）
 
-`packaging/sync_shell.py` 导出并打包**完全解耦的纯插件外壳**：只含插件入口、工具定义与 `backend/client.py` IPC 客户端（零 `backend/service`、零 `models`、零 `vendor`），通过 HTTP 直连独立后端并自动重连。
+`packaging/sync_shell.py` 导出 N.E.K.O 桥接插件。连接与工具参数由 `plugin_config.py` 解析，`body_client.py` 负责 HTTP 和 SSE。导出的清单仅保留插件元数据和桥接配置。整个 `backend/`、`body.toml`、模型和运行依赖都留在服务侧。旧目录如果含有残留的 Python 模块，隔离校验会阻止打包。
 
 ```powershell
 # 导出到独立目录
@@ -44,4 +44,4 @@ python packaging/sync_shell.py --build --host <N.E.K.O源码根目录>
 python packaging/sync_shell.py --dest build/neko_anyadance_body_shell --url http://127.0.0.1:48912 --token dev
 ```
 
-产出 `dist/neko_anyadance_body-<版本>-thin-shell.neko-plugin`（<100 KB；当前仓库为 `0.13.30` 的 thin-shell 包）。外壳只负责插件侧交互与工具面，完整后端仍按上文单独部署与启动。
+产出 `dist/neko_anyadance_body-<版本>-thin-shell.neko-plugin`。外壳只负责插件侧交互与工具面，完整后端仍按上文单独部署与启动。

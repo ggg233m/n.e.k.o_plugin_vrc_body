@@ -15,14 +15,14 @@ from neko_anyadance_body.backend.ardy_bridge import (
 )
 from neko_anyadance_body.backend.ardy_footwork import StanceAlignment, quat_yaw_rad
 from neko_anyadance_body.backend.ardy_retarget import ArdyRetargeter, rotate_frame_yaw, sample_chunk_at
-from neko_anyadance_body.config import BodyProfile, PluginConfig, SafetyConfig
-from neko_anyadance_body.model import neutral_frame
-from neko_anyadance_body.protocol import validate_frame
+from neko_anyadance_body.backend.config import BodyProfile, BodyConfig, SafetyConfig
+from neko_anyadance_body.backend.model import neutral_frame
+from neko_anyadance_body.backend.protocol import validate_frame
 from neko_anyadance_body.backend.scheduler import BodyScheduler
 
 
 def _scheduler(yaw=0.0, offset=(0., 0.)):
-    sched = BodyScheduler(PluginConfig(), clock=lambda: 0.)
+    sched = BodyScheduler(BodyConfig(), clock=lambda: 0.)
     sched._enabled = True
     sched._state = "idle"
     sched._yaw_rad = sched._yaw_target_rad = math.radians(yaw)

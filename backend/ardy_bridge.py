@@ -25,9 +25,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import uuid
 
-from ..config import BodyProfile, SafetyConfig
-from ..model import FrameState, neutral_frame
-from ..motion import smoothstep
+from .config import BodyProfile, SafetyConfig
+from .model import FrameState, neutral_frame
+from .motion import smoothstep
 from .ardy_footwork import (
     InPlaceStop, StanceAlignment, plan_in_place_stop, plan_inplace_stop_joint_targets,
     plan_recenter_targets, plan_stance_alignment, quat_yaw_rad as _quat_yaw_rad, sole_flat, sole_height,

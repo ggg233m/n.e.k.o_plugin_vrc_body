@@ -15,7 +15,7 @@ import tempfile
 import threading
 from typing import Any, Mapping
 
-from ..config import BodyConfig
+from .config import BodyConfig
 
 
 UI_DIRECTORY = Path(__file__).with_name("standalone_ui")

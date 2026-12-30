@@ -388,7 +388,7 @@ export default function AnyaDanceDebugPanel(props: PluginSurfaceProps<DebugState
   const logText = [...backendLines, ...clientLog].join("\n") || "暂无调试命令。"
 
   return (
-    <Page title="AnyaDance 身体调试台" subtitle={`插件 ${state.version || "—"} · ${state.config?.anyadance_target || "127.0.0.1:39570"}`}>
+    <Page title="AnyaDance 身体调试台" subtitle={`插件 ${state.version || "—"} · ${state.config?.anyadance_target || "未连接"}`}>
       <Toolbar>
         <ToolbarGroup>
           <StatusBadge tone={body.output_enabled ? "success" : "warning"}>

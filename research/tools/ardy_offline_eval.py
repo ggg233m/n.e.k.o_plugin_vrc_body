@@ -24,16 +24,13 @@ import statistics
 import sys
 import threading
 import time
-import types
 from typing import Any, Mapping
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-if "neko_anyadance_body" not in sys.modules:
-    _pkg = types.ModuleType("neko_anyadance_body")
-    _pkg.__path__ = [str(_REPO_ROOT)]  # type: ignore[attr-defined]
-    sys.modules["neko_anyadance_body"] = _pkg
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-from neko_anyadance_body.backend.ardy_bridge import (
+from backend.ardy_bridge import (
     ArdyHttpClient,
     ArdyMotionBridge,
     ArdyRuntimeSettings,
@@ -42,15 +39,15 @@ from neko_anyadance_body.backend.ardy_bridge import (
     _pose_drift_metrics,
     _yaw_span_rad,
 )
-from neko_anyadance_body.backend.ardy_footwork import InPlaceStop, _point, sole_height
-from neko_anyadance_body.backend.locomotion import (
+from backend.ardy_footwork import InPlaceStop, _point, sole_height
+from backend.locomotion import (
     ArdyMotionSample,
     LocomotionController,
     MotionFeedbackSample,
     NavLocomotionSnapshot,
     SchedulerHeadingSample,
 )
-from neko_anyadance_body.config import BodyProfile, SafetyConfig
+from backend.config import BodyProfile, SafetyConfig
 
 
 class _TracingClient:

@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.chatbox_relay import ChatboxRelay, _normalize_text
-from neko_anyadance_body.config import ChatboxRelayConfig
+from neko_anyadance_body.plugin_config import ChatboxRelayConfig
 from neko_anyadance_body.motion_tag_relay import (
     MotionTagEvent,
     MotionTagRelay,

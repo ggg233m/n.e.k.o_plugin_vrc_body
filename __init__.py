@@ -20,15 +20,12 @@ import uuid
 
 from plugin.sdk.plugin import Err, NekoPluginBase, Ok, lifecycle, llm_tool, neko_plugin, plugin_entry, ui
 
-from .backend.client import BackendClient, BackendEventStream, BackendUnavailable
-from .behavior import EXPRESSION_INTENTS
+from .body_client import BackendClient, BackendEventStream, BackendUnavailable
 from .chatbox_relay import ChatboxRelay
-from .config import PluginConfig
+from .plugin_config import PluginConfig
 from .frame_budget import FrameBudget
 from .instructions import BODY_AI_INSTRUCTIONS
-from .motion import GESTURE_NAMES
 from .motion_tag_relay import MotionTagEvent, MotionTagRelay
-from .osc import normalize_parameter_value, validate_parameter_name
 from .world_salience import classify as classify_world_delta, delta_signature, describe_entities
 from .tool_defs import (
     BODY_CHATBOX,
@@ -47,6 +44,11 @@ from .tool_defs import (
     VRC_VISION_FRAME,
     WORLD_OBSERVE,
 )
+
+
+# 枚举和工具声明使用同一份数据。动作策略、插值和 OSC 校验只在身体服务中运行。
+GESTURE_NAMES = tuple(BODY_GESTURE["parameters"]["properties"]["name"]["enum"])
+EXPRESSION_INTENTS = tuple(BODY_EXPRESS["parameters"]["properties"]["intent"]["enum"])
 
 
 @lru_cache(maxsize=1)
@@ -225,7 +227,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
     def __init__(self, ctx: Any):
         super().__init__(ctx)
         self.logger = ctx.logger
-        self._body_config = PluginConfig()
+        self._plugin_config = PluginConfig()
         self._raw_config: Mapping[str, Any] = {}
         self._backend_client: BackendClient | None = None
         self._scheduler: Any | None = None
@@ -275,7 +277,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         self._semantic_cancel_submitted = 0
         self._semantic_push_rejected = 0
         self._semantic_push_last_reason: str | None = None
-        self._frame_budget = FrameBudget(self._body_config.vision.frame_max_per_minute)
+        self._frame_budget = FrameBudget(self._plugin_config.frame_max_per_minute)
         self._ui_event_lock = threading.Lock()
         self._ui_events: deque[dict[str, Any]] = deque(maxlen=40)
         # 宿主注册表丢失后重发 LLM 工具注册的后台看门狗；与 world bridge 同理，
@@ -295,12 +297,12 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         宿主以 asyncio.run() 执行每个入口，那个事件循环在入口返回后就关了；
         转发器是长驻轮询，必须拥有独立线程，不能挂在 startup 的临时 loop 上。
         """
-        if not self._body_config.chatbox_relay.enabled:
+        if not self._plugin_config.chatbox_relay.enabled:
             return
         if self._chatbox_relay is not None:
             return
         self._chatbox_relay = ChatboxRelay(
-            self._body_config.chatbox_relay,
+            self._plugin_config.chatbox_relay,
             source=self._fetch_conversation_turns,
             send=self._send_chatbox_line,
             logger=self.logger,
@@ -564,7 +566,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         try:
             raw = await self.config.dump()
             parsed = PluginConfig.from_mapping(raw)
-            # 只有配置完整校验通过后，才把原始映射交给后端进程。
+            # 桥接层只校验自己使用的字段。旧托管模式把完整参数交给后端独立校验。
             self._raw_config = dict(raw) if isinstance(raw, Mapping) else {}
             return parsed
         except Exception as exc:
@@ -574,19 +576,19 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
     @lifecycle(id="startup")
     async def on_startup(self, **_: Any):
         await self._stop_world_context_bridge()
-        self._body_config = await self._load_config()
+        self._plugin_config = await self._load_config()
         # 预算随配置重建，顺便把上一轮的用量清掉——重载插件不该继承旧窗口。
-        self._frame_budget = FrameBudget(self._body_config.vision.frame_max_per_minute)
+        self._frame_budget = FrameBudget(self._plugin_config.frame_max_per_minute)
         # 重载插件会启动新的感知周期，同时重新建立后端连接（external 模式下只连不拉起）。
         if self._backend_client:
             await asyncio.to_thread(self._backend_client.stop)
         client_config = dict(self._raw_config)
         if not isinstance(client_config.get("backend"), Mapping):
             client_config["backend"] = {
-                "mode": self._body_config.backend.mode,
-                "url": self._body_config.backend.url,
-                "token": self._body_config.backend.token,
-                "health_timeout_s": self._body_config.backend.health_timeout_s,
+                "mode": self._plugin_config.backend.mode,
+                "url": self._plugin_config.backend.url,
+                "token": self._plugin_config.backend.token,
+                "health_timeout_s": self._plugin_config.backend.health_timeout_s,
             }
         self._backend_client = BackendClient(
             client_config,
@@ -630,47 +632,9 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 任务级别名，避免它把“走到墙后”误塞给 body_arm_pose 之类的低层命令。
         self._register_agent_entries()
         self._inject_ai_instructions()
-        self.logger.info(
-            "AnyaDance body scheduler ready (output disabled, target=%s:%s, rate=%s Hz)",
-            self._body_config.host,
-            self._body_config.port,
-            self._body_config.rate_hz,
-        )
-        if self._body_config.vrchat_osc.enabled:
-            osc_status = await asyncio.to_thread(self._osc.snapshot, include_parameters=False) if self._osc else {
-                "send_target": f"{self._body_config.vrchat_osc.send_host}:{self._body_config.vrchat_osc.send_port}",
-                "listen_address": f"{self._body_config.vrchat_osc.listen_host}:{self._body_config.vrchat_osc.listen_port}",
-                "receiver_listening": False,
-                "last_error": "backend unavailable",
-            }
-            self.logger.info(
-                "VRChat OSC bridge ready (send=%s, listen=%s, receiver_listening=%s)",
-                osc_status.get("send_target", f"{self._body_config.vrchat_osc.send_host}:{self._body_config.vrchat_osc.send_port}"),
-                osc_status.get("listen_address", f"{self._body_config.vrchat_osc.listen_host}:{self._body_config.vrchat_osc.listen_port}"),
-                osc_status.get("receiver_listening", False),
-            )
-        if self._body_config.vmc_idle.enabled:
-            vmc_status = await asyncio.to_thread(self._vmc_idle.snapshot) if self._vmc_idle else {
-                "listen_address": f"{self._body_config.vmc_idle.listen_host}:{self._body_config.vmc_idle.listen_port}",
-                "receiver_listening": False,
-                "last_error": "backend unavailable",
-            }
-            self.logger.info(
-                "N.E.K.O VMC idle relay ready (listen=%s, receiver_listening=%s)",
-                vmc_status.get("listen_address", f"{self._body_config.vmc_idle.listen_host}:{self._body_config.vmc_idle.listen_port}"),
-                vmc_status.get("receiver_listening", False),
-            )
-        if self._body_config.driver_log.enabled:
-            driver_log_status = await asyncio.to_thread(self._driver_log.snapshot) if self._driver_log else {
-                "listen_address": f"{self._body_config.driver_log.multicast_group}:{self._body_config.driver_log.listen_port}",
-                "receiver_listening": False,
-                "last_error": "backend unavailable",
-            }
-            self.logger.info(
-                "AnyaDance driver log listener ready (group=%s, receiver_listening=%s)",
-                driver_log_status.get("listen_address", f"{self._body_config.driver_log.multicast_group}:{self._body_config.driver_log.listen_port}"),
-                driver_log_status.get("receiver_listening", False),
-            )
+        # 启动时只报告连接状态，设备是否在线由后端快照提供。
+        conn = self._backend_client.connection_info() if self._backend_client else {"mode": "none", "reachable": False}
+        self.logger.info("VRC Body 连接模式 %s，可达 %s", conn["mode"], conn["reachable"])
         # main_server 可能在插件之前启动、之后重启，重启后宿主内存里的注册表就
         # 空了。startup 时重发一次，覆盖"插件比 main_server 长寿"这条常见路径。
         self._start_llm_tool_reassert_loop()
@@ -678,7 +642,6 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         self._start_chatbox_relay()
         self._start_motion_tag_relay()
         self._start_sse_stream()
-        conn = self._backend_client.connection_info() if self._backend_client else {"mode": "none", "reachable": False}
         return Ok({"status": "ready", "output_enabled": False, "backend": conn})
 
     @lifecycle(id="shutdown")
@@ -1897,7 +1860,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         }
 
     def _duration(self, value: Any, default: int) -> int:
-        maximum = self._body_config.safety.max_action_duration_ms
+        maximum = self._plugin_config.max_action_duration_ms
         return _integer("duration_ms", default if value is None else value, minimum=100, maximum=maximum)
 
     async def _osc_result(
@@ -1912,7 +1875,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             "safety_state": "fault",
         }
         transport = "vrchat_osc_udp"
-        if self._body_config.input.primary == "anyadance" and (
+        if self._plugin_config.input_primary == "anyadance" and (
             "action" in normalized_params
             or {"vertical", "horizontal"}.issubset(normalized_params)
         ):
@@ -2174,9 +2137,9 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             backend_client.connection_info()
             if backend_client
             else {
-                "mode": self._backend_config.mode,
-                "external": self._backend_config.mode == "external",
-                "url": self._backend_config.url,
+                "mode": self._plugin_config.backend.mode,
+                "external": self._plugin_config.backend.mode == "external",
+                "url": self._plugin_config.backend.url,
                 "reachable": False,
                 "managed_pid": None,
             }
@@ -2239,14 +2202,13 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 "reason": "backend_unavailable",
             },
             "clips": clip_library,
-            "config": {
-                "anyadance_target": f"{self._body_config.host}:{self._body_config.port}",
-                "rate_hz": self._body_config.rate_hz,
-                "prefer_vmd_expressions": self._body_config.behavior.prefer_vmd_expressions,
-                "vmc_idle_listen_address": f"{self._body_config.vmc_idle.listen_host}:{self._body_config.vmc_idle.listen_port}",
-                "osc_send_target": f"{self._body_config.vrchat_osc.send_host}:{self._body_config.vrchat_osc.send_port}",
-                "osc_listen_address": f"{self._body_config.vrchat_osc.listen_host}:{self._body_config.vrchat_osc.listen_port}",
-                "driver_log_address": f"{self._body_config.driver_log.multicast_group}:{self._body_config.driver_log.listen_port}",
+            # 旧版后端没有 runtime_config，仍能从设备快照读取实际端口。
+            "config": body.get("runtime_config") or {
+                "anyadance_target": (body.get("udp") or {}).get("target"),
+                "vmc_idle_listen_address": (body.get("idle_relay") or {}).get("listen_address"),
+                "osc_send_target": osc.get("send_target"),
+                "osc_listen_address": osc.get("listen_address"),
+                "driver_log_address": driver_log.get("listen_address"),
             },
             "ui_events": events,
         }
@@ -2526,7 +2488,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         return Ok(await self._submit_async("enable"))
 
     async def body_disable(self, **_: Any):
-        result = await self._submit_async("disable", {"duration_ms": self._body_config.default_duration_ms})
+        result = await self._submit_async("disable", {"duration_ms": self._plugin_config.default_duration_ms})
         if result.get("accepted"):
             await self._release_osc_inputs()
         return Ok(result)
@@ -2561,7 +2523,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 "wrist_pitch_deg": _number("wrist_pitch_deg", wrist_pitch_deg, minimum=-90.0, maximum=90.0),
                 "wrist_yaw_deg": _number("wrist_yaw_deg", wrist_yaw_deg, minimum=-180.0, maximum=180.0),
                 "wrist_roll_deg": _number("wrist_roll_deg", wrist_roll_deg, minimum=-180.0, maximum=180.0),
-                "duration_ms": self._duration(duration_ms, self._body_config.default_duration_ms),
+                "duration_ms": self._duration(duration_ms, self._plugin_config.default_duration_ms),
             }
             if normalized_mode == "anchor":
                 kind = "move_hand"
@@ -2725,7 +2687,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 "side": _enum("side", side, ("left", "right")),
                 "hold_ms": _integer(
                     "hold_ms",
-                    self._body_config.vrchat_osc.input_pulse_ms if hold_ms is None else hold_ms,
+                    self._plugin_config.input_pulse_ms if hold_ms is None else hold_ms,
                     minimum=20,
                     maximum=1000,
                 ),
@@ -2900,7 +2862,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 "ask the user to press 复位 T Pose in the AnyaDance debug panel"
             )
         try:
-            duration = self._duration(None, self._body_config.default_duration_ms)
+            duration = self._duration(None, self._plugin_config.default_duration_ms)
         except ValueError as exc:
             return await self._invalid(str(exc))
         result = await self._submit_async("reset", {"duration_ms": duration})
@@ -2911,7 +2873,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
 
     async def body_reset(self, *, duration_ms: Any = None, **_: Any):
         try:
-            duration = self._duration(duration_ms, self._body_config.default_duration_ms)
+            duration = self._duration(duration_ms, self._plugin_config.default_duration_ms)
         except ValueError as exc:
             return Ok(await self._invalid(str(exc)))
         result = await self._submit_async("reset", {"duration_ms": duration})

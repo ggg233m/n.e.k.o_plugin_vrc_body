@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.config import PluginConfig
+from neko_anyadance_body.backend.config import BodyConfig
 from neko_anyadance_body.backend.nya import parse_nya
 from neko_anyadance_body.backend.vmd_bake import convert_solved_file, retarget_solved_document
 
@@ -69,7 +69,7 @@ class VmdBakeTests(unittest.TestCase):
 
     def test_output_is_accepted_by_plugin_clip_parser(self) -> None:
         result = retarget_solved_document(_document())
-        clip = parse_nya(json.dumps(result), name="real_vmd", config=PluginConfig())
+        clip = parse_nya(json.dumps(result), name="real_vmd", config=BodyConfig())
         self.assertEqual(len(clip.frames), 2)
         self.assertAlmostEqual(clip.duration_s, 1.0)
         self.assertTrue(clip.frames[0].has_fingers)

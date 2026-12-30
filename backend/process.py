@@ -21,7 +21,6 @@ import time
 import tomllib
 from collections.abc import Mapping
 from typing import Any
-import types
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -29,12 +28,11 @@ BACKEND_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = BACKEND_DIR.parent
 
 
-def runtime_package_name(package: str | None) -> str:
-    """在宿主中保留原包前缀。独立启动使用固定命名空间，不读取插件或发行元数据。"""
-    return (package or "").rpartition(".")[0] or "vrc_body"
+# 模块启动和宿主内导入保留包前缀。直接执行脚本时只把项目目录加入搜索路径。
+BACKEND_PACKAGE = __package__ or "backend"
+if not __package__:
+    sys.path.insert(0, str(PROJECT_DIR))
 
-
-PACKAGE_NAME = runtime_package_name(__package__)
 # 后端是独立子进程，不继承宿主为插件添加的 sys.path。
 # 保留宿主已有依赖的优先级，仅把安装包内的依赖作为补充。
 #
@@ -44,14 +42,9 @@ PACKAGE_NAME = runtime_package_name(__package__)
 VENDOR_DIR = PROJECT_DIR / "vendor"
 if VENDOR_DIR.is_dir():
     site.addsitedir(str(VENDOR_DIR))
-if __package__ in {None, "", "backend"}:
-    # 用命名空间加载根目录的身体模块，仓库名含点也能直接启动。
-    namespace = types.ModuleType(PACKAGE_NAME)
-    namespace.__path__ = [str(PROJECT_DIR)]
-    sys.modules[PACKAGE_NAME] = namespace
 
-BackendService = importlib.import_module(f"{PACKAGE_NAME}.backend.service").BackendService  # noqa: E402
-webui_module = importlib.import_module(f"{PACKAGE_NAME}.backend.webui")  # noqa: E402
+BackendService = importlib.import_module(f"{BACKEND_PACKAGE}.service").BackendService  # noqa: E402
+webui_module = importlib.import_module(f"{BACKEND_PACKAGE}.webui")  # noqa: E402
 StandaloneConfigStore = webui_module.StandaloneConfigStore
 UI_DIRECTORY = webui_module.UI_DIRECTORY
 deep_merge = webui_module.deep_merge
@@ -59,8 +52,8 @@ load_settings_file = webui_module.load_settings_file
 # 图层白名单必须**模块级**取：脚本模式（python backend/process.py）下本文件是 __main__、
 # 没有父包，函数里的 ``from .nav_online import ...`` 会 ImportError 且只炸那一个端点
 # （2026-10-05 实况：/worldmodel/navmesh 空回复 ⇒ navmesh 页面全空）。这里沿用文件顶部
-# 既有的 importlib + PACKAGE_NAME 模式，两种启动方式都成立。
-nav_online_module = importlib.import_module(f"{PACKAGE_NAME}.backend.nav_online")  # noqa: E402
+# 既有的 importlib + BACKEND_PACKAGE 模式，两种启动方式都成立。
+nav_online_module = importlib.import_module(f"{BACKEND_PACKAGE}.nav_online")  # noqa: E402
 _GRID_LAYERS = nav_online_module._GRID_LAYERS
 
 # 空闲 keep-alive 连接的读超时。控制面板会留下几条不再发请求的长连接，没有这个
@@ -112,7 +105,7 @@ def _force_exit(code: int, *, reason: str) -> None:
     """不再等拆卸，直接结束进程（先尽力带走 LAS2 子进程）。"""
     _log_event("forced_exit", reason=reason)
     try:
-        stereo = importlib.import_module(f"{PACKAGE_NAME}.backend.stereo_backend")
+        stereo = importlib.import_module(f"{BACKEND_PACKAGE}.stereo_backend")
         closer = getattr(stereo, "close_las2", None)
         stop_aoti = getattr(stereo, "stop_las2_aoti_build", None)
         def _close_all() -> None:

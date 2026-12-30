@@ -21,8 +21,8 @@ from neko_anyadance_body.backend.locomotion import ArrivalConfirmationTracker, M
 from neko_anyadance_body.backend.nav_online import (
     OnlineNavConfig, _stereo_safety, build_self_hand_capsules_from_poses, clip_self_hand_points,
 )
-from neko_anyadance_body.config import BodyProfile, SafetyConfig
-from neko_anyadance_body.model import DeviceState, neutral_frame
+from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
+from neko_anyadance_body.backend.model import DeviceState, neutral_frame
 
 
 # 实机驱动 442066、442088、442140 帧。保留位置与旋转，避免用追踪器高度代替脚底高度。
@@ -519,11 +519,11 @@ def test_world_scale_aligns_root_velocities_and_chase_waypoints():
 
 def test_scheduler_hmd_pivot_eliminates_off_center_orbit_without_double_pivoting_handoff():
     """偏心转身的枢轴补偿有绝对上限、逐帧连续、handoff 不重复补偿，且不再靠行走平移回中。"""
-    from neko_anyadance_body.config import PluginConfig
+    from neko_anyadance_body.backend.config import BodyConfig
     from neko_anyadance_body.backend.scheduler import BodyScheduler
 
     now = [100.0]
-    sched = BodyScheduler(PluginConfig(), clock=lambda: now[0])
+    sched = BodyScheduler(BodyConfig(), clock=lambda: now[0])
     sched._enabled = True
     sched._state = "idle"
 
@@ -1427,7 +1427,7 @@ def test_turning_prefetch_trim_and_map_cap_smoothing_prevent_stutter():
         _pose_min_root_y_ratio,
     )
     from neko_anyadance_body.backend.nav_online import _MapObservation
-    from neko_anyadance_body.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
 
     # 1) _MapObservation.forward_cap 平滑斜坡与全额限速
     obs = _MapObservation(kf=1, at_s=10.0, dist_m=0.0, yaw=0.0)
@@ -1550,7 +1550,7 @@ def test_no_walking_in_place_short_step_reset_takeover_brake_and_curve_anticipat
         SchedulerHeadingSample,
     )
     from neko_anyadance_body.backend.nav_follow import PathFollower
-    from neko_anyadance_body.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
 
     ctrl = LocomotionController(mode="unified")
     sched = SchedulerHeadingSample(available=True)
@@ -1718,7 +1718,7 @@ def test_stale_stop_idle_never_overwrites_resumed_walk_or_triggers_reset():
         NavLocomotionSnapshot,
         SchedulerHeadingSample,
     )
-    from neko_anyadance_body.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
 
     eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     walk_pose = {

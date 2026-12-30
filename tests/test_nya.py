@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend import nya as nya_module
-from neko_anyadance_body.config import PluginConfig
-from neko_anyadance_body.model import neutral_frame
+from neko_anyadance_body.backend.config import BodyConfig
+from neko_anyadance_body.backend.model import neutral_frame
 from neko_anyadance_body.backend.nya import ClipLibrary, parse_nya, sample_clip
 
 
@@ -19,7 +19,7 @@ FIXTURES = ROOT / "tests" / "fixtures"
 
 class NyaClipTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.config = PluginConfig()
+        self.config = BodyConfig()
         self.library = ClipLibrary(ROOT / "motions", self.config)
 
     def test_empty_external_motion_directory_is_valid(self) -> None:
@@ -141,7 +141,7 @@ class NyaClipTests(unittest.TestCase):
         self.assertEqual(clip.frames[1].frame.devices["right_controller"].position[1], 2.0)
 
     def test_relaxed_safety_bounds_keep_the_original_height(self) -> None:
-        relaxed = PluginConfig.from_mapping({
+        relaxed = BodyConfig.from_mapping({
             "safety": {"max_position_abs_m": 30.0, "max_y_m": 25.0}
         })
         source = json.loads((FIXTURES / "sample_clip.nya").read_text(encoding="utf-8"))

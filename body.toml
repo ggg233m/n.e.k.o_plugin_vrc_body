@@ -92,7 +92,7 @@ persist = true
 # 换别的 avatar 仍须重标。expected_baseline_m 是启动自检：
 # 0.126 只有自编 AnyaDance 驱动才有，发行版驱动是 0.063，不符时 status.errors 报 baseline_mismatch；
 # 0 表示不检查。其余参数默认沿用代码里的实测值，要覆盖就在本节或 [navmesh.mapper] /
-# [navmesh.loop] / [navmesh.prior] 写同名键（可写的键见 config.py 的 NAVMESH_*_KEYS，
+# [navmesh.loop] / [navmesh.prior] 写同名键（可写的键见 backend/config.py 的 NAVMESH_*_KEYS，
 # 写错键名会拒绝启动）。
 [navmesh]
 world_scale = 0.755
@@ -116,7 +116,7 @@ range_m = 5.0
 # 世界先验（<world>/prior/prior.npz，由 research/tools/offline_fusion.py --write-prior 产出两张图
 # 融合而来）的**在线消费**闸门：会话中攒够跨会话约束后在线估 gauge，够格才把先验叠进在线栅格
 # （live 证据优先，只补 unknown）。这里写的是"要不要信这张先验"：过不了闸就一格都不注入，
-# 原因进 status()["prior"]。键名见 config.py 的 NAVMESH_PRIOR_KEYS。
+# 原因进 status()["prior"]。键名见 backend/config.py 的 NAVMESH_PRIOR_KEYS。
 # 闸门一律只对**IRLS 内点核心**说话：外点（会话帧局部形变那一批）已经被剔掉，不该再否决一次。
 # min_inlier_frac 因此是 0.2 而不是 0.5 —— 实测一场会话的核心占比只有 0.23–0.36，旧值把
 # "整场自洽的核心"直接卡死（2026-10-06，见 backend/nav_prior.PriorConfig 的说明）。
@@ -140,7 +140,7 @@ min_core_span_frac = 0.5
 
 # 在线增量 3D 语义 OBB 建图（零额外显存，异步调用 .env 中的云端 VLM）。
 # 默认关，防止无意消耗 API 额度；可在 /navmesh 页面勾选「语义 3D (VLM)」按次开启，或把这里改 true。
-# 键名见 config.py 的 NAVMESH_SEMANTIC_KEYS。
+# 键名见 backend/config.py 的 NAVMESH_SEMANTIC_KEYS。
 [navmesh.semantic]
 enabled = false
 max_in_flight = 6

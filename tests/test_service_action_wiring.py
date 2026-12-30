@@ -23,7 +23,7 @@ from unittest import mock
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.service import BackendService
-from neko_anyadance_body.config import PluginConfig
+from neko_anyadance_body.backend.config import BodyConfig
 from neko_anyadance_body.backend.driver_log import ActionTimeline, load_action_timeline
 
 REPO = Path(__file__).resolve().parents[1]
@@ -183,12 +183,12 @@ class ConfigConstructionTests(unittest.TestCase):
     """
 
     def test_default_config_constructs(self) -> None:
-        cfg = PluginConfig.from_mapping({})
+        cfg = BodyConfig.from_mapping({})
         self.assertEqual(cfg.driver_log.action_timeline_fps, 20.0)
         self.assertFalse(cfg.driver_log.action_timeline_enabled)
 
     def test_all_action_timeline_keys_are_accepted(self) -> None:
-        cfg = PluginConfig.from_mapping({"driver_log": {
+        cfg = BodyConfig.from_mapping({"driver_log": {
             "action_timeline_enabled": True,
             "action_timeline_path": "x/at.jsonl",
             "action_timeline_fps": 30.0,
@@ -201,7 +201,7 @@ class ConfigConstructionTests(unittest.TestCase):
         for bad in (0.0, 999.0, float("nan")):
             with self.subTest(fps=bad):
                 with self.assertRaises(ValueError):
-                    PluginConfig.from_mapping(
+                    BodyConfig.from_mapping(
                         {"driver_log": {"action_timeline_fps": bad}})
 
 
@@ -209,7 +209,7 @@ class PcModeRuntimeTests(unittest.TestCase):
     """PC 模式：把**真实 BackendService** 起起来，验证动作时间轴真的落盘。
 
     这是三层防线里最外层的"真的能用"测试：走
-    `PluginConfig.from_mapping` → `BackendService.__init__` → `start()` 的完整真实
+    `BodyConfig.from_mapping` → `BackendService.__init__` → `start()` 的完整真实
     路径（不是假桩），再调用 service 自己的导航钩子，看 `start()` 亲手创建的
     `ActionTimeline` 有没有写行。
     """

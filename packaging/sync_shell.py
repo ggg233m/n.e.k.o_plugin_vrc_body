@@ -1,10 +1,10 @@
-"""导出/同步完全解耦的纯轻量 N.E.K.O 插件外壳（零 backend/service、零 models、零 vendor）。
+"""导出/同步完全解耦的纯轻量 N.E.K.O 插件外壳（零 backend、零 models、零 vendor）。
 
 用法示例：
   # 1) 导出到独立目录（可直接交给 N.E.K.O 作为开发/安装插件目录）
   python packaging/sync_shell.py --dest build/neko_anyadance_body_shell
 
-  # 2) 使用 N.E.K.O 官方打包器打成超轻量 .neko-plugin 安装包（< 100 KB）
+  # 2) 使用 N.E.K.O 官方打包器打成超轻量 .neko-plugin 安装包
   python packaging/sync_shell.py --build --host H:\\AI\\neko-music\\N.E.K.O
 
   # 3) 覆盖独立后端地址/令牌
@@ -26,20 +26,14 @@ import tomllib
 # 插件外壳运行所需的全部纯 Python 文件与清单（100% 仅依赖 Python 标准库 + N.E.K.O SDK）。
 SHELL_FILES: tuple[str, ...] = (
     "__init__.py",
-    "behavior.py",
+    "body_client.py",
     "chatbox_relay.py",
-    "config.py",
+    "plugin_config.py",
     "frame_budget.py",
     "instructions.py",
-    "model.py",
-    "motion.py",
     "motion_tag_relay.py",
-    "osc.py",
-    "protocol.py",
     "tool_defs.py",
     "world_salience.py",
-    "backend/__init__.py",
-    "backend/client.py",
     "plugin.toml",
     "LICENSE",
 )
@@ -60,50 +54,42 @@ _FORBIDDEN_IMPORTS: frozenset[str] = frozenset({
     "winrt",
 })
 
-_FORBIDDEN_RELATIVE_PREFIXES: tuple[str, ...] = (
-    ".backend.service",
-    ".backend.process",
-    ".backend.vision",
-    ".backend.nav_",
-    ".backend.las2",
-    ".backend.ardy_",
-    ".backend.blackboard",
-    ".backend.executive",
-    ".backend.scheduler",
-    ".backend.driver_log",
-    ".backend.vmc_idle",
-    ".backend.host_vmc",
-    ".backend.nya",
-    ".backend.motion_catalog",
-    ".backend.expression_motion",
-    ".backend.vmd_bake",
-)
+# 只保留接入端读取的参数。旧全量包仍使用原始清单。
+_SHELL_OPTIONS = {
+    "backend": ("mode", "url", "token", "health_timeout_s"),
+    "chatbox_relay": ("enabled", "poll_interval_s", "max_count", "max_chars", "include_speaker"),
+    "vision": ("frame_max_per_minute",),
+    "motion": ("default_duration_ms",),
+    "safety": ("max_action_duration_ms",),
+    "input": ("primary",),
+    "vrchat_osc": ("enabled", "input_pulse_ms"),
+}
 
 
-def _rewrite_backend_section(toml_text: str, *, url: str | None, token: str | None) -> str:
-    """确保导出的 plugin.toml 显式启用 [backend] mode = 'external'。"""
-    if "[backend]" not in toml_text:
-        eff_url = url or "http://127.0.0.1:48912"
-        eff_token = token or "dev"
-        block = (
-            '\n[backend]\n'
-            'mode = "external"\n'
-            f'url = "{eff_url}"\n'
-            f'token = "{eff_token}"\n'
-            'health_timeout_s = 1.5\n'
-        )
-        return toml_text.rstrip() + "\n" + block
-
-    def _replace_section(match: re.Match[str]) -> str:
-        section = match.group(0)
-        section = re.sub(r'(?m)^mode\s*=\s*"[^"]*"', 'mode = "external"', section)
-        if url is not None:
-            section = re.sub(r'(?m)^url\s*=\s*"[^"]*"', f'url = "{url}"', section)
-        if token is not None:
-            section = re.sub(r'(?m)^token\s*=\s*"[^"]*"', f'token = "{token}"', section)
-        return section
-
-    return re.sub(r'(?ms)^\[backend\]\r?\n.*?(?=^\[|\Z)', _replace_section, toml_text, count=1)
+def _shell_manifest(toml_text: str, *, url: str | None, token: str | None) -> str:
+    """原样保留宿主元数据和多行工具定义，按白名单重建其余标量配置。"""
+    source = tomllib.loads(toml_text)
+    # 清单的 plugin 和 plugin_runtime 表可能包含数组表及内联对象。
+    blocks = re.split(r"(?m)(?=^\[+[a-zA-Z_])", toml_text)
+    metadata = [block.rstrip() for block in blocks if re.match(r"^\[+(?:plugin|plugin_runtime)[.\]]", block)]
+    result = ["\n\n".join(metadata)]
+    for section, keys in _SHELL_OPTIONS.items():
+        opts = dict(source.get(section, {}))
+        if section == "backend":
+            opts["mode"] = "external"
+            opts["url"] = url if url is not None else opts.get("url", "http://127.0.0.1:48912")
+            opts["token"] = token if token is not None else opts.get("token", "dev")
+        # 这些选项均为字符串、布尔值和数字，使用带转义的 TOML 基本字符串。
+        lines = [f"{key} = {json.dumps(opts[key], ensure_ascii=False, allow_nan=False)}"
+                 for key in keys if key in opts]
+        if lines:
+            result.append("\n".join([f"[{section}]", *lines]))
+    text = "\n\n".join(result) + "\n"
+    manifest = tomllib.loads(text)
+    for key in ("plugin", "plugin_runtime"):
+        if manifest.get(key) != source.get(key):
+            raise ValueError(f"导出插件清单时丢失元数据 {key}")
+    return text
 
 
 def verify_shell_isolation(shell_dir: Path) -> dict[str, object]:
@@ -112,8 +98,8 @@ def verify_shell_isolation(shell_dir: Path) -> dict[str, object]:
     if not py_files:
         raise RuntimeError(f"shell directory contains no python files: {shell_dir}")
 
-    # 绝不能出现 backend/service.py 或 backend/process.py 等后端重文件。
-    for forbidden in ("backend/service.py", "backend/process.py", "models", "vendor"):
+    # 同步到旧目录时也要识别上个版本残留的身体模块。
+    for forbidden in ("backend", "body.toml", "models", "vendor"):
         if (shell_dir / forbidden).exists():
             raise RuntimeError(f"shell directory must not contain {forbidden}")
 
@@ -122,6 +108,8 @@ def verify_shell_isolation(shell_dir: Path) -> dict[str, object]:
     for path in py_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         rel = path.relative_to(shell_dir).as_posix()
+        if rel not in SHELL_FILES:
+            violations.append(f"未声明的 Python 文件 {rel}")
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -131,7 +119,7 @@ def verify_shell_isolation(shell_dir: Path) -> dict[str, object]:
             elif isinstance(node, ast.ImportFrom):
                 mod = ("." * node.level) + (node.module or "")
                 if node.level > 0:
-                    if any(mod.startswith(prefix) for prefix in _FORBIDDEN_RELATIVE_PREFIXES):
+                    if node.level != 1 or not node.module or f"{node.module}.py" not in SHELL_FILES:
                         violations.append(f"{rel}: from {mod}")
                 else:
                     top = (node.module or "").split(".", 1)[0]
@@ -181,7 +169,7 @@ def export_shell(
         dst = dest_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         if rel == "plugin.toml":
-            rewritten = _rewrite_backend_section(
+            rewritten = _shell_manifest(
                 src.read_text(encoding="utf-8"),
                 url=url,
                 token=token,

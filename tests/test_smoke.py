@@ -8,9 +8,10 @@ import unittest
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body import tool_defs
-from neko_anyadance_body.config import PluginConfig
+from neko_anyadance_body.backend.config import BodyConfig
 from neko_anyadance_body.instructions import BODY_AI_INSTRUCTIONS
-from neko_anyadance_body.motion import GESTURE_NAMES
+from neko_anyadance_body.backend.motion import GESTURE_NAMES
+from neko_anyadance_body.backend.behavior import EXPRESSION_INTENTS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,6 +100,8 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertIn("不接受 target_id", wander_step["description"])
         declared_gestures = tool_defs.BODY_GESTURE["parameters"]["properties"]["name"]["enum"]
         self.assertEqual(set(declared_gestures), set(GESTURE_NAMES))
+        intents = tool_defs.BODY_EXPRESS["parameters"]["properties"]["intent"]["enum"]
+        self.assertEqual(set(intents), set(EXPRESSION_INTENTS))
 
     def test_instructions_never_name_a_tool_the_main_model_cannot_call(self) -> None:
         # 注入的规则和工具 Schema 抢同一份注意力预算，而主模型只能看到 @llm_tool
@@ -139,7 +142,7 @@ class PluginSmokeTests(unittest.TestCase):
             self.assertIn(required, BODY_AI_INSTRUCTIONS)
 
     def test_behavior_config_is_bounded(self) -> None:
-        config = PluginConfig.from_mapping({
+        config = BodyConfig.from_mapping({
             "behavior": {
                 "default_crossfade_ms": 450,
                 "protect_full_body_motion": False,
@@ -152,15 +155,15 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertFalse(config.behavior.prefer_vmd_expressions)
         self.assertEqual(config.behavior.transition_history_size, 24)
         with self.assertRaisesRegex(ValueError, "transition_history_size"):
-            PluginConfig.from_mapping({"behavior": {"transition_history_size": 2}})
+            BodyConfig.from_mapping({"behavior": {"transition_history_size": 2}})
 
     def test_vision_config_is_disabled_and_bounded_by_default(self) -> None:
-        default = PluginConfig.from_mapping({})
+        default = BodyConfig.from_mapping({})
         self.assertFalse(default.vision.enabled)
         self.assertEqual(default.vision.source, "none")
         self.assertEqual(default.vision.onnxruntime_cuda, "auto")
         self.assertEqual(default.vision.onnxruntime_cuda_device_id, 0)
-        configured = PluginConfig.from_mapping({
+        configured = BodyConfig.from_mapping({
             "vision": {
                 "enabled": True,
                 "source": "external",
@@ -191,7 +194,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(configured.vision.dxcam_device_idx, -1)
         self.assertEqual(configured.vision.dxcam_output_idx, -1)
         self.assertEqual(configured.vision.dxcam_backend, "auto")
-        selected = PluginConfig.from_mapping({
+        selected = BodyConfig.from_mapping({
             "vision": {
                 "monitor_index": 2,
                 "dxcam_device_idx": 1,
@@ -203,35 +206,35 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(selected.vision.dxcam_device_idx, 1)
         self.assertEqual(selected.vision.dxcam_output_idx, 0)
         self.assertEqual(selected.vision.dxcam_backend, "winrt")
-        inherited = PluginConfig.from_mapping({
+        inherited = BodyConfig.from_mapping({
             "vision": {"detector_interval_ms": 250}
         })
         self.assertEqual(inherited.vision.detector_accelerator_interval_ms, 250)
-        preferred = PluginConfig.from_mapping({
+        preferred = BodyConfig.from_mapping({
             "vision": {"onnxruntime_cuda": "prefer"}
         })
         self.assertEqual(preferred.vision.onnxruntime_cuda, "prefer")
         with self.assertRaisesRegex(ValueError, "vision.source"):
-            PluginConfig.from_mapping({"vision": {"source": "unknown"}})
+            BodyConfig.from_mapping({"vision": {"source": "unknown"}})
         with self.assertRaisesRegex(ValueError, "vision.dxcam_backend"):
-            PluginConfig.from_mapping({"vision": {"dxcam_backend": "unknown"}})
+            BodyConfig.from_mapping({"vision": {"dxcam_backend": "unknown"}})
         with self.assertRaisesRegex(ValueError, "vision.onnxruntime_cuda"):
-            PluginConfig.from_mapping({"vision": {"onnxruntime_cuda": "required"}})
+            BodyConfig.from_mapping({"vision": {"onnxruntime_cuda": "required"}})
         with self.assertRaisesRegex(ValueError, "vision.monitor_index"):
-            PluginConfig.from_mapping({"vision": {"monitor_index": -2}})
+            BodyConfig.from_mapping({"vision": {"monitor_index": -2}})
         with self.assertRaisesRegex(ValueError, "vision.interval_ms"):
-            PluginConfig.from_mapping({"vision": {"interval_ms": 5}})
+            BodyConfig.from_mapping({"vision": {"interval_ms": 5}})
         with self.assertRaisesRegex(ValueError, "vision.lifecycle_watermark_limit"):
-            PluginConfig.from_mapping({"vision": {"lifecycle_watermark_limit": 128}})
+            BodyConfig.from_mapping({"vision": {"lifecycle_watermark_limit": 128}})
         with self.assertRaisesRegex(ValueError, "semantic_endpoint"):
-            PluginConfig.from_mapping({"vision": {"semantic_endpoint": "file:///tmp/model"}})
+            BodyConfig.from_mapping({"vision": {"semantic_endpoint": "file:///tmp/model"}})
 
     def test_integer_config_values_are_not_silently_truncated(self) -> None:
         with self.assertRaisesRegex(ValueError, "anyadance.port"):
-            PluginConfig.from_mapping({"anyadance": {"port": 39570.5}})
+            BodyConfig.from_mapping({"anyadance": {"port": 39570.5}})
 
     def test_vrchat_osc_config_is_bounded(self) -> None:
-        config = PluginConfig.from_mapping({
+        config = BodyConfig.from_mapping({
             "vrchat_osc": {
                 "enabled": True,
                 "send_port": 9100,
@@ -246,10 +249,10 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(config.vrchat_osc.awareness_parameters, ("NEKO_Action", "NEKO_Holding"))
 
         with self.assertRaisesRegex(ValueError, "input_pulse_ms"):
-            PluginConfig.from_mapping({"vrchat_osc": {"input_pulse_ms": 5}})
+            BodyConfig.from_mapping({"vrchat_osc": {"input_pulse_ms": 5}})
 
     def test_vmc_idle_config_is_bounded(self) -> None:
-        config = PluginConfig.from_mapping({
+        config = BodyConfig.from_mapping({
             "vmc_idle": {
                 "enabled": True,
                 "listen_port": 39540,
@@ -258,23 +261,23 @@ class PluginSmokeTests(unittest.TestCase):
         })
         self.assertEqual(config.vmc_idle.listen_port, 39540)
         self.assertEqual(config.vmc_idle.stale_after_ms, 750)
-        self.assertTrue(config.vmc_idle.manage_host_output)
+        self.assertFalse(config.vmc_idle.manage_host_output)
         with self.assertRaisesRegex(ValueError, "stale_after_ms"):
-            PluginConfig.from_mapping({"vmc_idle": {"stale_after_ms": 20}})
+            BodyConfig.from_mapping({"vmc_idle": {"stale_after_ms": 20}})
 
     def test_safety_config_is_bounded(self) -> None:
-        config = PluginConfig.from_mapping({
+        config = BodyConfig.from_mapping({
             "safety": {"max_position_abs_m": 30.0, "max_y_m": 25.0}
         })
         self.assertEqual(config.safety.max_position_abs_m, 30.0)
         self.assertEqual(config.safety.max_y_m, 25.0)
 
         with self.assertRaisesRegex(ValueError, "max_y_m"):
-            PluginConfig.from_mapping({"safety": {"max_y_m": 25.1}})
+            BodyConfig.from_mapping({"safety": {"max_y_m": 25.1}})
         # Y 轴上限高于全轴位置边界时，.nya 加载器会限制到一个随后被帧校验器
         # 拒绝的数值。
         with self.assertRaisesRegex(ValueError, "max_position_abs_m"):
-            PluginConfig.from_mapping({"safety": {"max_y_m": 10.0}})
+            BodyConfig.from_mapping({"safety": {"max_y_m": 10.0}})
 
 
 if __name__ == "__main__":

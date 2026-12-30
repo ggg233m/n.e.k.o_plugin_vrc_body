@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
-from .config import ChatboxRelayConfig
+from .plugin_config import ChatboxRelayConfig
 from .motion_tag_relay import strip_inline_motion_tags
 
 

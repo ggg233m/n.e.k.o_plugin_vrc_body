@@ -8,8 +8,8 @@ import time
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.config import PluginConfig
-from neko_anyadance_body.model import neutral_frame
+from neko_anyadance_body.backend.config import BodyConfig
+from neko_anyadance_body.backend.model import neutral_frame
 from neko_anyadance_body.backend.nya import ClipLibrary
 from neko_anyadance_body.backend.scheduler import BodyScheduler, advance_deadline
 
@@ -72,7 +72,7 @@ def wait_until(predicate, timeout: float = 2.0) -> None:
 class SchedulerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.transport = FakeTransport()
-        self.scheduler = BodyScheduler(PluginConfig(), transport=self.transport)
+        self.scheduler = BodyScheduler(BodyConfig(), transport=self.transport)
         self.scheduler.start()
 
     def tearDown(self) -> None:
@@ -102,7 +102,7 @@ class SchedulerTests(unittest.TestCase):
         source = FakeIdleFrameSource()
         self.transport = FakeTransport()
         self.scheduler = BodyScheduler(
-            PluginConfig(),
+            BodyConfig(),
             transport=self.transport,
             idle_frame_source=source,
         )
@@ -215,7 +215,7 @@ class SchedulerTests(unittest.TestCase):
         started: list[float] = []
         self.transport = FakeTransport()
         self.scheduler = BodyScheduler(
-            PluginConfig(),
+            BodyConfig(),
             transport=self.transport,
             motion_started_callback=lambda _command, duration: started.append(duration),
         )
@@ -632,7 +632,7 @@ class SchedulerTests(unittest.TestCase):
     def test_transport_failure_latches_fault(self) -> None:
         self.scheduler.shutdown()
         failing = FakeTransport(fail_after=2)
-        self.scheduler = BodyScheduler(PluginConfig(), transport=failing)
+        self.scheduler = BodyScheduler(BodyConfig(), transport=failing)
         self.scheduler.start()
         self.assertTrue(self.scheduler.submit("enable")["accepted"])
         wait_until(lambda: self.scheduler.snapshot()["state"] == "fault_latched")

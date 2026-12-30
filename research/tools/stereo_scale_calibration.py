@@ -48,22 +48,12 @@ import socket
 import sys
 import threading
 import time
-import types
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-
-# 仓库根目录名 ``n.e.k.o_plugin_vrc_body`` 不是合法标识符，所以根级模块（osc.py）
-# 只能作为 ``neko_anyadance_body`` 的子模块导入——它内部写的是 ``from .config``。
-# 这里复用 ``tests/_bootstrap.py`` 的同一招，且刻意不 import 根 ``__init__``
-# （那会拉进整个 N.E.K.O SDK 插件入口，本工具不需要）。
-if "neko_anyadance_body" not in sys.modules:
-    _package = types.ModuleType("neko_anyadance_body")
-    _package.__path__ = [str(ROOT)]  # type: ignore[attr-defined]
-    sys.modules["neko_anyadance_body"] = _package
 
 import numpy as np
 
@@ -87,7 +77,7 @@ class OscRecorder:
     """
 
     def __init__(self, host: str, port: int) -> None:
-        from neko_anyadance_body.osc import decode_osc_packet
+        from backend.osc import decode_osc_packet
 
         self._decode = decode_osc_packet
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

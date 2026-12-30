@@ -13,7 +13,7 @@ from unittest import mock
 import numpy as np
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body import config
+from neko_anyadance_body.backend import config
 from neko_anyadance_body.backend import nav_memory
 from neko_anyadance_body.backend.nav_memory import (MemoryConfig, NavMemoryStore, config_from_plugin,
                                                     load_features, world_dir_name)
@@ -159,11 +159,11 @@ class NavMemoryStoreTest(unittest.TestCase):
         self.store.end(None)
 
     def test_plugin_config_maps_field_for_field(self) -> None:
-        cfg = config.PluginConfig.from_mapping({"navmesh": {"memory": {"max_total_mb": 100, "enabled": False}}})
+        cfg = config.BodyConfig.from_mapping({"navmesh": {"memory": {"max_total_mb": 100, "enabled": False}}})
         mem = config_from_plugin(cfg.navmesh.memory)
         self.assertEqual((mem.max_total_mb, mem.enabled), (100.0, False))
         with self.assertRaises(ValueError):
-            config.PluginConfig.from_mapping({"navmesh": {"memory": {"max_totl_mb": 1}}})
+            config.BodyConfig.from_mapping({"navmesh": {"memory": {"max_totl_mb": 1}}})
 
     def test_atomic_write_unique_tmp_fsync_retry_and_cleanup(self) -> None:
         target = self.root / "state.json"

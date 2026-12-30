@@ -35,7 +35,7 @@ def main() -> None:
     assert not Path(onnxruntime.__file__).resolve().is_relative_to(root / "vendor"), \
         "onnxruntime 必须由宿主提供，vendor 内的副本会导致 DLL 冲突"
     import numpy as np
-    detector_class = importlib.import_module(f"{root.name}.backend.local_perception").OpenVinoLocalDetector
+    detector_class = importlib.import_module("backend.local_perception").OpenVinoLocalDetector
     detector = detector_class(
         model_path=str(root / "models/person_detect_v1.3_s/person_detect_v1.3_s_model.onnx"),
         labels_path=str(root / "models/person_detect_v1.3_s/person_detect_v1.3_s_labels.json"),

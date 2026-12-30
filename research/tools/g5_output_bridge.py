@@ -95,35 +95,22 @@ import socket
 import sys
 import threading
 import time
-import types
 import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-# ------------------------------------------------------------------ 仓库模块引导
-#
-# 仓库根目录名 ``n.e.k.o_plugin_vrc_body`` 含点、不是合法标识符，所以根级模块
-# （config.py / model.py / motion.py / osc.py / protocol.py）只能作为
-# ``neko_anyadance_body`` 的**子模块**导入——它们内部写的是 ``from .config import ...``
-# 这种相对导入。这里复用 ``tests/_bootstrap.py`` 与
-# ``research/tools/stereo_scale_calibration.py`` 的同一招：造一个合成包，``__path__``
-# 指向仓库根，且**刻意不执行根 __init__.py**（那会把整个 N.E.K.O 插件 SDK 入口拉进来，
-# 本模块不需要，也不该依赖）。
+# 直接导入独立的身体运行包，不执行插件入口。
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-if 'neko_anyadance_body' not in sys.modules:
-    _pkg = types.ModuleType('neko_anyadance_body')
-    _pkg.__doc__ = '合成包：__path__ 指向仓库根，供 research/ 下的工具导入根级模块。'
-    _pkg.__path__ = [str(_REPO_ROOT)]  # type: ignore[attr-defined]
-    sys.modules['neko_anyadance_body'] = _pkg
-
-from neko_anyadance_body.config import SafetyConfig, VrchatOscConfig  # noqa: E402
-from neko_anyadance_body.model import DeviceState  # noqa: E402
-from neko_anyadance_body.motion import euler_rotation  # noqa: E402
-from neko_anyadance_body.osc import VrchatOscBridge  # noqa: E402
-from neko_anyadance_body.protocol import encode_head_frame  # noqa: E402
+from backend.config import SafetyConfig, VrchatOscConfig  # noqa: E402
+from backend.model import DeviceState  # noqa: E402
+from backend.motion import euler_rotation  # noqa: E402
+from backend.osc import VrchatOscBridge  # noqa: E402
+from backend.protocol import encode_head_frame  # noqa: E402
 
 # ------------------------------------------------------------------ 常量
 # AnyaDance 驱动默认监听口（UDP，只认 encode_head_frame / encode_frame 编出的 JSON）。
@@ -183,7 +170,7 @@ def _quat_to_euler_deg(quat: tuple[float, float, float, float]) -> dict[str, flo
     '''与 ``scheduler.BodyScheduler._quat_to_euler_deg`` 逐字同口径的解算。
 
     故意**复制**而不 import scheduler：``scheduler.py`` 会把 behavior / nya /
-    expression_motion / protocol 整条链拉进来（且要 ``PluginConfig`` 才能用），
+    expression_motion / protocol 整条链拉进来（且要 ``BodyConfig`` 才能用），
     对一个「只要 20 行三角函数」的桥接层来说依赖面太大。自测里用真 scheduler 对拍。
     '''
     x, y, z, w = quat

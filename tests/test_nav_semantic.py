@@ -297,7 +297,7 @@ def test_loop_closure_snapback_stable_eid_topk_carve_saveload_and_hazards(tmp_pa
 def test_semantic_vlm_worker_config_and_online_navigator_wiring(tmp_path: Path) -> None:
     from dataclasses import fields
     import time
-    import config as plugin_cfg
+    from backend import config as body_cfg
     from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
     from backend.nav_semantic_vlm import SemanticVlmWorker, encode_rgb_jpeg_data_url, is_dark_frame
     import base64
@@ -306,12 +306,12 @@ def test_semantic_vlm_worker_config_and_online_navigator_wiring(tmp_path: Path) 
     # 1) config.NAVMESH_SEMANTIC_KEYS 与 SemanticConfig 字段/类型逐项一致，且默认关闭
     assert SemanticConfig().enabled is False
     names = {f.name for f in fields(SemanticConfig)}
-    for k, (kind, _lo, _hi) in plugin_cfg.NAVMESH_SEMANTIC_KEYS.items():
+    for k, (kind, _lo, _hi) in body_cfg.NAVMESH_SEMANTIC_KEYS.items():
         assert k in names, k
         assert isinstance(getattr(SemanticConfig(), k), kind), k
-    assert "world_scale" not in plugin_cfg.NAVMESH_SEMANTIC_KEYS
-    assert plugin_cfg.NAVMESH_SEMANTIC_KEYS["max_in_flight"][2] <= 10
-    nav_cfg = plugin_cfg.PluginConfig.from_mapping(
+    assert "world_scale" not in body_cfg.NAVMESH_SEMANTIC_KEYS
+    assert body_cfg.NAVMESH_SEMANTIC_KEYS["max_in_flight"][2] <= 10
+    nav_cfg = body_cfg.BodyConfig.from_mapping(
         {"navmesh": {"world_scale": 0.9, "semantic": {"enabled": True, "max_in_flight": 4, "revisit_ttl_s": 0.0}}}
     ).navmesh
     oc = OnlineNavConfig.from_plugin(nav_cfg)
@@ -2149,19 +2149,19 @@ def test_stamp_hard_hazards_pit_label_word_boundary(label: str, expected_cls: Te
 
 def test_navmesh_semantic_keys_hazard_hard_validation_and_passthrough() -> None:
     """SM-1 ③b：NAVMESH_SEMANTIC_KEYS 接收合法 hazard_hard_* 并透传，拒绝越界与错类型。"""
-    import config as plugin_cfg
+    from backend import config as body_cfg
     from neko_anyadance_body.backend.nav_online import OnlineNavConfig
 
-    assert plugin_cfg.NAVMESH_SEMANTIC_KEYS["hazard_hard_block"] == (bool, 0, 1)
-    assert plugin_cfg.NAVMESH_SEMANTIC_KEYS["hazard_hard_drop_m"] == (float, 0.0, 5.0)
+    assert body_cfg.NAVMESH_SEMANTIC_KEYS["hazard_hard_block"] == (bool, 0, 1)
+    assert body_cfg.NAVMESH_SEMANTIC_KEYS["hazard_hard_drop_m"] == (float, 0.0, 5.0)
 
     # 默认省略保持安全关闭与 0.35 m
-    oc_def = OnlineNavConfig.from_plugin(plugin_cfg.PluginConfig.from_mapping({}).navmesh)
+    oc_def = OnlineNavConfig.from_plugin(body_cfg.BodyConfig.from_mapping({}).navmesh)
     assert oc_def.semantic.hazard_hard_block is False
     assert oc_def.semantic.hazard_hard_drop_m == pytest.approx(0.35)
 
     for blk, drop in ((True, 0.5), (False, 0.0), (True, 5.0)):
-        nav = plugin_cfg.PluginConfig.from_mapping(
+        nav = body_cfg.BodyConfig.from_mapping(
             {"navmesh": {"semantic": {"hazard_hard_block": blk, "hazard_hard_drop_m": drop}}}
         ).navmesh
         oc = OnlineNavConfig.from_plugin(nav)
@@ -2170,17 +2170,17 @@ def test_navmesh_semantic_keys_hazard_hard_validation_and_passthrough() -> None:
 
     for bad_drop in (-0.01, 5.01, float("nan"), float("inf"), float("-inf"), True, "bad"):
         with pytest.raises(ValueError):
-            plugin_cfg._navmesh_overrides(
+            body_cfg._navmesh_overrides(
                 {"hazard_hard_drop_m": bad_drop},
-                plugin_cfg.NAVMESH_SEMANTIC_KEYS,
+                body_cfg.NAVMESH_SEMANTIC_KEYS,
                 prefix="navmesh.semantic",
             )
 
     for bad_blk in (1, 0, 1.0, "maybe", []):
         with pytest.raises(ValueError):
-            plugin_cfg._navmesh_overrides(
+            body_cfg._navmesh_overrides(
                 {"hazard_hard_block": bad_blk},
-                plugin_cfg.NAVMESH_SEMANTIC_KEYS,
+                body_cfg.NAVMESH_SEMANTIC_KEYS,
                 prefix="navmesh.semantic",
             )
 
@@ -4647,8 +4647,8 @@ def test_osc_isolated_receiver_preserves_timestamps_under_parent_delay(monkeypat
     import threading
     import time
     from tests import _bootstrap  # noqa: F401
-    from neko_anyadance_body.config import VrchatOscConfig
-    from neko_anyadance_body.osc import VrchatOscBridge, encode_osc_message
+    from neko_anyadance_body.backend.config import VrchatOscConfig
+    from neko_anyadance_body.backend.osc import VrchatOscBridge, encode_osc_message
 
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     probe.bind(("127.0.0.1", 0))
@@ -7401,7 +7401,7 @@ def test_backend_vrchat_log_watcher_solo_gate_both_images_and_thin_shell(tmp_pat
     import time
     from types import SimpleNamespace
     from tests import _bootstrap  # noqa: F401
-    from neko_anyadance_body.backend.client import BackendClient, RemoteNavmesh
+    from neko_anyadance_body.body_client import BackendClient, RemoteNavmesh
     from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
     from neko_anyadance_body.backend.service import BackendService
     from neko_anyadance_body.backend.vrchat_log import VRChatLogWatcher

@@ -3,9 +3,9 @@ from __future__ import annotations
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.config import BodyProfile
-from neko_anyadance_body.model import neutral_frame
-from neko_anyadance_body.motion import axis_angle, quat_multiply
+from neko_anyadance_body.backend.config import BodyProfile
+from neko_anyadance_body.backend.model import neutral_frame
+from neko_anyadance_body.backend.motion import axis_angle, quat_multiply
 from neko_anyadance_body.backend.expression_motion import (
     ExpressionOverlay,
     apply_expression_overlay,

@@ -4,9 +4,9 @@ import math
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.config import BodyProfile
-from neko_anyadance_body.model import LEFT_CANONICAL_QUAT, RIGHT_CANONICAL_QUAT, neutral_frame, quat_norm_sq
-from neko_anyadance_body.motion import (
+from neko_anyadance_body.backend.config import BodyProfile
+from neko_anyadance_body.backend.model import LEFT_CANONICAL_QUAT, RIGHT_CANONICAL_QUAT, neutral_frame, quat_norm_sq
+from neko_anyadance_body.backend.motion import (
     GESTURE_NAMES,
     apply_hand_pose,
     arm_pose_target,

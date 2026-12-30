@@ -1036,7 +1036,7 @@ def _free_udp_port() -> int:
 
 def _decode_osc(packets):
     """解 OSC 包。用仓库既有的 `osc.decode_osc_packet`（桥接模块不 re-export 它）。"""
-    from neko_anyadance_body.osc import decode_osc_packet
+    from backend.osc import decode_osc_packet
     out = []
     for p in packets:
         try:

@@ -331,23 +331,17 @@ def main() -> int:
         fails.append("CLI 未暴露 --action-log：路线历史通道又变成死代码")
 
     # --- 断言 13：真实配置必须能构造（守一个已发生过的 P0） ---
-    # `PluginConfig.from_mapping` 里加了 `action_timeline_fps=...`，但 dataclass 漏了
+    # `BodyConfig.from_mapping` 里加了 `action_timeline_fps=...`，但 dataclass 漏了
     # 同名字段 ⇒ `DriverLogConfig.__init__() got an unexpected keyword argument`
     # ⇒ **整个 BackendService 构造不出来**（插件起不来）。当时 60 条单测 + 12 条断言
     # 全绿，因为没有一条真的去构造配置。这里补上。
     try:
-        import types as _types
-
-        if "neko_anyadance_body" not in sys.modules:
-            _pkg = _types.ModuleType("neko_anyadance_body")
-            _pkg.__path__ = [str(REPO)]        # type: ignore[attr-defined]
-            sys.modules["neko_anyadance_body"] = _pkg
-        from neko_anyadance_body.config import PluginConfig
-        _cfg = PluginConfig.from_mapping({})
+        from backend.config import BodyConfig
+        _cfg = BodyConfig.from_mapping({})
         if float(_cfg.driver_log.action_timeline_fps) <= 0:
             fails.append("driver_log.action_timeline_fps 默认值非法")
     except Exception as exc:                                    # noqa: BLE001
-        fails.append(f"PluginConfig.from_mapping 失败（后端将无法构造）："
+        fails.append(f"BodyConfig.from_mapping 失败（后端将无法构造）："
                      f"{type(exc).__name__}: {exc}")
 
     # --- 断言 14：离线时间基准 harness 必须整体通过（阶段一验收器） ---

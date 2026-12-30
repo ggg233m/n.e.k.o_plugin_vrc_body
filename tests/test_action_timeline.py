@@ -90,7 +90,7 @@ class ListenerActionSinkTests(unittest.TestCase):
     """监听器只负责把 action_timeline 事件交给 sink；落盘由 recorder 负责。"""
 
     def _listener(self, sink):
-        from neko_anyadance_body.config import DriverLogConfig
+        from neko_anyadance_body.backend.config import DriverLogConfig
         from neko_anyadance_body.backend.driver_log import DriverLogListener
         return DriverLogListener(DriverLogConfig(enabled=False), on_action=sink)
 

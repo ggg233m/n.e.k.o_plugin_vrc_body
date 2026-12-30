@@ -11,7 +11,7 @@ from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.autonomy import AutonomyRuntime
 from neko_anyadance_body.backend.vision import OpenAICompatibleSemanticBackend
 from neko_anyadance_body.backend.world_state import WorldStateStore
-from neko_anyadance_body.config import PluginConfig
+from neko_anyadance_body.backend.config import BodyConfig
 from neko_anyadance_body.backend.scheduler import BodyScheduler
 
 
@@ -42,7 +42,7 @@ def _wait(predicate, timeout: float = 1.5) -> None:
 class ControllerInputTests(unittest.TestCase):
     def test_overlay_is_latest_wins_and_auto_releases(self) -> None:
         transport = _Transport()
-        scheduler = BodyScheduler(PluginConfig(), transport=transport)
+        scheduler = BodyScheduler(BodyConfig(), transport=transport)
         scheduler.start()
         try:
             self.assertTrue(scheduler.submit("enable")["accepted"])

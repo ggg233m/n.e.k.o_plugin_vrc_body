@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from ..behavior import resolve_expression
-from ..config import BodyConfig
+from .behavior import resolve_expression
+from .config import BodyConfig
 from .driver_log import ActionTimeline, DriverLogListener
 from .nya import ClipLibrary
-from ..osc import VrchatOscBridge
+from .osc import VrchatOscBridge
 from .scheduler import BodyCommand, BodyScheduler
 from .vmc_idle import VmcIdleRelay
 

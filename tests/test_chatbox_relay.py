@@ -6,7 +6,7 @@ import unittest
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.chatbox_relay import ChatboxRelay
-from neko_anyadance_body.config import ChatboxRelayConfig
+from neko_anyadance_body.plugin_config import ChatboxRelayConfig
 
 
 class _Record:

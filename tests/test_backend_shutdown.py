@@ -223,10 +223,9 @@ class StandaloneProjectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "vrc.body"
             (root / "backend").mkdir(parents=True)
-            for name in ("body.toml", "config.py", "behavior.py", "motion.py", "model.py", "osc.py", "protocol.py"):
-                shutil.copyfile(PROJECT_DIR / name, root / name)
+            shutil.copyfile(PROJECT_DIR / "body.toml", root / "body.toml")
             for path in (PROJECT_DIR / "backend").glob("*.py"):
-                if path.name not in {"client.py", "host_vmc.py"}:
+                if path.name != "host_vmc.py":
                     shutil.copyfile(path, root / "backend" / path.name)
             state = Path(tmp) / "state"
             state.mkdir()
@@ -250,6 +249,8 @@ class StandaloneProjectTests(unittest.TestCase):
                 self.assertEqual(cfg["vision"]["semantic_backend"], "main_llm")
                 self.assertFalse(cfg["vision"]["enabled"])
                 self.assertEqual(cfg["anyadance"]["port"], 40321)
+                _, snapshot = _request(backend.port, "GET", "/snapshot")
+                self.assertEqual(snapshot["body"]["runtime_config"]["anyadance_target"], "127.0.0.1:40321")
                 self.assertEqual(_request(backend.port, "POST", "/shutdown")[0], 200)
                 self.assertEqual(backend.wait_exit(EXIT_WINDOW_S), 0)
             finally:

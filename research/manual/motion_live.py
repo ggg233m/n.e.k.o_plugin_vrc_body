@@ -16,17 +16,14 @@ from __future__ import annotations
 
 import sys
 import time
-import types
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[2]
-if "neko_anyadance_body" not in sys.modules:  # 与 tests/_bootstrap.py 相同的合成包
-    _pkg = types.ModuleType("neko_anyadance_body")
-    _pkg.__path__ = [str(_REPO)]  # type: ignore[attr-defined]
-    sys.modules["neko_anyadance_body"] = _pkg
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
 
-from neko_anyadance_body.config import VrchatOscConfig
-from neko_anyadance_body.osc import VrchatOscBridge
+from backend.config import VrchatOscConfig
+from backend.osc import VrchatOscBridge
 
 
 def main() -> int:

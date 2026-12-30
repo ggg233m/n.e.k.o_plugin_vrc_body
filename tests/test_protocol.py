@@ -5,9 +5,9 @@ import math
 import unittest
 
 from tests import _bootstrap  # noqa: F401
-from neko_anyadance_body.config import SafetyConfig
-from neko_anyadance_body.model import CONTROLLER_IDS, DEVICE_IDS, neutral_frame
-from neko_anyadance_body.protocol import MAX_PACKET_BYTES, encode_frame, validate_frame
+from neko_anyadance_body.backend.config import SafetyConfig
+from neko_anyadance_body.backend.model import CONTROLLER_IDS, DEVICE_IDS, neutral_frame
+from neko_anyadance_body.backend.protocol import MAX_PACKET_BYTES, encode_frame, validate_frame
 
 
 class ProtocolTests(unittest.TestCase):

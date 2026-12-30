@@ -5,9 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-from ..config import BodyProfile
-from ..model import CONTROLLER_IDS, IDENTITY_QUAT, FrameState, Quat, normalized_quat
-from ..motion import (
+from .config import BodyProfile
+from .model import CONTROLLER_IDS, IDENTITY_QUAT, FrameState, Quat, normalized_quat
+from .motion import (
     apply_hand_pose,
     axis_angle,
     interpolate_frame,

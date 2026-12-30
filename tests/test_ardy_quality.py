@@ -9,8 +9,8 @@ from tests.test_ardy_bridge import (
 from neko_anyadance_body.backend import ardy_bridge
 from neko_anyadance_body.backend.ardy_bridge import _gesture_target, _gesture_hit
 from neko_anyadance_body.backend.ardy_retarget import _stance_offsets, repair_idle_wrists
-from neko_anyadance_body.model import neutral_frame
-from neko_anyadance_body.motion import euler_rotation
+from neko_anyadance_body.backend.model import neutral_frame
+from neko_anyadance_body.backend.motion import euler_rotation
 
 
 def test_toe_pivot_and_swing_release():

@@ -21,7 +21,6 @@ from pathlib import Path
 import sys
 import threading
 import time
-import types
 from typing import Any, Callable
 
 import cv2
@@ -30,13 +29,6 @@ import numpy as np
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
-
-
-def _ensure_root_pkg() -> None:
-    if "neko_anyadance_body" not in sys.modules:
-        pkg = types.ModuleType("neko_anyadance_body")
-        pkg.__path__ = [str(_REPO_ROOT)]  # type: ignore[attr-defined]
-        sys.modules["neko_anyadance_body"] = pkg
 
 
 from research.tools.nav_v1.controller import (
@@ -84,9 +76,8 @@ class OscVelocityMonitor:
         if self._bridge is not None:
             return self.available
         try:
-            _ensure_root_pkg()
-            from neko_anyadance_body.config import VrchatOscConfig
-            from neko_anyadance_body.osc import VrchatOscBridge
+            from backend.config import VrchatOscConfig
+            from backend.osc import VrchatOscBridge
 
             cfg = VrchatOscConfig(
                 enabled=True,
