@@ -99,6 +99,7 @@ url = "http://127.0.0.1:48912"
 token = "dev"
 health_timeout_s = 1.5
 
+# 以下身体参数供插件面板和旧托管模式使用。独立服务的默认值见 body.toml。
 [anyadance]
 host = "127.0.0.1"
 port = 39570

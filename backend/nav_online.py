@@ -74,12 +74,8 @@ from .locomotion import (
     vrc_speed_mps_to_axis,
 )
 
-# 视觉历史帧间隔唯一真源（research/tools 是训练/推理共用目录）。
-# 直接 import 而不是重复字面量：训练侧改 0.2 → 这里自动跟随，避免两边漂移。
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "research" / "tools"))
-from policy_histframe import HISTORY_FRAME_S  # noqa: E402
-from policy_modes import (decide_localization,  # noqa: E402
-                          from_session_mode)
+from .nav_history import HISTORY_FRAME_S
+from .nav_modes import decide_localization, from_session_mode
 from .nav_loop import KeyframeFeatures, LoopCloser, LoopConfig, extract_features
 from .nav_memory import NavMemoryStore, SessionWriter, make_thumbnail
 from .nav_obb import PinholeIntrinsics
@@ -656,7 +652,7 @@ class OnlineNavigator:
         self._stereo_none_streak = 0
         self._stereo_rebuilds = 0
         # 最近几帧左目 RGB 与采集时刻（policy_frames=True 时由感知线程填）。
-        # 保留 ~0.6 s：训练侧输入是「当前帧 + 0.2 s 前帧」（policy_histframe.HISTORY_FRAME_S），
+        # 保留 ~0.6 s：训练侧输入是「当前帧 + 0.2 s 前帧」（nav_history.HISTORY_FRAME_S），
         # 1 Hz 的 runner 自己采不到 0.2 s 的历史（相邻采样差 1 s），必须从这里取。
         # maxlen=12 在 7.9–10 Hz 采集下约 1.2–1.5 s，远大于 0.2 s 需求，无需改。
         self._policy_hist: deque[tuple[float, np.ndarray]] = deque(maxlen=12)
@@ -6633,7 +6629,7 @@ class OnlineNavigator:
     def policy_frame_before(self, seconds: float = HISTORY_FRAME_S) -> tuple[np.ndarray, float] | None:
         """距今 ``seconds`` 秒最近的一帧左目 RGB。
 
-        默认取训练侧两帧间距（policy_histframe.HISTORY_FRAME_S，当前 0.2 s）。
+        默认取训练侧两帧间距（nav_history.HISTORY_FRAME_S，当前 0.2 s）。
         缺帧时返回最近的旧帧或 None —— 调用方负责回退到当前帧，本函数不改该行为。
         """
         with self._state_lock:
@@ -6647,7 +6643,7 @@ class OnlineNavigator:
     def policy_mode(self) -> int:
         """记忆卡 [mode]：NavSession.mode → 0=follow 1=replan 2=explore 3=stop。
 
-        唯一映射在 policy_modes.from_session_mode，不依赖跟随器的轴值。
+        唯一映射在 nav_modes.from_session_mode，不依赖跟随器的轴值。
 
         刻意**不拿** ``_nav_lock``：2 Hz 策略循环每拍都会读它，而 ``_nav_lock``
         在建图重建时可能被占住几百毫秒。``session`` 是对象引用、``mode`` 是字符串，

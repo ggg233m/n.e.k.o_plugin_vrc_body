@@ -13,16 +13,18 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .host_vmc import HostVmcController
 
 from .adapters import (
     ActionTimeline,
     BodyCommand,
+    BodyConfig,
     BodyScheduler,
     ClipLibrary,
     DriverLogListener,
-    HostVmcController,
-    PluginConfig,
     VmcIdleRelay,
     VrchatOscBridge,
     resolve_expression,
@@ -391,7 +393,7 @@ class BackendService:
         vision_source_factory: Callable[[], FrameSource] | None = None,
         vrchat_log_dir: str | Path | None = None,
     ) -> None:
-        self.config = PluginConfig.from_mapping(config_data)
+        self.config = BodyConfig.from_mapping(config_data)
         self.config_dir = Path(config_dir)
         self._vrchat_log_dir = vrchat_log_dir
         self.vrchat_log: VRChatLogWatcher | None = None
@@ -403,7 +405,7 @@ class BackendService:
         # 后，后续每次启动都改走 worker，而那条路在本机必崩（见下）。
         #
         # worker 崩的是宿主的锅，但我们躲得开：父进程按 UTF-8 写请求，子进程的
-        # sys.stdin 在 cp936 机器上是 gbk/surrogateescape，于是 plugin.toml 里
+        # sys.stdin 在 cp936 机器上是 gbk/surrogateescape，于是 body.toml 里
         # [plugin.entries] 的中文被解成孤立代理对；worker 回写结果时那句
         # .encode("utf-8") 正好落在它 except BaseException 的外面，UnicodeEncodeError
         # 直接掀掉进程，stderr 又已重定向到 devnull——宿主只看到 "worker exited
@@ -448,7 +450,7 @@ class BackendService:
         if vision_detector is None and self.config.vision.enabled and self.config.vision.local_backend == "openvino":
             configured_model = self.config.vision.model_path or os.getenv("VRC_OPENVINO_MODEL")
             configured_labels = self.config.vision.labels_path or os.getenv("VRC_OPENVINO_LABELS")
-            # plugin.toml 中的路径相对于后端配置目录，而不是进程工作目录。
+            # body.toml 中的路径相对于后端配置目录，而不是进程工作目录。
             # 未配置路径时，环境变量覆盖仍保持历史上的绝对/相对路径行为。
             if configured_model and not Path(configured_model).is_absolute() and self.config.vision.model_path:
                 configured_model = str(self.config_dir / configured_model)
@@ -518,8 +520,8 @@ class BackendService:
             # 显式传：store 的 observed_at 要和 vision 侧同域（否则 ingest 的 clamp 会吞掉偏差）。
             clock=time.perf_counter,
             persistence_path=self.state_dir / "world_memory.json",
-            # 除非调用方明确提供该配置段，否则隔离库/测试调用方；随插件发布的
-            # plugin.toml 会启用持久化配置段。
+            # 除非调用方明确提供该配置段，否则隔离库/测试调用方。独立运行的
+            # body.toml 会启用持久化配置段。
             persist_world=self.config.world_memory.persist_world and "world_memory" in config_data,
             persist_players=self.config.world_memory.persist_players and "world_memory" in config_data,
         )
@@ -2188,9 +2190,13 @@ class BackendService:
                     self.vmc_idle,
                     crossfade_ms=ardy_cfg.crossfade_ms,
                 )
-                self.host_vmc = HostVmcController(self.config.vmc_idle, logger=self.logger)
-                self.host_vmc.start()
-                self._start_vmc_calibration()
+                # 普通 VMC 接收不依赖宿主 API。仅显式托管时才加载 N.E.K.O 适配器。
+                if self.config.vmc_idle.enabled and self.config.vmc_idle.manage_host_output:
+                    from .host_vmc import HostVmcController
+
+                    self.host_vmc = HostVmcController(self.config.vmc_idle, logger=self.logger)
+                    self.host_vmc.start()
+                    self._start_vmc_calibration()
                 self.scheduler = BodyScheduler(
                     self.config,
                     logger=self.logger,

@@ -1,8 +1,4 @@
-"""独立回环后端进程入口。
-
-这里刻意设计为直接执行文件而不是使用 ``python -m``：否则后端进程导入插件
-包时会要求 N.E.K.O SDK。下面的轻量命名空间包引导只加载核心模块。
-"""
+"""VRC Body 服务入口，独立模式不执行根目录的插件初始化代码。"""
 
 from __future__ import annotations
 
@@ -31,39 +27,14 @@ from urllib.parse import parse_qs, urlsplit
 
 BACKEND_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = BACKEND_DIR.parent
-_FALLBACK_PACKAGE_NAME = "neko_anyadance_body"
 
 
-def _toml_string(path: Path, *keys: str) -> str:
-    try:
-        current: Any = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return ""
-    for key in keys:
-        if not isinstance(current, dict):
-            return ""
-        current = current.get(key)
-    return current.strip() if isinstance(current, str) else ""
+def runtime_package_name(package: str | None) -> str:
+    """在宿主中保留原包前缀。独立启动使用固定命名空间，不读取插件或发行元数据。"""
+    return (package or "").rpartition(".")[0] or "vrc_body"
 
 
-def resolve_plugin_package_name(*, package: str | None, project_dir: Path) -> str:
-    """独立 ``python process.py`` 必须用合法包名，不能用带点的 git 目录名。"""
-    if package not in {None, ""}:
-        parent = package.rsplit(".", 1)[0]
-        if parent:
-            return parent
-    for candidate in (
-        _toml_string(project_dir / "pyproject.toml", "project", "name"),
-        _toml_string(project_dir / "plugin.toml", "plugin", "id"),
-        project_dir.name,
-        _FALLBACK_PACKAGE_NAME,
-    ):
-        if candidate.isidentifier():
-            return candidate
-    return _FALLBACK_PACKAGE_NAME
-
-
-PACKAGE_NAME = resolve_plugin_package_name(package=__package__, project_dir=PROJECT_DIR)
+PACKAGE_NAME = runtime_package_name(__package__)
 # 后端是独立子进程，不继承宿主为插件添加的 sys.path。
 # 保留宿主已有依赖的优先级，仅把安装包内的依赖作为补充。
 #
@@ -73,10 +44,8 @@ PACKAGE_NAME = resolve_plugin_package_name(package=__package__, project_dir=PROJ
 VENDOR_DIR = PROJECT_DIR / "vendor"
 if VENDOR_DIR.is_dir():
     site.addsitedir(str(VENDOR_DIR))
-if __package__ in {None, ""}:
-    parent = str(PROJECT_DIR.parent)
-    if parent not in sys.path:
-        sys.path.insert(0, parent)
+if __package__ in {None, "", "backend"}:
+    # 用命名空间加载根目录的身体模块，仓库名含点也能直接启动。
     namespace = types.ModuleType(PACKAGE_NAME)
     namespace.__path__ = [str(PROJECT_DIR)]
     sys.modules[PACKAGE_NAME] = namespace
@@ -1062,8 +1031,20 @@ def _read_config_file(path: Path) -> dict[str, Any]:
     return value
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
+def standalone_config_path(config_dir: Path) -> Path:
+    """只有旧部署缺少 body.toml 时才兼容旧清单。新配置损坏时直接报错。"""
+    body = config_dir / "body.toml"
+    if body.exists():
+        return body
+    legacy = config_dir / "plugin.toml"
+    if legacy.is_file():
+        print("未找到 body.toml，正在兼容读取旧版 plugin.toml", file=sys.stderr, flush=True)
+        return legacy
+    raise FileNotFoundError(f"找不到独立配置 {body}，请检查 --config-dir 或提供 --config-file")
+
+
+def main(*, standalone: bool = False) -> int:
+    parser = argparse.ArgumentParser(description="VRC Body 本地身体服务")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=48912)
     parser.add_argument("--token", default=None)
@@ -1077,13 +1058,14 @@ def main() -> int:
     parser.add_argument(
         "--standalone",
         action="store_true",
-        help="load plugin.toml plus backend.settings.json and enable the standalone config UI",
+        default=standalone,
+        help="读取 body.toml 与 backend.settings.json，启用独立配置面板",
     )
     parser.add_argument(
         "--settings-file",
         type=Path,
         default=None,
-        help="standalone JSON override file (default: <config-dir>/backend.settings.json)",
+        help="standalone JSON override file (default: <state-dir>/backend.settings.json)",
     )
     parser.add_argument("--open-ui", action="store_true", help="open the standalone UI in the default browser")
     parser.add_argument(
@@ -1111,7 +1093,7 @@ def main() -> int:
             config_data = _read_config_file(args.config_file)
             config_source = str(args.config_file.resolve())
         elif args.standalone:
-            default_config = config_dir / "plugin.toml"
+            default_config = standalone_config_path(config_dir)
             config_data = _read_config_file(default_config)
             config_source = str(default_config)
         else:
@@ -1175,6 +1157,7 @@ def main() -> int:
                         "token": token,
                         "pid": os.getpid(),
                         "offline": offline,
+                        "config_source": config_source,
                         "mode": "standalone" if args.standalone else "managed",
                         "ui": ui_url,
                     },

@@ -1,4 +1,18 @@
-## 此项目正在开发中功能尚未完善
+# VRC Body
+
+VRC Body 是独立运行的 VRChat 身体服务。它管理感知、建图、导航、动作调度、驱动连接和本地 Web 控制台。N.E.K.O 插件是可选客户端，负责把对话、工具调用和事件接到身体服务。
+
+在项目根目录用已配置的虚拟环境启动服务。
+
+```powershell
+.\.venv\Scripts\python.exe -m backend --open-ui
+```
+
+首次检查可以加 `--offline --port 0`，关闭采集和设备输出并使用临时端口。独立服务读取 [body.toml](body.toml)，再合并状态目录中的 `backend.settings.json`。运行时生成的令牌见启动日志，外部客户端需使用相同令牌。旧版 `backend/process.py --standalone` 命令仍然有效。
+
+**已有部署升级**　新默认值只接收 VMC，且关闭依赖客户端的视觉语义任务。若继续使用 N.E.K.O 自动开启 VMC 和 T Pose 校准，在 `body.toml` 设置 `vmc_idle.manage_host_output = true`。若由插件回传语义结果，在控制台选择 `main_llm`。已有本地语义配置优先。更多选项见[独立后端说明](backend/README.md#脱离-neko-运行)。
+
+## 开发状态和相关文档
 
 - [N.E.K.O 宿主一键安装包说明](INSTALL.md)：导入 `.neko-plugin` 即可安装模型和包内运行依赖，不需要手动解压或运行 pip；ONNX Runtime 由宿主提供，见下文「安装与验证」。
 - 🔴 **[读文档前先读这个：Docs 索引与权威性](Docs/README.md)** —— `Docs/` 下**多数是日期化实验记录**，描述的是**当时**的代码，彼此存在互相冲突的陈述。该索引给出权威矩阵、冲突登记表与三层检索协议；**任何文档与代码不符时以代码为准**。
@@ -10,9 +24,9 @@
 
 > ⚠️ **发行包状态（2026-12-30 复核）**：全量包 `dist/neko_anyadance_body-0.13.30-windows-x64-py311-profile-safe.neko-plugin` 仍构建于 **2026-09-18**，不包含 11–12 月新增的 ARDY、LAS2 AOTI、在线 3D 语义 OBB 与统一运动控制器等能力；`2026-12-23` 另有 `dist/neko_anyadance_body-0.13.30-thin-shell.neko-plugin`（纯插件外壳，直连独立后端，见 [发行包重建](packaging/README.md)）。全量包需按 [发行包重建](packaging/README.md) 重新构建并升级版本后才具备这些能力。
 
-# N.E.K.O VRC Body
+## 身体与动作
 
-这是一个独立的 N.E.K.O 插件：待机姿态优先来自显式启用且可用的 ARDY 生成式全身动作服务（默认关闭；不可用时回退到宿主公开的 VMC 骨骼流），显式动作由 LLM 通过受控语义工具接管；VRChat 移动和 Index 控制器输入优先走 AnyaDance 虚拟设备，Avatar 参数、聊天和兼容回退继续走 VRChat OSC。
+待机姿态优先来自已启用且可用的 ARDY 生成式全身动作服务，否则接收 VMC 骨骼流。VRChat 移动和 Index 控制器输入优先走 AnyaDance 虚拟设备，Avatar 参数、聊天和兼容回退走 VRChat OSC。
 
 ## 姿态能力
 
@@ -34,7 +48,7 @@
 - 用 `body_turn(degrees=360, wait_complete=true)` 执行并校验一次 360° 原地转向；它只证明转向完成，不会把沿途未送入 VLM 的画面伪装成“已经检查”。普通 Agent 的拒绝结果会提升为 failed run，避免 `accepted=false` 被宿主误说成动作完成。
 - 监听 VRChat 的 Avatar 切换和参数回传，把白名单动作状态加入 `body_status`。
 - 在 `idle` 状态，默认监听 N.E.K.O VMC 2.0 OSC，完成 Humanoid FK 后中转头、双手、髋和双脚六点姿态；启用 ARDY 时优先使用 ARDY 动作帧，ARDY 未就绪或断流时自动回退 VMC。
-- 单一发送线程以配置的发送频率向 `127.0.0.1:39570` 发送完整 UDP 帧，控制器叠加与六点姿态共用同一帧。`config.py` 的 `[anyadance].rate_hz` 默认 60 Hz，**随插件部署的 `plugin.toml` 设为 120 Hz**。
+- 单一发送线程以配置的发送频率向 `127.0.0.1:39570` 发送完整 UDP 帧，控制器叠加与六点姿态共用同一帧。`config.py` 的 `[anyadance].rate_hz` 默认 60 Hz，**独立配置 `body.toml` 和旧清单 `plugin.toml` 均设为 120 Hz**。
 
 > 本地避障是 2.5D 增量栅格（需双目深度可用、且本地导航已启用），只覆盖走过的地方，不承诺跨遮挡推理，“绕到墙后”会明确返回 `unsupported_spatial_navigation`。它只管**局部安全**；整图建图与跨会话记忆是另一条链路，见下方「在线建图与跨会话记忆」。
 
@@ -103,14 +117,14 @@ body_express(intent="celebrate", side="both", intensity=0.7)
 
 ## 插件侧与后端侧的分工
 
-身体运行时采用一个粗粒度的本机后端进程，而不是把每个动作拆成独立服务。代码在同一个仓库、后端也直接复用插件包里的模块，但**运行时的持有者是后端进程**：插件启动时用一次性随机令牌拉起后端子进程（loopback HTTP），拿到的是一组**远程兼容代理**（`RemoteScheduler` / `RemoteOsc` / `RemoteVision` …）——同名、同方法，真实对象在另一边。后端不可用时这组代理全部置空，插件进入安全的 `backend_unavailable` 状态：工具如实报不可用，而不是假装成功。
+后端独立持有身体状态、端口和模型。插件默认使用 `external` 模式，通过 HTTP 和 SSE 连接服务。插件重载不会重启后端。只有旧全量包的 `managed` 模式由插件拉起子进程。
 
 | 谁 | 负责什么 |
 |---|---|
-| **Hosted 插件**<br>（宿主进程内）<br>`__init__.py`、`tool_defs.py`、`ui/panel.tsx`、`chatbox_relay.py`、`frame_budget.py`、`instructions.py` | LLM 工具的 schema 与参数校验；两个入口的注册与权限（`panel_command` 的面板专属开关、`debug_command` 的 agent 可用命令）；系统提示注入；Hosted TSX 调试面板；拉起并监督后端进程、维护 IPC；把后端的世界 delta 与取证图片转成宿主的 `push_message`；聊天框转发（轮询宿主对话存储）；取图预算（`frame_max_per_minute`） |
+| **Hosted 插件**<br>（宿主进程内）<br>`__init__.py`、`tool_defs.py`、`ui/panel.tsx`、`chatbox_relay.py`、`frame_budget.py`、`instructions.py` | LLM 工具的 schema 与参数校验；两个入口的注册与权限（`panel_command` 的面板专属开关、`debug_command` 的 agent 可用命令）；系统提示注入；Hosted TSX 调试面板；维护到后端的连接；把后端的世界 delta 与取证图片转成宿主的 `push_message`；聊天框转发（轮询宿主对话存储）；取图预算（`frame_max_per_minute`） |
 | **独立后端**<br>（自己的进程）<br>`backend/service.py`、`process.py`、`vision.py`、`world_state.py`、`navigator.py`、`nav_*.py`、`ardy_*.py`、`vrchat_log.py` | `BodyScheduler` 与 AnyaDance UDP 发送（120 Hz）、VMC 待机中转与 ARDY 动作桥接（默认关闭；启用且可用时优先，失败回退 VMC）、VRChat OSC 收发、驱动遥测、控制器输入、动作片段加载；视觉采集与本地检测；VRChat 日志追踪；世界状态与持久化；自主导航（`LocalNavigator`）；在线建图（含按需 3D 语义 OBB）与跨会话记忆；Web 控制台与全部 HTTP 接口 |
 
-判断依据是**生命周期，不是文件位置**：需要跨插件重载存活、或要长期跑 120 Hz 与端口监听的东西放后端；要用宿主 API（`push_message`、对话存储、调试面板、工具注册）的只能在插件侧。所以 `backend/scheduler.py` / `osc.py` / `backend/vmc_idle.py` / `backend/driver_log.py` / `backend/host_vmc.py` / `backend/nya.py` 这些模块中除共用 `osc.py` 外，均已收归 `backend/` 并由 `backend/adapters.py` 实例化 —— **换宿主项目时只需要替换这一个适配器**，`service.py` 与视觉/世界/建图各模块都不用动。
+后端通过 `backend/service.py` 管理调度器、驱动和模型。接入端使用本机 HTTP 接口和 SSE 事件，无需导入这些运行模块。`backend/client.py` 随轻量插件分发。宿主特有的 VMC 自动管理由可选的 `backend/host_vmc.py` 提供。
 
 ### 独立后端的控制台
 
@@ -137,13 +151,13 @@ API key 只从环境变量读取。完整说明见 [独立后端](backend/README
 
 ### 模型
 
-发行配置从插件内加载三个模型：`models/person_detect_v1.3_s/` 的人物检测 ONNX 与标签文件；`models/osnet_x0_25_msmt17/` 的人物重识别（ReID）嵌入 ONNX，`identity_reid_enabled` 默认开启，模型缺失或 onnxruntime 不可用时自动回落颜色直方图（此时生效阈值换成 `identity_reid_similarity`）；以及 `models/bow_vocab.npz` 的 ORB 词袋词表，离线训练、供在线建图的回环使用（见下方「在线建图与跨会话记忆」）。
+后端从配置目录加载三类模型：`models/person_detect_v1.3_s/` 的人物检测 ONNX 与标签文件；`models/osnet_x0_25_msmt17/` 的人物重识别（ReID）嵌入 ONNX，`identity_reid_enabled` 默认开启，模型缺失或 onnxruntime 不可用时自动回落颜色直方图（此时生效阈值换成 `identity_reid_similarity`）；以及 `models/bow_vocab.npz` 的 ORB 词袋词表，离线训练、供在线建图的回环使用（见下方「在线建图与跨会话记忆」）。
 
-各目录都带原始模型说明、参考阈值和 SHA-256 清单，详见 [模型说明](models/person_detect_v1.3_s/README.md)。模型路径相对于插件配置目录解析；**复制插件时应保留整个 `models/` 目录**。`dxcam[winrt]`（含 WinRT 采集）、`opencv-contrib-python-headless` 和 `websocket-client` 已由 `pyproject.toml` 声明为正式依赖；OpenVINO、MSS 与 OpenAI-compatible VLM 仍是按部署加载的可选后端，缺少时明确报告不可用。`onnxruntime` 由宿主提供，不打进 `vendor/`。
+各目录都带原始模型说明、参考阈值和 SHA-256 清单，详见 [模型说明](models/person_detect_v1.3_s/README.md)。模型路径相对于后端的 `--config-dir` 解析。部署身体服务时保留 `models/` 目录。`dxcam[winrt]`（含 WinRT 采集）、`opencv-contrib-python-headless` 和 `websocket-client` 已由 `pyproject.toml` 声明为正式依赖；OpenVINO、MSS 与 OpenAI-compatible VLM 仍是按部署加载的可选后端，缺少时明确报告不可用。`onnxruntime` 由宿主提供，不打进 `vendor/`。
 
 ### 采集路径
 
-`[vision]` 的 `capture` **代码默认是 `"desktop_mirror"`**（`config.py` 的 `VisionConfig.capture`）；**随插件部署的 `plugin.toml` 设为 `"wgc"`**，按窗口捕获 `window_title` 指定的窗口（部署值为 `"VRChat"`）。Windows.Graphics.Capture 从 DWM 取该窗口自己的合成内容，压在上面的窗口不参与，因此别的窗口盖住 VRChat 时画面依然是游戏本身，也不需要窗口矩形——捕获项跟着窗口走，拖动和改分辨率都不必重新解析坐标。唯一仍然抓不到的情形是窗口最小化：DWM 不再为它合成，此时暂停观测。需要 Win10 1903+。
+独立服务的 `body.toml` 默认使用 `capture = "openvr"`，直接读取 SteamVR 左眼图像，导航期间复用双目采集。旧配置的 `wgc` 值在解析时映射到 `openvr`。
 
 **改成 `capture = "desktop_mirror"`（或 `"dxcam"`/`"mss"`）才退到桌面镜像**：采集区域取窗口的屏幕矩形而不是整块显示器。这条路径抓的是**合成后的桌面**，VRChat 被别的窗口压住时采集照样“成功”，拿到的却是上层窗口的像素——那正是遮挡检测必须存在的原因（实测同一时刻两者相关系数仅 0.065）。窗口矩形也不是一次性的：窗口被拖动、改分辨率或全屏切换后，启动时解析的坐标就会一直抓错位置，而 DXcam/MSS 的区域在构造时固定、没有改区域的接口。因此后端按 `window_track_interval_ms`（默认 5000 ms）重新解析，只在矩形真的变化时重建采集源；窗口暂时找不到时（最小化、Alt-Tab）保留上一次的矩形，不回退全屏——把整个桌面喂给检测器比暂时抓一块过期区域危险得多。设为 0 可恢复“只在启动时解析一次”的旧行为。该参数对 `wgc` 无效。
 
@@ -167,7 +181,7 @@ API key 只从环境变量读取。完整说明见 [独立后端](backend/README
 
 `semantic_backend="main_llm"` 时，后端不会再为语义识别另起一次模型请求。带 selector 的目标尚未解析时，它把同帧 JPEG、检测候选和 revision 放入一个内存单槽；插件用 `ai_behavior="read"` 将这项被动任务并入当前或下一次正常用户对话。主多模态 LLM 在完成聊天和画面理解的同一回合调用 `vrc_semantic_commit`，后端校验 request ID/revision 后只缓存分类，下一帧本地检测再把分类附到稳定 ID 的当前位置。pending 任务不重复注入，默认至少间隔 `semantic_main_llm_min_interval_s=12` 秒才允许产生下一张，并且新任务覆盖宿主尚未消费的旧图；因此锁定后的导航阶段不再消耗图片 token。
 
-这条桥接不会让主 LLM 逐帧观看：普通位置变化仍只进入内存 revision 账本，重要社交事件沿用原有的限速主动唤醒，用户明确询问当前画面时仍可调用 `vrc_vision_frame`。海报、屏幕和镜像可以分别提交为 `poster`、`screen`、`mirror`，作为负语义缓存避免反复把同一干扰物当作 NPC。独立后端脱离 N.E.K.O 运行时没有“当前主 LLM”，应在面板中切换到 `openai_compatible`。
+这条桥接不会让主 LLM 逐帧观看：普通位置变化仍只进入内存 revision 账本，重要社交事件沿用原有的限速主动唤醒，用户明确询问当前画面时仍可调用 `vrc_vision_frame`。海报、屏幕和镜像可以分别提交为 `poster`、`screen`、`mirror`，作为负语义缓存避免反复把同一干扰物当作 NPC。若没有接入端领取任务，可以选择 `none` 或配置 `openai_compatible`。
 
 ### 采集启停
 
@@ -268,7 +282,7 @@ revisit_ttl_s = 0.0
 
 ## N.E.K.O VMC 待机中转
 
-插件启动后会通过 N.E.K.O 公开的 VMC REST 控制面自动启用输出，并将目标设为 `127.0.0.1:39539`；随后请求一次短暂 T Pose，以 VRM 原始静止姿势校准手腕朝向与手指弯曲零点。插件关闭时恢复宿主原来的启用状态、目标和频率。插件接收 `/VMC/Ext/Root/Pos` 与 `/VMC/Ext/Bone/Pos`，把局部 Humanoid 骨骼变换经过 FK、坐标系还原和身高标定后转换为 AnyaDance 六设备帧：
+默认只接收 VMC 骨骼流。下面的可选配置让身体服务在启动时通过 N.E.K.O 的 VMC API 开启输出并请求 T Pose，停止时恢复原设置。接收到的骨骼流通过 FK、坐标系还原和身高标定转换为 AnyaDance 六设备帧。
 
 ```toml
 [vmc_idle]

@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import tomllib
 import unittest
 from unittest.mock import patch
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.client import BackendClient
-from neko_anyadance_body.config import BackendConnectionConfig, PluginConfig
+from neko_anyadance_body.backend.process import standalone_config_path
+from neko_anyadance_body.config import BackendConnectionConfig, BodyConfig, PluginConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,6 +24,49 @@ def _load_sync_shell():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+class BodyConfigTests(unittest.TestCase):
+    def test_body_ignores_bridge_sections_but_still_validates_motion(self) -> None:
+        bridge = {"backend": {"url": "invalid"}, "chatbox_relay": {"max_chars": -1}}
+        parsed = BodyConfig.from_mapping(bridge)
+        self.assertEqual(parsed, BodyConfig.from_mapping({}))
+        self.assertFalse(hasattr(parsed, "backend"))
+        self.assertFalse(hasattr(parsed, "chatbox_relay"))
+        self.assertFalse(parsed.vmc_idle.manage_host_output)
+        self.assertEqual(parsed.vision.semantic_backend, "none")
+        self.assertEqual(PluginConfig.from_mapping({}).vision.semantic_backend, "main_llm")
+        with self.assertRaisesRegex(ValueError, "backend.url"):
+            PluginConfig.from_mapping(bridge)
+        with self.assertRaisesRegex(ValueError, "chatbox_relay"):
+            PluginConfig.from_mapping({"chatbox_relay": bridge["chatbox_relay"]})
+        with self.assertRaisesRegex(ValueError, "motion.default_duration_ms"):
+            BodyConfig.from_mapping({**bridge, "motion": {"default_duration_ms": -1}})
+
+    def test_independent_defaults_and_legacy_opt_in(self) -> None:
+        data = tomllib.loads((ROOT / "body.toml").read_text(encoding="utf-8"))
+        self.assertFalse({"plugin", "plugin_runtime", "backend", "chatbox_relay"} & data.keys())
+        cfg = BodyConfig.from_mapping(data)
+        self.assertTrue(cfg.vmc_idle.enabled)
+        self.assertFalse(cfg.vmc_idle.manage_host_output)
+        self.assertEqual(cfg.vision.semantic_backend, "none")
+        self.assertTrue(cfg.autonomy.manual_arm)
+        self.assertEqual(cfg.rate_hz, 120)
+        legacy = tomllib.loads((ROOT / "plugin.toml").read_text(encoding="utf-8"))
+        self.assertTrue(BodyConfig.from_mapping(legacy).vmc_idle.manage_host_output)
+        self.assertEqual(PluginConfig.from_mapping(legacy).backend.mode, "external")
+
+    def test_only_missing_body_file_can_fall_back_to_old_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(FileNotFoundError, "body.toml"):
+                standalone_config_path(root)
+            legacy = root / "plugin.toml"
+            legacy.write_text("[plugin]", encoding="utf-8")
+            self.assertEqual(standalone_config_path(root), legacy)
+            body = root / "body.toml"
+            body.write_text("[invalid", encoding="utf-8")
+            self.assertEqual(standalone_config_path(root), body)
 
 
 class _MockExternalBackend:

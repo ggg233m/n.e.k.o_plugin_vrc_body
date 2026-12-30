@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>N.E.K.O VRChat 独立后端</title>
+  <title>VRC Body · VRChat 独立后端</title>
   <link rel="stylesheet" href="/ui/styles.css">
   <script defer src="/ui/app.js"></script>
 </head>
@@ -12,7 +12,7 @@
   <div class="shell">
     <header class="topbar">
       <div>
-        <p class="eyebrow">N.E.K.O / ANYADANCE</p>
+        <p class="eyebrow">VRC BODY / ANYADANCE</p>
         <h1>VRChat 独立后端</h1>
       </div>
       <div class="top-actions">
@@ -218,7 +218,7 @@
 
       <section id="settings" class="page">
         <div id="restartBanner" class="notice warning hidden">配置已保存，需要重启独立后端后生效。</div>
-        <div id="managedBanner" class="notice muted hidden">当前由 N.E.K.O 宿主管理配置；请用 <code>--standalone</code> 启动后再编辑。</div>
+        <div id="managedBanner" class="notice muted hidden">当前配置由启动方管理。用 <code>python -m backend</code> 启动独立服务后可编辑。</div>
 
         <form id="settingsForm">
           <article class="panel">
@@ -240,13 +240,13 @@
           <article class="panel">
             <div class="panel-heading"><div><p class="eyebrow">SEMANTIC</p><h2>VLM 语义识别</h2></div><span id="apiKeyBadge" class="badge muted">API Key 未配置</span></div>
             <div class="form-grid">
-              <label class="field"><span>语义后端</span><select id="cfgSemanticBackend"><option value="main_llm">当前主多模态 LLM</option><option value="openai_compatible">OpenAI Compatible</option><option value="none">关闭</option><option value="external">外部注入</option></select></label>
+              <label class="field"><span>语义后端</span><select id="cfgSemanticBackend"><option value="main_llm">接入端多模态模型</option><option value="openai_compatible">OpenAI Compatible</option><option value="none">关闭</option><option value="external">外部注入</option></select></label>
               <label class="field"><span>每分钟上限</span><input id="cfgSemanticRate" type="number" min="1" max="30"></label>
               <label class="field"><span>主 LLM 最小间隔（秒）</span><input id="cfgMainLlmInterval" type="number" min="5" max="120" step="1"></label>
               <label class="field span-2"><span>Endpoint</span><input id="cfgSemanticEndpoint" placeholder="http://127.0.0.1:8000/v1/chat/completions"></label>
               <label class="field span-2"><span>模型</span><input id="cfgSemanticModel" placeholder="gpt-4o-mini"></label>
             </div>
-            <p class="help">main_llm 需要 N.E.K.O 插件外壳连接，任务会并入已有聊天回合；独立运行请选 OpenAI Compatible。API Key 不写入配置文件。</p>
+            <p class="help">main_llm 由接入端领取语义任务并回传结果。需要服务自行调用模型时请选择 OpenAI Compatible。API Key 不写入配置文件。</p>
           </article>
 
           <article class="panel">

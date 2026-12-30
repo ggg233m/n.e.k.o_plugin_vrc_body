@@ -23,6 +23,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -114,23 +115,27 @@ def _pid_alive(pid: int) -> bool:
 class _BackendProcess:
     """起一个真后端进程，并持续收集它的 stderr（ready 与退出事件都在里面）。"""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, *, module_root: Path | None = None) -> None:
         self.lines: list[str] = []
         env = dict(os.environ)
         env["NEKO_LAS_DISABLE"] = "1"
+        env["VRC_ARDY_ENABLED"] = "0"
+        env["VRC_DISABLE_LOG_WATCHER"] = "1"
+        env["PYTHONUTF8"] = "1"
+        env.pop("PYTHONPATH", None)
+        entry = ["-m", "backend"] if module_root else [str(PROCESS_SCRIPT), "--standalone"]
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
         self.process = subprocess.Popen(
             [
                 sys.executable,
-                str(PROCESS_SCRIPT),
-                "--standalone",
+                *entry,
                 "--offline",
                 "--host=127.0.0.1",
                 "--port=0",
                 f"--token={TOKEN}",
                 f"--state-dir={state_dir}",
             ],
-            cwd=str(PROJECT_DIR),
+            cwd=str(module_root or PROJECT_DIR),
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -211,6 +216,44 @@ class _BackendProcess:
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline and _pid_alive(self.real_pid):
             time.sleep(0.1)
+
+
+class StandaloneProjectTests(unittest.TestCase):
+    def test_body_only_tree_loads_settings_without_plugin_or_host_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "vrc.body"
+            (root / "backend").mkdir(parents=True)
+            for name in ("body.toml", "config.py", "behavior.py", "motion.py", "model.py", "osc.py", "protocol.py"):
+                shutil.copyfile(PROJECT_DIR / name, root / name)
+            for path in (PROJECT_DIR / "backend").glob("*.py"):
+                if path.name not in {"client.py", "host_vmc.py"}:
+                    shutil.copyfile(path, root / "backend" / path.name)
+            state = Path(tmp) / "state"
+            state.mkdir()
+            settings = state / "backend.settings.json"
+            settings.write_text(json.dumps({"config": {
+                "vision": {"local_backend": "none", "semantic_backend": "main_llm"},
+                "anyadance": {"port": 40321},
+            }}), encoding="utf-8")
+            backend = _BackendProcess(state, module_root=root)
+            try:
+                self.assertEqual(backend.info["mode"], "standalone")
+                self.assertTrue(backend.info["offline"])
+                status, snapshot = _request(backend.port, "GET", "/config")
+                self.assertEqual(status, 200)
+                self.assertEqual(Path(snapshot["source"]), root / "body.toml")
+                self.assertEqual(Path(snapshot["settings_path"]), settings)
+                self.assertTrue(snapshot["editable"])
+                cfg = snapshot["active_config"]
+                self.assertEqual(cfg["vision"]["capture"], "openvr")
+                self.assertEqual(cfg["vision"]["local_backend"], "none")
+                self.assertEqual(cfg["vision"]["semantic_backend"], "main_llm")
+                self.assertFalse(cfg["vision"]["enabled"])
+                self.assertEqual(cfg["anyadance"]["port"], 40321)
+                self.assertEqual(_request(backend.port, "POST", "/shutdown")[0], 200)
+                self.assertEqual(backend.wait_exit(EXIT_WINDOW_S), 0)
+            finally:
+                backend.cleanup()
 
 
 class BackendShutdownEndToEndTests(unittest.TestCase):

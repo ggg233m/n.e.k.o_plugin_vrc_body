@@ -592,7 +592,7 @@ function populateConfig() {
   byId("cfgInterval").value = vision.interval_ms ?? 33;
   byId("cfgDetectorInterval").value = vision.detector_interval_ms ?? 500;
   byId("cfgAcceleratorInterval").value = vision.detector_accelerator_interval_ms ?? 100;
-  byId("cfgSemanticBackend").value = vision.semantic_backend || "main_llm";
+  byId("cfgSemanticBackend").value = vision.semantic_backend || "none";
   byId("cfgSemanticEndpoint").value = vision.semantic_endpoint || "";
   byId("cfgSemanticModel").value = vision.semantic_model || "gpt-4o-mini";
   byId("cfgSemanticRate").value = vision.semantic_max_per_minute ?? 30;
@@ -611,8 +611,11 @@ function populateConfig() {
   byId("saveSettings").disabled = !state.config.editable;
   const hasKey = Boolean(get(state.config, "secrets.vlm_api_key", false));
   const keyBadge = byId("apiKeyBadge");
-  if ((vision.semantic_backend || "main_llm") === "main_llm") {
-    keyBadge.textContent = "需要 N.E.K.O 宿主桥接";
+  if (vision.semantic_backend !== "openai_compatible") {
+    keyBadge.textContent = ({
+      main_llm: "需接入端回传语义结果",
+      external: "外部注入",
+    })[vision.semantic_backend] || "语义识别已关闭";
     keyBadge.className = "badge muted";
   } else {
     keyBadge.textContent = hasKey ? "API Key 已配置" : "API Key 未配置";
@@ -649,7 +652,7 @@ function collectConfig() {
       interval_ms: numericValue("cfgInterval"),
       detector_interval_ms: numericValue("cfgDetectorInterval"),
       detector_accelerator_interval_ms: numericValue("cfgAcceleratorInterval"),
-      semantic_backend: value("cfgSemanticBackend", "main_llm"),
+      semantic_backend: value("cfgSemanticBackend", "none"),
       semantic_endpoint: value("cfgSemanticEndpoint") || null,
       semantic_model: value("cfgSemanticModel", "gpt-4o-mini"),
       semantic_max_per_minute: numericValue("cfgSemanticRate"),

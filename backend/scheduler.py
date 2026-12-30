@@ -15,7 +15,7 @@ import uuid
 from typing import Any, Callable, Dict, Mapping, Optional, Protocol
 
 from ..behavior import BehaviorStateMachine, expression_admission
-from ..config import PluginConfig
+from ..config import BodyConfig
 from ..model import (
     CONTROLLER_IDS,
     ControllerInputOverlay,
@@ -171,7 +171,7 @@ class BodyScheduler:
 
     def __init__(
         self,
-        config: PluginConfig,
+        config: BodyConfig,
         *,
         logger: Any = None,
         transport: Optional[DatagramTransport] = None,

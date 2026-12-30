@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any
 
-from ..config import PluginConfig
+from ..config import BodyConfig
 from ..model import CONTROLLER_IDS, DEVICE_IDS, ControllerState, DeviceState, FrameState, normalized_quat
 from .motion_catalog import MotionCatalog
 from ..motion import interpolate_frame
@@ -74,7 +74,7 @@ def _vector(value: Any, length: int, label: str) -> tuple[float, ...]:
     return tuple(_number(item, f"{label}[{index}]") for index, item in enumerate(value))
 
 
-def parse_nya(text: str, *, name: str, config: PluginConfig) -> NyaClip:
+def parse_nya(text: str, *, name: str, config: BodyConfig) -> NyaClip:
     try:
         root = json.loads(text, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"invalid constant {value}")))
     except (json.JSONDecodeError, ValueError) as exc:
@@ -188,7 +188,7 @@ def sample_clip(clip: NyaClip, time_s: float, *, base: FrameState, offset_x: flo
 
 
 class ClipLibrary:
-    def __init__(self, directory: Path, config: PluginConfig) -> None:
+    def __init__(self, directory: Path, config: BodyConfig) -> None:
         self.directory = directory
         self.config = config
         self._cache_lock = threading.RLock()

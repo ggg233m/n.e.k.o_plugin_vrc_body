@@ -1,6 +1,6 @@
 """独立后端 Web 控制台的配置存储与静态资源入口。
 
-普通运行配置和凭据刻意分开：面板只把经过 ``PluginConfig`` 校验的普通配置
+普通运行配置和凭据刻意分开：面板只把经过 ``BodyConfig`` 校验的普通配置
 写入 JSON 覆盖文件，API key 始终来自进程环境变量，也不会通过读取接口回显。
 """
 
@@ -15,7 +15,7 @@ import tempfile
 import threading
 from typing import Any, Mapping
 
-from .adapters import PluginConfig
+from ..config import BodyConfig
 
 
 UI_DIRECTORY = Path(__file__).with_name("standalone_ui")
@@ -88,7 +88,7 @@ def load_settings_file(path: Path) -> dict[str, Any]:
     return _validate_update(cleaned)
 
 
-def _canonical_config(config: PluginConfig) -> dict[str, Any]:
+def _canonical_config(config: BodyConfig) -> dict[str, Any]:
     """把内部 dataclass 还原成面板可编辑、可再次解析的配置段。"""
     return {
         "anyadance": {
@@ -138,7 +138,7 @@ class StandaloneConfigStore:
         source: str,
         offline: bool,
     ) -> None:
-        parsed = PluginConfig.from_mapping(config_data)
+        parsed = BodyConfig.from_mapping(config_data)
         self._active_raw = copy.deepcopy(dict(config_data))
         self._pending_raw = copy.deepcopy(dict(config_data))
         self._active = _canonical_config(parsed)
@@ -180,11 +180,11 @@ class StandaloneConfigStore:
 
     def save(self, value: Any) -> dict[str, Any]:
         if not self.editable or self.settings_path is None:
-            raise PermissionError("configuration is managed by the N.E.K.O host")
+            raise PermissionError("configuration is managed by the launching client")
         update = _validate_update(value)
         with self._lock:
             candidate_raw = deep_merge(self._pending_raw, update)
-            parsed = PluginConfig.from_mapping(candidate_raw)
+            parsed = BodyConfig.from_mapping(candidate_raw)
             candidate = _canonical_config(parsed)
             self._write(candidate)
             self._pending_raw = candidate_raw

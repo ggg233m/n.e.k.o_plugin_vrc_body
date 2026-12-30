@@ -1,8 +1,8 @@
-"""AnyaDance 身体插件的配置解析与校验。"""
+"""VRC Body 运行配置与 N.E.K.O 桥接配置。"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import ipaddress
 import math
 from typing import Any, Mapping
@@ -166,39 +166,6 @@ class VrchatOscConfig:
 
 
 @dataclass(frozen=True)
-class BackendConnectionConfig:
-    """插件外壳连接独立身体后端的配置。
-
-    - ``external``：插件外壳与后端完全解耦，仅通过 HTTP 连向已独立运行的
-      ``backend/process.py``，不拉起也不关闭后端进程，支持后端随时重启自动重连。
-    - ``managed``：旧式托管模式，由插件在启动时自行拉起本地子进程。
-    """
-
-    mode: str = "external"
-    url: str = "http://127.0.0.1:48912"
-    token: str = "dev"
-    health_timeout_s: float = 1.5
-
-
-@dataclass(frozen=True)
-class ChatboxRelayConfig:
-    """把宿主对话轮转发到 VRChat 聊天框。
-
-    只转发角色真正说出口的那句（``turn_type == "proactive_reply"``）。宿主往
-    conversations store 里同时抄了「她收到的指令」和「她说出的回复」两类记录，
-    指令是输入而不是发言——转发它等于把用户私聊内容广播给周围所有玩家。
-    """
-
-    enabled: bool = True
-    poll_interval_s: float = 1.0
-    max_count: int = 20
-    max_chars: int = 144
-    # 只显示「谁在说话」这一个前缀。VRChat 聊天框上限 144 字符，前缀每多一个
-    # 字符就少一个字符的正文；默认关掉，让正文自己占满额度。
-    include_speaker: bool = False
-
-
-@dataclass(frozen=True)
 class DriverLogConfig:
     enabled: bool = True
     multicast_group: str = "239.255.39.71"
@@ -232,7 +199,7 @@ class AutonomyConfig:
 
     manual_arm: bool = True
     # 0 = 永久授权（无到期时间），解除只能靠显式 disarm。加载器把该键钳到
-    # [0, 0]，所以 plugin.toml 写什么都只会是 0；默认值必须跟着写 0，否则
+    # [0, 0]，所以 body.toml 写什么都只会是 0；默认值必须跟着写 0，否则
     # 读代码的人会以为还存在一个 30 分钟的会话上限。
     session_ttl_minutes: int = 0
 
@@ -391,7 +358,7 @@ NAVMESH_PRIOR_KEYS: dict[str, tuple[type, float, float]] = {
     # 累积扫出来的，约束 gauge 合格不代表 free 不糊（渲染实证呈放射状星芒）。见 nav_prior。
     "inject_free": (bool, 0, 1),
 }
-# [navmesh.semantic]：在线增量 3D 语义 OBB 建图（默认关；可在 /navmesh 页面勾选单次开启，或在 plugin.toml 设 enabled=true）。
+# [navmesh.semantic]：在线增量 3D 语义 OBB 建图（默认关；可在 /navmesh 页面勾选单次开启，或在 body.toml 设 enabled=true）。
 # 云端 VLM 密钥从环境变量或根目录 .env 读取（G6_VLM_* / OPENAI_* / VRC_SEMANTIC_VLM_*），绝不写入配置。
 NAVMESH_SEMANTIC_KEYS: dict[str, tuple[type, float, float]] = {
     "enabled": (bool, 0, 1),
@@ -600,7 +567,9 @@ class VisionConfig:
 
 
 @dataclass(frozen=True)
-class PluginConfig:
+class BodyConfig:
+    """只解析身体运行参数，忽略客户端的连接信息、聊天设置和插件元数据。"""
+
     host: str = "127.0.0.1"
     port: int = 39570
     rate_hz: int = 60
@@ -611,34 +580,30 @@ class PluginConfig:
     clip_max_frames: int = 18000
     clip_max_duration_seconds: float = 300.0
     behavior: BehaviorConfig = BehaviorConfig()
-    backend: BackendConnectionConfig = BackendConnectionConfig()
-    vmc_idle: VmcIdleConfig = VmcIdleConfig()
+    vmc_idle: VmcIdleConfig = VmcIdleConfig(manage_host_output=False)
     ardy: ArdyMotionConfig = ArdyMotionConfig()
     vrchat_osc: VrchatOscConfig = VrchatOscConfig()
-    chatbox_relay: ChatboxRelayConfig = ChatboxRelayConfig()
     driver_log: DriverLogConfig = DriverLogConfig()
     input: ControllerInputConfig = ControllerInputConfig()
     autonomy: AutonomyConfig = AutonomyConfig()
     world_memory: WorldMemoryConfig = WorldMemoryConfig()
     world_model: WorldModelConfig = WorldModelConfig()
     navmesh: NavmeshConfig = NavmeshConfig()
-    vision: VisionConfig = VisionConfig()
+    vision: VisionConfig = VisionConfig(semantic_backend="none")
     profile: BodyProfile = BodyProfile()
     safety: SafetyConfig = SafetyConfig()
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any] | None) -> "PluginConfig":
+    def from_mapping(cls, data: Mapping[str, Any] | None) -> "BodyConfig":
         root = data or {}
         anyadance = _section(root, "anyadance")
         profile = _section(root, "body_profile")
         motion = _section(root, "motion")
         clips = _section(root, "clips")
         behavior = _section(root, "behavior")
-        backend = _section(root, "backend")
         vmc_idle = _section(root, "vmc_idle")
         ardy = _section(root, "ardy")
         vrchat_osc = _section(root, "vrchat_osc")
-        chatbox_relay = _section(root, "chatbox_relay")
         driver_log = _section(root, "driver_log")
         input_config = _section(root, "input")
         autonomy = _section(root, "autonomy")
@@ -700,40 +665,6 @@ class PluginConfig:
             input_pulse_ms=_bounded_int(vrchat_osc.get("input_pulse_ms"), 100, minimum=20, maximum=1000, name="vrchat_osc.input_pulse_ms"),
             parameter_cache_size=_bounded_int(vrchat_osc.get("parameter_cache_size"), 256, minimum=16, maximum=2048, name="vrchat_osc.parameter_cache_size"),
             awareness_parameters=tuple(awareness_parameters),
-        )
-
-        chatbox_relay_config = ChatboxRelayConfig(
-            enabled=_boolean(chatbox_relay.get("enabled"), True, name="chatbox_relay.enabled"),
-            poll_interval_s=_finite_float(
-                chatbox_relay.get("poll_interval_s"),
-                1.0,
-                minimum=0.2,
-                maximum=30.0,
-                name="chatbox_relay.poll_interval_s",
-            ),
-            # 轮询拉回的历史条数。取值要盖得住一次慢轮询期间积累的记录，否则
-            # 中间那句会被永久跳过——游标只会前进，不会回补。
-            max_count=_bounded_int(
-                chatbox_relay.get("max_count"),
-                20,
-                minimum=1,
-                maximum=200,
-                name="chatbox_relay.max_count",
-            ),
-            # 上限跟着 VRChat /chatbox/input 的硬限制走，不能放宽：超过 144 字符
-            # 的那句会被 send_chatbox 直接拒掉，转发器只能截断或丢弃。
-            max_chars=_bounded_int(
-                chatbox_relay.get("max_chars"),
-                144,
-                minimum=1,
-                maximum=144,
-                name="chatbox_relay.max_chars",
-            ),
-            include_speaker=_boolean(
-                chatbox_relay.get("include_speaker"),
-                False,
-                name="chatbox_relay.include_speaker",
-            ),
         )
 
         multicast_group = str(driver_log.get("multicast_group", "239.255.39.71")).strip()
@@ -865,7 +796,7 @@ class PluginConfig:
         fallback_backend = str(vision.get("fallback_backend", "none")).strip().lower() or "none"
         if fallback_backend not in {"none", "opencv_hog"}:
             raise ValueError("vision.fallback_backend must be none or opencv_hog")
-        semantic_backend = str(vision.get("semantic_backend", "main_llm")).strip().lower() or "main_llm"
+        semantic_backend = str(vision.get("semantic_backend", cls.vision.semantic_backend)).strip().lower() or cls.vision.semantic_backend
         if semantic_backend not in {"main_llm", "openai_compatible", "none", "external"}:
             raise ValueError(
                 "vision.semantic_backend must be main_llm, openai_compatible, none, or external"
@@ -1157,7 +1088,7 @@ class PluginConfig:
             ),
             manage_host_output=_boolean(
                 vmc_idle.get("manage_host_output"),
-                True,
+                cls.vmc_idle.manage_host_output,
                 name="vmc_idle.manage_host_output",
             ),
             host_api_url=str(
@@ -1215,6 +1146,80 @@ class PluginConfig:
             ),
         )
 
+        return cls(
+            host=host,
+            port=_bounded_int(anyadance.get("port"), 39570, minimum=1, maximum=65535, name="anyadance.port"),
+            rate_hz=controller_input_config.rate_hz,
+            default_duration_ms=_bounded_int(motion.get("default_duration_ms"), 600, minimum=100, maximum=safety_config.max_action_duration_ms, name="motion.default_duration_ms"),
+            max_queue_size=_bounded_int(motion.get("max_queue_size"), 8, minimum=1, maximum=64, name="motion.max_queue_size"),
+            clip_directory=clip_directory,
+            clip_max_file_bytes=_bounded_int(clips.get("max_file_bytes"), 64 * 1024 * 1024, minimum=1024, maximum=256 * 1024 * 1024, name="clips.max_file_bytes"),
+            clip_max_frames=_bounded_int(clips.get("max_frames"), 18000, minimum=1, maximum=100000, name="clips.max_frames"),
+            clip_max_duration_seconds=_finite_float(clips.get("max_duration_seconds"), 300.0, minimum=0.1, maximum=3600.0, name="clips.max_duration_seconds"),
+            behavior=behavior_config,
+            vmc_idle=vmc_idle_config,
+            ardy=ardy_config,
+            vrchat_osc=osc_config,
+            driver_log=driver_log_config,
+            input=controller_input_config,
+            autonomy=autonomy_config,
+            world_memory=world_memory_config,
+            world_model=world_model_config,
+            navmesh=navmesh_config,
+            vision=vision_config,
+            profile=body_profile,
+            safety=safety_config,
+        )
+
+
+@dataclass(frozen=True)
+class BackendConnectionConfig:
+    """插件外壳连接独立身体后端的配置。
+
+    - ``external``：插件外壳与后端完全解耦，仅通过 HTTP 连向已独立运行的
+      ``backend/process.py``，不拉起也不关闭后端进程，支持后端随时重启自动重连。
+    - ``managed``：旧式托管模式，由插件在启动时自行拉起本地子进程。
+    """
+
+    mode: str = "external"
+    url: str = "http://127.0.0.1:48912"
+    token: str = "dev"
+    health_timeout_s: float = 1.5
+
+
+@dataclass(frozen=True)
+class ChatboxRelayConfig:
+    """把宿主对话轮转发到 VRChat 聊天框。
+
+    只转发角色真正说出口的那句（``turn_type == "proactive_reply"``）。宿主往
+    conversations store 里同时抄了「她收到的指令」和「她说出的回复」两类记录，
+    指令是输入而不是发言——转发它等于把用户私聊内容广播给周围所有玩家。
+    """
+
+    enabled: bool = True
+    poll_interval_s: float = 1.0
+    max_count: int = 20
+    max_chars: int = 144
+    # 只显示「谁在说话」这一个前缀。VRChat 聊天框上限 144 字符，前缀每多一个
+    # 字符就少一个字符的正文；默认关掉，让正文自己占满额度。
+    include_speaker: bool = False
+
+
+@dataclass(frozen=True)
+class PluginConfig(BodyConfig):
+    """兼容旧插件和托管模式。独立后端只使用 BodyConfig。"""
+
+    vmc_idle: VmcIdleConfig = VmcIdleConfig()
+    vision: VisionConfig = VisionConfig()
+    backend: BackendConnectionConfig = BackendConnectionConfig()
+    chatbox_relay: ChatboxRelayConfig = ChatboxRelayConfig()
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any] | None) -> "PluginConfig":
+        body = super().from_mapping(data)
+        root = data or {}
+        backend = _section(root, "backend")
+        chatbox_relay = _section(root, "chatbox_relay")
         backend_mode = str(backend.get("mode", "external")).strip().lower() or "external"
         if backend_mode not in {"external", "managed"}:
             raise ValueError("backend.mode must be 'external' or 'managed'")
@@ -1237,29 +1242,38 @@ class PluginConfig:
             ),
         )
 
-        return cls(
-            host=host,
-            port=_bounded_int(anyadance.get("port"), 39570, minimum=1, maximum=65535, name="anyadance.port"),
-            rate_hz=controller_input_config.rate_hz,
-            default_duration_ms=_bounded_int(motion.get("default_duration_ms"), 600, minimum=100, maximum=safety_config.max_action_duration_ms, name="motion.default_duration_ms"),
-            max_queue_size=_bounded_int(motion.get("max_queue_size"), 8, minimum=1, maximum=64, name="motion.max_queue_size"),
-            clip_directory=clip_directory,
-            clip_max_file_bytes=_bounded_int(clips.get("max_file_bytes"), 64 * 1024 * 1024, minimum=1024, maximum=256 * 1024 * 1024, name="clips.max_file_bytes"),
-            clip_max_frames=_bounded_int(clips.get("max_frames"), 18000, minimum=1, maximum=100000, name="clips.max_frames"),
-            clip_max_duration_seconds=_finite_float(clips.get("max_duration_seconds"), 300.0, minimum=0.1, maximum=3600.0, name="clips.max_duration_seconds"),
-            behavior=behavior_config,
-            backend=backend_config,
-            vmc_idle=vmc_idle_config,
-            ardy=ardy_config,
-            vrchat_osc=osc_config,
-            chatbox_relay=chatbox_relay_config,
-            driver_log=driver_log_config,
-            input=controller_input_config,
-            autonomy=autonomy_config,
-            world_memory=world_memory_config,
-            world_model=world_model_config,
-            navmesh=navmesh_config,
-            vision=vision_config,
-            profile=body_profile,
-            safety=safety_config,
+        chatbox_relay_config = ChatboxRelayConfig(
+            enabled=_boolean(chatbox_relay.get("enabled"), True, name="chatbox_relay.enabled"),
+            poll_interval_s=_finite_float(
+                chatbox_relay.get("poll_interval_s"),
+                1.0,
+                minimum=0.2,
+                maximum=30.0,
+                name="chatbox_relay.poll_interval_s",
+            ),
+            # 轮询拉回的历史条数。取值要盖得住一次慢轮询期间积累的记录，否则
+            # 中间那句会被永久跳过——游标只会前进，不会回补。
+            max_count=_bounded_int(
+                chatbox_relay.get("max_count"),
+                20,
+                minimum=1,
+                maximum=200,
+                name="chatbox_relay.max_count",
+            ),
+            # 上限跟着 VRChat /chatbox/input 的硬限制走，不能放宽：超过 144 字符
+            # 的那句会被 send_chatbox 直接拒掉，转发器只能截断或丢弃。
+            max_chars=_bounded_int(
+                chatbox_relay.get("max_chars"),
+                144,
+                minimum=1,
+                maximum=144,
+                name="chatbox_relay.max_chars",
+            ),
+            include_speaker=_boolean(
+                chatbox_relay.get("include_speaker"),
+                False,
+                name="chatbox_relay.include_speaker",
+            ),
         )
+
+        return replace(body, backend=backend_config, chatbox_relay=chatbox_relay_config)

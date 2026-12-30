@@ -643,7 +643,7 @@ class OpenVinoLocalDetector:
         # _initialize_onnxruntime 里，而 ORT 曾经是 .onnx 的第一站，所以顺带
         # 就收住了。现在 OpenVINO 抢在前面并直接 return，那个调用点再也到不了：
         # 实测检测器 CPU 占用从 1.2 核涨回 3~6 核，全是 numpy BLAS 的自旋等待
-        # （见 plugin.toml 里 detector_threads 那段——空转 7 核而吞吐不变）。
+        # （见 body.toml 里 detector_threads 那段——空转 7 核而吞吐不变）。
         self._cap_openmp_before_import()
         core = supplied_core
         model: Any | None = None

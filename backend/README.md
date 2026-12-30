@@ -1,4 +1,4 @@
-# 独立后端
+# VRC Body 独立后端
 > 插件侧与后端侧各负责什么，见根 [`README.md`](../README.md) 的「插件侧与后端侧的分工」一节；本文只讲后端自己。
 
 本目录是身体控制器的粗粒度运行时边界，刻意设计为一个后端进程，而不是多个
@@ -20,13 +20,12 @@
   它不进入 AnyaDance 的 120 Hz 控制线程，主 LLM 通过世界 delta 桥接接收主动摘要。
 - `autonomy.py` 只管理手动授权、会话 TTL、世界新鲜度和急停释放；它不会绕过
   调度器盲目移动，也不会自动执行好友、邀请或世界切换。
-- `adapters.py` 是唯一的宿主项目集成接缝，负责把后端映射到当前项目的调度器、
-  VMC、OSC、遥测、配置和动作片段库。
+- `adapters.py` 汇集调度器、VMC、OSC、遥测、配置和动作片段库。
+  仅启用宿主 VMC 管理时加载 `host_vmc.py`。
 - `vision.py` 与 `world_state.py` 是无模型依赖的感知状态基础模块；其中
-  `FrameSource`/`FrameDetector`/`VisionWorker` 组成后端内采集接缝。默认的
-  `WgcWindowFrameSource`（`capture = "wgc"`）走 Windows.Graphics.Capture 按**窗口**
-  捕获，DWM 直接交出该窗口自己的合成内容，因此遮挡与采集无关，也不需要窗口矩形；
-  唯一的失效模式是窗口最小化。`DesktopMirrorFrameSource`
+  `FrameSource`/`FrameDetector`/`VisionWorker` 组成后端内采集接缝。独立配置默认通过
+  `OpenVRFrameSource` 读取 SteamVR 左眼，旧 `wgc` 配置也映射到 `openvr`。
+  `DesktopMirrorFrameSource`
   会自动探测 DXGI 适配器/输出，失败后按物理显示器回退 MSS；DXcam 还会在可用时尝试
   WinRT 后端。每个候选输出的错误会出现在 `/perception` 的 `source.backends` 和
   `candidate_errors` 中，不再把所有失败压缩成一个 BitBlt 错误。桌面镜像类采集配置
@@ -66,21 +65,25 @@
 （见 `process.py` 中 offline 分支）。用它启动后 `frames_captured` 恒为 0——那是
 视觉被关掉，不是采集坏了。验证采集时**不能带 `--offline`**。
 
-要将此后端适配到其他项目，请复制本目录，替换 `adapters.py` 中的调度器、VMC、
-OSC 和遥测映射，并保持进程协议与世界状态模块不变。进程入口会动态发现所在的
-项目包，不会导入 N.E.K.O SDK。
+独立启动使用固定的 `vrc_body` 运行时命名空间，不执行仓库根目录的插件入口，也不需要 N.E.K.O SDK、插件工具定义或研究目录。根目录的配置、动作、姿态、协议与 OSC 模块仍是运行依赖。
 
 ## 实时开发
 
 ### 脱离 N.E.K.O 运行
 
-使用项目虚拟环境启动完整独立后端；它会读取 `plugin.toml`，再叠加面板生成的
-`backend.settings.json`：
+在项目根目录启动服务。无需设置模型密钥即可打开控制台。
 
 ```powershell
-$env:VRC_VLM_API_KEY="你的接口密钥" # 也可使用 OPENAI_API_KEY
-.\.venv\Scripts\python.exe backend\process.py --standalone --open-ui
+.\.venv\Scripts\python.exe -m backend --open-ui
 ```
+
+- 模块入口等价于 `python backend/process.py --standalone`。直接运行旧脚本且不提供任何配置仍会进入离线模式。
+- 默认配置为 `<config-dir>/body.toml`。仅缺少该文件时兼容旧目录的 `plugin.toml` 并提示迁移。解析失败会停止启动。
+- 可用 `--config-file` 或 `--config-json` 指定另一份基础配置。独立模式再叠加 `<state-dir>/backend.settings.json`，最后应用 `--offline`。状态目录默认等于配置目录。实际来源可查看启动日志的 `config_source` 或 `GET /config` 的 `source`。
+- `BodyConfig` 忽略插件清单、客户端连接和聊天转发参数。`PluginConfig` 保留旧插件的校验逻辑。服务令牌由 `--token` 指定，省略时随机生成。
+- 默认接收外部 VMC 流，不调用宿主 API。需要自动管理 N.E.K.O 输出时，设置 `[vmc_idle]` 下的 `manage_host_output = true`。
+- 默认 `vision.semantic_backend = "none"`。配置 `main_llm` 后由客户端领取并回传语义任务，配置 `openai_compatible` 后由后端按需调用模型。已有本地覆盖优先。该选项不控制 LAS2 或行动大脑。
+- 如需临时沿用完整旧参数，使用 `python -m backend --config-file plugin.toml`。旧版插件的托管子进程仍沿用 `backend/process.py --config-json ...`。
 
 启动日志会输出形如 `http://127.0.0.1:48912/#token=...` 的控制台地址。token 放在
 URL fragment 中，不会作为 HTTP 请求参数发送；页面只把它保存在当前浏览器会话，
@@ -103,7 +106,7 @@ URL fragment 中，不会作为 HTTP 请求参数发送；页面只把它保存�
   `/navmesh` 页面还提供 LAS2 的“重新拉起 LAS2”“编译加速包”按钮与“语义 3D (VLM)”开关。
 
 配置面板只在点击保存时原子写一次 `backend.settings.json`，不会写视觉帧、候选或
-revision 历史。模型、端口和 VLM 改动经过 `PluginConfig` 校验，保存后明确显示
+revision 历史。模型、端口和 VLM 改动经过 `BodyConfig` 校验，保存后明确显示
 “需要重启”；它不会热拆正在运行的驱动或采集句柄。API key 不进入 JSON，也不通过
 `GET /config` 回显，只读取 `VRC_VLM_API_KEY` / `OPENAI_API_KEY`。环境变量中的
 endpoint/model 同样优先于面板设置。由 N.E.K.O 通过 `--config-json` 管理的后端也会
@@ -122,7 +125,7 @@ endpoint/model 同样优先于面板设置。由 N.E.K.O 通过 `--config-json` 
 进入 dry-run 计数器，不会发到网络：
 
 ```powershell
-python backend/process.py --config-file plugin.toml --offline --port 48912 --token dev
+python -m backend --offline --port 48912 --token dev
 ```
 
 另一个终端可以直接查看或驱动它：
@@ -419,14 +422,13 @@ onnxruntime 不可用时回落颜色/布局直方图（阈值 `identity_reid_sim
 旧版 `{event, detail, at_unix}` 结构不能直接提交，否则会被当作 `unknown` 事件，
 也不会触发玩家删除。
 
-配置段默认关闭；随插件部署的 `plugin.toml` 将 AnyaDance 发送频率设为 120 Hz，并
-打开虚拟控制器主路由（OSC 仍是回退）：
+独立配置 `body.toml` 启用视觉采集，并将虚拟控制器更新率设为 120 Hz。以下为视觉参数示例。
 
 ```toml
 [vision]
-enabled = false
-source = "none" # none / mss / dxcam / desktop_mirror / wgc / external
-capture = "desktop_mirror" # 随插件部署的 plugin.toml 用 wgc
+enabled = true
+source = "none"
+capture = "openvr"
 local_backend = "openvino"
 model_path = "models/yolox.xml" # 可选 XML/ONNX 路径，相对于配置目录
 labels_path = "models/labels.txt" # 可选；留空时使用 COCO 名称
@@ -444,7 +446,7 @@ max_detections = 64
 min_box_ratio = 0.02
 min_box_width_ratio = 0.008
 min_box_height_ratio = 0.02
-semantic_backend = "main_llm" # main_llm / openai_compatible / none / external
+semantic_backend = "none" # main_llm / openai_compatible / none / external
 semantic_max_per_minute = 30
 semantic_main_llm_min_interval_s = 12.0
 # 给 agent 看的单槽帧缓存；与 world_state 无关，不产生实体也不产生事件。
@@ -609,8 +611,7 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 更新会话级语义候选缓存，不把十秒前的位置直接写回世界；下一帧本地检测重新看到同一
 稳定 ID 后才附加 `semantic_type`。图片、裁剪和候选均有界驻留内存，不写临时文件。
 
-独立后端脱离 N.E.K.O 时没有宿主主 LLM，应从 Web UI 把后端切换为
-`openai_compatible`。该模式继续使用 endpoint/model/API key 与独立异步 worker。
+没有接入端提供语义结果时，可在 Web UI 关闭此功能或切换为 `openai_compatible`。该模式继续使用 endpoint/model/API key 与独立异步 worker。
 
 N.E.K.O 普通插件执行器可通过 `POST /autonomy/intent` 一次提交 `find`、`approach`、
 `follow`、`stop` 或 `status`。该高层入口不会绕过手动 arm：未授权时明确返回
