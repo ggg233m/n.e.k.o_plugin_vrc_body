@@ -32,7 +32,8 @@ def main() -> None:
     import onnxruntime
     assert not Path(onnxruntime.__file__).resolve().is_relative_to(root / "vendor"), \
         "onnxruntime 必须由宿主提供，vendor 内的副本会导致 DLL 冲突"
-    for name in ("numpy", "PIL", "cv2", "dxcam", "websocket", "winrt.windows.graphics.capture"):
+    for name in ("numpy", "PIL", "cv2", "dxcam", "websocket", "winrt.windows.graphics.capture",
+                 "scipy", "setuptools", "pkg_resources", "openvr"):
         module = importlib.import_module(name)
         assert Path(module.__file__).resolve().is_relative_to(root / "vendor"), name
     import numpy as np

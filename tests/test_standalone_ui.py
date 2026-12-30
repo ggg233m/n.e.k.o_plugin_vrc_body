@@ -416,7 +416,7 @@ class UiAssetSyntaxTests(unittest.TestCase):
         html = (ui / "index.html").read_text(encoding="utf-8")
         app = (ui / "app.js").read_text(encoding="utf-8")
         for el_id, href in (("linkNavmesh", "/navmesh"), ("linkNavmeshMemory", "/navmesh/memory"),
-                            ("linkNavmeshCoverage", "/navmesh/coverage")):
+                            ("linkNavmeshCoverage", "/coverage")):
             self.assertIn(f'id="{el_id}"', html, f"主页面少了 {el_id}")
             self.assertRegex(html, rf'id="{el_id}"[^>]*href="{href}"', f"{el_id} 的 href 不对")
             self.assertIn(f'"{el_id}"', app, f"app.js 没把 token 挂到 {el_id}")

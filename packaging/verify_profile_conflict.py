@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+import tomllib
 from types import SimpleNamespace
 from unittest.mock import patch
 import zipfile
@@ -23,7 +24,10 @@ def main() -> None:
     from plugin.server.application.plugin_cli.service import PluginCliService
     from profile_safe import omit_default_profile
 
-    old = root / "dist/neko_anyadance_body-0.13.21-windows-x64-py311.neko-plugin"
+    from sync_shell import PLUGIN_DIR
+
+    project = tomllib.loads((root / PLUGIN_DIR / "pyproject.toml").read_text("utf-8"))["project"]
+    old = root / "dist" / f"{project['name']}-{project['version']}-windows-x64-py311.neko-plugin"
     new = old.with_name(old.stem + "-profile-safe.neko-plugin")
     omit_default_profile(old, new)
     inspected = inspect_package(new)

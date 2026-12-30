@@ -590,6 +590,8 @@ class OnlineNavigator:
         # 目标切换与最终发令串行。先取此锁，再取导航锁、状态锁；调用外部驱动时不持后两把锁。
         self._command_lock = threading.RLock()
         self._cancel_pending = threading.Event()
+        self._cancel_condition = threading.Condition()
+        self._pending_commands = 0
         self._event_cond = threading.Condition()
         self._events: deque[dict[str, Any]] = deque(maxlen=64)
         self._event_seq: int = 0
@@ -1325,6 +1327,7 @@ class OnlineNavigator:
             map_ev = self._map_event
             threads = list(self._threads)
         stop_ev.set()
+        self.wake_prewarm()
         map_ev.set()
         self._emit_nav_event("session_stopped")
         for t in threads:
@@ -2526,6 +2529,7 @@ class OnlineNavigator:
     def _evaluate_stereo_safety(
         self, frame: _StereoFrame, pts: np.ndarray, T: np.ndarray, r_ob: np.ndarray,
         cfg: OnlineNavConfig, *, tick: float, self_culled: int,
+        yaw_rate_dps: float | None = None,
     ) -> _LiveStereoSafety:
         stop_hw = min(cfg.radius_m, 0.26) if cfg.local_avoid else cfg.radius_m
         scale = cfg.world_scale
@@ -2542,6 +2546,7 @@ class OnlineNavigator:
             raw_near=near, raw_pts=n, raw_clr=clr, tick=tick, pts_eff=effective, r_ob=r_ob,
             left_img=frame.pair[0], right_img=frame.pair[1], stop_hw=stop_hw, scale=scale,
             self_culled=self_culled, mirror_clearance=mirror_clr, _coords=coords, cam_h=cam_h,
+            yaw_rate_dps=yaw_rate_dps,
         )
         return _LiveStereoSafety(effective, suppress_orb, near, n, clr, floor)
 
@@ -2805,12 +2810,10 @@ class OnlineNavigator:
                                 self._vert_vy_at = ts
                         if rec is not None and ts >= vert_start:
                             rec.line("vert", {"t": ts, "src": src, "vy": vy, "g": gr})
-                        if self.dr.enable_vertical and vy is not None and gr is not None:
-                            self.dr._advance_z(max(min(float(ts), self._clock()),
-                                                   self.dr.vy_at or float(ts)),
-                                               float(vy) * self.dr.k)
+                        if self.dr.enable_vertical and vy is not None and gr is not None and math.isfinite(float(vy)):
+                            # 先用上一速度积分到样本时刻，迟到的样本不能倒拨积分时钟。
+                            self.dr._advance_z(min(float(ts), self._clock()))
                             self.dr.vy = float(vy) * self.dr.k
-                            self.dr.vy_at = float(ts)
                             self.dr._grounded = bool(gr)
                     # 先喂朝向历史再积分：本帧 yaw 入历史后，区间中点一定能插到值
                     # （否则每帧都会退回"当前朝向"，等于没改）。
@@ -3296,52 +3299,53 @@ class OnlineNavigator:
         min_vy = float(self._fall_min_vy)
         self._ungrounded_since = None
         self._fall_min_vy = 0.0
-        with self._command_lock, self._nav_lock:
-            was_explore = (self.session.mode == "explore")
-            has_map = len(self.mapper) > 0
-            if pre_xy is not None:
-                fx, fy = pre_fwd if pre_fwd is not None else (0.0, 0.0)
-                fn = math.hypot(fx, fy)
-                r_hz = 0.55
-                off = r_hz + float(self.cfg.radius_m) + 0.15
-                hx = pre_xy[0] + (fx / fn * off if fn > 1e-6 else 0.0)
-                hy = pre_xy[1] + (fy / fn * off if fn > 1e-6 else 0.0)
-                self.session.add_fall_hazard(hx, hy, r_hz)
-            hz_cnt = len(self.session._fall_hazards)
-            self.session.cancel()
-            self._active_landmark = None
-            self._route_look_at = None
-            self._landmark_fallback_tried = False
-            self._avoid_reset_gen += 1
-            self._nav_goal_id = 0
-            self._nav_goal_kind = "idle"
-            self._arrival_tracker.reset()
-            with self._state_lock:
-                self._locomotion_snapshot = None
-                self._fall_active = False
-                self._fall_hazards_count = hz_cnt
-                self._respawn_count += 1
-                self._yaw_jump_seq += 1
-                can_reloc = bool(self.loops is not None and has_map)
-                self._respawn_reloc_pending = can_reloc
-                self._respawn_reloc_failed = not can_reloc
-                self._respawn_reloc_since = tick
-                self._respawn_reloc_resume_explore = was_explore
-                self._reloc_probes = 0
-                self._reloc_fail_dist0 = float(self.dr.dist_m)
-                self._reloc_fail_probes_after_move = 0
-                self._reloc_fail_manual_dragged = False
-                self._last_respawn = {
-                    "t_s": round(tick - (self._started_at or tick), 2),
-                    "min_vy": round(min_vy, 2),
-                    "pre_xy_m": None if pre_xy is None else [round(pre_xy[0], 2), round(pre_xy[1], 2)],
-                    "state": "relocalizing" if can_reloc else "failed",
-                    "probes": 0,
-                }
-        self._blind_exit_used = False
-        self._obs_esc_used = False
-        self._reset_avoid()
-        self._halt()
+        with self._changing_goal():
+            with self._nav_lock:
+                was_explore = (self.session.mode == "explore")
+                has_map = len(self.mapper) > 0
+                if pre_xy is not None:
+                    fx, fy = pre_fwd if pre_fwd is not None else (0.0, 0.0)
+                    fn = math.hypot(fx, fy)
+                    r_hz = 0.55
+                    off = r_hz + float(self.cfg.radius_m) + 0.15
+                    hx = pre_xy[0] + (fx / fn * off if fn > 1e-6 else 0.0)
+                    hy = pre_xy[1] + (fy / fn * off if fn > 1e-6 else 0.0)
+                    self.session.add_fall_hazard(hx, hy, r_hz)
+                hz_cnt = len(self.session._fall_hazards)
+                self.session.cancel()
+                self._active_landmark = None
+                self._route_look_at = None
+                self._landmark_fallback_tried = False
+                self._avoid_reset_gen += 1
+                self._nav_goal_id = 0
+                self._nav_goal_kind = "idle"
+                self._arrival_tracker.reset()
+                with self._state_lock:
+                    self._locomotion_snapshot = None
+                    self._fall_active = False
+                    self._fall_hazards_count = hz_cnt
+                    self._respawn_count += 1
+                    self._yaw_jump_seq += 1
+                    can_reloc = bool(self.loops is not None and has_map)
+                    self._respawn_reloc_pending = can_reloc
+                    self._respawn_reloc_failed = not can_reloc
+                    self._respawn_reloc_since = tick
+                    self._respawn_reloc_resume_explore = was_explore
+                    self._reloc_probes = 0
+                    self._reloc_fail_dist0 = float(self.dr.dist_m)
+                    self._reloc_fail_probes_after_move = 0
+                    self._reloc_fail_manual_dragged = False
+                    self._last_respawn = {
+                        "t_s": round(tick - (self._started_at or tick), 2),
+                        "min_vy": round(min_vy, 2),
+                        "pre_xy_m": None if pre_xy is None else [round(pre_xy[0], 2), round(pre_xy[1], 2)],
+                        "state": "relocalizing" if can_reloc else "failed",
+                        "probes": 0,
+                    }
+            self._blind_exit_used = False
+            self._obs_esc_used = False
+            self._reset_avoid()
+            self._halt()
         self._request_map_update()
 
     def _is_airborne(self, tick: float) -> bool:
@@ -3572,6 +3576,7 @@ class OnlineNavigator:
                 t2, c2 = time.perf_counter(), time.thread_time()
                 safety = self._evaluate_stereo_safety(
                     frame, pts, job.pose, job.r_ob, c, tick=tick, self_culled=self_culled,
+                    yaw_rate_dps=job_yaw_rate,
                 )
                 t3, c3 = time.perf_counter(), time.thread_time()
                 stage = {"disp": t1 - t0, "points": t2 - t1, "near": t3 - t2, "total": t3 - t0,
@@ -4457,6 +4462,8 @@ class OnlineNavigator:
     def _tick_idle(self, mode: str, act_snap: dict[str, Any] | None, c: OnlineNavConfig) -> None:
         # goto 到达后 NavSession 会切回 "idle"（"done" 仅用于 explore 无 frontier）；
         # 用 _last_step["state"] 区分真到达 vs goal_anchor_lost（后者同样回 idle）。
+        # 导航锁内只计算转角，外部转向驱动会取得速度锁。
+        step_deg = None
         if act_snap is not None:
             with self._nav_lock:
                 if self.session.mode not in ("idle", "done") or self._active_landmark is not act_snap:
@@ -4500,11 +4507,9 @@ class OnlineNavigator:
                                 })
                             else:
                                 step_deg = max(-45.0 / c.control_hz, min(45.0 / c.control_hz, err_deg))
-                                self._send_turn(step_deg)
                                 self._last_step = {"state": "align_landmark", "reason": str(act["label"]),
                                                    "forward": 0.0,
                                                    "turn_rate": round(math.radians(step_deg * c.control_hz), 3)}
-                                return
                         elif block is not None:
                             act["state"] = "arrived_view"
                             if self._find_goal is not None and self._find_goal.get("state") == "found_approaching":
@@ -4560,16 +4565,18 @@ class OnlineNavigator:
                         else:
                             step_deg = max(-55.0 / c.control_hz, min(55.0 / c.control_hz, err_deg))
                             self._moving = True
-                            self._send_turn(step_deg)
                             self._last_step = {
                                 "state": "align_route",
                                 "reason": "route_look_at",
                                 "forward": 0.0,
                                 "turn_rate": round(math.radians(step_deg * c.control_hz), 3),
                             }
-                            return
                     else:
                         self._route_look_at = None
+        if step_deg is not None:
+            if not self.wait_for_cancel(0):
+                self._send_turn(step_deg)
+            return
         if mode == "done":
             with self._nav_lock:
                 cur_sgen = int(getattr(self.session, "_gen", 0))
@@ -4904,7 +4911,9 @@ class OnlineNavigator:
             with self._nav_lock:
                 mode = self.session.mode
         if mode in ("idle", "done"):
-            self._tick_idle(mode, act_snap, c)
+            with self._command_lock:
+                if avoid_gen == self._avoid_reset_gen and not self._stop.is_set():
+                    self._tick_idle(mode, act_snap, c)
             return
         block = self._drive_block_reason()
         est = self._est()
@@ -5176,13 +5185,13 @@ class OnlineNavigator:
                     )
                     return
 
-        # P0 两阶段到达确认（旧版/影子模式同样生效）：进入容差后先保留目标停稳，确认后才清目标并发一次 arrived。
-        if is_plain_goto and st_out == "arriving":
-            self._halt(soft=bool(not near_eff and not steep_drop))
-            self._update_legacy_arrival(tick, goal_id_cur, nav_snap, in_goal_tol=True)
-            return
-        if is_plain_goto and self._arrival_tracker.active:
-            self._update_legacy_arrival(tick, goal_id_cur, nav_snap, in_goal_tol=False)
+            # P0 两阶段到达确认（旧版/影子模式同样生效）：进入容差后先保留目标停稳，确认后才清目标并发一次 arrived。
+            if is_plain_goto and st_out == "arriving":
+                self._halt(soft=bool(not near_eff and not steep_drop))
+                self._update_legacy_arrival(tick, goal_id_cur, nav_snap, in_goal_tol=True)
+                return
+            if is_plain_goto and self._arrival_tracker.active:
+                self._update_legacy_arrival(tick, goal_id_cur, nav_snap, in_goal_tol=False)
 
         # 旧版/影子模式短步门控：在 0.30..0.65 m 内若因高避障偏置关闭路点且短路径未通过校验，禁止退回无终点巡航推杆
         if is_plain_goto and forward > 0.0 and ng_cur is not None:
@@ -5245,6 +5254,8 @@ class OnlineNavigator:
         if self._stop.is_set():
             reason = "not_running"
         elif planned is not None:
+            if safety["goal_id"] != planned.goal_id:
+                return False
             if safety["map_yaw_rev"] != planned.map_yaw_rev:
                 reason = "map_yaw_reoriented"
             else:
@@ -5313,7 +5324,7 @@ class OnlineNavigator:
                 "requested_waypoints": [[round(p[0], 2), round(p[1], 2)] for p in raw_pts],
             }
 
-        with self._command_lock, self._nav_lock:
+        with self._changing_goal(), self._nav_lock:
             block = self._goal_block_locked(require_map=True)
             if block is not None:
                 return {"ok": False, "reason": block}
@@ -5371,7 +5382,7 @@ class OnlineNavigator:
                 return target
             tx, ty = target.xy
             clamped, clamp_reason = target.clamped, target.clamp_reason
-        with self._command_lock, self._nav_lock:
+        with self._changing_goal(), self._nav_lock:
             block = self._goal_block_locked(require_map=True)
             if block is not None:
                 return {"ok": False, "reason": block}
@@ -5509,22 +5520,43 @@ class OnlineNavigator:
     def explore(self) -> dict[str, Any]:
         if not self.running:
             return {"ok": False, "reason": "navmesh_not_running"}
-        with self._command_lock, self._nav_lock:
+        with self._changing_goal(), self._nav_lock:
             block = self._start_explore_locked()
         if block is not None:
             return {"ok": False, "reason": block}
         self._request_map_update()
         return {"ok": True, "mode": "explore", "event_seq": self.event_seq()}
 
-    def wait_for_cancel(self, timeout: float) -> bool:
-        """供当前发令中的起步预热等待取消，不需要取得发令锁。"""
-        return self._cancel_pending.wait(timeout)
+    def wake_prewarm(self) -> None:
+        """外部急停和会话结束也要立即唤醒预热。"""
+        with self._cancel_condition:
+            self._cancel_condition.notify_all()
+
+    def wait_for_cancel(self, timeout: float, stop_event: threading.Event | None = None) -> bool:
+        with self._cancel_condition:
+            return self._cancel_condition.wait_for(
+                lambda: self._stop.is_set() or self._cancel_pending.is_set()
+                or (stop_event is not None and stop_event.is_set()), timeout,
+            )
+
+    @contextlib.contextmanager
+    def _changing_goal(self):
+        # 预热持有发令锁。先通知再排队，多条命令并发时由最后一条清除信号。
+        with self._cancel_condition:
+            self._pending_commands += 1
+            self._cancel_pending.set()
+            self._cancel_condition.notify_all()
+        try:
+            with self._command_lock:
+                yield
+        finally:
+            with self._cancel_condition:
+                self._pending_commands -= 1
+                if not self._pending_commands:
+                    self._cancel_pending.clear()
 
     def cancel(self, *, soft: bool = False) -> dict[str, Any]:
-        # 预热持有发令锁，必须先唤醒它。拿到锁后旧指令已退出，正常执行软停或硬停。
-        self._cancel_pending.set()
-        with self._command_lock:
-            self._cancel_pending.clear()
+        with self._changing_goal():
             with self._nav_lock:
                 if self._find_goal is not None and self._find_goal.get("state") in ("searching", "found_approaching"):
                     self._find_goal["state"] = "cancelled"
@@ -5677,7 +5709,7 @@ class OnlineNavigator:
         with self._nav_lock:
             ng_snap = self.session.ng
         chosen_vp, (gx, gy), snap_d = self._pick_landmark_goal(sm, vp, ng_snap, here)
-        with self._command_lock, self._nav_lock:
+        with self._changing_goal(), self._nav_lock:
             if not self._landmark_request_current_locked(request):
                 return {"ok": False, "reason": "goal_changed"}
             if search is not None and (self._find_goal is not search or search.get("state") != "searching"):
@@ -5811,7 +5843,7 @@ class OnlineNavigator:
             if not res.get("ok"):
                 return res
             return {**res, "mode": "find_and_goto", "phase": "approaching", "found_immediately": True}
-        with self._command_lock, self._nav_lock:
+        with self._changing_goal(), self._nav_lock:
             if not self._landmark_request_current_locked(request):
                 return {"ok": False, "reason": "goal_changed"}
             block = self._start_explore_locked(search)
@@ -5915,7 +5947,7 @@ class OnlineNavigator:
         if pick is not None and init_dist is not None and init_dist <= sd + 0.15:
             init_state = "holding"
 
-        with self._command_lock, self._nav_lock:
+        with self._changing_goal(), self._nav_lock:
             if goal_version != self._avoid_reset_gen or self._stop.is_set():
                 return {"ok": False, "reason": "goal_changed"}
             block = self._goal_block_locked()
@@ -6883,6 +6915,7 @@ class OnlineNavigator:
         mirror_clearance: tuple[float, float, float] | None = None,
         _coords: _CorridorCoords | None = None,
         cam_h: float | None = None,
+        yaw_rate_dps: float | None = None,
     ) -> tuple[bool, int, tuple[float, float, float]]:
         """非对称防抖 + 近障触发诊断采样：
         - 触发近障/极窄前方保持 0 ms 单帧即停（绝不延迟急停）；
@@ -6911,7 +6944,8 @@ class OnlineNavigator:
             head_pitch_deg_f = math.degrees(math.asin(max(-1.0, min(1.0, float(r_ob[2, 0])))))
             frame = OcclusionFrame(
                 cfg=c, cam_h=cam_h, stop_hw=stop_hw, tick=tick, pitch_deg=head_pitch_deg_f,
-                yaw_rate_dps=float(self._last_yaw_rate_dps), self_culled=int(self_culled),
+                yaw_rate_dps=float(self._last_yaw_rate_dps if yaw_rate_dps is None else yaw_rate_dps),
+                self_culled=int(self_culled),
                 img_h=int(left_img.shape[0]) if hasattr(left_img, "shape") and len(left_img.shape) >= 2 else 0,
                 img_size=int(getattr(left_img, "size", 0) or 0), info=self._sensor_info or {},
             )
@@ -7074,7 +7108,7 @@ class OnlineNavigator:
         airborne = bool(self._is_airborne(now) or (ungrounded_since is not None and grounded is False))
 
         stop_reason: str | None = None
-        if not running:
+        if not running or self._stop.is_set():
             stop_reason = "not_running"
         elif self._cancel_pending.is_set():
             stop_reason = "cancel_pending"
@@ -7416,6 +7450,7 @@ class OnlineNavigator:
         """在导航锁内只接受当前目标的首次终态回调，忽略重复和过期回调。"""
         if goal_id <= 0 or goal_id != self._nav_goal_id or self._goal_event_emitted_id == goal_id:
             return False
+        self._avoid_reset_gen += 1
         self._goal_event_emitted_id = goal_id
         return True
 
@@ -7428,62 +7463,64 @@ class OnlineNavigator:
         first_tol_map_correction_m: float | None = None,
     ) -> bool:
         """两阶段到达确认停稳后清空目标并发一次 arrived 事件。"""
-        with self._nav_lock:
-            if not self._claim_goal_event_locked(goal_id):
-                return False
-            est = self._est()
-            cur_xy = est.get("xy") if est.get("state") == "localized" else None
-            confirm_fn = getattr(self.session, "confirm_arrival", None)
-            if callable(confirm_fn):
-                confirm_fn()
-            else:
-                self.session.cancel()
-            self._nav_goal_id = 0
-            self._nav_goal_kind = "idle"
-            self._last_emitted_blocked = None
-            self._last_step = {
-                "state": "arrived",
+        with self._command_lock:
+            with self._nav_lock:
+                if not self._claim_goal_event_locked(goal_id):
+                    return False
+                est = self._est()
+                cur_xy = est.get("xy") if est.get("state") == "localized" else None
+                confirm_fn = getattr(self.session, "confirm_arrival", None)
+                if callable(confirm_fn):
+                    confirm_fn()
+                else:
+                    self.session.cancel()
+                self._nav_goal_id = 0
+                self._nav_goal_kind = "idle"
+                self._last_emitted_blocked = None
+                self._last_step = {
+                    "state": "arrived",
+                    "reason": "goal_settled",
+                    "forward": 0.0,
+                    "turn_rate": 0.0,
+                    "first_tol_to_settled_m": first_tol_to_settled_m,
+                    "first_tol_odometry_m": first_tol_odometry_m,
+                    "first_tol_map_correction_m": first_tol_map_correction_m,
+                }
+            with self._state_lock:
+                self._locomotion_snapshot = None
+            self._emit_nav_event("arrived", {
                 "reason": "goal_settled",
-                "forward": 0.0,
-                "turn_rate": 0.0,
+                "xy_m": None if cur_xy is None else [round(float(cur_xy[0]), 2), round(float(cur_xy[1]), 2)],
                 "first_tol_to_settled_m": first_tol_to_settled_m,
                 "first_tol_odometry_m": first_tol_odometry_m,
                 "first_tol_map_correction_m": first_tol_map_correction_m,
-            }
-        with self._state_lock:
-            self._locomotion_snapshot = None
-        self._emit_nav_event("arrived", {
-            "reason": "goal_settled",
-            "xy_m": None if cur_xy is None else [round(float(cur_xy[0]), 2), round(float(cur_xy[1]), 2)],
-            "first_tol_to_settled_m": first_tol_to_settled_m,
-            "first_tol_odometry_m": first_tol_odometry_m,
-            "first_tol_map_correction_m": first_tol_map_correction_m,
-        })
-        return True
+            })
+            return True
 
     def abort_goal_unconfirmed(self, goal_id: int, reason: str) -> bool:
         """到达确认超时或反馈缺失：保持停止、清目标并报告 arrival_unconfirmed（不发 arrived）。"""
-        with self._nav_lock:
-            if not self._claim_goal_event_locked(goal_id):
-                return False
-            abort_fn = getattr(self.session, "abort_unconfirmed_arrival", None)
-            if callable(abort_fn):
-                abort_fn()
-            else:
-                self.session.cancel()
-            self._nav_goal_id = 0
-            self._nav_goal_kind = "idle"
-            self._last_step = {
-                "state": "arrival_unconfirmed",
-                "reason": str(reason or "settle_timeout"),
-                "forward": 0.0,
-                "turn_rate": 0.0,
-            }
-        with self._state_lock:
-            self._locomotion_snapshot = None
-        self._halt(soft=False)
-        self._emit_nav_event("arrival_unconfirmed", {"reason": str(reason or "settle_timeout")})
-        return True
+        with self._command_lock:
+            with self._nav_lock:
+                if not self._claim_goal_event_locked(goal_id):
+                    return False
+                abort_fn = getattr(self.session, "abort_unconfirmed_arrival", None)
+                if callable(abort_fn):
+                    abort_fn()
+                else:
+                    self.session.cancel()
+                self._nav_goal_id = 0
+                self._nav_goal_kind = "idle"
+                self._last_step = {
+                    "state": "arrival_unconfirmed",
+                    "reason": str(reason or "settle_timeout"),
+                    "forward": 0.0,
+                    "turn_rate": 0.0,
+                }
+            with self._state_lock:
+                self._locomotion_snapshot = None
+            self._halt(soft=False)
+            self._emit_nav_event("arrival_unconfirmed", {"reason": str(reason or "settle_timeout")})
+            return True
 
     def report_turn_no_progress(
         self,
@@ -7491,26 +7528,27 @@ class OnlineNavigator:
         diagnostic: Mapping[str, Any] | None = None,
     ) -> bool:
         """原地转向超过 1.45 s 无实质进展：撤销平移与转向、停止本次尝试并报一次 turn_no_progress。"""
-        with self._nav_lock:
-            if not self._claim_goal_event_locked(goal_id):
-                return False
-            self.session.cancel()
-            self._nav_goal_id = 0
-            self._nav_goal_kind = "idle"
-            self._last_step = {
-                "state": "stopped",
-                "reason": "turn_no_progress",
-                "forward": 0.0,
-                "turn_rate": 0.0,
-            }
-        with self._state_lock:
-            self._locomotion_snapshot = None
-        self._halt(soft=False)
-        payload = {"reason": "turn_no_progress"}
-        if isinstance(diagnostic, Mapping):
-            payload.update(dict(diagnostic))
-        self._emit_nav_event("turn_no_progress", payload)
-        return True
+        with self._command_lock:
+            with self._nav_lock:
+                if not self._claim_goal_event_locked(goal_id):
+                    return False
+                self.session.cancel()
+                self._nav_goal_id = 0
+                self._nav_goal_kind = "idle"
+                self._last_step = {
+                    "state": "stopped",
+                    "reason": "turn_no_progress",
+                    "forward": 0.0,
+                    "turn_rate": 0.0,
+                }
+            with self._state_lock:
+                self._locomotion_snapshot = None
+            self._halt(soft=False)
+            payload = {"reason": "turn_no_progress"}
+            if isinstance(diagnostic, Mapping):
+                payload.update(dict(diagnostic))
+            self._emit_nav_event("turn_no_progress", payload)
+            return True
 
     def request_short_path_revalidation(self, goal_id: int) -> bool:
         """离开容差时请求先重新验证短路径，避免反复盲目补步。"""
@@ -7569,6 +7607,7 @@ class OnlineNavigator:
         est = self._est()
         with self._state_lock:
             near, near_pts, stereo_at = self._near, self._near_pts, self._stereo_at
+            respawn = self._last_respawn
             near_diag = list(self._near_obstacle_diag)
             near_pivot_pending = bool(near and self._near_defer_pivot)
             errors, info, stereo_ms = list(self._errors), self._sensor_info, self._stereo_ms
@@ -7583,6 +7622,9 @@ class OnlineNavigator:
             last = dict(self.session.last)
             mode = self.session.mode
             last_step = dict(self._last_step)
+            find_goal = self._find_goal.copy() if self._find_goal is not None else None
+            follow_goal = self._follow_goal.copy() if self._follow_goal is not None else None
+            goal_id, goal_kind = self._nav_goal_id, self._nav_goal_kind
             obs, latency = self._map_observation, self._map_publish_latency_s
         cam_h = self._cam_h
         loop = None if loop_status is None else {**loop_status, "last": last_loop}
@@ -7703,10 +7745,10 @@ class OnlineNavigator:
             "map_yaw_offset_deg": round(math.degrees(float(self._map_yaw_offset_rad)), 2),
             "map_yaw_rev": int(self._map_yaw_rev),
             "map_shift_rev": int(self._map_shift_rev),
-            "goal_id": int(self._nav_goal_id),
-            "goal_kind": str(self._nav_goal_kind),
+            "goal_id": int(goal_id),
+            "goal_kind": str(goal_kind),
             "respawn_count": int(self._respawn_count),
-            "respawn": dict(self._last_respawn) if self._last_respawn is not None else None,
+            "respawn": dict(respawn) if respawn is not None else None,
             "fall_hazards": int(self._fall_hazards_count),
             "last_step": last_step,
             "last_plan": last,
@@ -7734,12 +7776,12 @@ class OnlineNavigator:
             },
             "event_seq": self.event_seq(),
             "find_goal": (
-                {k: v for k, v in self._find_goal.items() if k != "started_at"}
-                if isinstance(self._find_goal, dict) else None
+                {k: v for k, v in find_goal.items() if k != "started_at"}
+                if isinstance(find_goal, dict) else None
             ),
             "follow_goal": (
-                {k: v for k, v in self._follow_goal.items() if k not in ("started_at", "last_seen_at", "last_goal_at")}
-                if isinstance(self._follow_goal, dict) else None
+                {k: v for k, v in follow_goal.items() if k not in ("started_at", "last_seen_at", "last_goal_at")}
+                if isinstance(follow_goal, dict) else None
             ),
             # P0.3b 会话末自动采纳：None=还没跑到，running=后台线程在算，其余为结果/跳过原因
             "xsession_align": ({"state": "running"} if align_out is None and align_thread is not None

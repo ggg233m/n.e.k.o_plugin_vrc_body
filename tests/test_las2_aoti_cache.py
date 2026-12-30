@@ -24,8 +24,10 @@ class ToolchainCacheTests(unittest.TestCase):
 
     def test_polling_reuses_probe_but_checks_package_and_disable_switch(self):
         self.assertFalse(self.status()["ready"])
-        package, _ = las2_aoti.aoti_package_path((606, 1080), ckpt_path=self.ckpt, device_type="xpu")
+        package, meta = las2_aoti.aoti_package_path((606, 1080), ckpt_path=self.ckpt, device_type="xpu")
         Path(package).write_bytes(b"test")
+        self.assertFalse(self.status()["ready"])
+        Path(meta).write_text('{"format": "' + las2_aoti.AOTI_FORMAT_TAG + '"}', encoding="utf-8")
         self.assertTrue(self.status()["ready"])
         self.assertTrue(self.status()["can_build"])
         os.environ["NEKO_LAS_DISABLE"] = "1"

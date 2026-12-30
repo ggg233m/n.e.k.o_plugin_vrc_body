@@ -380,6 +380,14 @@ class _DryRunDatagramTransport:
 class BackendService:
     """在插件进程之外持有所有长期运行的身体与视觉资源。"""
 
+    @property
+    def _http_client_addr(self) -> str | None:
+        return getattr(self._http_context, "client_addr", None)
+
+    @_http_client_addr.setter
+    def _http_client_addr(self, value: str | None) -> None:
+        self._http_context.client_addr = value
+
     def __init__(
         self,
         config_data: Mapping[str, Any],
@@ -642,7 +650,7 @@ class BackendService:
         self._turn_trace: deque[dict[str, Any]] = deque(maxlen=64)
         # HTTP 处理线程在分发请求前写入的客户端地址（ip:port）。turn 账本
         # 取它归因到具体客户端连接；非 HTTP 路径（导航器）读到 None 属预期。
-        self._http_client_addr: str | None = None
+        self._http_context = threading.local()
         self.autonomy = AutonomyRuntime(
             world_provider=lambda: self.vision.snapshot(),
             release_inputs=self._release_all_inputs,
@@ -4458,7 +4466,7 @@ class BackendService:
             self.ardy.notify_context_changed()
         deadline = now + (self._locomotion_start_anticipation_ms / 1000.0)
         while True:
-            if self._locomotion_stop_gen != stop_gen:
+            if self._locomotion_stop_gen != stop_gen or (wait_cancel and wait_cancel(0)):
                 self._locomotion_prewarm = None
                 return False
             if self.ardy is not None and not self.ardy.is_standing_idle():
@@ -4470,7 +4478,7 @@ class BackendService:
             timeout = min(0.025, remaining)
             if wait_cancel is None:
                 self._locomotion_stop_event.wait(timeout)
-            elif wait_cancel(timeout):
+            elif wait_cancel(timeout, self._locomotion_stop_event):
                 self._locomotion_prewarm = None
                 return False
 
@@ -5620,6 +5628,7 @@ class BackendService:
             return True, None
 
         # 回退路径（ARDY 未启用/离线）：沿用标准直发 OSC 路径。
+        stop_gen = self._locomotion_stop_gen
         if self._should_anticipate_locomotion_start(
             normalized_vertical, normalized_horizontal, normalized_duration
         ):
@@ -5632,52 +5641,58 @@ class BackendService:
                 self.stop_movement()
                 record(False)
                 return False, reason
-        set_axes = getattr(self.osc, "set_axes", None)
-        if callable(set_axes):
-            result = set_axes(
-                {
-                    "move_vertical": normalized_vertical,
-                    "move_horizontal": normalized_horizontal,
-                },
-                duration_s,
-            )
-            record(bool(result[0]))
-            if result[0]:
+        # 急停可能恰好落在预热结束与首包之间。与 stop_all_axes 共用锁，在写轴前核对代号。
+        with self._vel_drive_lock:
+            if stop_gen != self._locomotion_stop_gen:
                 self._locomotion_prewarm = None
-                if abs(normalized_vertical) > 0.05 or abs(normalized_horizontal) > 0.05:
-                    if self._locomotion_cmd_started_mono <= 0.0:
-                        self._locomotion_cmd_started_mono = time.monotonic()
-                    self._last_locomotion_stop_mono = 0.0
-                    self._locomotion_cmd_duration_ms = float(normalized_duration)
+                record(False)
+                return False, "locomotion cancelled before OSC"
+            set_axes = getattr(self.osc, "set_axes", None)
+            if callable(set_axes):
+                result = set_axes(
+                    {
+                        "move_vertical": normalized_vertical,
+                        "move_horizontal": normalized_horizontal,
+                    },
+                    duration_s,
+                )
+                record(bool(result[0]))
+                if result[0]:
+                    self._locomotion_prewarm = None
+                    if abs(normalized_vertical) > 0.05 or abs(normalized_horizontal) > 0.05:
+                        if self._locomotion_cmd_started_mono <= 0.0:
+                            self._locomotion_cmd_started_mono = time.monotonic()
+                        self._last_locomotion_stop_mono = 0.0
+                        self._locomotion_cmd_duration_ms = float(normalized_duration)
+                    else:
+                        self._locomotion_cmd_started_mono = 0.0
+                        self._locomotion_cmd_duration_ms = 0.0
+                    if self.ardy is not None:
+                        self.ardy.notify_context_changed()
                 else:
-                    self._locomotion_cmd_started_mono = 0.0
-                    self._locomotion_cmd_duration_ms = 0.0
-                if self.ardy is not None:
-                    self.ardy.notify_context_changed()
-            else:
-                self._locomotion_prewarm = None
-            return result
-        vertical_result = self.osc.set_axis("move_vertical", normalized_vertical, duration_s)
-        if not vertical_result[0]:
+                    self._locomotion_prewarm = None
+                return result
+            vertical_result = self.osc.set_axis("move_vertical", normalized_vertical, duration_s)
+            if not vertical_result[0]:
+                rollback = getattr(self.osc, "stop_axes", None)
+                if callable(rollback):
+                    rollback(("move_vertical", "move_horizontal"))
+                else:
+                    self.osc.stop_all_axes()
+                record(False)
+                return False, vertical_result[1] or "VRChat OSC locomotion send failed"
+            horizontal_result = self.osc.set_axis("move_horizontal", normalized_horizontal, duration_s)
+            if horizontal_result[0]:
+                record(True)
+                return True, None
+            # 部分移动命令不安全：释放两个移动轴，避免调用方收到看似成功的半条命令。
             rollback = getattr(self.osc, "stop_axes", None)
             if callable(rollback):
                 rollback(("move_vertical", "move_horizontal"))
             else:
                 self.osc.stop_all_axes()
             record(False)
-            return False, vertical_result[1] or "VRChat OSC locomotion send failed"
-        horizontal_result = self.osc.set_axis("move_horizontal", normalized_horizontal, duration_s)
-        if horizontal_result[0]:
-            record(True)
-            return True, None
-        # 部分移动命令不安全：释放两个移动轴，避免调用方收到看似成功的半条命令。
-        rollback = getattr(self.osc, "stop_axes", None)
-        if callable(rollback):
-            rollback(("move_vertical", "move_horizontal"))
-        else:
-            self.osc.stop_all_axes()
-        record(False)
-        return False, horizontal_result[1] or "VRChat OSC locomotion send failed"
+            return False, horizontal_result[1] or "VRChat OSC locomotion send failed"
 
     def _prepare_ardy_standing_turn(self, delta_deg: float) -> tuple[bool, float | None]:
         """ARDY 在线时的原地转身脚步同步：限速到真人步频（~95°/s）并对静止首次转身做 150 ms 预热。
@@ -6028,6 +6043,9 @@ class BackendService:
         self._nav_curve_yaw_rps = 0.0
         self._nav_curve_last_mono = 0.0
         self._locomotion_stop_event.set()
+        wake = getattr(self.navmesh, "wake_prewarm", None)
+        if wake is not None:
+            wake()
         direct_reason: str | None = None
         if self.config.input.primary == "anyadance" and self.scheduler is not None:
             result = self.scheduler.submit("input_release", {"side": "all"})
@@ -6167,6 +6185,9 @@ class BackendService:
         self._nav_curve_yaw_rps = 0.0
         self._nav_curve_last_mono = 0.0
         self._locomotion_stop_event.set()
+        wake = getattr(self.navmesh, "wake_prewarm", None)
+        if wake is not None:
+            wake()
         direct_reason: str | None = None
         if self.scheduler is not None:
             result = self.scheduler.submit("input_release", {"side": normalized_side})

@@ -93,7 +93,8 @@ class BackendClient:
     def base_url(self) -> str:
         if not self.port:
             return ""
-        return f"{self.scheme}://{self.host}:{self.port}{self.base_path}"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{self.scheme}://{host}:{self.port}{self.base_path}"
 
     @property
     def managed_pid(self) -> int | None:
@@ -134,8 +135,9 @@ class BackendClient:
 
     def stop(self) -> None:
         """释放可复用连接，保留地址和令牌，允许重新连接。"""
-        self._close_fast_connection()
-        self._last_health_ok = False
+        with self._request_lock:
+            self._close_fast_connection()
+            self._last_health_ok = False
 
     def _close_fast_connection(self) -> None:
         connection = self._fast_connection
@@ -161,6 +163,7 @@ class BackendClient:
         服务。过期的 keep-alive 套接字会重试一次。
         """
         if not self.port or not self.token:
+            self._last_health_ok = False
             raise BackendUnavailable("backend is not started")
         body = None if payload is None else json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
         headers = {
@@ -205,7 +208,10 @@ class BackendClient:
                         raise BackendUnavailable(str(value["error"]))
                     self._last_health_ok = True
                     return value
+                except BackendRejected:
+                    raise
                 except BackendUnavailable:
+                    self._last_health_ok = False
                     raise
                 except (
                     OSError,
@@ -215,6 +221,7 @@ class BackendClient:
                     self._close_fast_connection()
                     if attempt == 0:
                         continue
+                    self._last_health_ok = False
                     raise BackendUnavailable(str(exc)) from exc
         raise BackendUnavailable("fast backend request failed")
 
@@ -253,10 +260,11 @@ class BackendClient:
     ) -> dict[str, Any]:
         port, token = self.port, self.token
         if not port or not token:
+            self._last_health_ok = False
             raise BackendUnavailable("backend is not started")
         body = None if payload is None else json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
         request = Request(
-            f"{self.scheme}://{self.host}:{port}{self.base_path}{path}",
+            f"{self.base_url}{path}",
             data=body,
             method=method,
             headers={
@@ -290,15 +298,19 @@ class BackendClient:
                         message or str(exc),
                         status_code=status_code,
                     ) from exc
+                self._last_health_ok = False
                 raise BackendUnavailable(message or str(exc)) from exc
-            except (OSError, URLError, TimeoutError) as exc:
+            except (OSError, URLError, TimeoutError, http.client.HTTPException, ValueError) as exc:
+                self._last_health_ok = False
                 raise BackendUnavailable(str(exc)) from exc
         finally:
             if lock_ctx is not None:
                 lock_ctx.release()
         if not isinstance(value, dict):
+            self._last_health_ok = False
             raise BackendUnavailable("backend returned a non-object response")
         if "error" in value and len(value) == 1:
+            self._last_health_ok = False
             raise BackendUnavailable(str(value["error"]))
         self._last_health_ok = True
         return value
@@ -391,7 +403,7 @@ class RemoteOsc:
 
     @property
     def thread_alive(self) -> bool:
-        return self.client.managed_pid is not None
+        return bool(self.snapshot().get("thread_alive", False))
 
     def snapshot(self, include_parameters: bool = True) -> dict[str, Any]:
         try:
@@ -912,7 +924,7 @@ class RemoteNavmesh:
             qs["grid"] = "1"
         if annotate:
             qs["annotate"] = "1"
-        path = "/worldmodel/navmesh/status" + (f"?{urlencode(qs)}" if qs else "")
+        path = "/worldmodel/navmesh" + (f"?{urlencode(qs)}" if qs else "")
         try:
             return self.client.request("GET", path, timeout_s=5.0, concurrent=True)
         except BackendUnavailable as exc:
@@ -1189,6 +1201,7 @@ class BackendEventStream:
         self._conn: http.client.HTTPConnection | None = None
         self._connected: bool = False
         self._cursor: int = 0
+        self._instance_id: str | None = None
         self._received_count: int = 0
         self._reconnect_count: int = 0
         self._last_error: str | None = None
@@ -1260,6 +1273,8 @@ class BackendEventStream:
                     "Accept": "text/event-stream",
                     "Cache-Control": "no-cache",
                 }
+                if self._instance_id:
+                    headers["X-Neko-Instance-ID"] = self._instance_id
                 if cursor > 0:
                     headers["Last-Event-ID"] = str(cursor)
                 conn.request("GET", path, headers=headers)
@@ -1297,7 +1312,7 @@ class BackendEventStream:
         data_lines: list[str] = []
         while not self._stop.is_set():
             raw = resp.readline()
-            if not raw:
+            if not raw or self._stop.is_set():
                 return
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
             if not line:
@@ -1310,7 +1325,13 @@ class BackendEventStream:
                         parsed = None
                     if isinstance(parsed, dict):
                         with self._lock:
-                            if ev_id is not None and ev_id > self._cursor:
+                            if ev_name == "snapshot":
+                                self._instance_id = parsed.get("instance_id")
+                                # 同一实例重连可能要补读快照之前的事件，断线时不能跳过它们。
+                                resume = parsed.get("resume_cursor", parsed.get("cursor", ev_id))
+                                if isinstance(resume, int):
+                                    self._cursor = max(0, resume)
+                            elif ev_id is not None and ev_id > self._cursor:
                                 self._cursor = ev_id
                             elif isinstance(parsed.get("cursor"), int) and parsed["cursor"] > self._cursor:
                                 self._cursor = parsed["cursor"]

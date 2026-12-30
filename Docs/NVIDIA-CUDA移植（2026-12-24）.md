@@ -11,7 +11,7 @@ powershell -ExecutionPolicy Bypass -File .\setup_nvidia.ps1
 ```
 
 前提：NVIDIA 驱动 580+、已装 [uv](https://docs.astral.sh/uv/)。脚本建 `.venv`（onnxruntime-gpu）与 `.venv_las`（torch 2.14.1+cu130、triton-windows 3.8），
-下载 `las_ckpt/LAS2_M.pth` 并按 `THIRD_PARTY_NOTICES.md` 里的 SHA-256 校验，最后跑自检。GTX 10 系或驱动升不了时加 `-Cuda cu126`。
+下载 `las_ckpt/LAS2_M.pth` 并按 `THIRD_PARTY_NOTICES.md` 里的 SHA-256 校验，最后跑自检。驱动暂时无法升级时可用 `-Cuda cu126`。GTX 10 系只能尝试 eager，SM 低于 7.0 时会跳过 Triton 编译，实际速度和兼容性未验证。
 
 环境原来就有的话，依赖是**就地替换**的，装坏了不会自动复原。脚本改动前会把原清单存到 `build\venv-before-*.txt`、
 `build\venv_las-before-*.txt`，并打印对应的恢复命令（`uv pip sync …`）。
@@ -50,9 +50,9 @@ powershell -ExecutionPolicy Bypass -File .\setup_nvidia.ps1
 检测器用哪块卡由 `[vision].onnxruntime_cuda_device_id` 决定。双卡时可以让 VRChat 与检测留在一块卡，双目放另一块。
 **不要让双目和渲染类任务（UE 出片、Blender 渲染等）共用一块卡**：GPU 被占满时会成批丢帧，见第 5 节。
 
-**编 `.pt2` 加速包（可选，实验）**：需要与 torch 同大版本的 CUDA Toolkit（cu130 → 13.x）、VS 安装器里的 C++ Clang 工具、triton-windows。
+**编 `.pt2` 加速包（可选，实验）**：需要与 torch 同大版本的 CUDA Toolkit（cu130 → 13.x）、MSVC C++ Build Tools、clang-cl、triton-windows。加载时会在 clang-cl 所在目录查找 `libomp.dll`。
 缺什么会写在按钮提示和 `stereo_backend.aoti.toolchain_missing` 里。不编包不影响使用。
-`.pt2` 与 torch 版本及 GPU 架构（SM 版本）绑定：换过 torch（例如 cu126 ↔ cu130）或更换到不同 SM 架构的显卡后旧包会显示为失配，需要重编；
+`.pt2` 与 torch 版本及 GPU 架构（SM 版本）绑定：新包文件名含 SM 架构，不同架构的包可共存。换过 torch（例如 cu126 ↔ cu130）需要重编，缺失元数据或无法确认架构时不加载；
 两者同名，重编会覆盖旧包，所以之后再退回原来的 torch 也要重编一次。XPU 的包单独命名，不受影响。
 
 **ARDY**：本仓库只有 HTTP 桥（`/pcvr/step`），不含服务端，桥本身与显卡无关。把 `[ardy].service_url` 指向一个实现了

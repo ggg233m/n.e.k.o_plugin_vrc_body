@@ -17,7 +17,7 @@ from sdk.python import vrc_body_sdk as sdk
 from neko_anyadance_body.body_client import BackendClient
 from neko_anyadance_body.backend.process import standalone_config_path
 from neko_anyadance_body.plugin_config import BackendConnectionConfig, PluginConfig
-from neko_anyadance_body.backend.config import BodyConfig
+from neko_anyadance_body.backend.config import BodyConfig, VisionConfig, VmcIdleConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -38,6 +38,8 @@ class BodyConfigTests(unittest.TestCase):
         self.assertFalse(hasattr(parsed, "backend"))
         self.assertFalse(hasattr(parsed, "chatbox_relay"))
         self.assertFalse(parsed.vmc_idle.manage_host_output)
+        self.assertEqual(VmcIdleConfig().manage_host_output, parsed.vmc_idle.manage_host_output)
+        self.assertEqual(VisionConfig().semantic_backend, parsed.vision.semantic_backend)
         self.assertEqual(parsed.vision.semantic_backend, "none")
         self.assertFalse(hasattr(PluginConfig.from_mapping({}), "vision"))
         with self.assertRaisesRegex(ValueError, "backend.url"):
@@ -176,6 +178,34 @@ class _MockExternalBackend:
 
 
 class PythonSdkTests(unittest.TestCase):
+    def test_ipv6_navmesh_osc_and_disconnect(self):
+        client = sdk.BackendClient("http://[::1]:48912/body", token="test")
+        self.assertEqual(client.base_url, "http://[::1]:48912/body")
+        with patch.object(sdk, "urlopen") as get:
+            get.return_value.__enter__.return_value.read.return_value = b'{"running":true}'
+            self.assertTrue(client.navmesh.status(include_grid=True, annotate=True)["running"])
+            self.assertEqual(get.call_args.args[0].full_url, client.base_url + "/worldmodel/navmesh?grid=1&annotate=1")
+            get.return_value.__enter__.return_value.read.return_value = b'{"vrchat_osc":{"thread_alive":true}}'
+            self.assertTrue(client.osc.thread_alive)
+            self.assertTrue(client.connection_info()["reachable"])
+            get.side_effect = ConnectionRefusedError()
+            self.assertFalse(client.osc.thread_alive)
+            self.assertFalse(client.connection_info()["reachable"])
+        client._last_health_ok = True
+        with patch("http.client.HTTPConnection", side_effect=ConnectionRefusedError()):
+            with self.assertRaises(sdk.BackendUnavailable):
+                client.fast_request("GET", "/snapshot")
+        self.assertFalse(client.connection_info()["reachable"])
+
+    def test_empty_token_preserves_config_and_accepts_environment(self):
+        for mode in ("managed", "external"):
+            raw = {"backend": {"mode": mode, "token": "", "url": "http://localhost:41001"}}
+            self.assertEqual(PluginConfig.from_mapping(raw).backend.url, "http://localhost:41001")
+        with patch.dict("os.environ", {"NEKO_VRC_BODY_BACKEND_TOKEN": "from-env"}):
+            self.assertEqual(BackendClient(raw, ROOT).token, "from-env")
+        with self.assertRaises(ValueError):
+            PluginConfig.from_mapping({"vrchat_osc": {"enabled": "bad"}})
+
     def test_sdk_imports_without_site_packages_or_project_root(self) -> None:
         # 子进程只拿到待分发的模块，避免测试用的包别名掩盖跨目录依赖。
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,6 +218,16 @@ class PythonSdkTests(unittest.TestCase):
                  "BackendClient(token='test')", tmp],
                 cwd=tmp, check=True, timeout=10,
             )
+
+    def test_sse_resume_cursor_handles_rollback_and_interrupted_replay(self):
+        from io import BytesIO
+
+        stream = sdk.BackendEventStream(sdk.BackendClient(token="test"), lambda *_: None)
+        stream._cursor = 5000
+        for current, resume in ((2, 0), (32, 8)):
+            snapshot = {"instance_id": "new", "cursor": current, "resume_cursor": resume}
+            stream._consume_stream(BytesIO(f"event: snapshot\nid: {current}\ndata: {json.dumps(snapshot)}\n\n".encode()))
+            self.assertEqual(stream.snapshot()["cursor"], resume)
 
     def test_https_sse_preserves_scheme_and_base_path(self) -> None:
         client = sdk.BackendClient("https://example.invalid/body/", token="test")

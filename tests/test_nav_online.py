@@ -2748,6 +2748,23 @@ class Batch0OnlineFixesTest(unittest.TestCase):
 
         return _Pacer
 
+    def test_vertical_integration_uses_previous_speed_until_next_sample(self) -> None:
+        now = [9.]
+        samples = []
+
+        def sample(idx, ts):
+            now[0] = ts
+            samples.append({"timestamp": ts, "velocity_y": 1. if idx == 0 else 0., "grounded": False})
+
+        nav = self._make_nav(
+            cfg=OnlineNavConfig(stereo_backend="sgbm", decoupled=True, enable_vertical=True),
+            vertical_history=lambda: list(samples), clock=lambda: now[0],
+        )
+        with mock.patch.object(nav_online, "Pacer", self._fake_pacer([10., 10.2], sample)):
+            nav._perception_loop()
+        self.assertAlmostEqual(nav.dr.z_m, 0.2 * nav.dr.k)
+        self.assertEqual(nav.dr.vy, 0.)
+
     def test_or6_vertical_source_filter_nan_and_status(self) -> None:
         vert_batches: list[list[dict]] = [
             [{"timestamp": 10.0, "source": "Grounded", "velocity_y": None, "grounded": False}],
@@ -3740,7 +3757,9 @@ class Batch2OnlineFixesTest(unittest.TestCase):
                                     return None
                                 return nav._stereo_q.get_nowait()
 
+                            nav._last_yaw_rate_dps = 123.0
                             nav._stereo_worker_loop(stereo_q=mock.Mock(get=get_job))
+                            self.assertEqual(nav._near_obstacle_diag[-1]["yaw_rate_dps"], 0.0)
                     self.assertTrue(nav._near)
                     self.assertEqual(nav._stereo_at, 1.)
                     self.assertEqual(nav._keyframe_features.call_count, int(outcome != "rejected"))

@@ -78,6 +78,7 @@ _CUDA_CAPS_CACHE: tuple[str, ...] = ()
 
 def site_packages_of(python_exe: str) -> list[str]:
     """由解释器路径推 site-packages（venv 布局；Windows ``Lib``、POSIX ``lib/pythonX.Y``）。"""
+    python_exe = shutil.which(python_exe) or python_exe
     root = os.path.dirname(os.path.dirname(os.path.abspath(python_exe)))
     out = [os.path.join(root, "Lib", "site-packages"),
            # 非 venv 的 Windows 安装：python.exe 直接在根目录
@@ -136,7 +137,7 @@ def las2_python() -> str:
     """LAS2 / 编包子进程用哪个解释器：``NEKO_LAS_PYTHON`` > ``.venv_las`` > 当前解释器。"""
     explicit = os.environ.get("NEKO_LAS_PYTHON")
     if explicit:
-        return explicit
+        return shutil.which(explicit) or explicit
     for rel in (os.path.join(".venv_las", "Scripts", "python.exe"),
                 os.path.join(".venv_las", "bin", "python")):
         cand = os.path.join(PROJECT_DIR, rel)
@@ -179,6 +180,8 @@ def _probe_cuda_caps() -> tuple[str, ...]:
         except Exception:  # noqa: BLE001 - 探测失败不影响状态查询
             pass
     res = tuple(caps)
+    if not all(res) or not res:
+        return res  # 驱动暂不可用或部分卡未就绪，允许下次重试。
     with _FLAVOR_LOCK:
         _CUDA_CAPS_CACHE = res
         _CUDA_CAPS_PROBED = True
@@ -364,7 +367,7 @@ def device_arch(torch: Any, dev: AccelDevice) -> str | None:
         return None
 
 
-def compile_blocker(dev: AccelDevice) -> str | None:
+def compile_blocker(dev: AccelDevice, torch: Any = None) -> str | None:
     """``torch.compile`` 在这台机器上注定失败的原因；None = 可以试。
 
     CUDA + Windows 的官方 torch 轮子**不带 Triton**（要另装 ``triton-windows``）。缺它时
@@ -376,7 +379,11 @@ def compile_blocker(dev: AccelDevice) -> str | None:
     if dev.type != "cuda":
         return None
     import importlib.util
-    if importlib.util.find_spec("triton") is None:
+    arch = device_arch(torch, dev) if torch is not None else cuda_device_arch(dev.index)
+    if arch and int(arch[3:]) < 70:
+        return f"triton_unsupported_arch({arch})"
+    spec = importlib.util.find_spec("triton")
+    if spec is None or not spec.origin or not os.path.isfile(spec.origin):
         return "triton_missing（Windows 上 pip install triton-windows，版本须与 torch 对应）"
     return None
 

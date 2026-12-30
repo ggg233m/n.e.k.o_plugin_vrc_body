@@ -50,6 +50,50 @@ class BlackboardAndSseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bb.publish_event("invalid_tier", "x", {})
 
+    def test_reconnect_replays_new_instance_even_when_cursor_has_caught_up(self):
+        # 用相同端口先后运行两个服务，第二个服务在重连之前就产生了语音事件。
+        config = StandaloneConfigStore({}, settings_path=None, editable=False, mode="test", source="test", offline=True)
+
+        def start(port, count):
+            service = _StubService()
+            for idx in range(count):
+                service.blackboard.publish_event("speak_worthy", "test", {"text": str(idx)})
+            server = BackendHttpServer(("127.0.0.1", port), "test", service, config_store=config)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            return server, thread
+
+        def close(server, thread):
+            server.request_stop("test")
+            thread.join(2)
+            server.server_close()
+
+        first, heard = threading.Event(), threading.Event()
+        received = []
+
+        def receive(name, payload):
+            if name == "snapshot":
+                first.set()
+            else:
+                received.append(payload["payload"]["text"])
+                heard.set()
+
+        server, thread = start(0, 1)
+        port = server.bound_port
+        client = BackendClient(f"http://127.0.0.1:{port}", token="test")
+        stream = BackendEventStream(client, receive)
+        try:
+            stream.start()
+            self.assertTrue(first.wait(3))
+            self.assertEqual(stream.snapshot()["cursor"], 1)
+            close(server, thread)
+            server, thread = start(port, 1)
+            self.assertTrue(heard.wait(4))
+            self.assertEqual(received, ["0"])
+        finally:
+            close(server, thread)
+            stream.stop()
+
     def test_sse_stream_pushes_snapshot_and_events_and_closes_fast_on_shutdown(self) -> None:
         service = _StubService()
         config_store = StandaloneConfigStore(
@@ -82,6 +126,8 @@ class BlackboardAndSseTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertTrue(received, "expected initial SSE snapshot")
             self.assertEqual(received[0][0], "snapshot")
+            self.assertEqual(received[0][1]["instance_id"], server.instance_id)
+            self.assertEqual(stream.snapshot()["cursor"], 0)
 
             service.blackboard.bump_epoch("test_goal")
             service.blackboard.update_brief("正往灯笼走，剩 3 米", locomotion_state="walking")

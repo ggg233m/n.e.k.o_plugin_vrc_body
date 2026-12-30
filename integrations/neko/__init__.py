@@ -256,6 +256,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 后关闭；长驻桥接必须拥有独立线程和事件循环，不能挂在 startup 的临时 loop。
         self._world_bridge_thread: threading.Thread | None = None
         self._world_bridge_stop = threading.Event()
+        self._world_bridge_task: asyncio.Task | None = None
+        self._world_instance_id: str | None = None
         self._world_bridge_revision = 0
         self._world_bridge_signature: str | None = None
         self._world_bridge_restart_count = 0
@@ -290,6 +292,24 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         self._live_memory_digest: str = ""
         self._live_drive_mood: str = ""
         self._live_body_epoch: int = 0
+        self._live_instance_id: str | None = None
+
+    def _reset_live_state(self, instance_id: str | None) -> None:
+        self._live_instance_id = instance_id
+        self._live_body_epoch = 0
+        self._live_body_brief = ""
+        self._live_drive_mood = ""
+        self._live_memory_digest = ""
+
+    def _reset_world_cursors(self, *, restarted: bool) -> None:
+        self._world_bridge_revision = 0
+        self._world_bridge_signature = None
+        self._world_bridge_entity_states = {}
+        # 热加载以当前结果为基线；后端重启后，序号 1 已经是新结果。
+        self._world_bridge_navigation_outcome_sequence = 0 if restarted else None
+        self._llm_consumed_revision = 0
+        self._llm_pending_revision = 0
+        self._semantic_request_id = None
 
     def _start_chatbox_relay(self) -> None:
         """建立（或重建）对话轮 → VRChat 聊天框的转发器。
@@ -406,6 +426,9 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
 
     def _on_backend_sse_event(self, event_name: str, data: Mapping[str, Any]) -> None:
         if event_name == "snapshot":
+            instance = data.get("instance_id")
+            if instance and instance != self._live_instance_id:
+                self._reset_live_state(str(instance))
             try:
                 epoch = int(data.get("goal_epoch") or 0)
                 if epoch > self._live_body_epoch:
@@ -576,6 +599,10 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
     @lifecycle(id="startup")
     async def on_startup(self, **_: Any):
         await self._stop_world_context_bridge()
+        await asyncio.to_thread(self._stop_sse_stream)
+        await asyncio.to_thread(self._stop_chatbox_relay)
+        await asyncio.to_thread(self._stop_motion_tag_relay)
+        self._reset_live_state(None)
         self._plugin_config = await self._load_config()
         # 预算随配置重建，顺便把上一轮的用量清掉——重载插件不该继承旧窗口。
         self._frame_budget = FrameBudget(self._plugin_config.frame_max_per_minute)
@@ -590,6 +617,11 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 "token": self._plugin_config.backend.token,
                 "health_timeout_s": self._plugin_config.backend.health_timeout_s,
             }
+        client_config["vrchat_osc"] = {
+            **(client_config["vrchat_osc"] if isinstance(client_config.get("vrchat_osc"), Mapping) else {}),
+            "enabled": self._plugin_config.osc_enabled,
+            "input_pulse_ms": self._plugin_config.input_pulse_ms,
+        }
         self._backend_client = BackendClient(
             client_config,
             self.config_dir,
@@ -614,10 +646,6 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             self._host_vmc = self._backend_client.host_vmc
             self._vision = self._backend_client.vision
             self._navmesh = self._backend_client.navmesh
-            # 后端进程已重建，世界修订号从新实例重新开始。
-            self._llm_consumed_revision = 0
-            self._llm_pending_revision = 0
-            self._semantic_request_id = None
             self._start_world_context_bridge(reset_cursor=True)
         else:
             self._scheduler = None
@@ -864,8 +892,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         if self._vision is None:
             return
         if reset_cursor:
-            self._world_bridge_revision = 0
-            self._world_bridge_navigation_outcome_sequence = None
+            self._world_instance_id = None
+            self._reset_world_cursors(restarted=False)
         self._world_bridge_signature = None
         self._world_bridge_entity_states = {}
         self._world_bridge_stop.clear()
@@ -881,6 +909,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         """在线程私有事件循环中运行桥接，避开宿主入口级 asyncio.run 的销毁。"""
         try:
             asyncio.run(self._world_context_loop())
+        except asyncio.CancelledError:
+            return
         except Exception as exc:
             # 正常路径由循环内部自恢复；这里只兜底 asyncio.run 自身的故障。
             error = f"{type(exc).__name__}: {exc}"[:240]
@@ -893,11 +923,18 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         if thread is None:
             return
         self._world_bridge_stop.set()
+        # 先取消协程，避免旧客户端在途的 HTTP 请求超时后写回新实例。
+        task = self._world_bridge_task
+        if task is not None:
+            try:
+                task.get_loop().call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass  # 线程已经关闭事件循环。
         await asyncio.to_thread(thread.join, 2.0)
         if thread.is_alive():
             self.logger.warning("World context bridge thread did not stop within 2 seconds")
-            return
         if self._world_bridge_thread is thread:
+            self._world_bridge_task = None
             self._world_bridge_thread = None
 
     @staticmethod
@@ -1459,6 +1496,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
 
     async def _world_context_loop(self) -> None:
         """守护世界桥接循环，避免一次坏观测让语义通道永久静默。"""
+        self._world_bridge_task = asyncio.current_task()
         while not self._world_bridge_stop.is_set():
             try:
                 await self._world_context_loop_run()
@@ -1502,6 +1540,16 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             if not isinstance(delta, Mapping):
                 await asyncio.sleep(0.25)
                 continue
+            # 世界轮询与 SSE 各自按响应实例换代，避免旧的在途响应写回另一线程的游标。
+            instance = delta.get("instance_id")
+            if instance and instance != self._world_instance_id:
+                restarted = self._world_instance_id is not None
+                self._world_instance_id = str(instance)
+                if restarted:
+                    self._reset_world_cursors(restarted=True)
+                    last_push = last_wake = 0.0
+                    # 这页用的是旧实例游标，必须从新实例的第 0 页重新取。
+                    continue
             previous_revision = self._world_bridge_revision
             revision = int(delta.get("revision", previous_revision) or previous_revision)
             journal = delta.get("journal") if isinstance(delta.get("journal"), Mapping) else {}
@@ -2607,7 +2655,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             result["accepted"]
             and self._osc
             and self._osc.config.enabled
-            and self._osc.thread_alive
+            and await asyncio.to_thread(getattr, self._osc, "thread_alive")
         )
         return Ok(result)
 
@@ -2999,6 +3047,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                 "available": False,
                 "uncertainties": ["backend_unavailable"],
             })
+        world_instance = self._world_instance_id
         after_revision = self._llm_consumed_revision
         cursor = after_revision
         entries: list[dict[str, Any]] = []
@@ -3036,6 +3085,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         # 最新实体，但只有 cursor 以前的离散事件确实被本回合读过；绝不能因为
         # snapshot 又前进了几版就把尚未分页读取的事件一并确认掉。
         through_revision = min(current_revision, cursor)
+        if world_instance != self._world_instance_id:
+            return Ok({"available": False, "uncertainties": ["backend_restarted"]})
         self._llm_pending_revision = max(self._llm_pending_revision, through_revision)
         result["decision_context"] = {
             "storage": "memory_bounded",

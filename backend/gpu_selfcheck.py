@@ -84,6 +84,9 @@ def check_stereo(h: int, w: int, frames: int) -> bool:
     pad = list(m._pad)
     del m
     if accel.type == "cuda":
+        import gc
+        torch._dynamo.reset()
+        gc.collect()
         torch.cuda.empty_cache()
 
     # 半精度 + 加速 vs 同卡单精度 eager：排除 fp16 / 编译引入的数值错误。
@@ -133,9 +136,10 @@ def check_detector() -> bool:
         return False
     frame = np.random.default_rng(0).integers(0, 255, (720, 1280, 3), np.uint8)
     ms = []
+    infer = det._infer if det._infer is not None else det._run_openvino
     for _ in range(20):
         t = time.perf_counter()
-        det._infer(frame)
+        infer(frame)
         ms.append((time.perf_counter() - t) * 1e3)
     print(f"单次推理（含预处理）中位数 {np.median(ms[3:]):.1f} ms")
     # ONNX Runtime 可能在推理出错后把会话换成 CPU 重试，所以跑完再确认一次。

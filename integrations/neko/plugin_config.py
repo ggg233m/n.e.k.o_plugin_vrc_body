@@ -100,6 +100,7 @@ class PluginConfig:
     max_action_duration_ms: int = 5000
     input_primary: str = "anyadance"
     input_pulse_ms: int = 100
+    osc_enabled: bool = True
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | None) -> "PluginConfig":
@@ -113,8 +114,8 @@ class PluginConfig:
         if not backend_url.lower().startswith(("http://", "https://")) or "\x00" in backend_url:
             raise ValueError("backend.url must be an http(s) URL")
         backend_token = str(backend.get("token", "dev")).strip()
-        if not backend_token or "\x00" in backend_token:
-            raise ValueError("backend.token must not be empty")
+        if "\x00" in backend_token:
+            raise ValueError("backend.token contains NUL")
         backend_config = BackendConnectionConfig(
             mode=backend_mode,
             url=backend_url,
@@ -183,6 +184,9 @@ class PluginConfig:
             ),
             max_action_duration_ms=maximum,
             input_primary=primary,
+            osc_enabled=_boolean(
+                _section(root, "vrchat_osc").get("enabled"), cls.osc_enabled, name="vrchat_osc.enabled",
+            ),
             input_pulse_ms=_bounded_int(
                 _section(root, "vrchat_osc").get("input_pulse_ms"), cls.input_pulse_ms,
                 minimum=20, maximum=1000, name="vrchat_osc.input_pulse_ms",

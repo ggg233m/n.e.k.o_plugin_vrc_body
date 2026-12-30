@@ -6,7 +6,7 @@
   可重复运行：已装好的部分会直接跳过。下载量约 5-6 GB。
   环境原来就在的话，改动前会把依赖清单存到 build\，并给出恢复命令。
 .PARAMETER Cuda
-  cu130（默认，RTX 20 系及以上，驱动 580+）或 cu126（GTX 10 系，或驱动暂时升不了）。
+  cu130（默认，RTX 20 系及以上，驱动 580+）或 cu126（驱动暂时升不了时使用。GTX 10 系只能尝试 eager，性能未验证）。
 .PARAMETER Device
   只影响本次自检用哪块卡：auto / cuda:0 / cuda:1，编号与 nvidia-smi 一致。
 .PARAMETER HfEndpoint
@@ -84,6 +84,21 @@ function Backup-Env([string]$Py, [string]$Name) {
     Write-Host "  想退回原环境时运行：uv pip sync --python `"$Py`"$index `"$file`""
 }
 
+function Remove-IncompatibleCudaPackages([string]$Py) {
+    # 仅清理此项目虚拟环境内另一代 CUDA 的运行库，避免 ORT 预加载到旧 DLL。
+    $oldSuffix = if ($Cuda -eq "cu130") { "cu12" } else { "cu13" }
+    $packages = @(& uv pip freeze --python $Py)
+    if ($LASTEXITCODE -ne 0) { Fail "无法检查 $Py 的 CUDA 依赖。" }
+    $oldPackages = @(
+        foreach ($line in $packages) {
+            if ($line -match "^(nvidia-[a-z0-9_-]+-$oldSuffix)(?:==| @)") { $Matches[1] }
+        }
+    )
+    if ($oldPackages.Count -gt 0) {
+        Run "uv" (@("pip", "uninstall", "--python", $Py) + $oldPackages)
+    }
+}
+
 Step "检查显卡与驱动"
 if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) { Fail "找不到 nvidia-smi，请先安装 NVIDIA 驱动。" }
 $gpus = @(& nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader)
@@ -108,7 +123,8 @@ $MainInstallArgs = @("pip", "install", "--python", $MainPy, "-r", "pyproject.tom
 Run "uv" $MainInstallArgs
 # CPU 版与 GPU 版共用同一个 onnxruntime 目录，并存会互相覆盖，必须先卸掉；
 # 若原本同时装了 GPU 版或上次重装失败，须强制重装以恢复共享文件。
-$OrtArgs = @("pip", "install", "--python", $MainPy, $OrtSpec) +
+Remove-IncompatibleCudaPackages $MainPy
+$OrtArgs = @("pip", "install", "--python", $MainPy, "-c", $Lock, $OrtSpec) +
     @(Ensure-ReinstallArgs $MainPy "onnxruntime" "onnxruntime-gpu" "onnxruntime")
 Run "uv" $OrtArgs
 
@@ -118,6 +134,7 @@ Backup-Env $LasPy "venv_las"
 if (-not (Test-Path $LasPy)) { Run "uv" @("venv", "--python", $PythonVersion, ".venv_las") }
 # 若是从 XPU / 旧依赖切过来的已有 .venv_las，先清掉会与 triton-windows / contrib cv2 撞目录的旧包，
 # 并跨失败重跑持续校验替代模块完整性，必要时强制重装。
+Remove-IncompatibleCudaPackages $LasPy
 $LasReinstall = @(Ensure-ReinstallArgs $LasPy "pytorch-triton-xpu" "triton-windows" "triton") +
     @(Ensure-ReinstallArgs $LasPy "opencv-python-headless" "opencv-contrib-python-headless" "cv2")
 # 带上本地版本号（+cu130），否则已装的 CPU / XPU 版会被当成「版本已满足」而跳过。

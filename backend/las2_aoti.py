@@ -197,6 +197,7 @@ def aoti_package_path(
     *,
     ckpt_path: str | None = None,
     device_type: str | None = None,
+    arch: str | None = None,
 ) -> tuple[str, str]:
     """返回 ``(pt2_path, meta_json_path)``，按设备类型、补齐尺寸与权重前 8 位哈希命名。
 
@@ -207,6 +208,10 @@ def aoti_package_path(
     hp, wp = padded_shape(shape_hw)
     fp = ckpt_fingerprint(ckpt_path)
     tag = fp[1] if fp is not None else "nockpt"
+    if kind == "cuda":
+        arch = cuda_device_arch() if arch is None else arch
+        if arch:
+            tag += f"_{arch}"
     stem = os.path.join(aoti_dir(), f"{prefix}{hp}x{wp}_{tag}")
     return stem + ".pt2", stem + ".json"
 
@@ -224,7 +229,16 @@ def inspect_aoti_package(
     fp = ckpt_fingerprint(ckpt_path)
     kind = device_type or installed_device_type()
     want_format = format_tag(kind)
-    pt2_path, meta_path = aoti_package_path(shape_hw, ckpt_path=ckpt_path, device_type=kind)
+    if kind == "cuda" and not expected_device_arch:
+        expected_device_arch = cuda_device_arch()
+    pt2_path, meta_path = aoti_package_path(
+        shape_hw, ckpt_path=ckpt_path, device_type=kind, arch=expected_device_arch or "",
+    )
+    if kind == "cuda" and expected_device_arch and not os.path.isfile(pt2_path):
+        # 兼容旧的无架构后缀包，仍须按元数据逐项校验。
+        legacy = aoti_package_path(shape_hw, ckpt_path=ckpt_path, device_type=kind, arch="")
+        if os.path.isfile(legacy[0]):
+            pt2_path, meta_path = legacy
     out: dict[str, Any] = {
         "exists": False,
         "valid": False,
@@ -264,6 +278,9 @@ def inspect_aoti_package(
         except (OSError, ValueError):
             out["stale_reason"] = "corrupt_metadata"
             return out
+    if not meta:
+        out["stale_reason"] = "missing_metadata" if not os.path.isfile(meta_path) else "corrupt_metadata"
+        return out
     out["built_at"] = meta.get("built_at")
     out["build_s"] = meta.get("build_s")
     out["torch_version"] = meta.get("torch_version")
@@ -271,23 +288,25 @@ def inspect_aoti_package(
     out["mae"] = meta.get("mae")
     out["device_arch"] = meta.get("device_arch")
 
-    if meta:
-        meta_ps = meta.get("padded_shape")
-        if meta_ps is not None and list(meta_ps) != [hp, wp]:
-            out["stale_reason"] = f"shape_mismatch({meta_ps}!={[hp, wp]})"
-            return out
-        if fp is not None and meta.get("ckpt_sha256") and meta.get("ckpt_sha256") != fp[0]:
-            out["stale_reason"] = "ckpt_changed"
-            return out
-        if meta.get("format") and meta.get("format") != want_format:
-            out["stale_reason"] = f"format_mismatch({meta.get('format')}!={want_format})"
-            return out
-        if expected_torch_version and meta.get("torch_version") and meta.get("torch_version") != expected_torch_version:
-            out["stale_reason"] = f"torch_version_mismatch({meta.get('torch_version')}!={expected_torch_version})"
-            return out
-        if expected_device_arch and meta.get("device_arch") and meta.get("device_arch") != expected_device_arch:
-            out["stale_reason"] = f"device_arch_mismatch({meta.get('device_arch')}!={expected_device_arch})"
-            return out
+    if kind == "cuda" and (not expected_device_arch or not meta.get("device_arch")):
+        out["stale_reason"] = "device_arch_unknown" if not expected_device_arch else "device_arch_missing"
+        return out
+    meta_ps = meta.get("padded_shape")
+    if meta_ps is not None and meta_ps != [hp, wp]:
+        out["stale_reason"] = f"shape_mismatch({meta_ps}!={[hp, wp]})"
+        return out
+    if fp is not None and meta.get("ckpt_sha256") and meta.get("ckpt_sha256") != fp[0]:
+        out["stale_reason"] = "ckpt_changed"
+        return out
+    if meta.get("format") and meta.get("format") != want_format:
+        out["stale_reason"] = f"format_mismatch({meta.get('format')}!={want_format})"
+        return out
+    if expected_torch_version and meta.get("torch_version") and meta.get("torch_version") != expected_torch_version:
+        out["stale_reason"] = f"torch_version_mismatch({meta.get('torch_version')}!={expected_torch_version})"
+        return out
+    if expected_device_arch and meta.get("device_arch") and meta.get("device_arch") != expected_device_arch:
+        out["stale_reason"] = f"device_arch_mismatch({meta.get('device_arch')}!={expected_device_arch})"
+        return out
     out["valid"] = True
     return out
 
@@ -434,14 +453,24 @@ def aoti_toolchain_missing(device_type: str | None = None, python_exe: str | Non
         if os.environ.get("NEKO_LAS_SKIP_CUDA_TOOLKIT") == "1":
             return ["CUDA Toolkit（被 NEKO_LAS_SKIP_CUDA_TOOLKIT=1 屏蔽）"]
         py = python_exe or las2_python()
-        _kind, cuda_ver = torch_build_of(py)
+        build, cuda_ver = torch_build_of(py)
+        if build != "cuda" or not cuda_ver:
+            return [f"需要 CUDA 版 PyTorch（当前为 {build or '未检测到 CUDA'}）"]
         missing = []
+        arch = cuda_device_arch()
+        if not arch:
+            missing.append("无法确定 CUDA 设备架构")
+        elif int(arch[3:]) < 70:
+            missing.append(f"Triton 不支持 {arch}")
         if find_cuda_toolkit(cuda_ver) is None:
             major = (cuda_ver or "").split(".", 1)[0]
             missing.append(f"CUDA Toolkit {major + '.x' if major else ''}（须与 torch 的 CUDA 大版本一致）")
-        if not any(os.path.isdir(os.path.join(sp, "triton")) for sp in site_packages_of(py)):
+        if not any(os.path.isfile(os.path.join(sp, "triton", "__init__.py")) for sp in site_packages_of(py)):
             missing.append("triton-windows" if os.name == "nt" else "triton")
         if os.name == "nt":
+            from .stereo_backend import _msvc_env
+            if not shutil.which("cl") and not _msvc_env():
+                missing.append("MSVC C++ Build Tools")
             if find_clang_cl() is None:
                 missing.append("clang-cl（VS 安装器里的「适用于 Windows 的 C++ Clang 编译器」）")
         elif shutil.which("g++") is None:
@@ -542,7 +571,10 @@ def aoti_build_env(python_exe: str | None = None) -> dict[str, str]:
                 env, {"PATH": os.path.dirname(clang) + os.pathsep + env.get(path_key, "")})
             cxx = "clang-cl"
     if kind == "cuda":
-        home = find_cuda_toolkit(torch_build_of(python_exe or las2_python())[1])
+        build, version = torch_build_of(python_exe or las2_python())
+        if build != "cuda" or not version:
+            raise RuntimeError("LAS2 解释器未安装 CUDA 版 PyTorch")
+        home = find_cuda_toolkit(version)
         if home:
             merge_env_case_insensitive(env, {"CUDA_HOME": home, "CUDA_PATH": home})
         # 与运行时子进程（stereo_backend._las2_env）同一编号口径，否则多卡机器上 cuda:N 会指到另一块卡。
@@ -564,9 +596,8 @@ def aoti_build_env(python_exe: str | None = None) -> dict[str, str]:
     })
     if cxx:
         merge_env_case_insensitive(env, {"CXX": cxx})
-    parent = os.path.dirname(PROJECT_DIR)
     old_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = parent if not old_pp else parent + os.pathsep + old_pp
+    env["PYTHONPATH"] = PROJECT_DIR if not old_pp else PROJECT_DIR + os.pathsep + old_pp
     return env
 
 
@@ -611,6 +642,14 @@ def try_load_aoti_model(
 
     pt2_path = str(info["path"])
     try:
+        if os.name == "nt" and dev.type == "cuda":
+            # clang-cl 编包时链接的 OpenMP 运行库可能只在 LLVM 的 bin 中。
+            clang = find_clang_cl()
+            if clang:
+                omp = os.path.join(os.path.dirname(clang), "libomp.dll")
+                if os.path.isfile(omp):
+                    import ctypes
+                    ctypes.WinDLL(omp)
         # 直连 C++ AOTIModelPackageLoader：跳过 package.py::load_pt2 对 cl.exe 的探测，
         # 在干净运行环境（无 MSVC / 无 oneAPI）下 ~1.5 s 完成加载且无 "outdated pt2" 误报。
         # ⚠️ 第 3 参数 run_single_threaded 必须为 True：
@@ -1015,6 +1054,10 @@ def build_aoti_package(spec: dict[str, Any]) -> int:
     from .las2_model import LiteAnyStereoV2M
 
     accel = resolve_device(torch)
+    if accel.type == "cuda":
+        arch = device_arch(torch, accel)
+        if not arch or not pt2_path.endswith(f"_{arch}.pt2"):
+            raise RuntimeError(f"编包目标与实际 GPU 架构不一致：{arch}")
     dev = setup_device(torch, accel)
 
     fp = ckpt_fingerprint(ckpt_path)

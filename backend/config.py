@@ -114,7 +114,7 @@ class VmcIdleConfig:
     listen_port: int = 39539
     allowed_sender: str = "127.0.0.1"
     stale_after_ms: int = 500
-    manage_host_output: bool = True
+    manage_host_output: bool = False
     host_api_url: str = "http://127.0.0.1:48911"
     host_api_timeout_seconds: float = 3.0
     host_output_host: str = "127.0.0.1"
@@ -519,7 +519,7 @@ class VisionConfig:
     identity_reid_model_similarity: float = 0.75
     # main_llm 不另起独立模型请求：它把一次有界语义任务作为被动上下文并入
     # 当前/下一次宿主多模态对话，分类结果再通过工具回填到本地稳定 ID 缓存。
-    semantic_backend: str = "main_llm"
+    semantic_backend: str = "none"
     # 独立后端可以直接从配置面板保存 endpoint/model；API key 仍只从环境变量
     # 读取，避免把凭据混入可导出、可提交的普通 JSON/TOML 配置。
     semantic_endpoint: str | None = None
@@ -580,7 +580,7 @@ class BodyConfig:
     clip_max_frames: int = 18000
     clip_max_duration_seconds: float = 300.0
     behavior: BehaviorConfig = BehaviorConfig()
-    vmc_idle: VmcIdleConfig = VmcIdleConfig(manage_host_output=False)
+    vmc_idle: VmcIdleConfig = VmcIdleConfig()
     ardy: ArdyMotionConfig = ArdyMotionConfig()
     vrchat_osc: VrchatOscConfig = VrchatOscConfig()
     driver_log: DriverLogConfig = DriverLogConfig()
@@ -589,7 +589,7 @@ class BodyConfig:
     world_memory: WorldMemoryConfig = WorldMemoryConfig()
     world_model: WorldModelConfig = WorldModelConfig()
     navmesh: NavmeshConfig = NavmeshConfig()
-    vision: VisionConfig = VisionConfig(semantic_backend="none")
+    vision: VisionConfig = VisionConfig()
     profile: BodyProfile = BodyProfile()
     safety: SafetyConfig = SafetyConfig()
 

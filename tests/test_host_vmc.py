@@ -39,7 +39,7 @@ class FakeRequester:
 class HostVmcControllerTests(unittest.TestCase):
     def test_start_enables_target_and_stop_restores_disabled_state(self) -> None:
         requester = FakeRequester({"enabled": False, "host": "127.0.0.1", "port": 40000, "send_rate_hz": 30})
-        controller = HostVmcController(VmcIdleConfig(), requester=requester)
+        controller = HostVmcController(VmcIdleConfig(manage_host_output=True), requester=requester)
         self.assertTrue(controller.start())
         self.assertTrue(controller.snapshot()["active"])
         self.assertEqual(requester.status["port"], 39539)
@@ -53,7 +53,7 @@ class HostVmcControllerTests(unittest.TestCase):
 
     def test_matching_pre_enabled_sender_is_not_owned_or_disabled(self) -> None:
         requester = FakeRequester({"enabled": True, "host": "127.0.0.1", "port": 39539, "send_rate_hz": 60})
-        controller = HostVmcController(VmcIdleConfig(), requester=requester)
+        controller = HostVmcController(VmcIdleConfig(manage_host_output=True), requester=requester)
         self.assertTrue(controller.start())
         self.assertFalse(controller.snapshot()["changed_by_plugin"])
         self.assertTrue(controller.stop())
@@ -61,7 +61,7 @@ class HostVmcControllerTests(unittest.TestCase):
 
     def test_stop_restores_pre_enabled_different_destination(self) -> None:
         requester = FakeRequester({"enabled": True, "host": "127.0.0.1", "port": 41000, "send_rate_hz": 45})
-        controller = HostVmcController(VmcIdleConfig(), requester=requester)
+        controller = HostVmcController(VmcIdleConfig(manage_host_output=True), requester=requester)
         self.assertTrue(controller.start())
         self.assertTrue(controller.stop())
         self.assertTrue(requester.status["enabled"])
@@ -82,7 +82,7 @@ class HostVmcControllerTests(unittest.TestCase):
             "send_rate_hz": 60,
             "t_pose_generation": 41,
         })
-        controller = HostVmcController(VmcIdleConfig(), requester=requester)
+        controller = HostVmcController(VmcIdleConfig(manage_host_output=True), requester=requester)
         self.assertTrue(controller.start())
         resets: list[str] = []
         self.assertTrue(controller.calibrate_rest_pose(lambda: resets.append("reset")))
@@ -101,7 +101,7 @@ class HostVmcControllerTests(unittest.TestCase):
             "port": 39539,
             "send_rate_hz": 60,
         })
-        controller = HostVmcController(VmcIdleConfig(), requester=requester)
+        controller = HostVmcController(VmcIdleConfig(manage_host_output=True), requester=requester)
         self.assertTrue(controller.start())
         self.assertTrue(controller.calibrate_rest_pose(lambda: None))
         # 整个握手只允许一次 t_pose POST；不需要再轮询 status 等复位。
@@ -117,7 +117,7 @@ class HostVmcControllerTests(unittest.TestCase):
             "port": 39539,
             "send_rate_hz": 60,
         })
-        controller = HostVmcController(VmcIdleConfig(), requester=requester)
+        controller = HostVmcController(VmcIdleConfig(manage_host_output=True), requester=requester)
         self.assertTrue(controller.start())
 
         original = requester.__call__
@@ -141,7 +141,7 @@ class HostVmcControllerTests(unittest.TestCase):
             "port": 39539,
             "send_rate_hz": 60,
         })
-        controller = HostVmcController(VmcIdleConfig(), requester=requester)
+        controller = HostVmcController(VmcIdleConfig(manage_host_output=True), requester=requester)
         self.assertTrue(controller.start())
         stop_event = threading.Event()
         stop_event.set()

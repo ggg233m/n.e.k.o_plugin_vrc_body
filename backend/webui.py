@@ -100,6 +100,7 @@ def _canonical_config(config: BodyConfig) -> dict[str, Any]:
         "input": asdict(config.input),
         "autonomy": asdict(config.autonomy),
         "world_memory": asdict(config.world_memory),
+        "world_model": asdict(config.world_model),
         "vision": asdict(config.vision),
     }
 
@@ -137,12 +138,13 @@ class StandaloneConfigStore:
         mode: str,
         source: str,
         offline: bool,
+        runtime_config: Mapping[str, Any] | None = None,
     ) -> None:
         parsed = BodyConfig.from_mapping(config_data)
-        self._active_raw = copy.deepcopy(dict(config_data))
         self._pending_raw = copy.deepcopy(dict(config_data))
-        self._active = _canonical_config(parsed)
-        self._pending = copy.deepcopy(self._active)
+        self._initial = _canonical_config(parsed)
+        self._pending = copy.deepcopy(self._initial)
+        self._active = self._initial if runtime_config is None else _canonical_config(BodyConfig.from_mapping(runtime_config))
         self.settings_path = settings_path
         self.editable = bool(editable and settings_path is not None)
         self.mode = str(mode)
@@ -167,7 +169,7 @@ class StandaloneConfigStore:
             return {
                 "config": copy.deepcopy(self._pending),
                 "active_config": copy.deepcopy(self._active),
-                "restart_required": self._pending != self._active,
+                "restart_required": self._pending != self._initial,
                 "editable": self.editable,
                 "mode": self.mode,
                 "source": self.source,

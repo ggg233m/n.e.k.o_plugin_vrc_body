@@ -102,7 +102,7 @@ URL fragment 中，不会作为 HTTP 请求参数发送；页面只把它保存�
 - 手动读取最新一张带框画面，不自动轮询图片；
 - 启停视觉、启停身体输出、手动授权、停止和提交带 selector/constraints 的目标；
 - 配置模型路径、采集窗口、推理间隔、VLM endpoint/model、OSC 和授权时长；
-- 世界模型页提供 `/navmesh` 实时建图/导航、`/navmesh/memory` 记忆管理、`/worldmodel/navmesh/coverage` 覆盖页入口；
+- 世界模型页提供 `/navmesh` 实时建图/导航、`/navmesh/memory` 记忆管理、`/coverage` 覆盖页入口；
   `/navmesh` 页面还提供 LAS2 的“重新拉起 LAS2”“编译加速包”按钮与“语义 3D (VLM)”开关。
 
 配置面板只在点击保存时原子写一次 `backend.settings.json`，不会写视觉帧、候选或

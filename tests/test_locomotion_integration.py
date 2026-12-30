@@ -91,8 +91,8 @@ def sim(tmp_path, monkeypatch):
     return SimpleNamespace(svc=svc, nav=nav, tick=tick, turns=turns, clock=clock)
 
 
-@pytest.mark.parametrize("soft", [False, True])
-def test_cancel_wakes_navigation_start_before_osc(sim, soft):
+@pytest.mark.parametrize("action", ["cancel", "soft", "goto", "explore", "respawn", "stop", "external_stop"])
+def test_cancel_wakes_navigation_start_before_osc(sim, action):
     """预热持有发令锁，取消必须先打断等待，旧目标不能发出第一步。"""
     svc, nav = sim.svc, sim.nav
     started = threading.Event()
@@ -105,13 +105,26 @@ def test_cancel_wakes_navigation_start_before_osc(sim, soft):
     with ThreadPoolExecutor(max_workers=2) as pool:
         tick = pool.submit(sim.tick, 100.)
         assert started.wait(timeout=1.)
-        cancel = pool.submit(nav.cancel, soft=soft)
-        assert cancel.result(timeout=0.5)["ok"]
+        interrupt = {
+            "cancel": nav.cancel, "soft": lambda: nav.cancel(soft=True),
+            "goto": lambda: nav.goto(1.0, 0.0), "explore": nav.explore,
+            "respawn": lambda: nav._on_respawn_landed(100.),
+            "stop": nav.stop, "external_stop": svc.stop_movement,
+        }[action]
+        result = pool.submit(interrupt).result(timeout=0.5)
+        if action in ("cancel", "soft", "goto", "explore"):
+            assert result["ok"]
         tick.result(timeout=0.5)
     assert not nav._errors
-    assert nav._follow_goal is None and svc._locomotion_prewarm is None
+    assert svc._locomotion_prewarm is None
+    if action in ("cancel", "soft", "goto", "explore"):
+        assert nav._follow_goal is None
     assert all(axes == (0., 0.) for axes in svc.osc.log)
 
+    if action == "stop":
+        assert nav.motion_safety_snapshot()["stop_reason"] == "not_running"
+    if action in ("stop", "respawn", "external_stop"):
+        return
     # 取消信号只针对上一目标，下一次启动仍能正常前进。
     svc.ardy = None
     assert nav.follow_player(target="Alice")["ok"]
@@ -773,3 +786,95 @@ def test_real_near_obstacle_turn_not_vetoed_for_entire_sequence():
         timestamps.append(t)
     assert len(outputs) == 21
     assert not any(outputs), (timestamps[0], timestamps[-1], sum(outputs), round(math.degrees(angles[-1]-angles[0]), 1))
+
+@pytest.mark.parametrize("kind", ["route", "landmark"])
+def test_idle_alignment_releases_nav_lock_before_turn(sim, kind):
+    """模拟速度线程持锁读安全快照；锁反序时用超时退出，避免挂死测试进程。"""
+    svc, nav = sim.svc, sim.nav
+    nav.session.cancel()
+    nav._last_step = {"state": "arrived"}
+    if kind == "route":
+        nav._route_look_at = {"xy_world": (0., 2.)}
+    else:
+        nav._active_landmark = {"state": "approaching", "entity_xy_world": (0., 2.), "label": "门"}
+    held, turning = threading.Event(), threading.Event()
+
+    def safety():
+        with svc._vel_drive_lock:
+            held.set()
+            assert turning.wait(1)
+            nav.motion_safety_snapshot()
+
+    def turn(deg):
+        turning.set()
+        assert svc._vel_drive_lock.acquire(timeout=1)
+        svc._vel_drive_lock.release()
+
+    nav._send_turn = turn
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        check = pool.submit(safety)
+        assert held.wait(1)
+        sim.tick(100.)
+        check.result(timeout=1)
+    assert nav._last_step["state"] == "align_" + kind
+
+
+@pytest.mark.parametrize("terminal", ["confirm_goal_arrived", "abort_goal_unconfirmed", "report_turn_no_progress"])
+def test_terminal_invalidates_plan_once_and_serializes_replacement(sim, terminal):
+    nav = sim.nav
+    goal, version = nav._nav_goal_id, nav._avoid_reset_gen
+    callback = getattr(nav, terminal)
+    args = (goal, "timeout") if terminal == "abort_goal_unconfirmed" else (goal,)
+    entered, release = threading.Event(), threading.Event()
+    emit = nav._emit_nav_event
+
+    def paused_emit(*a, **kw):
+        entered.set()
+        assert release.wait(2)
+        return emit(*a, **kw)
+
+    nav._emit_nav_event = paused_emit
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        completion = pool.submit(callback, *args)
+        assert entered.wait(1)
+        assert nav._avoid_reset_gen == version + 1
+        replacement = pool.submit(nav.goto, 1., 0.)
+        try:
+            assert nav._cancel_pending.wait(1)
+            assert not replacement.done()
+        finally:
+            release.set()
+        assert completion.result(timeout=1)
+        assert replacement.result(timeout=1)["ok"]
+    assert not callback(*args)
+    assert nav._avoid_reset_gen == version + 2
+    assert nav._nav_goal_id > goal
+    nav._send_move = lambda *_: pytest.fail("已失效的旧计划仍发步")
+    assert not nav._send_safe_forward(0.5, planned=SimpleNamespace(goal_id=goal))
+
+def test_stop_after_navigation_prewarm_before_osc(sim):
+    svc = sim.svc
+    svc._ardy_vel_drive_enabled = False
+    svc._should_anticipate_locomotion_start = lambda *_: True
+    svc._anticipate_locomotion_start = lambda *a, **kw: True
+
+    def stop_before_send():
+        svc.stop_movement()
+        return False, None, None
+
+    svc._navmesh_safety_check = stop_before_send
+    assert not svc.set_locomotion(0.5, 0., 200, navigation=True)[0]
+    assert svc.osc.log and all(axes == (0., 0.) for axes in svc.osc.log)
+
+def test_http_turn_address_stays_on_request_thread(sim):
+    svc = sim.svc
+    barrier = threading.Barrier(2)
+
+    def request(address):
+        svc._http_client_addr = address
+        barrier.wait(timeout=2)
+        return svc._http_client_addr
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert list(workers.map(request, ["a", "b"])) == ["a", "b"]
+    assert svc._http_client_addr is None

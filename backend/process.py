@@ -6,6 +6,7 @@ import argparse
 import base64
 import copy
 import json
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 import math
@@ -228,12 +229,15 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         return
 
     def _authorized(self) -> bool:
-        if self.headers.get("X-Neko-Backend-Token") == self.server.token:
+        def matches(value: str | None) -> bool:
+            return value is not None and hmac.compare_digest(value.encode(), self.server.token.encode())
+
+        if matches(self.headers.get("X-Neko-Backend-Token")):
             return True
         # <img> / EventSource 无法附加自定义 header；仅对回环只读流允许查询参数令牌，
         # 控制类 API 仍必须使用 header，避免扩大写操作认证面。
         if urlsplit(self.path).path in {"/vision/mjpeg", "/events/stream"}:
-            return parse_qs(urlsplit(self.path).query).get("token", [None])[0] == self.server.token
+            return matches(parse_qs(urlsplit(self.path).query).get("token", [None])[0])
         return False
 
     def _mjpeg(self) -> None:
@@ -287,6 +291,13 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         try:
             snap = bb.snapshot()
             snap_cursor = int(snap.get("cursor") or 0)
+            # 首次订阅从快照之后开始。跨进程重连从新黑板头部补读，不能沿用旧游标。
+            previous = self.headers.get("X-Neko-Instance-ID")
+            if (previous and previous != self.server.instance_id) or cursor > snap_cursor:
+                cursor = 0
+            elif not previous and cursor == 0:
+                cursor = snap_cursor
+            snap = {**snap, "instance_id": self.server.instance_id, "resume_cursor": cursor}
             init_line = (
                 f"id: {snap_cursor}\n"
                 f"event: snapshot\n"
@@ -294,8 +305,6 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             ).encode("utf-8")
             self.wfile.write(init_line)
             self.wfile.flush()
-            if cursor == 0:
-                cursor = snap_cursor
 
             while not self.server.shutting_down.is_set():
                 events, latest_cursor, closed = bb.poll_events(
@@ -400,7 +409,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             self._sse()
             return
         if path == "/blackboard":
-            self._json(200, self.server.service.blackboard_snapshot())
+            self._json(200, {**self.server.service.blackboard_snapshot(), "instance_id": self.server.instance_id})
             return
         if path == "/executive/status":
             self._json(200, self.server.service.executive_status())
@@ -543,7 +552,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             self._json(200, self.server.config_store.snapshot())
             return
         if path in {"/snapshot", "/state"}:
-            self._json(200, self.server.service.snapshot())
+            self._json(200, {**self.server.service.snapshot(), "instance_id": self.server.instance_id})
             return
         if path == "/awareness":
             self._json(200, self.server.service.awareness())
@@ -567,14 +576,12 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                     return int(query.get(name, [default])[0])
                 except (TypeError, ValueError, OverflowError):
                     return default
-            self._json(
-                200,
-                self.server.service.world_delta(
-                    query_int("after_revision", 0),
-                    wait_ms=query_int("wait_ms", 250),
-                    limit=query_int("limit", 16),
-                ),
+            delta = self.server.service.world_delta(
+                query_int("after_revision", 0),
+                wait_ms=query_int("wait_ms", 250),
+                limit=query_int("limit", 16),
             )
+            self._json(200, {**delta, "instance_id": self.server.instance_id})
             return
         if path == "/vision/frame":
             frame_query = parse_qs(urlsplit(self.path).query)
@@ -604,8 +611,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return
         started_at = time.perf_counter()
         # 请求期间记录客户端地址，供 turn 账本归因到具体连接。
-        # 放 finally 里清掉：ThreadingHTTPServer 每请求一线程，串扰窗口极小，
-        # 但导航器路径读到陈旧地址会污染账本，宁可清。
+        # 地址按线程隔离，finally 清理，避免长连接上的下一次请求沿用旧值。
         self.server.service._http_client_addr = "%s:%s" % self.client_address[:2]
         # 停机请求只在这里登记，等响应写完之后才动手：request_stop() 会主动掐断
         # 所有在途连接，先关的话正在回话的这一条也一起断，客户端只会看到
@@ -940,6 +946,7 @@ class BackendHttpServer(ThreadingHTTPServer):
         config_store: StandaloneConfigStore,
     ) -> None:
         super().__init__(address, BackendRequestHandler)
+        self.instance_id = secrets.token_hex(16)
         self.token = token
         self.service = service
         self.config_store = config_store
@@ -1109,6 +1116,8 @@ def main(*, standalone: bool = False) -> int:
                 and args.config_file is None
             )
         )
+        # 离线覆盖只作用于运行时，控制台读写的仍是实机配置。
+        settings_data = config_data
         if offline:
             config_data = copy.deepcopy(config_data)
             for section in ("vmc_idle", "vrchat_osc", "driver_log"):
@@ -1118,7 +1127,8 @@ def main(*, standalone: bool = False) -> int:
             config_data.setdefault("vision", {})["source"] = "none"
         token = str(args.token or secrets.token_urlsafe(24))
         config_store = StandaloneConfigStore(
-            config_data,
+            settings_data,
+            runtime_config=config_data,
             settings_path=settings_path,
             editable=bool(args.standalone),
             mode="standalone" if args.standalone else "managed",

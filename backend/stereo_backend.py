@@ -369,9 +369,8 @@ def _las2_env() -> dict[str, str]:
     os.makedirs(tmp_dir, exist_ok=True)
     merge_env_case_insensitive(env, {"TMP": tmp_dir, "TEMP": tmp_dir})
     # 子进程要从仓库根 import `backend.stereo_worker`，cwd 已经是仓库根；再加一份保险。
-    parent = os.path.dirname(PROJECT_DIR)
     old = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = parent if not old else parent + os.pathsep + old
+    env["PYTHONPATH"] = PROJECT_DIR if not old else PROJECT_DIR + os.pathsep + old
     # MSVC cl：inductor 找不到编译器就退回 eager（慢一倍，但结果相同）。找到就按大小写无关并进 PATH。
     msvc = _msvc_env()
     if msvc:
@@ -769,7 +768,7 @@ class _LAS2Adapter:
         """包一层 torch.compile；已知这台机器编不了（如 Windows CUDA 没装 Triton）就直接走 eager。"""
         import torch
         model = self._model
-        blocker = compile_blocker(self._accel)
+        blocker = compile_blocker(self._accel, torch)
         if blocker is not None:
             self.compile_error = f"compile skipped: {blocker}"[:300]
             return

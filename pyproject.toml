@@ -30,6 +30,9 @@ dependencies = [
     "setuptools>=80.10.2,<82; sys_platform == 'win32'",
 ]
 
+[dependency-groups]
+dev = ["tomli-w>=1,<2"]
+
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
 # 默认 pytest 只跑插件/后端主线测试（tests/）。

@@ -235,7 +235,7 @@ class BackendClient(_SdkClient):
         process = self.process
         self.process = None
         if process is None:
-            self._close_fast_connection()
+            super().stop()
             return
         try:
             if process.poll() is None:

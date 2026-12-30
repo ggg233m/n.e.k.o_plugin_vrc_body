@@ -74,11 +74,11 @@ def _read_response(stream: socket.socket) -> tuple[str, dict[str, str], bytes]:
     return status, headers, body[:length]
 
 
-def _request(port: int, method: str, path: str, *, token: str = TOKEN) -> tuple[int, dict]:
+def _request(port: int, method: str, path: str, *, token: str = TOKEN, payload: dict | None = None) -> tuple[int, dict]:
     request = Request(
         f"http://127.0.0.1:{port}{path}",
         method=method,
-        data=b"{}" if method == "POST" else None,
+        data=json.dumps(payload or {}).encode() if method == "POST" else None,
         headers={
             "Content-Type": "application/json",
             "X-Neko-Backend-Token": token,
@@ -249,6 +249,16 @@ class StandaloneProjectTests(unittest.TestCase):
                 self.assertEqual(cfg["vision"]["local_backend"], "none")
                 self.assertEqual(cfg["vision"]["semantic_backend"], "main_llm")
                 self.assertFalse(cfg["vision"]["enabled"])
+                self.assertFalse(snapshot["restart_required"])
+                self.assertTrue(snapshot["config"]["vision"]["enabled"])
+                self.assertFalse(cfg["vrchat_osc"]["enabled"])
+                _request(backend.port, "POST", "/config", payload={
+                    "config": {"world_model": {"enabled": True, "persist": False}},
+                })
+                saved = json.loads(settings.read_text(encoding="utf-8"))["config"]
+                self.assertTrue(saved["vision"]["enabled"])
+                self.assertTrue(saved["vrchat_osc"]["enabled"])
+                self.assertEqual(saved["world_model"], {"enabled": True, "persist": False})
                 self.assertEqual(cfg["anyadance"]["port"], 40321)
                 _, snapshot = _request(backend.port, "GET", "/snapshot")
                 self.assertEqual(snapshot["body"]["runtime_config"]["anyadance_target"], "127.0.0.1:40321")

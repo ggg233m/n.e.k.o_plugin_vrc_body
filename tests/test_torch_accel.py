@@ -313,12 +313,13 @@ class AotiPerDeviceTest(unittest.TestCase):
     def test_package_from_another_torch_is_not_reported_ready(self) -> None:
         # cu126 / cu130 的包同名：换过 torch 后 worker 会拒绝旧包，状态和「已就绪」判断必须跟它一致。
         with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td), \
+                mock.patch.object(las2_aoti, "cuda_device_arch", return_value="sm_86"), \
                 mock.patch.dict(las2_aoti._BUILD_STATE, {"state": "idle", "python_exe": None}):
             ckpt = Path(td) / "w.pth"
             ckpt.write_bytes(b"w")
             pt2, meta = las2_aoti.aoti_package_path((64, 64), ckpt_path=str(ckpt))
             Path(pt2).write_bytes(b"pt2")
-            Path(meta).write_text('{"torch_version": "2.14.1+cu126"}', encoding="utf-8")
+            Path(meta).write_text('{"torch_version": "2.14.1+cu126", "device_arch": "sm_86"}', encoding="utf-8")
             for installed, ready in (("2.14.1+cu130", False), ("2.14.1+cu126", True), (None, True)):
                 with self.subTest(installed=installed), \
                         mock.patch.object(las2_aoti, "torch_version_of", return_value=installed):
@@ -332,7 +333,7 @@ class AotiPerDeviceTest(unittest.TestCase):
                 mock.patch.object(las2_aoti, "_BUILD_THREAD", None):
             ckpt = Path(td) / "w.pth"
             ckpt.write_bytes(b"w")
-            pt2, meta = las2_aoti.aoti_package_path((64, 64), ckpt_path=str(ckpt))
+            pt2, meta = las2_aoti.aoti_package_path((64, 64), ckpt_path=str(ckpt), arch="")
             Path(pt2).write_bytes(b"pt2")
             Path(meta).write_text(
                 '{"format": "aoti_cuda_v1", "torch_version": "2.14.1+cu130", "device_arch": "sm_86"}',
@@ -385,6 +386,51 @@ class AotiPerDeviceTest(unittest.TestCase):
             with env(NEKO_LAS_DEVICE="xpu", CUDA_DEVICE_ORDER=None, CUDA_VISIBLE_DEVICES=None):
                 self.assertIsNone(torch_accel.cuda_device_arch())
 
+    def test_probe_failure_can_recover(self):
+        with mock.patch.object(torch_accel, "_CUDA_CAPS_PROBED", False), \
+                mock.patch.object(torch_accel, "_CUDA_CAPS_CACHE", ()), \
+                mock.patch.object(torch_accel.shutil, "which", return_value="nvidia-smi"), \
+                mock.patch.object(torch_accel, "nvidia_present", return_value=True), \
+                mock.patch.object(subprocess, "run", side_effect=[
+                    OSError("暂不可用"), subprocess.CompletedProcess([], 0, stdout="8.9\n"),
+                ]) as probe:
+            self.assertEqual(torch_accel._probe_cuda_caps(), ())
+            self.assertEqual(torch_accel._probe_cuda_caps(), ("sm_89",))
+            self.assertEqual(torch_accel._probe_cuda_caps(), ("sm_89",))
+            self.assertEqual(probe.call_count, 2)
+
+    def test_cuda_package_requires_arch_and_uses_separate_paths(self):
+        with tempfile.TemporaryDirectory() as td, env(NEKO_LAS_AOTI_DIR=td):
+            ckpt = Path(td) / "w.pth"
+            ckpt.write_bytes(b"w")
+            args = dict(device_type="cuda", ckpt_path=str(ckpt))
+            paths = [las2_aoti.aoti_package_path((64, 64), arch=a, **args) for a in ("sm_86", "sm_89")]
+            self.assertNotEqual(paths[0], paths[1])
+            package, meta = paths[0]
+            Path(package).write_bytes(b"pt2")
+            for payload in (None, '{"format":"aoti_cuda_v1","device_arch":""}'):
+                if payload:
+                    Path(meta).write_text(payload, encoding="utf-8")
+                result = las2_aoti.inspect_aoti_package((64, 64), expected_device_arch="sm_86", **args)
+                self.assertFalse(result["valid"])
+
+    def test_cuda_checks_python_build_and_real_triton_files(self):
+        with env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_SKIP_CUDA_TOOLKIT=None), \
+                mock.patch.object(las2_aoti, "torch_build_of", return_value=("xpu", "20260100")), \
+                mock.patch.object(las2_aoti, "find_cuda_toolkit") as toolkit:
+            self.assertIn("PyTorch", las2_aoti.aoti_toolchain_missing("cuda")[0])
+            with self.assertRaisesRegex(RuntimeError, "CUDA"):
+                las2_aoti.aoti_build_env()
+            toolkit.assert_not_called()
+        with env(NEKO_LAS_PYTHON="python", NEKO_LAS_COMPILE="1"), \
+                mock.patch.object(torch_accel.shutil, "which", return_value=sys.executable), \
+                mock.patch.object(torch_accel, "cuda_device_arch", return_value="sm_86") as arch, \
+                mock.patch("importlib.util.find_spec", return_value=types.SimpleNamespace(origin=None)):
+            self.assertEqual(torch_accel.las2_python(), sys.executable)
+            self.assertIn("triton_missing", torch_accel.compile_blocker(AccelDevice("cuda")))
+            arch.return_value = "sm_61"
+            self.assertIn("unsupported_arch", torch_accel.compile_blocker(AccelDevice("cuda")))
+
     def test_probe_cuda_caps_preserves_index_for_unparseable_lines(self) -> None:
         import subprocess as _sp
         fake = _sp.CompletedProcess(args=[], returncode=0, stdout="[N/A]\n8.9\n", stderr="")
@@ -422,7 +468,8 @@ class AotiPerDeviceTest(unittest.TestCase):
         self.assertEqual(child["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
 
 
-    def test_build_env_uses_same_device_numbering_as_runtime(self) -> None:
+    @mock.patch.object(las2_aoti, "torch_build_of", return_value=("cuda", "13.0"))
+    def test_build_env_uses_same_device_numbering_as_runtime(self, _build) -> None:
         with tempfile.TemporaryDirectory() as td:
             with env(NEKO_LAS_DEVICE="cuda", NEKO_LAS_AOTI_DIR=td, CUDA_DEVICE_ORDER=None):
                 self.assertEqual(las2_aoti.aoti_build_env()["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
@@ -607,6 +654,19 @@ class OrtPreloadTest(unittest.TestCase):
                 text = self._cuda_error(error, f"Failed to load {folder}cudnn64_9.dll: Could not find module")
                 self.assertIn("Failed to load cudnn64_9.dll: Could not find module", text)
                 self.assertIn("RuntimeError", text)
+
+    def test_path_redaction_stops_at_dll_before_cuda_label(self):
+        raw = r"C:\Program Files\NVIDIA\cudnn64_9.dll missing CUDA/cuDNN"
+        self.assertEqual(local_perception._DLL_DIR_RE.sub("", raw), "cudnn64_9.dll missing CUDA/cuDNN")
+
+    def test_detector_selfcheck_runs_openvino_fallback(self):
+        from neko_anyadance_body.backend import gpu_selfcheck
+        detector = mock.Mock(_infer=None)
+        detector.status.return_value = {"runtime": "openvino", "available": True}
+        with mock.patch.object(local_perception, "OpenVinoLocalDetector", return_value=detector), \
+                mock.patch.object(local_perception, "preload_inference_runtime", return_value={}):
+            self.assertFalse(gpu_selfcheck.check_detector())
+        self.assertEqual(detector._run_openvino.call_count, 20)
 
     def test_old_onnxruntime_without_preload_is_fine(self) -> None:
         with mock.patch.dict(local_perception._ORT_CUDA_DLLS, clear=True), \

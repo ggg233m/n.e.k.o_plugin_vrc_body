@@ -360,7 +360,7 @@ class VmcIdleRelayTests(unittest.TestCase):
     def test_host_output_restart_requires_authoritative_rest_pose(self) -> None:
         """宿主暂停后不得用恢复时的动画姿势重新自锁腕部与手指零点。"""
         current = [10.0]
-        relay = VmcIdleRelay(VmcIdleConfig(), BodyProfile(), clock=lambda: current[0])
+        relay = VmcIdleRelay(VmcIdleConfig(manage_host_output=True), BodyProfile(), clock=lambda: current[0])
         relay.reset_calibration(reason="host_t_pose")
         relay.ingest_messages(_complete_frame_messages(), now=current[0])
         self.assertIsNotNone(relay.latest_frame())
@@ -555,7 +555,7 @@ class CalibrationWorkerThrottleTests(unittest.TestCase):
             self._vmc_calibration_thread = None
             self._vmc_calibration_stop = None
             self.config = SimpleNamespace(
-                vmc_idle=VmcIdleConfig(),
+                vmc_idle=VmcIdleConfig(manage_host_output=True),
                 host_api_timeout_seconds=0.1,
             )
             self.window_seconds = window_seconds

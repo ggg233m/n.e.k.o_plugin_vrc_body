@@ -90,7 +90,7 @@ _ORT_CUDA_DLLS: dict[str, Any] = {}
 
 
 # Windows 路径的目录部分（可含空格），以及 POSIX 的绝对目录；网址不动。
-_DLL_DIR_RE = re.compile(r"""(?<![A-Za-z])[A-Za-z]:[\\/](?:[^\\/:*?"'<>|]+[\\/])*|(?<![\w.:/])/(?:[^\s/:"']+/)+""")
+_DLL_DIR_RE = re.compile(r"""(?<![A-Za-z])[A-Za-z]:[\\/](?:(?:(?!\.[dD][lL][lL]\b)[^\\/:*?"'<>|])+[\\/])*|(?<![\w.:/])/(?:[^\s/:"']+/)+""")
 
 
 def preload_cuda_dlls(ort: Any) -> str | None:
