@@ -552,6 +552,45 @@ class ExecutiveTests(unittest.TestCase):
         finally:
             ex.stop()
 
+    def test_idle_patrol_skips_active_navmesh_and_llm_error_before_move_never_cancels(self) -> None:
+        """回归实机 explore_01（19.88 s）：
+        1) navmesh 正在执行外部/手动 explore/goto 或 find/follow 时，闲时巡游不得抢跑启动；
+        2) 行动大脑在第 1 步 LLM 报错（如 http_401）且本目标从未下发过导航时，绝不能调 navmesh_cancel 误杀外部导航。"""
+        bb = BodyBlackboard()
+        svc = _FakeNavService()
+        err_seen = threading.Event()
+
+        def _llm_401(*_args):
+            err_seen.set()
+            raise RuntimeError("http_401")
+
+        ex = EmbodiedExecutive(
+            svc,
+            bb,
+            settings=ExecutiveSettings(idle_patrol_enabled=True, idle_patrol_interval_s=0.1),
+            llm_caller=_llm_401,
+        )
+        try:
+            ex._next_idle_mono = 0.0
+            ex._llm_backoff_until = 0.0
+            svc.mode = "explore"
+            self.assertFalse(ex._should_start_idle_patrol())
+            svc.mode = "goto"
+            self.assertFalse(ex._should_start_idle_patrol())
+            svc.mode = "idle"
+            self.assertTrue(ex._should_start_idle_patrol())
+
+            # 模拟外部已启动 explore，同时 executive 收到目标但在第 1 步 LLM 即失败
+            svc.mode = "explore"
+            ex.submit_goal("逛逛", source="idle_patrol", max_steps=2)
+            self.assertTrue(err_seen.wait(timeout=3.0))
+            time.sleep(0.15)
+            self.assertEqual(svc.cancel_count, 0)
+            self.assertEqual(svc.stop_count, 0)
+            self.assertEqual(svc.mode, "explore")
+        finally:
+            ex.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

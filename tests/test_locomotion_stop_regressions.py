@@ -1817,6 +1817,214 @@ def test_stale_stop_idle_never_overwrites_resumed_walk_or_triggers_reset():
     assert "cruise_speed_cap" not in dec_dip.reasons
 
 
+def test_live_1231_start_decel_stop_freeze_replan_gate_and_tight_goal_lateral_clamp():
+    """回归实机 goto_01 / explore_01（2026-12-31）：
+    1) build_chase_waypoints_local 起步 0.65 s 柔和斜坡消除首步猛蹲冲刺，终点减速 a_brake=0.72 提前收速；
+    2) WALK_STYLE_STAGE_PROMPTS 到达提示词不再包含 'glancing gently around' 且 8 条风格保持互异；
+    3) goal_approach_active 在近障/贴墙时严格归零侧移，杜绝把角色侧推撞上障碍物；
+    4) 已停稳的 goal_approach 到点后提前预取普通快速待机（~0.85 s），不触发耗时 ~1.9 s 的 joint_targets；
+    5) explore 顺直走廊常规 path_id 递增不腰斩当前巡航段，真弯道改道仍立即抢占。"""
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        MotionContext,
+        WALK_STYLE_STAGE_PROMPTS,
+        build_chase_waypoints_local,
+    )
+    from neko_anyadance_body.backend.locomotion import (
+        ArdyMotionSample,
+        LocomotionController,
+        MotionFeedbackSample,
+        NavLocomotionSnapshot,
+        SchedulerHeadingSample,
+    )
+
+    # 1) 温和起步斜坡 + 提前减速
+    ws_stride = 0.8314 * 0.755
+    wps_start, reaches_s, _, _, _ = build_chase_waypoints_local(
+        {
+            "path_id": 1,
+            "points_local": ((0.0, 0.0), (1.0, 0.0), (2.5, 0.0), (4.0, 0.0)),
+            "remaining_m": 4.0,
+            "reaches_goal": False,
+            "cruise_speed_mps": 1.15,
+        },
+        stride_scale=ws_stride,
+        cur_speed_mps=0.0,
+        is_starting=True,
+    )
+    assert reaches_s is False
+    d0_world = math.hypot(wps_start[0]["forward"], wps_start[0]["right"]) * ws_stride
+    assert 0.10 <= d0_world <= 0.22  # 旧 0.36 s 斜坡约 0.27 m 导致首步深蹲冲刺
+
+    wps_ga, reaches_ga, _, _, _ = build_chase_waypoints_local(
+        {
+            "path_id": 2,
+            "points_local": ((0.0, 0.0), (0.4, 0.0), (0.8, 0.0), (1.15, 0.0)),
+            "remaining_m": 1.15,
+            "reaches_goal": True,
+            "cruise_speed_mps": 1.15,
+        },
+        stride_scale=ws_stride,
+        cur_speed_mps=1.04,
+        is_starting=False,
+    )
+    assert reaches_ga is True
+    # 0.40 s -> 0.80 s 的位移应已低于满速巡航（0.40 * 1.04 = 0.416 m），证明从 >0.8 m 起就在收速
+    assert len(wps_ga) >= 3
+    d_first = wps_ga[0]["forward"] * ws_stride
+    d_second = (wps_ga[1]["forward"] - wps_ga[0]["forward"]) * ws_stride
+    assert d_second < d_first
+
+    # 2) 到达提示词去掉 "glancing gently around" 且 8 条仍互不重复
+    ga_prompts = [m["goal_approach"] for m in WALK_STYLE_STAGE_PROMPTS.values()]
+    assert len(set(ga_prompts)) == 8
+    assert all("glancing" not in p.lower() for p in ga_prompts)
+
+    # 3) 贴墙/贴障 goal_approach 严禁透传侧移
+    ctrl = LocomotionController(mode="unified")
+    snap_tight = NavLocomotionSnapshot(
+        snapshot_at_s=50.0, valid_until_s=50.5, running=True, goal_id=19, goal_kind="explore",
+        mode="explore", state="following", remaining_path_m=0.95, direct_goal_dist_m=0.95,
+        desired_forward_axis=0.25, desired_speed_mps=0.80, lookahead_err_rad=0.0,
+        clearance_m=(1.35, 0.65, 2.20), translation_allowed=True, pose_xy_m=(0.0, 0.0),
+        pose_theta_rad=0.0, pose_at_s=50.0, pose_stale=False, stereo_stale=False,
+        grounded=True, path_waypoints_usable=True,
+    )
+    dec_tight = ctrl.step(
+        snap_tight,
+        ArdyMotionSample(
+            active=True, regime="walking", v_fwd_mps=0.60, v_right_mps=-0.30,
+            path_chase_active=True, goal_approach_active=True, chunk_goal_id=19,
+        ),
+        MotionFeedbackSample(available=True, horizontal_speed_mps=0.55, grounded=True),
+        SchedulerHeadingSample(available=True),
+        now_s=50.0,
+    )
+    assert dec_tight.approved_v_right_mps == pytest.approx(0.0, abs=1e-6)
+    assert dec_tight.axis_horizontal == pytest.approx(0.0, abs=1e-6)
+
+    # 4) & 5) Bridge 回归：顺直 path_id 刷新不抢占、真弯道立刻抢占、停稳 goal_approach 提前预取且不发 joint_targets
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    walk_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.96, 0.05 * i] for i in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    settled_ga_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.96, 0.04 * min(i, 12)] for i in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+
+    class _Client:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, object]] = []
+            self.pose_next = walk_pose
+
+        def health(self, timeout_s=None):
+            return {
+                "ready": True,
+                "pcvr_supported": True,
+                "pcvr_path_waypoints": True,
+                "pcvr_joint_targets": True,
+                "pcvr_root_y": True,
+            }
+
+        def step(self, payload, timeout_s=None):
+            self.payloads.append(dict(payload))
+            return {
+                "ok": True, "seq": len(self.payloads), "fps": 20.0, "frames": 40,
+                "generation_ms": 120.0, "branch_frame": payload.get("branch_frame"),
+                "pose": self.pose_next,
+            }
+
+    now = [200.0]
+    ctx = [
+        MotionContext(
+            v_fwd_mps=1.05, nav_mode="walking", navigation=True,
+            path_target={
+                "goal_id": 77, "path_id": 10,
+                "points_local": ((0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.5, 0.0)),
+                "remaining_m": 3.5, "reaches_goal": False, "cruise_speed_mps": 1.1,
+            },
+        )
+    ]
+    cli = _Client()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.90),
+        BodyProfile(), SafetyConfig(),
+        client=cli,  # type: ignore[arg-type]
+        context_provider=lambda: ctx[0],
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    assert len(cli.payloads) == 1
+
+    # 0.35 s 后 explore 建图刷新递增 path_id=11 但仍在顺直走廊内（偏角 ~6°）-> 不得腰斩重生成
+    now[0] += 0.35
+    ctx[0] = MotionContext(
+        v_fwd_mps=1.05, nav_mode="walking", navigation=True,
+        path_target={
+            "goal_id": 77, "path_id": 11,
+            "points_local": ((0.0, 0.0), (0.8, -0.07), (1.6, -0.16), (3.2, -0.28)),
+            "remaining_m": 3.2, "reaches_goal": False, "cruise_speed_mps": 1.1,
+        },
+    )
+    assert bridge.step_once_for_test() is False
+    assert len(cli.payloads) == 1
+
+    # 前方出现实质左弯（0.8 m 偏角 >25°）且 path_id=12 -> 立即抢占改道
+    now[0] += 0.10
+    ctx[0] = MotionContext(
+        v_fwd_mps=1.05, nav_mode="walking", navigation=True,
+        path_target={
+            "goal_id": 77, "path_id": 12,
+            "points_local": ((0.0, 0.0), (0.7, -0.45), (1.2, -1.15), (1.8, -1.95)),
+            "remaining_m": 2.8, "reaches_goal": False, "cruise_speed_mps": 1.1,
+        },
+    )
+    assert bridge.step_once_for_test() is True
+    assert len(cli.payloads) >= 2
+    assert bridge._next_chunk is not None or (bridge._current_chunk is not None and bridge._current_chunk.path_id == 12)
+
+    # 已停稳的 goal_approach 到点切回 idle：剩 0.80 s 就提前预取快速待机，且绝不发耗时 joint_targets
+    cli.pose_next = settled_ga_pose
+    now[0] += 0.10
+    ctx[0] = MotionContext(
+        v_fwd_mps=1.0, nav_mode="walking", navigation=True,
+        path_target={
+            "goal_id": 77, "path_id": 13,
+            "points_local": ((0.0, 0.0), (0.5, 0.0), (1.0, 0.0)),
+            "goal_xy_m": (5.0, 0.0), "remaining_m": 1.0, "reaches_goal": True, "cruise_speed_mps": 1.0,
+        },
+    )
+    assert bridge.step_once_for_test() is True
+    now[0] += 0.20
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is not None and bridge._current_chunk.goal_approach is True
+    # 走到第 1.15 s（已停稳，剩 0.80 s > 旧 0.45 s）并到点软停
+    idle_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.96, 0.0] for _ in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    cli.pose_next = idle_pose
+    now[0] = bridge._current_chunk.started_at + 1.15
+    assert bridge.latest_frame() is not None
+    bridge.notify_locomotion_stopped(clear_style=True, axes_zeroed=True)
+    ctx[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", navigation=False)
+    assert bridge.step_once_for_test() is True
+    last_p = cli.payloads[-1]
+    assert last_p["constraint_mode"] == "free"
+    assert "joint_targets" not in last_p
+
+
+
 
 
 

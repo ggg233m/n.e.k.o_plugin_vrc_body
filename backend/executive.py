@@ -1176,10 +1176,25 @@ class EmbodiedExecutive:
                 return False
         if self.blackboard.is_conversation_busy():
             return False
-        # 必须 NavMesh 实际在运行且已定位才启动闲时自主巡游，避免未开建图时反复空跑报 navmesh_not_running。
+        # 必须 NavMesh 实际在运行、已定位且处于空闲态才启动闲时自主巡游，
+        # 避免未开建图时反复空跑或打断手动/外部接口正在执行的 goto / explore / follow。
         try:
             nav_st = self.service.navmesh_status(include_grid=False)
-            return bool(nav_st.get("running") and nav_st.get("pose"))
+            if not (isinstance(nav_st, Mapping) and nav_st.get("running") and nav_st.get("pose")):
+                return False
+            nav_mode = str(nav_st.get("mode") or "idle").strip().lower()
+            if nav_mode not in ("", "idle", "done"):
+                return False
+            find_goal = nav_st.get("find_goal")
+            if isinstance(find_goal, Mapping) and str(find_goal.get("state") or "") in ("searching", "found_approaching"):
+                return False
+            follow_goal = nav_st.get("follow_goal")
+            if (
+                isinstance(follow_goal, Mapping)
+                and str(follow_goal.get("state") or "") not in ("", "arrived", "lost", "cancelled")
+            ):
+                return False
+            return True
         except Exception:  # noqa: BLE001
             return False
 
@@ -1270,6 +1285,7 @@ class EmbodiedExecutive:
         prev_xy: tuple[float, float] | None = None
         last_outcome_was_lookahead = False
         recall_bonus_used = 0
+        dispatched_nav = False
         step = 0
 
         while step < (goal.max_steps + recall_bonus_used):
@@ -1322,7 +1338,8 @@ class EmbodiedExecutive:
                     backoff_s = min(180.0, 20.0 * (2 ** (self._consecutive_llm_errors - 1)))
                     self._llm_backoff_until = time.monotonic() + backoff_s
                 if self._is_epoch_current(goal.epoch):
-                    self._abort_nav_safely()
+                    if dispatched_nav:
+                        self._abort_nav_safely()
                     if goal.source == "idle_patrol":
                         # 闲时巡游超时静默退避，不要把“连不上云端”写进聊天简报污染正常陪聊。
                         self.blackboard.update_brief("当前在 VRChat 中待机。", locomotion_state="idle")
@@ -1572,6 +1589,7 @@ class EmbodiedExecutive:
                 continue
 
             if exec_res.get("is_move") and ok:
+                dispatched_nav = True
                 if exec_res.get("is_explore"):
                     seg_outcome = self._wait_explore_window(
                         goal.epoch,

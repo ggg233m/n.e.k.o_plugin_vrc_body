@@ -2260,8 +2260,21 @@ class LocomotionController:
         nav_crab_clipped = False
         if nav.is_unified_nav():
             # 统一导航（goto/explore）巡航只走前向+偏航，绝不向 VRChat MoveHorizontal 透传大幅螃蟹横移；
-            # 仅终点抵近收步（goal_approach_active）保留 <= 0.30 m/s 轻量微调，避免最后十几厘米落点偏位或横滑。
-            lat_limit = 0.30 if ardy.goal_approach_active else 0.0
+            # 终点抵近收步（goal_approach_active）仅在前方与目标侧均开阔时保留 <= 0.25 m/s 轻量落点微调，
+            # 贴墙/贴障时严格归零，避免 ARDY 末段微偏把角色侧推撞上障碍物。
+            if ardy.goal_approach_active:
+                clr_c = float(nav.clearance_m[0]) if len(nav.clearance_m) >= 1 else 2.8
+                clr_l = float(nav.clearance_m[1]) if len(nav.clearance_m) >= 2 else 2.8
+                clr_r = float(nav.clearance_m[2]) if len(nav.clearance_m) >= 3 else 2.8
+                side_clr = clr_r if out_right > 0.0 else (clr_l if out_right < 0.0 else min(clr_l, clr_r))
+                open_for_lat = (
+                    math.isfinite(clr_c) and clr_c >= 1.50
+                    and math.isfinite(side_clr) and side_clr >= 1.00
+                    and min(clr_l, clr_r) >= 0.75
+                )
+                lat_limit = 0.25 if open_for_lat else 0.0
+            else:
+                lat_limit = 0.0
             if abs(out_right) > lat_limit + 1e-4:
                 out_right = math.copysign(lat_limit, out_right) if lat_limit > 0.0 else 0.0
                 nav_crab_clipped = True
