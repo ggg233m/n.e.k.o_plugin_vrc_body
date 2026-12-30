@@ -1,4 +1,4 @@
-"""VRC Body 服务入口，独立模式不执行根目录的插件初始化代码。"""
+"""VRChat Embody 服务入口，独立模式不执行根目录的插件初始化代码。"""
 
 from __future__ import annotations
 
@@ -1037,7 +1037,7 @@ def standalone_config_path(config_dir: Path) -> Path:
 
 
 def main(*, standalone: bool = False) -> int:
-    parser = argparse.ArgumentParser(description="VRC Body 本地身体服务")
+    parser = argparse.ArgumentParser(description="VRChat Embody 本地身体服务")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=48912)
     parser.add_argument("--token", default=None)

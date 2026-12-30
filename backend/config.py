@@ -1,4 +1,4 @@
-"""VRC Body 身体服务运行配置。"""
+"""VRChat Embody 身体服务运行配置。"""
 
 from __future__ import annotations
 

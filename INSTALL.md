@@ -2,7 +2,7 @@
 
 ## 轻量插件与独立服务（推荐）
 
-1. 在 VRC Body 仓库根目录运行 `python -m backend --open-ui`，记录服务的地址和令牌。
+1. 在 VRChat Embody 仓库根目录运行 `python -m backend --open-ui`，记录服务的地址和令牌。
 2. 按[构建说明](packaging/README.md)生成轻量包，或在 N.E.K.O 插件管理面板直接导入已有的 `*-thin-shell.neko-plugin`。
 3. 将插件的 `[backend]` 中的 `url` 和 `token` 设为服务的实际值，也可以在启动宿主前设置 `NEKO_VRC_BODY_BACKEND_URL` 和 `NEKO_VRC_BODY_BACKEND_TOKEN`。启动插件后从面板检查连接。
 

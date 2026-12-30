@@ -1,6 +1,6 @@
-# VRC Body Python SDK
+# VRChat Embody Python SDK
 
-使用 Python 3.11 或更高版本访问已运行的 VRC Body 服务。运行时只使用标准库，可在任意 Python 工程中单独安装。SDK 不加载宿主插件，不启动或管理后端进程。
+使用 Python 3.12（兼容 3.11+）访问已运行的 VRChat Embody 服务。运行时只使用标准库，可在任意 Python 工程中单独安装。SDK 不加载宿主插件，不启动或管理后端进程。
 
 ## 安装
 

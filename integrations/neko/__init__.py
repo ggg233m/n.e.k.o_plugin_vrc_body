@@ -634,7 +634,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         self._inject_ai_instructions()
         # 启动时只报告连接状态，设备是否在线由后端快照提供。
         conn = self._backend_client.connection_info() if self._backend_client else {"mode": "none", "reachable": False}
-        self.logger.info("VRC Body 连接模式 %s，可达 %s", conn["mode"], conn["reachable"])
+        self.logger.info("VRChat Embody 连接模式 %s，可达 %s", conn["mode"], conn["reachable"])
         # main_server 可能在插件之前启动、之后重启，重启后宿主内存里的注册表就
         # 空了。startup 时重发一次，覆盖"插件比 main_server 长寿"这条常见路径。
         self._start_llm_tool_reassert_loop()

@@ -1,4 +1,4 @@
-"""VRC Body Python 客户端。仅依赖标准库，连接已经运行的身体服务。"""
+"""VRChat Embody Python 客户端。仅依赖标准库，连接已经运行的身体服务。"""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ class BackendClient:
             self._last_health_ok = bool(response.get("ok") is True)
             if self.logger is not None:
                 self.logger.info(
-                    "Connected to VRC Body backend at %s (ok=%s)",
+                    "Connected to VRChat Embody backend at %s (ok=%s)",
                     self.base_url,
                     self._last_health_ok,
                 )
@@ -126,7 +126,7 @@ class BackendClient:
             self._last_health_ok = False
             if self.logger is not None:
                 self.logger.warning(
-                    "VRC Body backend not ready yet at %s (%s); will auto-connect once online",
+                    "VRChat Embody backend not ready yet at %s (%s); will auto-connect once online",
                     self.base_url,
                     exc,
                 )

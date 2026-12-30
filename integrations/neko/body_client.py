@@ -136,7 +136,7 @@ class BackendClient(_SdkClient):
         project_dir = Path(__file__).resolve().parent
         backend_dir = project_dir / "backend"
         if not (backend_dir / "process.py").is_file():
-            raise BackendUnavailable("轻量插件需要已独立启动的 VRC Body，请使用 external 模式")
+            raise BackendUnavailable("轻量插件需要已独立启动的 VRChat Embody，请使用 external 模式")
         env = os.environ.copy()
         package_parent = str(project_dir.parent)
         old_pythonpath = env.get("PYTHONPATH", "")

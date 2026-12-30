@@ -1,7 +1,7 @@
 [project]
 name = "neko_anyadance_body"
 version = "0.13.30"
-description = "N.E.K.O 与独立 VRC Body 服务之间的桥接插件"
+description = "N.E.K.O 与独立 VRChat Embody 服务之间的桥接插件"
 requires-python = ">=3.11"
 dependencies = []
 

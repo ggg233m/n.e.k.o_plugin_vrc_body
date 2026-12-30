@@ -1,4 +1,4 @@
-# VRC Body 独立运行默认配置。模型和动作路径以 --config-dir 为基准。
+# VRChat Embody 独立运行默认配置。模型和动作路径以 --config-dir 为基准。
 # 独立模式下，状态目录里的 backend.settings.json 覆盖对应字段。
 # 插件身份、连接令牌与聊天转发由各客户端自行管理。
 
