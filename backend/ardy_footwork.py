@@ -178,8 +178,16 @@ def plan_in_place_stop(
             dx, dz = _limit(dx, dz, .045 * scale)
             ex, ez = cx+dx, cz+dz
         distance = math.hypot(start[0]-ex, start[2]-ez)
-        lift = min(.035 * scale, .25 * distance)
+        lift = min(.055 * scale, .28 * distance)
         placements[key] = _Landing(key, pivot, start, (ex, ground, ez), foot.rotation, flat, lift)
+
+    # 若原判定为 swing 的脚已在髋部正下方无需移动（<=1.5 cm），而另一只滞后脚仍需收回（>2.5 cm）
+    # 且两脚都接近地面，则直接互换角色让滞后脚在第一拍立刻抬脚收拢，避免前 0.24 s 空等僵直。
+    sup_p, swg_p = placements[support], placements[swing]
+    sup_dist = math.hypot(sup_p.start[0] - sup_p.end[0], sup_p.start[2] - sup_p.end[2])
+    swg_dist = math.hypot(swg_p.start[0] - swg_p.end[0], swg_p.start[2] - swg_p.end[2])
+    if swg_dist <= .015 * scale and sup_dist > .025 * scale and abs(left_y - right_y) <= .04 * scale:
+        support, swing = swing, support
 
     def heel_target(placement: _Landing) -> tuple[float, float]:
         x, _, z = placement.end

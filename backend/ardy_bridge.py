@@ -388,6 +388,7 @@ class _MotionChunk:
     goal_arrive_s: float | None = None  # goal_approach 段真正落稳站立的起始时刻（秒）
     goal_xy_m: tuple[float, float] | None = None  # 导航世界终点坐标，用于区分同目标地图刷新与新目标改道
     chase_turn_deg: float = 0.0  # 生成该 path_chase 段时计划的净转向角（度），供几何改道门限对比
+    turn_sign: float = 0.0  # 原地转身段期望方向（+1 左转 / -1 右转 / 0 非转身），拦截反向骨盆回弹
     goal_id: int = 0
     path_id: int = 0
     drive_revoked: bool = False  # 已结束目标的片段仍可收脚，但不再提供新目标的根速度和转角。
@@ -773,8 +774,9 @@ def build_chase_waypoints_local(
     # 确保矮小头像（world_scale≈0.755 -> eff_stride_scale≈0.628 -> ~1.04 m/s 世界速）保持原生走路步态而非硬撑慢跑。
     v_cruise = max(0.75, min(2.20, float(path_target.get("cruise_speed_mps") or 1.35)))
     v_cruise = min(v_cruise, max(0.75, 1.65 * eff_stride_scale))
-    # 舒适减速加速度（0.72 m/s²）：从距终点 ~0.9-1.2 m 起自然收速，避免满速冲进 0.4 m 才急刹深蹲。
-    a_brake = 0.72
+    # 巡航抵近用舒适减速加速度（0.66 m/s²）配合末段 0.42 m 线性柔化，在跨越 0.30 m 容差前把尾速压低到 ~0.52 m/s；
+    # 静止短途起步抵近（is_starting=True）保持 0.72 m/s² 确保 1.15 m 短距仍能在 2 s 单段内落稳。
+    a_brake = 0.72 if is_starting else 0.66
     # 起步 0.65 s 柔和斜坡：避免 0.36 s 内把静止角色拉到满速导致首步 -8..12 cm 深蹲冲刺跨步。
     ramp_s = 0.65 if is_starting else 0.12
     v_prev = 0.0 if is_starting else max(0.0, min(2.4, float(cur_speed_mps)))
@@ -806,6 +808,8 @@ def build_chase_waypoints_local(
         if reaches_goal_in_poly:
             d_rem = max(0.0, poly_len - s_cur)
             v_brake = math.sqrt(2.0 * a_brake * d_rem)
+            if not is_starting and d_rem <= 0.42:
+                v_brake = min(v_brake, 0.18 + 1.15 * d_rem)
             v_cap = min(v_cap, v_brake)
         if is_starting and t_k < ramp_s:
             u = t_k / ramp_s
@@ -2100,8 +2104,9 @@ class ArdyMotionBridge:
                         )
                     )
                 )
-                if was_drive_revoked:
-                    # 撞障急停/转弯接管期间目标被取消：立刻切回直立待机，避免挂在半蹲末帧冻结。
+                if was_drive_revoked and now > self._soft_inplace_stop_until:
+                    # 撞障急停/转弯接管期间目标被取消：立刻切回直立待机，避免挂在半蹲末帧冻结；
+                    # 若已处于 arriving 触发的原位柔和收脚窗内，保留平滑融合不再降级为快切硬停。
                     self._hard_stop_until = now + 0.85
                     self._urgent_cutover = True
                 elif not already_settled_tail and cur_spd > 0.18:
@@ -2513,17 +2518,23 @@ class ArdyMotionBridge:
             )
             delta = 0.0
             regime = chunk.regime
+            eff_turn_sign = chunk.turn_sign if chunk.regime == "turning" else 0.0
             if nxt is not None and t0 >= cutover_at and nxt.frame_anchors:
                 nxt_t0 = max(0.0, t0 - cutover_at + max(0.0, float(nxt.start_offset_s)))
                 delta = _yaw_span_rad(nxt.frame_anchors, nxt_t0, nxt_t0 + win, nxt.fps)
                 regime = nxt.regime
+                eff_turn_sign = nxt.turn_sign if nxt.regime == "turning" else 0.0
             elif nxt is not None and t1 > cutover_at and nxt.frame_anchors:
                 if chunk.frame_anchors:
                     delta += _yaw_span_rad(chunk.frame_anchors, t0, cutover_at, chunk.fps)
                 rem = t1 - cutover_at
                 nxt_t0 = max(0.0, float(nxt.start_offset_s))
                 delta += _yaw_span_rad(nxt.frame_anchors, nxt_t0, nxt_t0 + rem, nxt.fps)
-                regime = nxt.regime if (t0 + 0.5 * win) >= cutover_at else chunk.regime
+                if (t0 + 0.5 * win) >= cutover_at:
+                    regime = nxt.regime
+                    eff_turn_sign = nxt.turn_sign if nxt.regime == "turning" else 0.0
+                else:
+                    regime = chunk.regime
             elif chunk.frame_anchors:
                 max_t = float(len(chunk.frame_anchors) - 1) / max(1.0, float(chunk.fps))
                 if t0 < max_t:
@@ -2543,6 +2554,9 @@ class ArdyMotionBridge:
                         prev_delta = _yaw_span_rad(prev_c.frame_anchors, pt0, pt0 + win, prev_c.fps)
                     w = smoothstep(mid_progress)
                     delta = prev_delta + (delta - prev_delta) * w
+            # 原地转身段只允许向外输出同向偏航：屏蔽骨盆蓄力/反向抖动被下游误放成反方向平脚硬拧。
+            if regime == "turning" and eff_turn_sign != 0.0 and (delta * eff_turn_sign) < 0.0:
+                delta = 0.0
             return (delta, regime, True)
 
     def sample_upcoming_turn_yaw(self, *, horizon_s: float = 0.60) -> tuple[float, bool]:
@@ -2852,10 +2866,11 @@ class ArdyMotionBridge:
             )
             self._blend_from = self._last_sampled_frame.clone()
             if chunk.landing is not None:
-                # 若新段在第二步中途返回，旧快照里的脚仍在空中。融合端点应是该步的落点，
-                # 否则收步完成后又会向半途的位置回拉一次。实际摆动过程由 finish_landing 采样。
-                stop, _ = chunk.landing
-                stop.place_feet(self._blend_from, stop.duration_s)
+                # 仅在 finish_landing 仍接管双脚时（未超过 duration_s + 0.15 s）才把融合起点足底对齐到落点，
+                # 避免收步早已结束或时间跳过时把旧快照脚位单帧瞬移到终态。
+                stop, land_started = chunk.landing
+                if (now - land_started) < (stop.duration_s + 0.15):
+                    stop.place_feet(self._blend_from, stop.duration_s)
             self._blend_from_chunk = (
                 prev_chunk
                 if (
@@ -3288,7 +3303,14 @@ class ArdyMotionBridge:
             and explicit is None
             and (
                 (path_id_changed and (cur.goal_approach or goal_id_changed or cruise_path_diverged))
-                or (cur.goal_approach and path_target is not None and not bool(path_target.get("reaches_goal")))
+                or (
+                    cur.goal_approach
+                    and path_target is not None
+                    and (
+                        not bool(path_target.get("reaches_goal"))
+                        or float(path_target.get("remaining_m") or 0.0) > 1.85
+                    )
+                )
             )
         )
         with self._lock:
@@ -3301,6 +3323,7 @@ class ArdyMotionBridge:
             else 0.0
         )
         cur_rem_now = max(0.0, cur.duration_s - cur_elapsed_now) if cur is not None else 0.0
+        cur_root_speed_now = _sample_chunk_peak_speed_mps(cur, cur_elapsed_now, horizon_s=0.60)
         goal_approach_urgent = bool(
             cur is not None
             and cur.regime == "walking"
@@ -3313,24 +3336,25 @@ class ArdyMotionBridge:
             and explicit is None
             and path_target is not None
             and bool(path_target.get("reaches_goal"))
-            and float(path_target.get("remaining_m") or 99.0) <= 1.75
+            and float(path_target.get("remaining_m") or 99.0) <= 1.95
         )
-        # 若 goal_approach 段已在前半段提前落稳停步（如定位回跳或小幅欠走），但导航仍在 walking
-        # 且本段还剩 > 0.55 s 站立尾帧，立刻触发补迈步，绝不原地干等剩余 1.4 s。
+        # 若 goal_approach 段已在前半段提前落稳停步（如探索换远前沿、定位回跳或小幅欠走），
+        # 但导航仍在 walking 且本段还剩 > 0.25 s 站立尾帧，立刻触发补迈步，绝不走廊中停并播空 buf=0.00。
         goal_undershoot_resume = bool(
             cur is not None
             and cur.goal_approach
             and cur.started_at is not None
-            and cur.goal_arrive_s is not None
-            and cur_elapsed_now >= cur.goal_arrive_s + 0.18
-            and cur_rem_now > 0.55
+            and cur_rem_now > 0.25
             and regime == "walking"
             and explicit is None
+            and (
+                (cur.goal_arrive_s is not None and cur_elapsed_now >= cur.goal_arrive_s + 0.10)
+                or (cur_elapsed_now >= 0.40 and cur_root_speed_now <= 0.18)
+            )
         )
         # 若当前段已自带目标点前自然减速落脚（goal_approach）且未触发硬急停/原地软停，
         # 并且已到达或临近段内站稳区（或驱动未被中途撤销），导航宣布 arrived 切回 idle 时直接自然站稳收尾；
         # 若中途软取消时本段仍有活跃迈步速度，必须立刻切出原位收步，绝不让旧 walking 段继续空播 1.4 s 滑脚。
-        cur_root_speed_now = _sample_chunk_peak_speed_mps(cur, cur_elapsed_now, horizon_s=0.60)
         goal_already_settling = bool(
             cur is not None
             and cur.goal_approach
@@ -3445,6 +3469,24 @@ class ArdyMotionBridge:
                 # 已确认到达/进入落稳收尾（regime 已是 idle）：放宽预取提前量到 ~0.90 s，
                 # 避免只剩 0.45 s 才开始生成下一段待机而在慢帧时播空 buf=0.00 僵冻。
                 eff_lead = max(eff_lead, min(max(0.85, self._prefetch_s), cur.duration_s * 0.70))
+            elif (
+                cur.goal_approach
+                and regime == "walking"
+                and (
+                    cur_root_speed_now <= 0.25
+                    or (path_target is not None and float(path_target.get("remaining_m") or 0.0) > 1.10)
+                )
+            ):
+                # 探索/欠走期间 goal_approach 段已减速但导航仍在续走：恢复正常预取提前量避免播空 buf=0.00。
+                eff_lead = max(eff_lead, min(max(0.95, self._prefetch_s), cur.duration_s * 0.70))
+            elif (
+                cur.regime == "turning"
+                and regime == "turning"
+                and (ctx.turn_remaining_deg is None or ctx.turn_remaining_deg > 42.0)
+            ):
+                # 持续避障扫转/大角原地转身时，将续转预取窗放宽到 0.78 s，覆盖偶发 2 抽重试不断粮；
+                # 临近对准（<=42°）仍保持紧凑预取窗让出 GPU 秒切 walking。
+                eff_lead = max(eff_lead, min(0.78, cur.duration_s * 0.55))
             if (nxt is not None or cur.started_at is None
                     or cur.duration_s - (now - cur.started_at) > eff_lead):
                 return False
@@ -3731,8 +3773,14 @@ class ArdyMotionBridge:
         # - 软停/正常到达（非硬急停）：注入自然刹车提示词（搭配 vel_drive 减速尾迹 1:1 跟随根速度落地），
         #   阈值与 compile_motion_directive 行走下限（>= 0.25 m/s）对齐，避免慢走末段跳过收步直接切 free 待机；
         # - 硬急停（撞墙/近障/用户停步）：跳过前冲刹车步，改为原位干脆站定（free 模式），消灭墙前滑步。
+        braked_cur_walk = bool(
+            hard_stop_brake is not None
+            and cur is not None
+            and hard_stop_brake[2] == cur.seq
+            and cur.regime == "walking"
+        )
         prompt_hard_stop = bool(
-            (hard_stop_active or soft_inplace_active)
+            (hard_stop_active or soft_inplace_active or braked_cur_walk)
             and not do_reset
             and explicit is None
             and cur is not None
@@ -3829,13 +3877,16 @@ class ArdyMotionBridge:
         soft_inplace_waypoints: list[dict[str, Any]] = []
         soft_inplace_joint_targets: list[dict[str, Any]] = []
         soft_inplace_settle_frame = 0
-        # 已在 goal_approach 段停稳（未来 0.45 s 根速 <= 0.22 m/s）时跳过耗时的 joint_targets 原位收步
-        # （实测带 joint_targets 约 1.9 s，易把缓冲播空成木头人），直接走 ~360 ms 快速平静待机衔接。
+        # 已在 goal_approach 段停稳（或剩余缓冲不足 1.55 s，无法容纳 ~1.94 s 的 joint_targets 慢推理）时
+        # 跳过耗时的 joint_targets 原位收步，直接走 ~360-480 ms 快速平静待机 + StanceAlignment 衔接，杜绝播空冻帧。
         cur_already_stopped_ga = bool(
             cur is not None
             and cur.goal_approach
             and cur.started_at is not None
-            and _sample_chunk_peak_speed_mps(cur, max(0.0, now - cur.started_at), horizon_s=0.45) <= 0.22
+            and (
+                _sample_chunk_peak_speed_mps(cur, max(0.0, now - cur.started_at), horizon_s=0.45) <= 0.22
+                or cur_rem_now <= 1.55
+            )
         )
         if (
             prompt_hard_stop
@@ -4027,6 +4078,7 @@ class ArdyMotionBridge:
                 or cur.regime in ("idle", "turning")
                 or do_reset
                 or goal_undershoot_resume
+                or (cur.goal_approach and cur_root_speed_now <= 0.20)
             )
             eff_path_target: Mapping[str, Any] = path_target
             cur_spd_est = 0.0 if chase_starting else float(cur.target_speed_mps if cur is not None else live_speed)
@@ -4131,18 +4183,27 @@ class ArdyMotionBridge:
             not path_chase_used
             and regime == "walking"
             and payload.get("constraint_mode") == "waypoints"
-            and (cur is None or cur.regime in ("idle", "turning") or goal_undershoot_resume)
+            and (
+                cur is None
+                or cur.regime in ("idle", "turning")
+                or goal_undershoot_resume
+                or (cur.goal_approach and cur_root_speed_now <= 0.20)
+            )
         ):
-            # 静止/原地转首次起走用 0.36 s 加速斜坡（对齐第 8 帧 0.40 s 首个路点，离线 4-seed 扫描全局最优）：
-            # 既消除 0.12 s 弹射起步导致的 33-42 cm 抬脚前滑步，又确保首步在 0.25-0.30 s 内干脆抬脚。
-            payload["ramp_s"] = 0.36
+            # 静止/原地转/停稳 goal_approach 首次起走用柔和加速斜坡，杜绝从 0 突冲 1.27 m/s。
+            payload["ramp_s"] = 0.55 if (cur is not None and cur.goal_approach and cur_root_speed_now <= 0.20) else 0.36
         elif braking_from_walk and payload.get("constraint_mode") == "waypoints":
             # 步速自适应减速斜坡（1.3 m/s 走 -> 0.95 s；0.35 m/s 慢走 -> 0.62 s；2.0+ m/s 慢跑 -> 1.15 s）：
             # 前 ~0.9 s 完全不钉路点保证自然抬脚收步（15-20 cm），后半段稀疏锚点 100% 停稳无逃逸。
             brake_spd = float(cur.target_speed_mps) if cur is not None else 1.2
             payload["ramp_s"] = round(max(0.60, min(1.15, 0.50 + 0.35 * brake_spd)), 2)
         if explicit is not None or calm_idle_free or braking_from_walk or settling or soft_inplace_guided or regime == "turning":
-            payload["cfg_text"] = 2.0
+            # 行走中紧急切入原地转向时用 cfg_text=2.3 强化首抽摆脱 4 帧前进惯性，减少二次重抽浪费 320 ms。
+            payload["cfg_text"] = (
+                2.3
+                if (regime == "turning" and cur is not None and cur.regime == "walking")
+                else 2.0
+            )
         if branch_frame is not None:
             payload["branch_frame"] = branch_frame
             if branch_seq is not None:
@@ -4247,9 +4308,12 @@ class ArdyMotionBridge:
             want_turn_sign = 1.0 if safe_yaw_rate > 0.0 else (-1.0 if safe_yaw_rate < 0.0 else 0.0)
             signed_turn_deg = hdg_delta_deg * want_turn_sign
             has_turn_signal = span_m > 1e-4 or abs(hdg_delta_deg) > 0.05
+            walk_to_turn_entry = bool(regime == "turning" and cur is not None and cur.regime == "walking")
+            turn_span_limit = 0.62 if walk_to_turn_entry else 0.45
+            turn_origin_limit = 0.80 if walk_to_turn_entry else 0.65
             turn_drift_bad = bool(
                 regime == "turning"
-                and (span_m > 0.45 or (max_origin_r is not None and max_origin_r > 0.65 and span_m > 0.28))
+                and (span_m > turn_span_limit or (max_origin_r is not None and max_origin_r > turn_origin_limit and span_m > 0.28))
             )
             turn_dir_bad = bool(
                 regime == "turning"
@@ -4760,6 +4824,11 @@ class ArdyMotionBridge:
             goal_arrive_s=goal_arrive_s,
             goal_xy_m=req_goal_xy if path_chase_used else None,
             chase_turn_deg=float(chase_turn_deg) if path_chase_used else 0.0,
+            turn_sign=(
+                (1.0 if safe_yaw_rate > 0.0 else (-1.0 if safe_yaw_rate < 0.0 else 0.0))
+                if regime == "turning"
+                else 0.0
+            ),
             goal_id=req_goal_id if path_chase_used else 0,
             path_id=req_path_id if path_chase_used else 0,
             inherited_heading=inherited_heading,

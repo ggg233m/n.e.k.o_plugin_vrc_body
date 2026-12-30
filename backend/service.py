@@ -5062,6 +5062,17 @@ class BackendService:
                         except TypeError:
                             hard_fn()
             elif (
+                decision.phase == "arriving"
+                and (prev_dec is None or prev_dec.phase != "arriving")
+                and ardy_sample.active
+                and ardy_sample.regime == "walking"
+                and math.hypot(ardy_sample.v_fwd_mps, ardy_sample.v_right_mps) > 0.35
+                and self.ardy is not None
+            ):
+                # 刚踏入终点容差并把 VRChat 摇杆归零时，若 ARDY 仍在 >0.35 m/s 迈大步，
+                # 立刻启动原地柔和收脚并提前生成站定段，避免在 0.4 s 停稳确认期原地空踏 1–1.5 步。
+                self._notify_ardy_walk_stopped(clear_style=False, axes_zeroed=True)
+            elif (
                 cur_clamped_zero
                 and not prev_clamped_zero
                 and ardy_sample.active

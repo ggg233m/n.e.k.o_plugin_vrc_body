@@ -2024,6 +2024,249 @@ def test_live_1231_start_decel_stop_freeze_replan_gate_and_tight_goal_lateral_cl
     assert "joint_targets" not in last_p
 
 
+def test_live_1231_round3_footwork_swap_no_pop_counter_turn_and_buf_guards():
+    """Round 3 实机复测问题回归：
+    1) plan_in_place_stop：前脚已在髋下无需移动而滞后脚距 25 cm 时，即使 contacts 偏向滞后脚也立即互换让滞后脚第一拍收拢（无 0.24 s 僵直），且抬脚 >= 4.5 cm；
+    2) sample_root_yaw_delta：左转段（turn_sign=+1）偶发反向骨盆回弹被归零，绝不向调度器透传右转 -8°；
+    3) 探索中 goal_approach 段遇到更远前沿（remaining_m > 1.85 m）或提前减速（<=0.18 m/s）时及时抢占续走并保持柔和起步斜坡；
+    4) 已硬刹住的 walking 段在 _hard_stop_until 过期后仍走 prompt_hard_stop 原位站定，不退回 braking_from_walk 重试拖空 buf；
+    5) goal_approach 剩余缓冲 <= 1.55 s 触发原位软停时跳过耗时 joint_targets，避免播空冻帧；
+    6) _activate_chunk_locked 在 finish_landing 已过期时不把 _blend_from 的足底单帧瞬移到终态。"""
+    import math
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        MotionContext,
+        _MotionChunk,
+    )
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.model import DeviceState, FrameState
+
+    # 1) 前脚已在髋下（对齐 goto_02 t=6.500 真实几何：hip_off_z=+0.05, heel_off_z=-0.10）、右脚滞后 ~25 cm，
+    #    即使 contacts 仍报右脚着地也互换让右脚第一拍立刻抬脚收拢
+    f_split = _frame(_STRIDE)
+    hx, hy, hz = f_split.devices["hip"].position
+    f_split.devices["left_foot"] = DeviceState(
+        position=(hx - 0.06, 0.26, hz + 0.11),
+        rotation=(0.0, 0.0, 0.0, 1.0),
+    )
+    f_split.devices["right_foot"] = DeviceState(
+        position=(hx + 0.25, 0.2636, hz + 0.36),
+        rotation=(0.0, 0.0, 0.0, 1.0),
+    )
+    stop = plan_in_place_stop(f_split, _MODEL, (0.0, 0.0, 1.0, 1.0))
+    assert stop.swing.name == "right_foot"
+    assert stop.support.name == "left_foot"
+    assert stop.duration_s == pytest.approx(0.24, abs=1e-4)
+    assert stop.swing.lift >= 0.045
+
+    # 2) sample_root_yaw_delta 屏蔽左转段中的反向负偏航回弹
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    pose_idle = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.96, 0.0] for _ in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+
+    class _Cli:
+        def __init__(self):
+            self.payloads: list[dict] = []
+            self.pose_next = pose_idle
+
+        def health(self, *, timeout_s=None):
+            return {
+                "ready": True,
+                "pcvr_supported": True,
+                "pcvr_path_waypoints": True,
+                "pcvr_joint_targets": True,
+                "pcvr_root_y": True,
+                "text_encoder_mode": "minilm_onnx",
+            }
+
+        def step(self, payload, *, timeout_s=None):
+            self.payloads.append(dict(payload))
+            return {"ok": True, "seq": len(self.payloads) + 30, "fps": 20.0, "frames": 40, "pose": self.pose_next}
+
+        def reset(self, session_id, *, timeout_s=1.5):
+            return {"ok": True}
+
+    now = [200.0]
+    ctx = [MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)]
+    cli = _Cli()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.6),
+        BodyProfile(),
+        SafetyConfig(),
+        client=cli,  # type: ignore[arg-type]
+        context_provider=lambda: ctx[0],
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+
+    # 构造一个左转段（turn_sign=+1），其中第 0..4 帧出现 -10° 骨盆反向回弹，第 5..10 帧正常左转 +15°
+    anchors = []
+    for i in range(40):
+        if i <= 4:
+            ang = -math.radians(2.5 * i)
+        else:
+            ang = -math.radians(10.0) + math.radians(3.0 * (i - 4))
+        anchors.append((ang, (0.0, 0.0)))
+    left_turn_chunk = _MotionChunk(
+        seq=55,
+        prompt="A person turns around to the left.",
+        stabilize_mode="turning",
+        fps=20.0,
+        frames=[f_split.clone() for _ in range(40)],
+        started_at=now[0],
+        regime="turning",
+        turn_sign=1.0,
+        frame_anchors=anchors,
+    )
+    with bridge._lock:
+        bridge._current_chunk = left_turn_chunk
+        bridge._next_chunk = None
+    dy_recoil, reg_r, ok_r = bridge.sample_root_yaw_delta(window_s=0.10, lead_s=0.0)
+    assert ok_r is True and reg_r == "turning"
+    assert dy_recoil == 0.0  # 反向回弹被归零，不向外透传右转 -5°/-8°
+    now[0] += 0.30
+    dy_fwd, _, _ = bridge.sample_root_yaw_delta(window_s=0.10, lead_s=0.0)
+    assert math.degrees(dy_fwd) > 4.0  # 正常左转仍 1:1 透传
+
+    # 3) 探索中 goal_approach 段遇到更远前沿（remaining_m=2.6 m，reaches_goal 仍为 True）立即抢占续走
+    walk_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.96, 0.045 * t] for t in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    cli.pose_next = walk_pose
+    ga_chunk = _MotionChunk(
+        seq=43,
+        prompt="A person slows smoothly to a natural upright stop at the destination and settles calmly.",
+        stabilize_mode="walking",
+        fps=20.0,
+        frames=[f_split.clone() for _ in range(40)],
+        started_at=now[0],
+        regime="walking",
+        navigation=True,
+        path_chase=True,
+        goal_approach=True,
+        goal_arrive_s=1.20,
+        goal_xy_m=(1.0, 0.0),
+        goal_id=5,
+        path_id=10,
+        root_vels=[(0.8, 0.0) if i < 20 else (0.05, 0.0) for i in range(40)],
+        target_speed_mps=0.8,
+    )
+    with bridge._lock:
+        bridge._current_chunk = ga_chunk
+        bridge._next_chunk = None
+    now[0] += 0.50
+    ctx[0] = MotionContext(
+        v_fwd_mps=1.0,
+        nav_mode="walking",
+        navigation=True,
+        path_target={
+            "goal_id": 5,
+            "path_id": 10,  # 即使 path_id 尚未变更、reaches_goal 仍为 True，只要新前沿距离 >1.85 m 仍须立即续走
+            "points_local": ((0.0, 0.0), (1.3, 0.0), (2.6, 0.0)),
+            "goal_xy_m": (4.0, 0.0),
+            "remaining_m": 2.6,
+            "reaches_goal": True,
+            "cruise_speed_mps": 1.1,
+        },
+    )
+    calls_before = len(cli.payloads)
+    assert bridge.step_once_for_test() is True
+    assert len(cli.payloads) == calls_before + 1
+
+    # 4) 已硬刹住的 walking 段即使 _hard_stop_until 已过期，仍走 prompt_hard_stop 原位站定，不退回 braking_from_walk
+    cli.pose_next = pose_idle
+    braked_walk = _MotionChunk(
+        seq=50,
+        prompt="A person walks forward upright.",
+        stabilize_mode="walking",
+        fps=20.0,
+        frames=[f_split.clone() for _ in range(40)],
+        started_at=now[0] - 0.95,
+        regime="walking",
+        navigation=True,
+        target_speed_mps=1.1,
+    )
+    with bridge._lock:
+        bridge._current_chunk = braked_walk
+        bridge._next_chunk = None
+        bridge._queued_after_next = None
+        bridge._hard_stop_until = now[0] - 0.20  # 过期
+        bridge._soft_inplace_stop_until = 0.0
+        bridge._hard_stop_brake = (now[0] - 0.90, 0.05, braked_walk.seq)
+        bridge._hard_stop_footdown = None
+    ctx[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", navigation=False)
+    assert bridge.step_once_for_test() is True
+    p_stop = cli.payloads[-1]
+    assert p_stop["constraint_mode"] == "free"
+    assert "stops promptly in place" in p_stop["prompt"].lower()
+
+    # 5) goal_approach 剩余缓冲 <= 1.55 s 触发原位软停时跳过耗时 joint_targets
+    ga_mid = _MotionChunk(
+        seq=23,
+        prompt="A person slows smoothly to a natural upright stop at the destination and settles calmly.",
+        stabilize_mode="walking",
+        fps=20.0,
+        frames=[f_split.clone() for _ in range(40)],
+        started_at=now[0] - 0.60,  # cur_rem_now = 1.35 s <= 1.55 s
+        regime="walking",
+        navigation=True,
+        path_chase=True,
+        goal_approach=True,
+        root_vels=[(0.65, 0.0) for _ in range(40)],
+        target_speed_mps=0.85,
+    )
+    with bridge._lock:
+        bridge._current_chunk = ga_mid
+        bridge._next_chunk = None
+        bridge._queued_after_next = None
+        bridge._hard_stop_until = 0.0
+        bridge._hard_stop_brake = None
+        bridge._hard_stop_footdown = None
+        bridge._last_sampled_frame = f_split.clone()
+    bridge.notify_locomotion_stopped(clear_style=False, axes_zeroed=True)
+    ctx[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", navigation=False)
+    assert bridge.step_once_for_test() is True
+    p_arr = cli.payloads[-1]
+    assert p_arr["constraint_mode"] == "free"
+    assert "joint_targets" not in p_arr
+
+    # 6) _activate_chunk_locked 在 finish_landing 已过期时不把 _blend_from 的右脚单帧瞬移到终态
+    rf_before = f_split.devices["right_foot"].position
+    expired_idle = _MotionChunk(
+        seq=60,
+        prompt="A person stops smoothly in place and stands calmly upright.",
+        stabilize_mode="idle",
+        fps=20.0,
+        frames=[f_split.clone() for _ in range(40)],
+        regime="idle",
+        navigation=True,
+        is_stop_settle=True,
+    )
+    with bridge._lock:
+        bridge._current_chunk = ga_mid
+        bridge._hard_stop_brake = (now[0] - 1.0, 0.60, ga_mid.seq)
+        bridge._hard_stop_footdown = (
+            stop.swing.name, stop.swing.start[1], stop.swing.end[1],
+            now[0] - 1.0,  # 已过 1.0 s >> stop.duration_s + 0.15
+            stop.duration_s, None, ((stop.support.name, stop.support.start[0], stop.support.start[2]),), stop,
+        )
+        bridge._last_sampled_frame = f_split.clone()
+        bridge._blend_started_at = None
+        bridge._activate_chunk_locked(expired_idle, now[0])
+        assert bridge._blend_from is not None
+        assert bridge._blend_from.devices["right_foot"].position == pytest.approx(rf_before, abs=1e-4)
+
+
+
 
 
 
