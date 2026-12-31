@@ -135,6 +135,7 @@ class ArdyMotionConfig:
     default_prompt: str = "A person stands calmly."
     living_idle: bool = True
     living_idle_interval_s: float = 5.5
+    relax_open_straight_heading: bool = True
 
 
 @dataclass(frozen=True)
@@ -1143,6 +1144,11 @@ class BodyConfig:
                 minimum=3.0,
                 maximum=120.0,
                 name="ardy.living_idle_interval_s",
+            ),
+            relax_open_straight_heading=_boolean(
+                ardy.get("relax_open_straight_heading"),
+                True,
+                name="ardy.relax_open_straight_heading",
             ),
         )
 

@@ -248,6 +248,51 @@ def forward_floor_safe(
     return bool(floor_ok), floor_n, drop_n, bool(steep_drop)
 
 
+def forward_void_cutoff(
+    points_base: np.ndarray,
+    r_ob: np.ndarray,
+    *,
+    cam_h: float,
+    scale: float,
+    ground_tol_m: float,
+    obst_top_m: float = 2.0,
+    near_min_m: float = 0.8,
+    near_max_m: float = 1.55,
+    far_min_m: float = 1.65,
+    far_max_m: float = 2.55,
+    half_width_m: float = 0.35,
+    min_near_floor_pts: int = 30,
+    max_far_floor_pts: int = 3,
+    max_obst_pts: int = 6,
+    _coords: CorridorCoords | None = None,
+) -> bool:
+    """检测“虚空型悬崖”的地面突然截断：近端可见稳定纹理平地，但中远端平地骤降归零且无墙遮挡。
+
+    仅当近段 ``[near_min_m, near_max_m]`` 已稳定观测到 ``>= min_near_floor_pts`` 个平地点
+    （说明地面在视野内且具备足够纹理，排除纯色光滑地面/抬头视野盲区），同时远段
+    ``[far_min_m, far_max_m]`` 几乎没有平地点且整个走廊没有实体墙遮挡时才返回 ``True``。
+    """
+    if len(points_base) < 12 or not (math.isfinite(cam_h) and math.isfinite(scale) and scale > 0.0):
+        return False
+    coords = _coords or sampled_corridor(points_base, r_ob, cam_h, scale)
+    if coords is None:
+        return False
+    along, across, h = coords
+    in_w = (np.abs(across) <= half_width_m) & np.isfinite(h)
+    near_strip = in_w & (along >= near_min_m) & (along <= near_max_m)
+    near_floor_n = int(np.count_nonzero(np.abs(h[near_strip]) <= ground_tol_m))
+    if near_floor_n < min_near_floor_pts:
+        return False
+    far_strip = in_w & (along >= far_min_m) & (along <= far_max_m)
+    far_floor_n = int(np.count_nonzero(np.abs(h[far_strip]) <= ground_tol_m))
+    if far_floor_n > max_far_floor_pts:
+        return False
+    full_strip = in_w & (along >= near_min_m) & (along <= far_max_m)
+    hf = h[full_strip]
+    obst_n = int(np.count_nonzero((hf > ground_tol_m) & (hf < obst_top_m)))
+    return obst_n <= max_obst_pts
+
+
 def apply_mirror_limits(
     near: bool, count: int, clearance: tuple[float, float, float],
     mirror: tuple[float, float, float] | None, *, ahead_m: float, min_pts: int,

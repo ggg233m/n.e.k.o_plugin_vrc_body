@@ -2183,6 +2183,7 @@ class BackendService:
                         default_prompt=ardy_cfg.default_prompt,
                         living_idle=ardy_cfg.living_idle,
                         living_idle_interval_s=ardy_cfg.living_idle_interval_s,
+                        relax_open_straight_heading=ardy_cfg.relax_open_straight_heading,
                     ),
                     self.config.profile,
                     self.config.safety,
@@ -4843,13 +4844,56 @@ class BackendService:
             return False
 
         # mode == "unified": 接管普通 goto / goto_relative；交接时先清空旧分支状态，严禁两处同写一轴。
+        warm_retarget = False
         with self._vel_drive_lock:
             if ctrl.mode != "unified":
                 return False
             prev_snap = self._unified_nav_snapshot
             handover = prev_snap is None or prev_snap.goal_id != nav_snap.goal_id
             if handover:
-                self._release_unified_navigation_locked()
+                rem_new = nav_snap.effective_remaining_m()
+                can_warm_nav = bool(
+                    prev_snap is not None
+                    and prev_snap.is_unified_nav()
+                    and prev_snap.goal_id > 0
+                    and prev_snap.goal_id != nav_snap.goal_id
+                    and nav_snap.state == "following"
+                    and nav_snap.can_translate()
+                    and not nav_snap.near_obstacle
+                    and not nav_snap.steep_drop
+                    and not nav_snap.in_goal_tol
+                    and nav_snap.path_waypoints_usable
+                    and rem_new is not None
+                    and rem_new > 0.85
+                    and nav_snap.lookahead_err_rad is not None
+                    and abs(float(nav_snap.lookahead_err_rad)) <= math.radians(75.0)
+                    and float(nav_snap.clearance_m[0]) >= 0.95
+                )
+                if can_warm_nav and self.ardy is not None:
+                    try:
+                        meta = self.ardy.active_chunk_meta()
+                        chase_on = bool(
+                            callable(getattr(self.ardy, "is_path_chase_active", None))
+                            and self.ardy.is_path_chase_active()
+                        )
+                        warm_retarget = bool(
+                            chase_on
+                            and meta.get("valid")
+                            and meta.get("regime") == "walking"
+                            and int(meta.get("goal_id") or 0) == int(prev_snap.goal_id)
+                        )
+                    except Exception:
+                        warm_retarget = False
+                if warm_retarget:
+                    assert prev_snap is not None
+                    ctrl.begin_warm_goal_handover(
+                        from_goal_id=int(prev_snap.goal_id),
+                        to_goal_id=int(nav_snap.goal_id),
+                        now_s=float(nav_snap.snapshot_at_s),
+                        max_s=1.05,
+                    )
+                else:
+                    self._release_unified_navigation_locked()
                 self._locomotion_intent = None
                 self._locomotion_decel_tail = None
                 self._expression_generation = None
@@ -4874,7 +4918,10 @@ class BackendService:
         if self._started and (self._vel_drive_thread is None or not self._vel_drive_thread.is_alive()):
             self._start_ardy_vel_drive_thread()
         if self.ardy is not None:
-            if handover:
+            if warm_retarget:
+                # 同向热切目标：不刹脚不发 stopped，直接唤醒 ARDY 从当前步态分叉弯向新目标。
+                self.ardy.notify_context_changed()
+            elif handover:
                 resume_fn = getattr(self.ardy, "notify_locomotion_resumed", None)
                 if callable(resume_fn):
                     resume_fn()
@@ -6708,6 +6755,31 @@ class BackendService:
                 path_target = dict(path_target)
                 path_target["approved_vel_scale"] = vel_sc
                 path_target["approved_yaw_scale"] = yaw_sc
+        elif (
+            is_nav_motion
+            and nav_mode == "turning"
+            and unified_snap is not None
+            and not unified_snap.near_obstacle
+            and not unified_snap.steep_drop
+            and not unified_snap.in_goal_tol
+            and len(unified_snap.points_local) >= 2
+            and (unified_snap.effective_remaining_m() or 0.0) >= 0.35
+        ):
+            # 原地转向快对正时提供前方局部路径给 ARDY 做转完起走投机预取（0 ms 接起步）。
+            path_target = {
+                "goal_id": int(unified_snap.goal_id),
+                "path_id": int(unified_snap.path_id),
+                "points_local": tuple(unified_snap.points_local),
+                "goal_local": unified_snap.goal_local,
+                "goal_xy_m": unified_snap.goal_xy_m,
+                "remaining_m": float(unified_snap.effective_remaining_m() or 0.0),
+                "reaches_goal": bool(unified_snap.goal_local is not None),
+                "lookahead_err_rad": float(unified_snap.lookahead_err_rad or 0.0),
+                "turning_in_place": True,
+                "cruise_speed_mps": max(0.75, float(unified_snap.desired_speed_mps or 1.2)),
+                "clearance_m": unified_snap.clearance_m,
+                "avoid_bias_ema": float(unified_snap.avoid_bias_ema),
+            }
         recenter_xz = (0.0, 0.0)
         recenter_pivot = (0.0, 0.0)
         diag_fn = getattr(self.scheduler, "offset_diagnostics", None)

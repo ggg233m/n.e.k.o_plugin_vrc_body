@@ -126,6 +126,19 @@ class OcclusionFrame:
             and not wall_above_broad
         ):
             return "self_body_occlusion"
+        # 2b) 抬手/挥臂/贴脸发丝瞬间扫过眼平带（z<0.24 m、>=65% 落在 25 cm 内）：
+        #     仅在上一帧明确开阔（was_clear）、本帧手/臂胶囊已剔除大量自身点且无通高真墙时判定为自遮挡，
+        #     消除实机转身/挥臂时 16–19 cm 自身残点诱发的无故急停。
+        if (
+            was_clear
+            and n_near >= int(c.stop_min_pts)
+            and z_n50 < 0.24
+            and float(np.mean(za_n < 0.25)) >= 0.65
+            and h_n_span < 0.55
+            and self.self_culled >= max(int(c.stop_min_pts), n_near // 3)
+            and not wall_above_broad
+        ):
+            return "self_arm_eye_occlusion"
         # 3) 平视时画面最底衣领/领结/胸口条带（保留原更保守分支）。
         if (
             z_n50 < 0.34
@@ -141,11 +154,22 @@ class OcclusionFrame:
             return "self_turn_hair_whip"
         # 只有极稀疏点簇才需要全走廊的深度分位数。
         if self.img_size >= 100_000 and raw_pts < 140:
-            if dc_raw >= 0.70 or float(np.percentile(along_f[hit_idx], 95)) < 0.32:
+            if (
+                dc_raw >= 0.70
+                or float(np.percentile(along_f[hit_idx], 95)) < 0.32
+                or (raw_pts < 80 and z_n50 < 0.34 and h_n_span < 0.20 and c_n_span < 0.20)
+            ):
                 return "sparse_near_speck"
         return None
 
-    def front_keep(self, coords: CorridorCoords, hit_mask: np.ndarray, reason: str) -> np.ndarray:
+    def front_keep(
+        self,
+        coords: CorridorCoords,
+        hit_mask: np.ndarray,
+        reason: str,
+        *,
+        points: np.ndarray | None = None,
+    ) -> np.ndarray:
         c = self.cfg
         along_f, across_f, h_f = coords
         # 命中中前自遮挡时，同步剥离同一高度带、肩宽内（|across|<0.55 m）的贴镜侧向延伸残点，
@@ -162,7 +186,26 @@ class OcclusionFrame:
                 (along_f > 0.0) & (along_f < 0.40) & (np.abs(across_f) < 0.55)
                 & (h_f > float(c.mapper.ground_tol_m)) & (h_f < float(self.cam_h) - 0.04)
             )
-        elif reason == "self_turn_hair_whip":
+            # 低头 -15° 时自身胸口/裙摆下缘会落到画面最底 14% 且距离在 0.40–0.52 m（超出 0.40 m 截断），
+            # 实机遥测残留 44–103 点造成贴墙行走误急停；仅在已判定为自身遮挡时同步剥离该底缘窄带。
+            if points is not None and len(points) == len(along_f) and self.img_h >= 200:
+                fx, cy = self.info.get("fx"), self.info.get("cy")
+                if isinstance(fx, (int, float)) and isinstance(cy, (int, float)) and math.isfinite(float(fx)) and math.isfinite(float(cy)):
+                    x_pos = points[:, 0]
+                    valid_v = x_pos > 1e-4
+                    v_px = np.zeros(len(points), dtype=np.float32)
+                    v_px[valid_v] = float(cy) - points[valid_v, 2] * (float(fx) / x_pos[valid_v])
+                    bottom_collar_ext = (
+                        valid_v
+                        & (v_px >= 0.86 * self.img_h)
+                        & (along_f > 0.0)
+                        & (along_f < 0.52)
+                        & (np.abs(across_f) < 0.55)
+                        & (h_f > float(c.mapper.ground_tol_m))
+                        & (h_f < float(self.cam_h) - 0.12)
+                    )
+                    strip_mask |= bottom_collar_ext
+        elif reason in ("self_turn_hair_whip", "self_arm_eye_occlusion"):
             strip_mask = (hit_mask & (along_f < 0.40)) | (
                 (along_f > 0.0) & (along_f < 0.34) & (np.abs(across_f) < 0.55)
                 & (h_f > float(c.mapper.ground_tol_m)) & (h_f < float(c.mapper.obst_top_m))

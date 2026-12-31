@@ -368,7 +368,13 @@ class PathFollower:
             "sharp_turn_rad": sharp_turn_rad,
         }
 
-    def step(self, est: dict[str, Any], *, local_stop: bool = False) -> dict[str, Any]:
+    def step(
+        self,
+        est: dict[str, Any],
+        *,
+        local_stop: bool = False,
+        turn_in_place_rad: float | None = None,
+    ) -> dict[str, Any]:
         cfg = self.cfg
         if local_stop:
             self._turning_in_place = False
@@ -400,9 +406,19 @@ class PathFollower:
         # 角速度按 pure pursuit 曲率 2·sin(α)/L 换算，再限幅。
         turn = float(np.clip(2.0 * math.sin(err) / cfg.lookahead_m * cfg.max_speed,
                              -cfg.max_turn_rate, cfg.max_turn_rate))
-        if abs(err) > cfg.turn_in_place_rad:
+        # 开阔空间巡航中（remain > 0.85 m 且未处于原地转身）允许调用方把原地转入门槛临时放宽至 ~75°，
+        # 让 ARDY path_chase 沿平滑弧线边走边拐，避免 51°–75° 中大弯被硬拆成“刹停→原地转→再起步”。
+        eff_turn_enter = cfg.turn_in_place_rad
+        if (
+            turn_in_place_rad is not None
+            and not self._turning_in_place
+            and remain > 0.85
+            and math.isfinite(float(turn_in_place_rad))
+        ):
+            eff_turn_enter = max(cfg.turn_in_place_rad, float(turn_in_place_rad))
+        if abs(err) > eff_turn_enter:
             self._turning_in_place = True
-        elif self._turning_in_place and abs(err) <= min(cfg.turn_exit_rad, cfg.turn_in_place_rad):
+        elif self._turning_in_place and abs(err) <= min(cfg.turn_exit_rad, eff_turn_enter):
             self._turning_in_place = False
         if self._turning_in_place:
             return {"state": "turning", "forward": 0.0, "turn_rate": math.copysign(cfg.max_turn_rate, err),

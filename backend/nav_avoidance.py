@@ -49,13 +49,17 @@ def adjust_cruise(
     side_min = min(dl, dr)
     diff_thr = 0.24 if narrow else 0.35
     front_open = (dc >= 2.0)
-    side_trigger_m = 0.62 if front_open else 0.95
+    # 前方开阔沿单侧墙巡航（非双侧窄道）时把侧推触发线收紧到 0.44 m（原 0.62 m 在 0.45–0.60 m 开放沿墙通道
+    # 会持续把头推离路径，诱发 avoid_bias 飙升并踢进 turning_in_place 反复中断）；双侧窄道（narrow）保留 0.62 m 柔和居中。
+    side_trigger_m = (0.62 if narrow else 0.44) if front_open else 0.95
     if (dc < 2.0 or side_min < side_trigger_m) and abs(dl - dr) > diff_thr:
         if front_open:
             closeness = float(np.clip((side_trigger_m - side_min) / max(0.25, side_trigger_m - 0.18), 0.0, 0.85))
             bias_gain = 0.55
         else:
-            closeness = float(np.clip((2.0 - min(dc, side_min + 0.65)) / 1.35, 0.2, 1.0))
+            front_close = (2.0 - dc) / 1.35
+            side_close = (0.44 - side_min) / 0.26
+            closeness = float(np.clip(max(front_close, side_close), 0.0, 1.0))
             bias_gain = 0.75
         raw_bias = float(np.clip((dl - dr) / 1.00, -1.0, 1.0)) * closeness
         bias_ema = 0.72 * bias_ema + 0.28 * raw_bias
@@ -133,7 +137,7 @@ def grid_ahead_safe_for_escape(ng: Any, cur_xy: tuple[float, float], theta: floa
     rx, ry = -fy, fx
     seen_free = False
     free_cnt = 0
-    for d in (0.35, 0.65, 0.95, 1.25):
+    for d in (0.35, 0.65, 0.90):
         row_occ = False
         for lat in (-0.18, 0.0, 0.18):
             rc = ng.to_cell((float(cur_xy[0]) + fx * d + rx * lat,
@@ -156,7 +160,7 @@ def grid_ahead_safe_for_escape(ng: Any, cur_xy: tuple[float, float], theta: floa
         if sn_now is not None:
             step_xy = (float(cur_xy[0]) + fx * 0.45, float(cur_xy[1]) + fy * 0.45)
             sn_next = ng.snap_to_center(step_xy, 2.5)
-            if sn_next is None or float(sn_next[1]) >= float(sn_now[1]) - 0.10:
+            if sn_next is None or float(sn_next[1]) >= float(sn_now[1]) - 0.03:
                 return False
     return True
 
@@ -250,8 +254,13 @@ def obstacle_path(
         return ObstaclePath(yaw, True, False)
     floor_ok, _, drop_n, steep_drop = floor
     dc, dl, dr = clearance
-    clear = not near and dc >= 1.15 and min(dl, dr) >= 0.40 and not steep_drop
-    if clear and not floor_ok and drop_n == 0 and dc >= 1.5:
+    # 面向已建图确认的可行走中心出口（|err| <= 40°）时，放宽窄出口净空门槛（0.80 m 前 / 0.28 m 侧），
+    # 解决钻进 0.85–1.0 m 家具缝后因 1.15 m / 0.40 m 门槛过严而永远走不出来的死锁。
+    well_aligned_exit = yaw is not None and abs(_wrap(yaw - theta)) <= math.radians(40.0)
+    min_dc = 0.80 if well_aligned_exit else 1.15
+    min_side = 0.28 if well_aligned_exit else 0.40
+    clear = not near and dc >= min_dc and min(dl, dr) >= min_side and not steep_drop
+    if clear and not floor_ok and drop_n == 0 and dc >= max(1.15, min_dc + 0.35):
         floor_ok = cold_start_grid_floor_ahead(ng, xy, theta)
     aligned = yaw is None or abs(_wrap(yaw - theta)) <= math.radians(55.0)
     advance = clear and floor_ok and aligned and grid_ahead_safe_for_escape(ng, xy, theta)

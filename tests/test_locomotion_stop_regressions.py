@@ -2899,6 +2899,1094 @@ def test_live_1231_round6_hard_stop_preserves_nav_settle_turn_cancel_revokes_han
     assert dec_mild.axis_vertical > 0.0  # 轻微超停距比例缓降，不直接砸零弹跳
 
 
+def test_cliff_sealing_standoff_string_pull_and_anti_magnet_frontiers() -> None:
+    """防悬崖全链路：
+    1) Mapper 深落差累加器 cliff_grid 可逆（drop_points 后归零）；
+    2) NavSession.compute 将深落差 UNK 格封口为 OCC + cliff_mask 并施加 >=0.55 m 护栏退让；
+    3) frontiers() 不在悬崖沿生成探索诱饵，blacklist_void_edge 排斥大半径虚空边；
+    4) NavGrid._string_pull 不把宽阔走廊里的 A* 路径扯回贴崖/贴墙 <0.45 m 窄带。
+    """
+    from neko_anyadance_body.backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
+    from neko_anyadance_body.backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession, frontiers
+
+    cfg = MapperConfig(res_m=0.10, world_scale=1.0, cam_h_default=1.60, hi_bands=True, cliff_drop_m=0.55)
+    mapper = KeyframeGridMapper(cfg)
+
+    # 构造平台平地 x in [0.5, 3.0], y in [-1.5, 1.5] + 悬崖深落差 x in [3.2, 4.2], y in [-1.2, 1.2], z = -3.2 (h = -1.6 m)
+    xs_f, ys_f = np.meshgrid(np.linspace(0.5, 3.0, 40), np.linspace(-1.5, 1.5, 40))
+    floor_pts = np.column_stack([
+        xs_f.ravel(), ys_f.ravel(), np.full(xs_f.size, -1.60, dtype=np.float32),
+    ]).astype(np.float32)
+    xs_c, ys_c = np.meshgrid(np.linspace(3.2, 4.2, 24), np.linspace(-1.2, 1.2, 36))
+    # 每格投足够多深落差点（重复 3 份）
+    cliff_pts = np.repeat(
+        np.column_stack([xs_c.ravel(), ys_c.ravel(), np.full(xs_c.size, -3.20, dtype=np.float32)]).astype(np.float32),
+        3,
+        axis=0,
+    )
+    T0 = np.eye(4, dtype=np.float64)
+    mapper.add_keyframe(0, floor_pts, T0)
+    mapper.rasterize()
+    base_cliff = mapper.cliff_grid()
+    assert base_cliff is not None and float(base_cliff.sum()) == 0.0
+
+    # 添加含悬崖深落差的关键帧 -> cliff_grid 非空；drop_points 后精确可逆归零
+    mapper.add_keyframe(1, cliff_pts, T0)
+    mapper.rasterize()
+    cg1 = mapper.cliff_grid()
+    assert cg1 is not None and float(cg1.sum()) > 100.0
+    mapper.drop_points(1)
+    mapper.rasterize()
+    cg_after_drop = mapper.cliff_grid()
+    assert cg_after_drop is not None and float(cg_after_drop.sum()) == pytest.approx(0.0, abs=1e-9)
+
+    # 重新加入悬崖观测，交由 NavSession.compute 封口 + 护栏退让
+    mapper.add_keyframe(2, cliff_pts, T0)
+    now = [10.0]
+    sess = NavSession(mapper, radius_m=0.25, clock=lambda: now[0])
+    sess.explore()
+    est = {"state": "localized", "xy": (1.5, 0.0), "theta": 0.0}
+    info = sess.on_map_update(est)
+    ng = sess.ng
+    assert ng is not None
+    assert info.get("cliff_cells_sealed", 0) > 0
+    assert ng.cliff_mask is not None and bool(ng.cliff_mask.any())
+    # 悬崖边缘 (3.4, 0.0) 已被封为 OCC，且距崖沿 0.30 m 处 (2.95, 0.0) 因 0.55 m 悬崖护栏禁止进入 center！
+    rc_cliff = ng.to_cell((3.4, 0.0))
+    assert ng.grid[rc_cliff] == OCC
+    rc_lip = ng.to_cell((2.95, 0.0))
+    assert not bool(ng.center[rc_lip])
+    # 探索前沿不得落在悬崖边沿（x > 2.65）
+    fs = frontiers(ng, (1.5, 0.0), limit=50)
+    assert all(f.goal_xy_m[0] < 2.75 for f in fs), [f.goal_xy_m for f in fs]
+
+    # blacklist_void_edge 大半径排斥虚空边
+    sess.blacklist_void_edge((1.5, 1.3), radius_m=2.0, ttl_s=120.0, now=now[0])
+    vbl = sess._resolved_void_bl(now[0])
+    assert len(vbl) == 1 and vbl[0][2] == pytest.approx(2.0)
+
+    # NavGrid._string_pull 保护宽阔走廊路径不被扯入 <0.45 m 贴边带
+    grid = np.full((60, 60), FREE, dtype=np.uint8)
+    grid[25:35, 25:35] = OCC  # 中间障碍柱，绕行路径应保持宽裕净空
+    ng2 = NavGrid(grid, GridMeta(resolution_m=0.10, origin_xy_m=(0.0, 0.0), world_scale=1.0))
+    ng2.build(radius_m=0.25)
+    contract = ng2.plan((1.0, 1.0), (5.0, 5.0))
+    assert contract.accepted and len(contract.waypoints_xy_m) >= 2
+    # 校验拉直后的每一段折线采样点净空均保持 >= 0.44 m（不被贴角拉回 0.25 m）
+    pts_w = contract.waypoints_xy_m
+    min_pulled_clr = 99.0
+    for a, b in zip(pts_w, pts_w[1:]):
+        for u in np.linspace(0.0, 1.0, 25):
+            rc_s = ng2.to_cell((a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u))
+            min_pulled_clr = min(min_pulled_clr, float(ng2.clearance[rc_s]))
+    assert min_pulled_clr >= 0.44, f"string_pull cut too close to edge: {min_pulled_clr:.3f} m"
+
+
+def test_warm_goal_handover_fast_replan_and_mid_range_detour() -> None:
+    """切目标与中距避障零卡顿：
+    1) NavSession.replan_on_current_grid 复用现有栅格毫秒级重规划且不清空可用路径；
+    2) LocomotionController 同向热交接（path_chase=True）不砸零摇杆，遇近障/超窗/非 path_chase 仍严格拦截；
+    3) 中距临时障碍 extra_block 在现有栅格副本上绕开前方障碍且不触发硬急停。
+    """
+    from dataclasses import replace
+    from neko_anyadance_body.backend.locomotion import (
+        ArdyMotionSample,
+        LocomotionController,
+        MotionFeedbackSample,
+        NavLocomotionSnapshot,
+        SchedulerHeadingSample,
+    )
+    from neko_anyadance_body.backend.nav_grid import FREE, GridMeta, NavGrid
+    from neko_anyadance_body.backend.nav_mapping import KeyframeGridMapper, MapperConfig, NavSession
+
+    mapper = KeyframeGridMapper(MapperConfig(res_m=0.10, world_scale=1.0))
+    sess = NavSession(mapper, radius_m=0.25)
+    grid = np.full((80, 80), FREE, dtype=np.uint8)
+    ng = NavGrid(grid, GridMeta(resolution_m=0.10, origin_xy_m=(-1.0, -4.0), world_scale=1.0))
+    ng.build(radius_m=0.25)
+    sess.ng = ng
+
+    est = {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0}
+    sess.goto((4.0, 0.0))
+    assert sess.replan_on_current_grid(est) is True
+    assert sess.follower is not None and not sess._awaiting
+
+    # 中距障碍在正前方 (1.4, 0.0)：replan_on_current_grid(extra_block=...) 立即绕出平滑弧线
+    sess.add_transient_detour_block((1.4, 0.0), radius_m=0.35, ttl_s=8.0)
+    assert sess.replan_on_current_grid(
+        est, extra_block=((1.4, 0.0), 0.35), max_detour_err_rad=math.radians(70.0),
+    ) is True
+    assert sess.follower is not None
+    # 新路径应绕离 (1.4, 0.0) 至少 0.35 m（path_ahead 返回 (dx 右, dz 前)）
+    ahead = sess.follower.path_ahead((0.0, 0.0), 0.0, steps=10, step_m=0.30)
+    mid_pts = [p for p in ahead if 1.0 <= p[1] <= 1.8]
+    assert mid_pts and max(abs(p[0]) for p in mid_pts) >= 0.35, ahead
+
+    # LocomotionController 同向热交接：旧 path_chase walking 段在 <=0.55 s 内平滑承接 goal_id 1 -> 2
+    ctrl = LocomotionController(mode="unified")
+    snap1 = NavLocomotionSnapshot(
+        snapshot_at_s=10.00, valid_until_s=10.40, running=True, goal_id=1, goal_kind="goto",
+        mode="goto", state="following", remaining_path_m=3.5, direct_goal_dist_m=3.5,
+        desired_forward_axis=0.60, desired_speed_mps=1.20, lookahead_err_rad=0.0,
+        clearance_m=(2.5, 2.5, 2.5), translation_allowed=True, pose_xy_m=(0.0, 0.0),
+        pose_theta_rad=0.0, pose_at_s=10.00, pose_stale=False, stereo_stale=False,
+        grounded=True, path_waypoints_usable=True,
+    )
+    ardy_g1 = ArdyMotionSample(
+        active=True, regime="walking", v_fwd_mps=1.15, path_chase_active=True, chunk_goal_id=1,
+    )
+    fb = MotionFeedbackSample(available=True, horizontal_speed_mps=1.10, grounded=True)
+    sched = SchedulerHeadingSample(available=True)
+    d1 = ctrl.step(snap1, ardy_g1, fb, sched, now_s=10.02)
+    assert d1.axis_vertical > 0.2
+
+    # 切目标 1 -> 2（前方 25°）：开启热交接后不因 stale_chunk_goal_id 砸零！
+    ctrl.begin_warm_goal_handover(from_goal_id=1, to_goal_id=2, now_s=10.04, max_s=0.55)
+    snap2 = replace(snap1, snapshot_at_s=10.04, valid_until_s=10.44, goal_id=2, lookahead_err_rad=math.radians(25.0))
+    d2 = ctrl.step(snap2, ardy_g1, fb, sched, now_s=10.06)
+    assert d2.axis_vertical > 0.2 and "stale_chunk_goal_id" not in d2.reasons
+
+    # 非 path_chase 段绝不允许跨 goal_id 热桥接
+    ardy_no_chase = replace(ardy_g1, path_chase_active=False)
+    d_nochase = ctrl.step(snap2, ardy_no_chase, fb, sched, now_s=10.08)
+    assert d_nochase.axis_vertical == 0.0 and "stale_chunk_goal_id" in d_nochase.reasons
+
+    # 超过 0.55 s 窗口后严格收回放行权
+    snap2_late = replace(snap2, snapshot_at_s=10.65, valid_until_s=11.05)
+    d_late = ctrl.step(snap2_late, ardy_g1, fb, sched, now_s=10.66)
+    assert d_late.axis_vertical == 0.0 and "stale_chunk_goal_id" in d_late.reasons
+
+
+def test_speculative_turn_to_walk_prefetch_and_cancel_guard() -> None:
+    """原地转身即将跨过 22° 退出阈值（0.15..0.65 s 内）时，利用空闲 GPU 投机预取下一段 walking，
+    对正瞬间 0 ms 神经接棒迈步；若中途急停取消则立即丢弃投机段。
+    """
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        MotionContext,
+        _plan_speculative_turn_exit,
+    )
+
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    now = [100.0]
+
+    def _turn_pose(yaw_total_deg: float = 80.0) -> dict:
+        # 2.0 s 匀速左转（+yaw），每帧 +2.0°
+        hdg = [math.radians(yaw_total_deg * i / 39.0) for i in range(40)]
+        return {
+            "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+            "root_positions": [[0.0, 0.96, 0.0] for _ in range(40)],
+            "root_heading": hdg,
+            "foot_contacts": [[1, 1, 0, 0] if (i // 5) % 2 == 0 else [0, 0, 1, 1] for i in range(40)],
+        }
+
+    def _walk_pose() -> dict:
+        return {
+            "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+            "root_positions": [[0.0, 0.96, 0.06 * i] for i in range(40)],
+            "root_heading": [0.0] * 40,
+            "foot_contacts": [[1, 1, 0, 0] if (i // 5) % 2 == 0 else [0, 0, 1, 1] for i in range(40)],
+        }
+
+    class _Client:
+        def __init__(self) -> None:
+            self.seq = 0
+            self.payloads: list[dict] = []
+
+        def health(self, timeout_s=None) -> dict:
+            return {
+                "ready": True,
+                "pcvr_supported": True,
+                "pcvr_path_waypoints": True,
+                "pcvr_joint_targets": True,
+                "pcvr_root_y": True,
+            }
+
+        def step(self, payload: dict, timeout_s=None) -> dict:
+            self.seq += 1
+            self.payloads.append(dict(payload))
+            is_turn = abs(float(payload.get("yaw_rate_rps") or 0.0)) > 0.2 and float(payload.get("v_fwd_mps") or 0.0) <= 0.05
+            return {
+                "ok": True,
+                "seq": self.seq,
+                "fps": 20.0,
+                "frames": 40,
+                "generation_ms": 220.0,
+                "pose": _turn_pose() if is_turn else _walk_pose(),
+            }
+
+    # 目标在左前方 32°（r < 0 为左），剩余 32°；匀速 40°/s -> 需转 12° (0.30 s) 跨过 20° 线
+    ang_rad = math.radians(32.0)
+    pt_turn = {
+        "goal_id": 7,
+        "path_id": 3,
+        "points_local": ((0.0, 0.0), (2.5 * math.cos(ang_rad), -2.5 * math.sin(ang_rad))),
+        "goal_local": (2.5 * math.cos(ang_rad), -2.5 * math.sin(ang_rad)),
+        "goal_xy_m": (2.5, 1.5),
+        "remaining_m": 2.5,
+        "reaches_goal": True,
+        "lookahead_err_rad": ang_rad,
+        "turning_in_place": True,
+        "cruise_speed_mps": 1.2,
+        "clearance_m": (2.5, 2.5, 2.5),
+    }
+    ctx = [
+        MotionContext(
+            v_fwd_mps=0.0,
+            yaw_rate_rps=1.0,
+            nav_mode="turning",
+            navigation=True,
+            path_target=pt_turn,
+            turn_remaining_deg=32.0,
+        )
+    ]
+    cli = _Client()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False),
+        BodyProfile(),
+        SafetyConfig(),
+        client=cli,
+        clock=lambda: now[0],
+        context_provider=lambda: ctx[0],
+    )
+    # 1) 生成首段 turning（seq=1）
+    assert bridge.step_once_for_test() is True
+    cur_t = bridge._current_chunk
+    assert cur_t is not None and cur_t.regime == "turning"
+    assert bridge.latest_frame() is not None
+
+    # 2) 仍在 turning 且剩余 32°（预计 ~0.30 s 后对正）：立刻投机预取下一段 walking（seq=2）！
+    now[0] += 0.10
+    plan = _plan_speculative_turn_exit(cur_t, now[0] - (cur_t.started_at or now[0]), ctx[0])
+    assert plan is not None
+    spec_bf, spec_exit_t, rot_pt = plan
+    # 旋转到对正帧后，路径终点应接近正前方（|lookahead_err| <= 22°）
+    assert abs(math.degrees(rot_pt["lookahead_err_rad"])) <= 22.0
+    assert bridge.step_once_for_test() is True
+    assert cli.seq == 2
+    nxt_w = bridge._next_chunk
+    assert nxt_w is not None and nxt_w.regime == "walking" and nxt_w.seamless_seam is True
+    assert nxt_w.cutover_at_elapsed_s == pytest.approx(spec_exit_t, abs=0.06)
+    assert cli.payloads[-1].get("branch_frame") == spec_bf
+    assert cli.payloads[-1].get("waypoints_local")
+
+    # 3) 推进到对正时刻：0 ms 无缝激活 walking 段！
+    now[0] = (cur_t.started_at or now[0]) + spec_exit_t + 0.01
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is nxt_w and bridge._current_chunk.regime == "walking"
+
+    # 4) 验证中途急停取消会清空投机预取段
+    ctx[0] = MotionContext(
+        v_fwd_mps=0.0, yaw_rate_rps=1.0, nav_mode="turning", navigation=True,
+        path_target=pt_turn, turn_remaining_deg=32.0,
+    )
+    bridge.notify_turn_takeover()
+    assert bridge.step_once_for_test() is True
+    assert bridge._current_chunk is not None and bridge._current_chunk.regime == "turning"
+    now[0] += 0.10
+    assert bridge.step_once_for_test() is True
+    assert bridge._next_chunk is not None and bridge._next_chunk.regime == "walking"
+    bridge.notify_hard_stop(clear_style=True, keep_turning=False)
+    assert bridge._next_chunk is None
+
+
+def test_tight_space_orbit_bound_crevice_penalty_and_boxed_escape() -> None:
+    """小空间钻入防困全链路回归：
+    1) turning_roomscale 连续多段转身不再从 0.05 m 一路外漂到 1.00 m 甩出 SteamVR 0.22 m 枢轴包络；
+    2) _frontier_score 强抑制 <0.42 m 窄缝死角（优先探索宽敞通道）；
+    3) obstacle_path 对正已知 center 出口时允许 0.80 m / 0.28 m 窄口缓行脱困；
+    4) 停稳找出口（v=0）的 avoid_stop 释放滞回收紧到 +0.08 m（0.82 m 可脱出，消除 0.70 进 0.90 出的死锁）；
+    5) 三面受堵（dc/dl/dr 全窄）立即朝背后已知 center 出口启动最长 4.6 s（支持完整 180° 掉头）的 boxed_escape_pivot。
+    """
+    from unittest.mock import Mock
+    from tests.test_ardy_retarget import _rest_pose
+    from neko_anyadance_body.backend import nav_avoidance, nav_online
+    from neko_anyadance_body.backend.ardy_retarget import ArdyRetargeter
+    from neko_anyadance_body.backend.nav_grid import FREE, OCC, GridMeta, NavGrid
+    from neko_anyadance_body.backend.nav_mapping import Frontier, NavSession
+
+    # 1) turning_roomscale 从 0.05 m 入段连续 4 段外漂，首段被 0.22 m 枢轴包络拦住，4 段后也远低于旧 1.00 m
+    rt = ArdyRetargeter(BodyProfile(height_m=1.50), SafetyConfig(), hmd_stabilize=True)
+    anc_o: tuple[float, float] = (0.0, -0.05)
+    anc_h = 0.0
+    for seg in range(4):
+        rots, roots, hdgs = _rest_pose(frames=30)
+        roots[:, 2] = np.linspace(0.0, 0.50, 30)
+        anchors: list[tuple[float, tuple[float, float]]] = []
+        rt.retarget_arrays(
+            rots, roots, hdgs,
+            stabilize_mode="turning",
+            navigation_settle=True,
+            anchor_origin_xz=anc_o,
+            anchor_heading_rad=anc_h,
+            out_anchors=anchors,
+        )
+        end_err = math.hypot(roots[-1, 0] - anchors[-1][1][0], roots[-1, 2] - anchors[-1][1][1])
+        if seg == 0:
+            assert end_err <= 0.225, f"first turn exceeded 0.22m pivot envelope: {end_err:.3f}"
+        anc_h, anc_o = anchors[-1]
+        # 下一段原点重置到相对帧 0 的当前偏心
+        anc_o = (anc_o[0] - float(roots[-1, 0]), anc_o[1] - float(roots[-1, 2]))
+    assert end_err <= 0.45, f"repeated turns spiraled too far: {end_err:.3f}"
+
+    # 2) _frontier_score 强抑制窄缝死角（cl=0.26 m vs cl=0.70 m）
+    f_same = Frontier(goal_xy_m=(3.0, 0.0), path_dist_m=3.0, size_m=1.2)
+    s_crevice = NavSession._frontier_score(f_same, lu=4.0, le=1.5, cl=0.26, here=(0.0, 0.0), cur_th=0.0, min_d=0.65)
+    s_wide = NavSession._frontier_score(f_same, lu=4.0, le=1.5, cl=0.70, here=(0.0, 0.0), cur_th=0.0, min_d=0.65)
+    assert s_crevice < 0.45 * s_wide
+
+    # 3) obstacle_path 对正已知 center 出口时允许 0.85 m 前 / 0.30 m 侧的窄出口缓行脱困
+    g = np.full((60, 60), OCC, dtype=np.uint8)
+    g[10:45, 25:35] = FREE  # 行 10..44 对应 y≈1.5..5.0 m, x≈2.5..3.5 m；center 止于 y≈4.65 m
+    ng = NavGrid(g, GridMeta(resolution_m=0.10, origin_xy_m=(0.0, 0.0), world_scale=1.0))
+    ng.build(radius_m=0.25)
+    # 角色在走廊尽头窄角 (2.95, 5.10)（距 center 约 0.35 m）面向走廊中心 (-pi/2 朝南)
+    p_aligned = nav_avoidance.obstacle_path(
+        ng, (2.95, 5.10), -math.pi / 2.0,
+        clearance=(0.85, 0.30, 0.30), near=False, floor=(True, 120, 0, False), started=False,
+    )
+    assert p_aligned.yaw is not None and p_aligned.can_advance is True
+    # 若净空不足 0.80 m 或仍未对正出口则禁止前进
+    p_too_tight = nav_avoidance.obstacle_path(
+        ng, (2.95, 5.10), -math.pi / 2.0,
+        clearance=(0.72, 0.30, 0.30), near=False, floor=(True, 120, 0, False), started=False,
+    )
+    assert p_too_tight.can_advance is False
+
+    # 4) 停稳找出口（v=0）的 avoid_stop 释放滞回：0.82 m 立刻解除，不再死卡 0.90 m
+    nav = nav_online.OnlineNavigator(
+        motion_history=lambda: [], send_move=Mock(), send_turn=Mock(), stop_motion=Mock(),
+        drive_block_reason=lambda: None,
+        cfg=nav_online.OnlineNavConfig(world_scale=1.0, stereo_prewarm=False, loop_closure=False),
+    )
+    nav._avoid_stopped = True
+    _ds, near_stationary, released_st = nav._update_avoid_stop(
+        10.0, nav.cfg, v_cur=0.0, cur_xy=(0.0, 0.0), clearance=(0.82, 0.45, 0.45),
+        near=False, steep_drop=False, defer_pivot=False,
+    )
+    assert near_stationary is False and released_st is True
+
+    # 5) 三面受堵（dc=0.45, dl=0.50, dr=0.50）立即沿已知 center 出口启动 boxed_escape_pivot，且可持续至 3.5 s（支持 180° 掉头）
+    turns: list[float] = []
+    nav2 = nav_online.OnlineNavigator(
+        motion_history=lambda: [], send_move=Mock(), send_turn=lambda d: turns.append(d), stop_motion=Mock(),
+        drive_block_reason=lambda: None,
+        cfg=nav_online.OnlineNavConfig(world_scale=1.0, stereo_prewarm=False, loop_closure=False),
+    )
+    nav2._running = True
+    nav2.session.ng = ng
+    nav2.session.mode = "goto"
+    nav2.session.step = lambda est, local_stop=False: {
+        "state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0,
+    }
+    nav2._est = lambda offset=None: {"state": "localized", "xy": (2.95, 5.10), "theta": math.pi / 2.0}
+    nav2._stereo_at = 20.0
+    nav2._near = True
+    nav2._clearance = (0.45, 0.50, 0.50)
+    nav2._floor_safe = (True, 100, 0, False)
+    nav2._control_tick(20.0)
+    assert nav2._last_step.get("boxed_escape_pivot") is True and len(turns) == 1
+    # 持续到 3.5 s（超过旧 2.2 s 截断线）仍继续平稳掉头，不半途卡死
+    nav2._stereo_at = 23.5
+    nav2._control_tick(23.5)
+    assert nav2._last_step.get("boxed_escape_pivot") is True and len(turns) == 2
+
+
+def test_late_cutover_no_yaw_teleport_and_wall_walking_stability() -> None:
+    """回归实机切目标瞬移与贴墙频繁中断：
+    1) path_chase 迟到非无缝切段（not seamless_seam）绝不把过时 (inherited_heading - _last_emitted)
+       反灌进 BodyScheduler 造成单帧 -35°..-45° 瞬移；无缝接棒（seamless_seam=True）仍严格伸缩守恒；
+    2) NavGrid._string_pull 按实际 avatar_radius_m=0.32 缩放护壁边距，开放房间路径保持 >=0.50 m 净空；
+    3) adjust_cruise 沿墙 0.46 m 巡航零侧推，跨 dc=2.00->1.95 边界无 0->0.67 阶跃跳变；
+    4) mid_obs_ahead 忽略栅格中已建图的 OCC 墙体（不反复每 2 s 盖障重规划），对未建图新障仍 3 拍触发平滑绕行；
+    5) OcclusionFrame.front_keep(points=...) 同步剥离低头衣领在画面最底 14%、0.40–0.52 m 的残留泄漏点，
+       且保留眼平 0.55 m 真障；
+    6) _ahead_has_known_occ 识别已知非悬崖实体墙抑制误报 void_drop，但对 cliff_mask 悬崖封口绝不放行。
+    """
+    from unittest.mock import Mock
+    from neko_anyadance_body.backend import nav_avoidance, nav_online
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        _MotionChunk,
+    )
+    from neko_anyadance_body.backend.nav_grid import FREE, OCC, GridMeta, NavGrid
+    from neko_anyadance_body.backend.nav_occlusion import OcclusionFrame
+    from neko_anyadance_body.backend.nav_stereo_safety import corridor_coords
+
+    def _make_frame():
+        return neutral_frame()
+
+    # 1) 迟到非无缝 path_chase 切段零偏航瞬移 vs 无缝接棒严格伸缩守恒
+    now = [100.0]
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False),
+        BodyProfile(),
+        SafetyConfig(),
+        clock=lambda: now[0],
+    )
+    frames_40 = [_make_frame() for _ in range(40)]
+    anchors_1 = [(math.radians(60.0 * i / 39.0), (0.0, 0.0)) for i in range(40)]
+    chunk1 = _MotionChunk(
+        seq=1,
+        prompt="walk",
+        regime="walking",
+        fps=20.0,
+        frames=frames_40,
+        path_chase=True,
+        frame_anchors=anchors_1,
+        stabilize_mode="locomotion",
+    )
+    bridge._activate_chunk_locked(chunk1, now[0])
+    # 推进至第 32 帧（elapsed=1.60 s），此时 _last_emitted_align_theta 约 +49°
+    now[0] += 1.60
+    fr1 = bridge.latest_frame()
+    assert fr1 is not None
+    assert bridge._last_emitted_align_theta is not None
+    assert math.degrees(bridge._last_emitted_align_theta) > 45.0
+
+    # 切目标重规划段从旧段较早帧（~+20°）分支但迟到非无缝硬切（seamless_seam=False）
+    anchors_2 = [(math.radians(20.0 + 0.5 * i), (0.0, 0.0)) for i in range(40)]
+    chunk2_late = _MotionChunk(
+        seq=2,
+        prompt="walk new goal",
+        regime="walking",
+        fps=20.0,
+        frames=list(frames_40),
+        path_chase=True,
+        frame_anchors=anchors_2,
+        inherited_heading=math.radians(20.0),
+        yaw_handoff_rad=math.radians(-6.0),
+        seamless_seam=False,
+        fast_cutover=True,
+        stabilize_mode="locomotion",
+    )
+    bridge._pending_yaw_handoff_rad = 0.0
+    bridge._activate_chunk_locked(chunk2_late, now[0])
+    assert abs(bridge._pending_yaw_handoff_rad) < 1e-9, (
+        f"late non-seamless cutover teleported yaw by {math.degrees(bridge._pending_yaw_handoff_rad):.1f} deg"
+    )
+    assert bridge._last_emitted_align_theta == pytest.approx(math.radians(20.0), abs=1e-6)
+    fr2 = bridge.latest_frame()
+    assert fr2 is not None and abs(float(getattr(fr2, "yaw_handoff_rad", 0.0))) < 1e-6
+
+    # 对比：真正无缝接棒（seamless_seam=True）仍补齐微小 residual（伸缩守恒）
+    now[0] += 0.50  # 10 帧 -> anchor = 25°
+    _ = bridge.latest_frame()
+    emitted_before = float(bridge._last_emitted_align_theta or 0.0)
+    target_ih = emitted_before + math.radians(1.5)
+    chunk3_seamless = _MotionChunk(
+        seq=3,
+        prompt="walk seamless",
+        regime="walking",
+        fps=20.0,
+        frames=list(frames_40),
+        path_chase=True,
+        frame_anchors=[(target_ih, (0.0, 0.0)) for _ in range(40)],
+        inherited_heading=target_ih,
+        yaw_handoff_rad=0.0,
+        seamless_seam=True,
+        stabilize_mode="locomotion",
+    )
+    bridge._pending_yaw_handoff_rad = 0.0
+    bridge._activate_chunk_locked(chunk3_seamless, now[0])
+    assert math.degrees(bridge._pending_yaw_handoff_rad) == pytest.approx(1.5, abs=0.1)
+
+    # 2) NavGrid._string_pull 随 avatar_radius_m=0.32 缩放护壁边距，开放空间路径 >=0.50 m
+    g_wall = np.full((70, 70), FREE, dtype=np.uint8)
+    g_wall[30:40, 30:40] = OCC
+    ng_w = NavGrid(g_wall, GridMeta(resolution_m=0.10, origin_xy_m=(0.0, 0.0), world_scale=1.0))
+    ng_w.build(radius_m=0.32)
+    c_wall = ng_w.plan((1.0, 1.0), (6.0, 6.0))
+    assert c_wall.accepted and len(c_wall.waypoints_xy_m) >= 2
+    min_clr_w = 99.0
+    for a, b in zip(c_wall.waypoints_xy_m, c_wall.waypoints_xy_m[1:]):
+        for u in np.linspace(0.0, 1.0, 25):
+            rc_s = ng_w.to_cell((a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u))
+            min_clr_w = min(min_clr_w, float(ng_w.clearance[rc_s]))
+    assert min_clr_w >= 0.50, f"radius=0.32 string_pull too close to wall: {min_clr_w:.3f} m"
+
+    # 3) adjust_cruise 沿墙 0.46 m 零侧推，且 dc=2.00 -> 1.95 连续平滑不爆发 avoid_bias
+    info_open: dict = {}
+    _, tr_open, b_open = nav_avoidance.adjust_cruise(
+        0.7, 0.0, remaining_m=3.0, clearance=(2.8, 2.8, 0.46), dyn_stop=0.70, bias_ema=0.0, step_info=info_open,
+    )
+    assert tr_open == 0.0 and b_open == 0.0 and "avoid_turn" not in info_open
+    info_cross: dict = {}
+    _, tr_cross, b_cross = nav_avoidance.adjust_cruise(
+        0.7, 0.0, remaining_m=3.0, clearance=(1.95, 2.5, 0.45), dyn_stop=0.70, bias_ema=0.0, step_info=info_cross,
+    )
+    assert abs(b_cross) < 0.05 and abs(tr_cross) < 0.05
+
+    # 4) mid_obs_ahead 忽略已知 OCC 墙体，仅对未建图新障 3 拍触发平滑绕行
+    g_mid = np.full((80, 80), FREE, dtype=np.uint8)
+    ng_free = NavGrid(g_mid.copy(), GridMeta(resolution_m=0.10, origin_xy_m=(-1.0, -4.0), world_scale=1.0))
+    ng_free.build(radius_m=0.25)
+    g_mapped = g_mid.copy()
+    rc_m = ng_free.to_cell((1.30, 0.0))
+    g_mapped[rc_m[0] - 1:rc_m[0] + 2, rc_m[1] - 1:rc_m[1] + 2] = OCC
+    ng_mapped = NavGrid(g_mapped, GridMeta(resolution_m=0.10, origin_xy_m=(-1.0, -4.0), world_scale=1.0))
+    ng_mapped.build(radius_m=0.25)
+
+    def _run_mid_ticks(ng_in: NavGrid, n_ticks: int) -> bool:
+        nav_m = nav_online.OnlineNavigator(
+            motion_history=lambda: [], send_move=Mock(), send_turn=Mock(), stop_motion=Mock(),
+            drive_block_reason=lambda: None,
+            cfg=nav_online.OnlineNavConfig(world_scale=1.0, stereo_prewarm=False, loop_closure=False),
+        )
+        nav_m._running = True
+        nav_m.session.ng = ng_in
+        est_m = {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0}
+        nav_m.session.goto((4.0, 0.0))
+        nav_m.session.replan_on_current_grid(est_m)
+        # 强制构造一条正对 (1.30, 0.0) 的直路径，独立验证 _control_tick 对已知 OCC vs 未建图新障的判定
+        from neko_anyadance_body.backend.nav_follow import PathFollower
+        nav_m.session.follower = PathFollower([(0.0, 0.0), (1.3, 0.0), (4.0, 0.0)])
+        nav_m._est = lambda offset=None: dict(est_m)
+        nav_m._near = False
+        nav_m._clearance = (1.30, 2.50, 0.60)
+        nav_m._floor_safe = (True, 120, 0, False)
+        detoured = False
+        for k in range(n_ticks):
+            t_k = 30.0 + 0.1 * k
+            nav_m._stereo_at = t_k
+            nav_m._control_tick(t_k)
+            if nav_m._last_step.get("mid_obs_detour"):
+                detoured = True
+        return detoured
+
+    assert _run_mid_ticks(ng_mapped, 5) is False
+    assert _run_mid_ticks(ng_free, 4) is True
+
+    # 5) OcclusionFrame.front_keep(points=...) 剥离底部 14% 0.45 m 衣领泄漏点，保留眼平 0.55 m 真障
+    cfg_occ = nav_online.OnlineNavConfig(world_scale=1.0)
+    r_id = np.eye(3, dtype=np.float32)
+    cam_h_occ = 1.35
+    # fx=360, cy=303, img_h=606 -> v >= 0.86*606 = 521.16；在 x=0.45, z=-0.30 时 v = 303 - (-0.30)*(360/0.45) = 543 >= 521
+    collar_pts = np.column_stack([
+        np.full(50, 0.45, dtype=np.float32),
+        np.linspace(-0.15, 0.15, 50, dtype=np.float32),
+        np.full(50, -0.30, dtype=np.float32),
+    ])
+    # 眼平 0.55 m 真障（z=0.0 -> v=303 < 521, h=cam_h=1.35）
+    wall_pts = np.column_stack([
+        np.full(30, 0.55, dtype=np.float32),
+        np.linspace(-0.15, 0.15, 30, dtype=np.float32),
+        np.full(30, 0.0, dtype=np.float32),
+    ])
+    all_pts = np.vstack([collar_pts, wall_pts])
+    coords_occ = corridor_coords(all_pts, r_id, cam_h_occ, 1.0)
+    frame_occ = OcclusionFrame(
+        cfg=cfg_occ, cam_h=cam_h_occ, stop_hw=0.26, tick=1.0, pitch_deg=-15.0,
+        yaw_rate_dps=0.0, self_culled=0, img_h=606, img_size=606 * 606,
+        info={"fx": 360.0, "cy": 303.0},
+    )
+    hits_occ = frame_occ.front_hits(coords_occ)
+    keep_occ = frame_occ.front_keep(coords_occ, hits_occ, "self_bottom_collar", points=all_pts)
+    assert not bool(np.any(keep_occ[:50])), "bottom-14% 0.45m collar leak points should be stripped"
+    assert bool(np.all(keep_occ[50:])), "genuine eye-level obstacle at 0.55m must be preserved"
+
+    # 6) _ahead_has_known_occ：实体墙返回 True 抑制误报 void_drop；cliff_mask 悬崖封口返回 False 保持防护
+    g_occ = np.full((60, 60), FREE, dtype=np.uint8)
+    ng_occ = NavGrid(g_occ, GridMeta(resolution_m=0.10, origin_xy_m=(0.0, 0.0), world_scale=1.0))
+    rc_w = ng_occ.to_cell((2.80, 1.00))
+    ng_occ.grid[rc_w] = OCC
+    ng_occ.build(radius_m=0.25)
+    assert nav_online.OnlineNavigator._ahead_has_known_occ(ng_occ, (1.00, 1.00), 0.0) is True
+    cliff_m = np.zeros_like(ng_occ.grid, dtype=bool)
+    cliff_m[rc_w] = True
+    ng_occ.build(radius_m=0.25, cliff_mask=cliff_m)
+    assert nav_online.OnlineNavigator._ahead_has_known_occ(ng_occ, (1.00, 1.00), 0.0) is False
+
+
+def test_stereo_lr_mismatch_glitch_open_curved_walk_and_heading_relax() -> None:
+    """回归向 Demo 丝滑度靠拢的三项核心增强：
+    1) 双目左右目完全失配（lr_ok=False 且 lr_ncc<0.25）从开阔帧突发时，最多有界抑制 2 帧（~0.20 s）
+       消除单帧 SteamVR 镜像撕裂/甩发假急停；连续第 3 帧或前帧本就不开阔、或真障 lr_ok=True 时必须 0 ms 急停；
+    2) 开阔空间巡航中 51°–75° 中大弯保持 following 走 path_chase 弧线不刹停原地转，
+       窄道、超 75° 大转或临近终点（<=1.25 m）仍严格切入 turning 原地转身；
+    3) 生产配置 ArdyMotionConfig 默认启用 relax_open_straight_heading，开阔缓弯（<=24°）放松朝向引导，
+       大弯与窄道严格恢复 waypoint_heading=True。
+    """
+    from unittest.mock import Mock
+    from neko_anyadance_body.backend import nav_online
+    from neko_anyadance_body.backend.ardy_bridge import ArdyMotionBridge, ArdyRuntimeSettings
+    from neko_anyadance_body.backend.config import ArdyMotionConfig
+    from neko_anyadance_body.backend.nav_follow import PathFollower
+    from neko_anyadance_body.backend.nav_grid import FREE, GridMeta, NavGrid
+
+    # 1) stereo_lr_mismatch_glitch 有界过滤 + 连续第 3 帧/非开阔/真障严格 fail-safe 急停
+    nav = nav_online.OnlineNavigator(
+        motion_history=lambda: [], send_move=Mock(), send_turn=Mock(), stop_motion=Mock(),
+        drive_block_reason=lambda: None,
+        cfg=nav_online.OnlineNavConfig(world_scale=1.0, stereo_prewarm=False, loop_closure=False),
+    )
+    rng = np.random.default_rng(2027)
+    left_tex = rng.integers(0, 256, size=(90, 160), dtype=np.uint8)
+    right_tear = rng.integers(0, 256, size=(90, 160), dtype=np.uint8)
+    # 眼平 0.25 m 大面积点云（不触发 self_hair / self_body / self_bottom_collar）
+    r_id = np.eye(3, dtype=np.float32)
+    pts_bad = np.column_stack([
+        np.full(260, 0.25, dtype=np.float32),
+        np.linspace(-0.20, 0.20, 260, dtype=np.float32),
+        np.linspace(-0.10, 0.20, 260, dtype=np.float32),
+    ])
+    nav._near = False
+    nav._stereo_at = 9.9
+    nav._clearance = (2.8, 2.8, 2.8)
+    # 第 1、2 帧撕裂：被有界抑制，不砸 0 ms 急停
+    nf1, pf1, cf1 = nav._filter_live_stereo_safety(
+        raw_near=True, raw_pts=260, raw_clr=(0.25, 0.20, 0.22), tick=10.0,
+        pts_eff=pts_bad, r_ob=r_id, left_img=left_tex, right_img=right_tear,
+        stop_hw=0.26, scale=1.0, cam_h=1.40, yaw_rate_dps=10.0,
+    )
+    assert nf1 is False and cf1[0] >= 2.5
+    assert nav._near_obstacle_diag[-1].get("self_occlusion_filtered") == "stereo_lr_mismatch_glitch"
+    nav._stereo_at = 10.0
+    nf2, _, cf2 = nav._filter_live_stereo_safety(
+        raw_near=True, raw_pts=260, raw_clr=(0.25, 0.20, 0.22), tick=10.1,
+        pts_eff=pts_bad, r_ob=r_id, left_img=left_tex, right_img=right_tear,
+        stop_hw=0.26, scale=1.0, cam_h=1.40, yaw_rate_dps=10.0,
+    )
+    assert nf2 is False and cf2[0] >= 2.5
+    # 第 3 帧仍失配：必须 fail-safe 急停！
+    nav._stereo_at = 10.1
+    nf3, _, _ = nav._filter_live_stereo_safety(
+        raw_near=True, raw_pts=260, raw_clr=(0.25, 0.20, 0.22), tick=10.2,
+        pts_eff=pts_bad, r_ob=r_id, left_img=left_tex, right_img=right_tear,
+        stop_hw=0.26, scale=1.0, cam_h=1.40, yaw_rate_dps=10.0,
+    )
+    assert nf3 is True
+    # 冷启动（_stereo_at=None）或单眼全黑（dead eye）：第 1 帧必须立刻 0 ms 急停
+    nav._reset_avoid()
+    nav._stereo_at = None
+    nav._near = False
+    nav._clearance = (9.9, 9.9, 9.9)
+    nf_cold, _, _ = nav._filter_live_stereo_safety(
+        raw_near=True, raw_pts=260, raw_clr=(0.25, 0.20, 0.22), tick=15.0,
+        pts_eff=pts_bad, r_ob=r_id, left_img=left_tex, right_img=right_tear,
+        stop_hw=0.26, scale=1.0, cam_h=1.40, yaw_rate_dps=10.0,
+    )
+    assert nf_cold is True
+    nav._reset_avoid()
+    nav._stereo_at = 15.9
+    nav._near = False
+    nav._clearance = (2.8, 2.8, 2.8)
+    nf_dead, _, _ = nav._filter_live_stereo_safety(
+        raw_near=True, raw_pts=260, raw_clr=(0.25, 0.20, 0.22), tick=16.0,
+        pts_eff=pts_bad, r_ob=r_id, left_img=left_tex, right_img=np.zeros_like(left_tex),
+        stop_hw=0.26, scale=1.0, cam_h=1.40, yaw_rate_dps=10.0,
+    )
+    assert nf_dead is True
+    # 前一帧本身就不开阔（0.75 m < 0.85 m）：即使第 1 帧也必须立刻急停
+    nav._reset_avoid()
+    nav._stereo_at = 19.9
+    nav._near = False
+    nav._clearance = (0.75, 2.8, 2.8)
+    nf_narrow, _, _ = nav._filter_live_stereo_safety(
+        raw_near=True, raw_pts=260, raw_clr=(0.25, 0.20, 0.22), tick=20.0,
+        pts_eff=pts_bad, r_ob=r_id, left_img=left_tex, right_img=right_tear,
+        stop_hw=0.26, scale=1.0, cam_h=1.40, yaw_rate_dps=10.0,
+    )
+    assert nf_narrow is True
+    # 左右目一致（真近障，lr_ok=True）：第 1 帧 0 ms 急停
+    nav._reset_avoid()
+    nav._stereo_at = 29.9
+    nav._near = False
+    nav._clearance = (2.8, 2.8, 2.8)
+    nf_real, _, _ = nav._filter_live_stereo_safety(
+        raw_near=True, raw_pts=260, raw_clr=(0.25, 0.20, 0.22), tick=30.0,
+        pts_eff=pts_bad, r_ob=r_id, left_img=left_tex, right_img=left_tex.copy(),
+        stop_hw=0.26, scale=1.0, cam_h=1.40, yaw_rate_dps=10.0,
+    )
+    assert nf_real is True
+
+    # 2) PathFollower + OnlineNavigator 开阔空间 51°–75° 中大弯不断档，窄道/超 75°/临终点仍进 turning
+    ang65 = math.radians(65.0)
+    pf_default = PathFollower([(0.0, 0.0), (4.0 * math.cos(ang65), 4.0 * math.sin(ang65))])
+    out_def = pf_default.step({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0})
+    assert out_def["state"] == "turning"
+
+    pf_open = PathFollower([(0.0, 0.0), (4.0 * math.cos(ang65), 4.0 * math.sin(ang65))])
+    out_open = pf_open.step({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0}, turn_in_place_rad=math.radians(75.0))
+    assert out_open["state"] == "following" and out_open["forward"] > 0.0
+
+    # 超过 75°（85°）仍进 turning
+    ang85 = math.radians(85.0)
+    pf_sharp = PathFollower([(0.0, 0.0), (4.0 * math.cos(ang85), 4.0 * math.sin(ang85))])
+    out_sharp = pf_sharp.step({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0}, turn_in_place_rad=math.radians(75.0))
+    assert out_sharp["state"] == "turning"
+
+    # 临近终点（remain = 0.75 m <= 0.85 m）即使传入 75° 也严格回退 50° 防止绕圈过冲
+    pf_short = PathFollower([(0.0, 0.0), (0.75 * math.cos(ang65), 0.75 * math.sin(ang65))])
+    out_short = pf_short.step({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0}, turn_in_place_rad=math.radians(75.0))
+    assert out_short["state"] == "turning"
+
+    # OnlineNavigator 端到端：巡航开阔区（2.5, 1.5, 1.5）走 65° 弯保持 following，窄道（2.5, 0.6, 1.5）进 turning
+    g_open = np.full((80, 80), FREE, dtype=np.uint8)
+    ng_open = NavGrid(g_open, GridMeta(resolution_m=0.10, origin_xy_m=(-1.0, -1.0), world_scale=1.0))
+    ng_open.build(radius_m=0.25)
+    for clr_case, expect_state in (((2.5, 1.5, 1.5), "following"), ((2.5, 0.60, 1.5), "turning")):
+        nav_c = nav_online.OnlineNavigator(
+            motion_history=lambda: [], send_move=Mock(), send_turn=Mock(), stop_motion=Mock(),
+            drive_block_reason=lambda: None,
+            cfg=nav_online.OnlineNavConfig(world_scale=1.0, stereo_prewarm=False, loop_closure=False),
+        )
+        nav_c._running = True
+        nav_c.session.ng = ng_open
+        nav_c.session.mode = "goto"
+        nav_c.session.follower = PathFollower([(0.0, 0.0), (4.0 * math.cos(ang65), 4.0 * math.sin(ang65))])
+        nav_c._last_step = {"state": "following"}
+        nav_c._est = lambda offset=None: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0}
+        nav_c._stereo_at = 50.0
+        nav_c._near = False
+        nav_c._clearance = clr_case
+        nav_c._floor_safe = (True, 120, 0, False)
+        nav_c._control_tick(50.0)
+        assert nav_c._last_step.get("state") == expect_state, (clr_case, nav_c._last_step)
+
+    # 3) 生产配置默认开启 relax_open_straight_heading，且开阔缓弯（<=24°）可放松、大弯/窄道恢复朝向引导
+    assert ArdyMotionConfig().relax_open_straight_heading is True
+    bridge_r = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, relax_open_straight_heading=True),
+        BodyProfile(),
+        SafetyConfig(),
+    )
+    pt_gentle = {
+        "remaining_m": 4.0,
+        "lookahead_err_rad": math.radians(18.0),
+        "avoid_bias_ema": 0.05,
+        "clearance_m": (2.5, 1.8, 1.8),
+    }
+    assert bridge_r._should_relax_waypoint_heading_locked(
+        path_target=pt_gentle, chase_starting=False, chase_is_curved=True,
+        chase_turn_deg=18.0, chase_max_lat=0.20, goal_approach_chunk=False, has_wrist_target=False,
+    ) is True
+    assert bridge_r._should_relax_waypoint_heading_locked(
+        path_target=pt_gentle, chase_starting=False, chase_is_curved=True,
+        chase_turn_deg=35.0, chase_max_lat=0.20, goal_approach_chunk=False, has_wrist_target=False,
+    ) is False
+    pt_narrow = dict(pt_gentle, clearance_m=(2.5, 0.80, 1.8))
+    assert bridge_r._should_relax_waypoint_heading_locked(
+        path_target=pt_narrow, chase_starting=False, chase_is_curved=False,
+        chase_turn_deg=5.0, chase_max_lat=0.05, goal_approach_chunk=False, has_wrist_target=False,
+    ) is False
+
+
+def test_no_midcurve_chunk_thrashing_and_no_double_turn_pingpong() -> None:
+    """回归实机 pid 10568 抓到的 3 大流畅度杀手：
+    1) 过弯中每 0.35 s 建图刷新递增 path_id 但仍是同一方向弯道时，绝不触发 path_replanned 腰斩当前 2 s 段；
+       但若新路径真正反向急拐（+35°），仍立即抢占重规划；
+    2) path_chase 过弯（35°）且 ARDY 已在以 >=20°/s 自主转向时，LocomotionController 绝不叠加 ±4.0° 抢转造成左右画龙；
+    3) 正常房角净空（dc=1.20, dl=1.05, dr=1.05）保持 75° 弧线跟走不踢进原地 turning。
+    """
+    from unittest.mock import Mock
+    from neko_anyadance_body.backend import nav_online
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        MotionContext,
+    )
+    from neko_anyadance_body.backend.locomotion import (
+        ArdyMotionSample,
+        LocomotionController,
+        MotionFeedbackSample,
+        NavLocomotionSnapshot,
+        SchedulerHeadingSample,
+    )
+    from neko_anyadance_body.backend.nav_follow import PathFollower
+    from neko_anyadance_body.backend.nav_grid import FREE, GridMeta, NavGrid
+
+    # 1) 弯道中同向刷新 path_id 不腰斩当前段；真正反向急弯才立即重规划
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    now = [500.0]
+
+    def _right_curve_pose():
+        return {
+            "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+            "root_positions": [[0.0, 0.96, 0.055 * i] for i in range(40)],
+            "root_heading": [math.radians(-30.0 * i / 39.0) for i in range(40)],
+            "foot_contacts": [[1.0, 1.0, 0.0, 0.0] if (i // 5) % 2 == 0 else [0.0, 0.0, 1.0, 1.0] for i in range(40)],
+        }
+
+    class _CurveCli:
+        def __init__(self) -> None:
+            self.seq = 0
+            self.calls: list[dict] = []
+
+        def health(self, timeout_s=None):
+            return {"ready": True, "pcvr_supported": True, "pcvr_path_waypoints": True}
+
+        def step(self, payload, timeout_s=None):
+            self.seq += 1
+            self.calls.append(dict(payload))
+            wps = payload.get("waypoints_local") or []
+            pose = _right_curve_pose()
+            if wps:
+                # 沿 payload 下发的 waypoints_local 生成切向一致的无侧滑曲线步态，模拟真实 ARDY 过弯轨迹
+                knots = [(0, 0.0, 0.0)] + [
+                    (int(w.get("frame", 39)), float(w.get("forward", 0.0)), float(w.get("right", 0.0)))
+                    for w in wps
+                ]
+                knots.sort(key=lambda item: item[0])
+                roots = []
+                for idx in range(40):
+                    lo = knots[0]
+                    hi = knots[-1]
+                    for a, b in zip(knots, knots[1:]):
+                        if a[0] <= idx <= b[0]:
+                            lo, hi = a, b
+                            break
+                    span = max(1, hi[0] - lo[0])
+                    u = max(0.0, min(1.0, (idx - lo[0]) / span)) if hi[0] > lo[0] else 0.0
+                    fw = lo[1] + (hi[1] - lo[1]) * u
+                    rw = lo[2] + (hi[2] - lo[2]) * u
+                    roots.append([-rw, 0.96, fw])
+                headings = []
+                for idx in range(40):
+                    j0 = max(0, idx - 1)
+                    j1 = min(39, idx + 1)
+                    dx = roots[j1][0] - roots[j0][0]
+                    dz = roots[j1][2] - roots[j0][2]
+                    headings.append(math.atan2(dx, max(1e-6, dz)))
+                pose["root_positions"] = roots
+                pose["root_heading"] = headings
+            return {"ok": True, "seq": self.seq, "fps": 20.0, "frames": 40, "pose": pose}
+
+    pt_r1 = {
+        "goal_id": 4, "path_id": 10,
+        "points_local": ((0.0, 0.0), (0.8, 0.28), (1.5, 0.72), (2.4, 1.45)),
+        "remaining_m": 4.5, "reaches_goal": False, "cruise_speed_mps": 1.15,
+        "clearance_m": (2.5, 2.0, 2.0),
+    }
+    ctx = [MotionContext(v_fwd_mps=1.1, nav_mode="walking", navigation=True, path_target=pt_r1)]
+    cli = _CurveCli()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.9),
+        BodyProfile(),
+        SafetyConfig(),
+        client=cli,  # type: ignore[arg-type]
+        context_provider=lambda: ctx[0],
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    assert cli.seq == 1
+
+    # 0.35 s 后地图刷新递增 path_id 10 -> 11，仍是同向右弯：绝不可腰斩重算！
+    now[0] += 0.35
+    pt_r2 = dict(pt_r1, path_id=11)
+    ctx[0] = MotionContext(v_fwd_mps=1.1, nav_mode="walking", navigation=True, path_target=pt_r2)
+    assert bridge.step_once_for_test() is False
+    assert cli.seq == 1
+
+    # 若新路径突然反转左拐（+35°）：必须立即抢占重规划！
+    pt_flip = {
+        "goal_id": 4, "path_id": 12,
+        "points_local": ((0.0, 0.0), (0.7, -0.42), (1.4, -1.05), (2.2, -1.80)),
+        "remaining_m": 4.5, "reaches_goal": False, "cruise_speed_mps": 1.15,
+        "clearance_m": (2.5, 2.0, 2.0),
+    }
+    ctx[0] = MotionContext(v_fwd_mps=1.1, nav_mode="walking", navigation=True, path_target=pt_flip)
+    assert bridge.step_once_for_test() is True
+    assert cli.seq == 2
+
+    # 2) path_chase 过弯（35°）不与 ARDY 双重抢转
+    ctrl = LocomotionController(mode="unified")
+    snap_c = NavLocomotionSnapshot(
+        snapshot_at_s=10.0, valid_until_s=10.4, running=True, goal_id=4, goal_kind="explore",
+        mode="explore", state="following", remaining_path_m=4.0, direct_goal_dist_m=4.0,
+        desired_forward_axis=0.33, desired_speed_mps=1.0,
+        lookahead_err_rad=math.radians(35.0), requested_turn_rate_rps=math.radians(55.0),
+        clearance_m=(2.5, 2.0, 2.0), translation_allowed=True, pose_xy_m=(0.0, 0.0),
+        pose_theta_rad=0.0, pose_at_s=10.0, pose_stale=False, stereo_stale=False, grounded=True,
+        path_waypoints_usable=True,
+    )
+    fb = MotionFeedbackSample(available=True, horizontal_speed_mps=0.9, grounded=True)
+    sched = SchedulerHeadingSample(available=True)
+    # 即使 ARDY 刚起弯首拍 yaw_delta=0，35° < 48° 也不在首拍抢插 ±4°
+    ardy_start = ArdyMotionSample(active=True, regime="walking", v_fwd_mps=0.9, yaw_delta_rad=0.0, path_chase_active=True, chunk_goal_id=4)
+    d0 = ctrl.step(snap_c, ardy_start, fb, sched, now_s=10.0)
+    assert d0.turn_correction_deg == 0.0
+    # 持续 0.50 s 过弯中，只要 ARDY 自己在以 >=20°/s（4.0°/0.1s）同向平稳过弯，就不叠转
+    ardy_turning = ArdyMotionSample(active=True, regime="walking", v_fwd_mps=0.9, yaw_delta_rad=math.radians(4.0), path_chase_active=True, chunk_goal_id=4)
+    for k in range(1, 26):
+        tk = 10.0 + 0.02 * k
+        sk = NavLocomotionSnapshot(**{**snap_c.__dict__, "snapshot_at_s": tk, "valid_until_s": tk + 0.4, "pose_at_s": tk})
+        dk = ctrl.step(sk, ardy_turning, fb, sched, now_s=tk)
+        assert dk.turn_correction_deg == 0.0
+
+    # 3) 房角净空（1.20, 1.05, 1.05）走 65° 弯保持 following 不断档
+    g_open = np.full((80, 80), FREE, dtype=np.uint8)
+    ng_open = NavGrid(g_open, GridMeta(resolution_m=0.10, origin_xy_m=(-1.0, -1.0), world_scale=1.0))
+    ng_open.build(radius_m=0.25)
+    ang65 = math.radians(65.0)
+    nav_c = nav_online.OnlineNavigator(
+        motion_history=lambda: [], send_move=Mock(), send_turn=Mock(), stop_motion=Mock(),
+        drive_block_reason=lambda: None,
+        cfg=nav_online.OnlineNavConfig(world_scale=1.0, stereo_prewarm=False, loop_closure=False),
+    )
+    nav_c.session.ng = ng_open
+    nav_c.session.mode = "explore"
+    nav_c.session.follower = PathFollower([(0.0, 0.0), (4.0 * math.cos(ang65), 4.0 * math.sin(ang65))])
+    nav_c._last_step = {"state": "following"}
+    nav_c._est = lambda offset=None: {"state": "localized", "xy": (0.0, 0.0), "theta": 0.0}
+    nav_c._stereo_at = 50.0
+    nav_c._near = False
+    nav_c._clearance = (1.20, 1.05, 1.05)
+    nav_c._floor_safe = (True, 120, 0, False)
+    nav_c._control_tick(50.0)
+    assert nav_c._last_step.get("state") == "following"
+
+
+def test_no_splitbrain_curve_brake_self_arm_occlusion_and_small_area_escape() -> None:
+    """回归实机 pid 25880 抓到的三大问题（频繁刹停、原地踏步、进入小区域无法脱困）：
+    1) PathFollower(75°) 与 TurnProgressMonitor 同步 turn_enter_err_rad=75°：55°–70° 弧线过弯保持 cruise，
+       不再把正在 walking 的 ARDY 一刀砸成 turning_in_place 原地踏步；
+    2) 0.72–0.80 m 区间向开阔侧切弯允许缓速脱出，不与 nav(0.70) 形成永久刹停死锁；直行仍严格硬刹；
+    3) 眼平自挥臂残点（was_clear + self_culled>=n/3 + z<0.24 m）与 49 点发丝噪点准确过滤，真墙仍拦截；
+    4) 小区域（max(dl,dr)<=1.25 m）10 s 振荡冷却不锁死已知出口脱困转向，0.70–0.82 m 静止 0.8 s 自动破僵，
+       且 1.1 m 窄走廊对面墙不误杀 grid_ahead_safe_for_escape。
+    """
+    from unittest.mock import Mock
+    from neko_anyadance_body.backend import nav_avoidance, nav_occlusion, nav_online
+    from neko_anyadance_body.backend.locomotion import (
+        ArdyMotionSample,
+        LocomotionController,
+        MotionFeedbackSample,
+        NavLocomotionSnapshot,
+        SchedulerHeadingSample,
+    )
+    from neko_anyadance_body.backend.nav_grid import FREE, OCC, GridMeta, NavGrid
+
+    # 1) 同步 turn_enter_err_rad=75°：62° 开阔弧线不再触发 50° split-brain 原地踏步
+    ctrl = LocomotionController(mode="unified")
+    fb = MotionFeedbackSample(available=True, horizontal_speed_mps=0.85, grounded=True)
+    sched = SchedulerHeadingSample(available=True)
+    ardy_w = ArdyMotionSample(active=True, regime="walking", v_fwd_mps=0.95, path_chase_active=True, chunk_goal_id=12)
+    snap_62 = NavLocomotionSnapshot(
+        snapshot_at_s=10.0, valid_until_s=10.4, running=True, goal_id=12, goal_kind="explore",
+        mode="explore", state="following", remaining_path_m=3.5, direct_goal_dist_m=3.5,
+        desired_forward_axis=0.33, desired_speed_mps=1.0,
+        lookahead_err_rad=math.radians(62.0), requested_turn_rate_rps=math.radians(60.0),
+        clearance_m=(2.8, 2.8, 2.8), translation_allowed=True,
+        pose_xy_m=(0.0, 0.0), pose_theta_rad=0.0, pose_at_s=10.0,
+        pose_stale=False, stereo_stale=False, grounded=True,
+        path_waypoints_usable=True, turn_enter_err_rad=math.radians(75.0),
+    )
+    d_curve = ctrl.step(snap_62, ardy_w, fb, sched, now_s=10.0)
+    assert d_curve.phase == "cruise" and d_curve.axis_vertical > 0.0
+
+    # 未开阔（turn_enter_err_rad=None）时 62° 仍按默认 50° 进入 turning_in_place
+    ctrl_def = LocomotionController(mode="unified")
+    snap_62_def = NavLocomotionSnapshot(**{**snap_62.__dict__, "turn_enter_err_rad": None})
+    d_def = ctrl_def.step(snap_62_def, ardy_w, fb, sched, now_s=10.0)
+    assert d_def.phase == "turning_in_place" and d_def.axis_vertical == 0.0
+
+    # 2) dc=0.75 m 时向开阔侧切弯（+38°, dl=1.2 m, 低速 0.25 m/s）允许缓速弧线脱出；直行（0°）仍归零硬刹
+    ctrl_clr = LocomotionController(mode="unified")
+    fb_slow = MotionFeedbackSample(available=True, horizontal_speed_mps=0.25, grounded=True)
+    snap_arc_out = NavLocomotionSnapshot(
+        snapshot_at_s=20.0, valid_until_s=20.4, running=True, goal_id=13, goal_kind="explore",
+        mode="explore", state="following", remaining_path_m=2.5, direct_goal_dist_m=2.5,
+        desired_forward_axis=0.30, desired_speed_mps=0.80,
+        lookahead_err_rad=math.radians(38.0), requested_turn_rate_rps=math.radians(45.0),
+        clearance_m=(0.75, 1.20, 0.50), translation_allowed=True,
+        pose_xy_m=(0.0, 0.0), pose_theta_rad=0.0, pose_at_s=20.0,
+        pose_stale=False, stereo_stale=False, grounded=True, path_waypoints_usable=True,
+    )
+    d_arc = ctrl_clr.step(snap_arc_out, ArdyMotionSample(active=True, regime="walking", v_fwd_mps=0.55, path_chase_active=True, chunk_goal_id=13), fb_slow, sched, now_s=20.0)
+    assert d_arc.axis_vertical > 0.0
+
+    ctrl_str = LocomotionController(mode="unified")
+    snap_straight_hit = NavLocomotionSnapshot(**{**snap_arc_out.__dict__, "lookahead_err_rad": 0.0})
+    d_str = ctrl_str.step(snap_straight_hit, ArdyMotionSample(active=True, regime="walking", v_fwd_mps=0.55, path_chase_active=True, chunk_goal_id=13), fb_slow, sched, now_s=20.0)
+    assert d_str.axis_vertical == 0.0
+
+    # 3) 眼平自挥臂残点 & 49 点发丝噪点准确剔除；真实逼近墙体（self_culled=0, was_clear=False）绝不误滤
+    cfg_occ = nav_online.OnlineNavConfig(world_scale=1.0, stereo_prewarm=False, loop_closure=False)
+    whip = nav_occlusion.TurnOcclusionWindow()
+    n_arm = 600
+    along_a = np.full(n_arm, 0.18, dtype=np.float32)
+    across_a = np.linspace(-0.04, 0.04, n_arm, dtype=np.float32)
+    h_a = np.linspace(1.66, 1.79, n_arm, dtype=np.float32)
+    pts_a = np.column_stack((along_a, -across_a, h_a - 1.73))
+    hits_a = np.ones(n_arm, dtype=bool)
+    occ_arm = nav_occlusion.OcclusionFrame(
+        cfg=cfg_occ, cam_h=1.73, stop_hw=0.26, tick=10.0, pitch_deg=1.0,
+        yaw_rate_dps=-15.0, self_culled=600, img_h=606, img_size=1080 * 606,
+        info={"fx": 303.75, "cy": 303.0},
+    )
+    assert occ_arm.front_reason(pts_a, (along_a, across_a, h_a), hits_a, raw_pts=n_arm, dc_raw=0.18, whip=whip, was_clear=True) == "self_arm_eye_occlusion"
+    occ_wall = nav_occlusion.OcclusionFrame(
+        cfg=cfg_occ, cam_h=1.73, stop_hw=0.26, tick=10.1, pitch_deg=1.0,
+        yaw_rate_dps=0.0, self_culled=0, img_h=606, img_size=1080 * 606,
+        info={"fx": 303.75, "cy": 303.0},
+    )
+    assert occ_wall.front_reason(pts_a, (along_a, across_a, h_a), hits_a, raw_pts=n_arm, dc_raw=0.18, whip=whip, was_clear=False) is None
+
+    # 49 点眼平发丝（含 3 个 0.60 m 噪点拉高 p95）仍被判为 sparse_near_speck
+    n_sp = 49
+    along_s = np.concatenate((np.full(46, 0.25, dtype=np.float32), np.full(3, 0.60, dtype=np.float32)))
+    across_s = np.linspace(-0.02, 0.02, n_sp, dtype=np.float32)
+    h_s = np.linspace(1.71, 1.74, n_sp, dtype=np.float32)
+    pts_s = np.column_stack((along_s, -across_s, h_s - 1.73))
+    assert occ_wall.front_reason(pts_s, (along_s, across_s, h_s), np.ones(n_sp, dtype=bool), raw_pts=n_sp, dc_raw=0.22, whip=whip, was_clear=True) == "sparse_near_speck"
+
+    # 4) 小区域脱困：1.1 m 窄走廊对面墙不阻断 grid_ahead_safe_for_escape；osc 冷却不锁死 boxed_escape_pivot；0.76 m 静止 0.8 s 自动破僵
+    g_nook = np.full((60, 60), OCC, dtype=np.uint8)
+    g_nook[18:45, 25:35] = FREE  # 出口后 1.0 m 有对面墙，但 y=1.5..4.2 m 宽敞可走
+    g_nook[30:40, 20:42] = FREE  # T 形出口横向宽敞通道
+    ng_nook = NavGrid(g_nook, GridMeta(resolution_m=0.10, origin_xy_m=(0.0, 0.0), world_scale=1.0))
+    ng_nook.build(radius_m=0.25)
+    # 距对面墙仅 1.15 m（y=3.0 -> 1.8），但前方 0.90 m 全 FREE 且更靠近 center -> 必须允许脱困
+    assert nav_avoidance.grid_ahead_safe_for_escape(ng_nook, (2.95, 4.30), -math.pi / 2.0) is True
+
+    turns_esc: list[float] = []
+    nav_e = nav_online.OnlineNavigator(
+        motion_history=lambda: [], send_move=Mock(), send_turn=lambda d: turns_esc.append(d), stop_motion=Mock(),
+        drive_block_reason=lambda: None,
+        cfg=nav_online.OnlineNavConfig(world_scale=1.0, stereo_prewarm=False, loop_closure=False),
+    )
+    nav_e._has_alive_threads = lambda: True  # type: ignore[method-assign]
+    nav_e.session.ng = ng_nook
+    nav_e.session.mode = "explore"
+    nav_e._est = lambda offset=None: {"state": "localized", "xy": (2.95, 4.30), "theta": math.radians(60.0)}
+    nav_e._stereo_at = 30.0
+    nav_e._near = True
+    nav_e._clearance = (0.50, 1.10, 0.95)  # 1.10 m 侧距小区域（超出旧 0.85 m 阈值）
+    nav_e._floor_safe = (True, 100, 0, False)
+    nav_e._avoid_osc_cooldown_until = 40.0  # 即使在 10 s 振荡冷却期内，有已知出口也绝不锁死面壁
+    nav_e.session.step = lambda est, local_stop=False: {
+        "state": "turning", "reason": "local_obstacle_turn", "forward": 0.0, "turn_rate": math.radians(60.0),
+    }
+    nav_e._control_tick(30.0)
+    assert nav_e._last_step.get("boxed_escape_pivot") is True and len(turns_esc) == 1
+
+    # 0.70..0.82 m 死区静止 >= 0.8 s 自动触发脱困转向，且快照 state="turning" 能被 recovery_turn 接管
+    nav_e._near = False
+    nav_e._avoid_stopped = False
+    nav_e._clearance = (0.76, 1.10, 0.55)
+    nav_e.session.step = lambda est, local_stop=False: {
+        "state": "following", "reason": "ok", "forward": 0.25, "turn_rate": 0.0,
+    }
+    nav_e._stereo_at = 31.0
+    nav_e._control_tick(31.0)
+    assert nav_e._last_step.get("boxed_escape_pivot") is None
+    nav_e._stereo_at = 31.9
+    nav_e._control_tick(31.9)
+    assert nav_e._last_step.get("boxed_escape_pivot") is True
+    snap_esc = nav_e.locomotion_snapshot()
+    assert snap_esc is not None and snap_esc.state == "turning" and snap_esc.recovery_turn_rate_rps() != 0.0
+
+
+
+
+
+
+
+
 
 
 

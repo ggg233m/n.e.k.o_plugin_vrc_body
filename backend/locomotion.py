@@ -255,6 +255,7 @@ class NavLocomotionSnapshot:
     in_goal_tol: bool = False
     goal_tol_m: float = 0.30
     turning_in_place: bool = False
+    turn_enter_err_rad: float | None = None
     path_waypoints_usable: bool = False
     path_waypoints_block_reason: str | None = None
     short_step_allowed: bool = False
@@ -908,6 +909,7 @@ class TurnProgressMonitor:
         sched: SchedulerHeadingSample,
         turn_allowed: bool = True,
         hint_turning_in_place: bool = False,
+        enter_err_rad: float | None = None,
     ) -> TurnMonitorResult:
         if goal_id <= 0 or lookahead_err_rad is None or not math.isfinite(lookahead_err_rad):
             self.reset()
@@ -940,8 +942,13 @@ class TurnProgressMonitor:
             self._reset_window(now_s=now_s, abs_err_rad=abs_err_rad)
 
         # Entry / hysteresis retention / exit
+        eff_enter_err_rad = (
+            max(self.ENTER_ERR_RAD, float(enter_err_rad))
+            if (enter_err_rad is not None and math.isfinite(float(enter_err_rad)))
+            else self.ENTER_ERR_RAD
+        )
         if not self.active:
-            if abs_err_rad > self.ENTER_ERR_RAD or (
+            if abs_err_rad > eff_enter_err_rad or (
                 hint_turning_in_place and abs_err_rad > self.EXIT_ERR_RAD
             ):
                 self.active = True
@@ -1370,7 +1377,7 @@ class LocomotionController:
     WALK_YAW_DEADBAND_DEG: float = 8.0
     WALK_YAW_CHASE_DEADBAND_DEG: float = 15.0
     WALK_YAW_CHASE_HOLD_S: float = 0.35
-    WALK_YAW_CHASE_IMMEDIATE_DEG: float = 26.0
+    WALK_YAW_CHASE_IMMEDIATE_DEG: float = 48.0
     WALK_YAW_MAX_ASSIST_DPS: float = 40.0
     LATERAL_SWAY_DEADBAND_MPS: float = 0.16
     SUSTAINED_CLAMP_S: float = 0.35
@@ -1412,6 +1419,9 @@ class LocomotionController:
         self._walk_yaw_drift_sign: float = 0.0
         self._approved_vel_scale_ema: float = 1.0
         self._approved_yaw_scale_ema: float = 1.0
+        self._warm_handover_from_goal_id: int = 0
+        self._warm_handover_to_goal_id: int = 0
+        self._warm_handover_until_s: float = 0.0
         self._last_decision: LocomotionDecision | None = None
         self._recovery_since_s: float | None = None
         self._recovery_sign = 0.0
@@ -1480,8 +1490,33 @@ class LocomotionController:
         self._walk_yaw_drift_sign = 0.0
         self._approved_vel_scale_ema = 1.0
         self._approved_yaw_scale_ema = 1.0
+        self._warm_handover_from_goal_id: int = 0
+        self._warm_handover_to_goal_id: int = 0
+        self._warm_handover_until_s: float = 0.0
         self.arrival.reset()
         self.turn_monitor.reset()
+
+    def begin_warm_goal_handover(
+        self,
+        *,
+        from_goal_id: int,
+        to_goal_id: int,
+        now_s: float,
+        max_s: float = 0.55,
+    ) -> None:
+        """同向热切目标期间允许原 path_chase walking 段继续平稳承接最多 ``max_s`` 秒，
+        同时等待 ARDY 分支生成新目标的弯道步态，期间仍严格执行所有净空/停距限幅。"""
+        if int(from_goal_id) > 0 and int(to_goal_id) > 0 and int(from_goal_id) != int(to_goal_id):
+            self._warm_handover_from_goal_id = int(from_goal_id)
+            self._warm_handover_to_goal_id = int(to_goal_id)
+            self._warm_handover_until_s = float(now_s) + max(0.05, min(1.20, float(max_s)))
+        else:
+            self._clear_warm_goal_handover()
+
+    def _clear_warm_goal_handover(self) -> None:
+        self._warm_handover_from_goal_id = 0
+        self._warm_handover_to_goal_id = 0
+        self._warm_handover_until_s = 0.0
 
     def approved_branch_scales(self) -> tuple[float, float]:
         """Return smoothed ``(approved_vel_scale, approved_yaw_scale)`` for ARDY branch projection."""
@@ -1662,8 +1697,20 @@ class LocomotionController:
 
         # Goal switch resets goal-scoped state (replan keeps goal_id intact!)
         if nav.goal_id != self._active_goal_id:
+            warm_from = self._warm_handover_from_goal_id
+            warm_to = self._warm_handover_to_goal_id
+            warm_until = self._warm_handover_until_s
+            keep_warm = bool(warm_from > 0 and warm_to == nav.goal_id and now <= warm_until)
+            saved_axes = self._last_axes
+            saved_vel = self._last_approved_vel
             self.reset_goal_state()
             self._active_goal_id = nav.goal_id
+            if keep_warm:
+                self._warm_handover_from_goal_id = warm_from
+                self._warm_handover_to_goal_id = warm_to
+                self._warm_handover_until_s = warm_until
+                self._last_axes = saved_axes
+                self._last_approved_vel = saved_vel
 
         # 1) Authorization & safety checks FIRST — never delay stopping to finish an animation.
         veto_reasons: list[str] = []
@@ -1734,6 +1781,7 @@ class LocomotionController:
             self.stats.veto_stop_ticks += 1
             self.turn_monitor.reset()
             self._short_step_started = False
+            self._clear_warm_goal_handover()
             self.arrival.interrupt_settle()
             return self._finish(
                 LocomotionDecision(
@@ -1938,7 +1986,19 @@ class LocomotionController:
                 blocked_at_zero=(not self.turn_monitor.active),
             )
 
-        # 3) In-place turn check & continuous turn-progress guard (50 deg enter / 22 deg exit)
+        # 3) In-place turn check & continuous turn-progress guard (50 deg default; syncs to 75 deg in open curved walk)
+        eff_turn_enter_rad = (
+            nav.turn_enter_err_rad
+            if (
+                nav.turn_enter_err_rad is not None
+                and nav.state == "following"
+                and nav.path_waypoints_usable
+                and not nav.turning_in_place
+                and not nav.near_obstacle
+                and not nav.steep_drop
+            )
+            else None
+        )
         turn_res = self.turn_monitor.update(
             now_s=now,
             dt_s=dt,
@@ -1953,6 +2013,7 @@ class LocomotionController:
             sched=sched,
             turn_allowed=bool(nav.drive_enabled and not nav.falling and not nav.steep_drop),
             hint_turning_in_place=bool(nav.turning_in_place or nav.state == "turning"),
+            enter_err_rad=eff_turn_enter_rad,
         )
         if turn_res.action == "turn_no_progress":
             is_first = turn_res.diagnostic is not None
@@ -2114,7 +2175,21 @@ class LocomotionController:
                         remaining_budget_m=rem_m,
                     )
                 )
-            if ardy.chunk_goal_id > 0 and ardy.chunk_goal_id != nav.goal_id:
+            warm_bridge_ok = bool(
+                self._warm_handover_from_goal_id > 0
+                and ardy.chunk_goal_id == self._warm_handover_from_goal_id
+                and self._warm_handover_to_goal_id == nav.goal_id
+                and now <= self._warm_handover_until_s
+                and ardy.path_chase_active
+                and ardy.regime == "walking"
+                and nav.can_translate()
+                and not nav.near_obstacle
+                and not nav.steep_drop
+                and (nav.lookahead_err_rad is None or abs(nav.lookahead_err_rad) <= math.radians(75.0))
+            )
+            if ardy.chunk_goal_id == nav.goal_id or now > self._warm_handover_until_s:
+                self._clear_warm_goal_handover()
+            if ardy.chunk_goal_id > 0 and ardy.chunk_goal_id != nav.goal_id and not warm_bridge_ok:
                 return self._finish(
                     LocomotionDecision(
                         now_s=now,
@@ -2186,8 +2261,22 @@ class LocomotionController:
                 goal_budget = min(goal_budget, rem_short)
             budgets.append((goal_budget, "goal_stop_distance"))
         if math.isfinite(dc) and dc < self.FWD_CLEARANCE_BRAKE_M:
-            # Leave 0.70 m safe front clearance margin
-            clr_budget = max(0.0, dc - 0.70)
+            # 正在沿弯道向开阔侧切离前方墙角（|err|>=28° 且转弯侧净空>=0.65 m、当前低速<=0.55 m/s）时，
+            # 允许在 0.70..0.80 m 区间保持缓速弧线脱出（上限 0.45 m/s），打破 nav(0.70) 与 loco(0.80) 的死锁；
+            # 直行逼近障碍仍严格保留 0.70 m 安全余量并在 dc<=0.80 m 立即归零硬刹。
+            curving_away = False
+            if (
+                nav.path_waypoints_usable
+                and nav.lookahead_err_rad is not None
+                and math.isfinite(nav.lookahead_err_rad)
+                and abs(nav.lookahead_err_rad) >= math.radians(28.0)
+                and dc >= 0.68
+                and meas_spd <= 0.55
+            ):
+                turn_side_clr = dl if nav.lookahead_err_rad > 0.0 else dr
+                if math.isfinite(turn_side_clr) and turn_side_clr >= 0.65:
+                    curving_away = True
+            clr_budget = max(0.0, dc - (0.58 if curving_away else 0.70))
             budgets.append((clr_budget, "front_clearance"))
 
         tightest_budget: float | None = None
@@ -2389,15 +2478,20 @@ class LocomotionController:
                 # Deduplicate against ARDY's natural upcoming yaw and in-flight scheduler yaw
                 # without overwriting/shrinking an already in-flight scheduler turn target.
                 model_yaw_deg = max(0.0, math.degrees(ardy.yaw_delta_rad) * req_sign_w) if ardy.path_chase_active else 0.0
-                sched_yaw_deg = max(0.0, sched.pending_deg * req_sign_w)
-                desired_step_deg = min(
-                    abs(err_deg) if abs(err_deg) > 1e-3 else 6.0,
-                    min(self.WALK_YAW_MAX_ASSIST_DPS, max(15.0, abs(math.degrees(des_rate_rps)))) * 0.10,
-                )
-                desired_from_now_deg = max(0.0, desired_step_deg - model_yaw_deg)
-                if (desired_from_now_deg - sched_yaw_deg) >= 1.0:
-                    walk_turn_deg = req_sign_w * desired_from_now_deg
-                    walk_turn_dps = round(min(self.WALK_YAW_MAX_ASSIST_DPS, max(18.0, desired_from_now_deg / 0.10)), 1)
+                # 当 path_chase 正在以 >=20°/s（>=2.0°/0.10 s）主动朝目标方向平顺过弯时，
+                # 严禁 50 Hz 控制器叠加 ±4.0° 抢转造成双倍过冲与左右 S 形画龙。
+                if ardy.path_chase_active and not avoid_steering and model_yaw_deg >= 2.0:
+                    desired_from_now_deg = 0.0
+                else:
+                    sched_yaw_deg = max(0.0, sched.pending_deg * req_sign_w)
+                    desired_step_deg = min(
+                        abs(err_deg) if abs(err_deg) > 1e-3 else 6.0,
+                        min(self.WALK_YAW_MAX_ASSIST_DPS, max(15.0, abs(math.degrees(des_rate_rps)))) * 0.10,
+                    )
+                    desired_from_now_deg = max(0.0, desired_step_deg - model_yaw_deg)
+                    if (desired_from_now_deg - sched_yaw_deg) >= 1.0:
+                        walk_turn_deg = req_sign_w * desired_from_now_deg
+                        walk_turn_dps = round(min(self.WALK_YAW_MAX_ASSIST_DPS, max(18.0, desired_from_now_deg / 0.10)), 1)
         else:
             self._walk_yaw_drift_s = 0.0
             self._walk_yaw_drift_sign = 0.0

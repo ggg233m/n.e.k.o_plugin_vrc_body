@@ -194,6 +194,8 @@ class NavGrid:
         self.labels = np.zeros(g.shape, np.int32)
         self.clearance = np.zeros(g.shape, np.float32)   # 世界米，到非可走
         self.radius_m = 0.0
+        self.cliff_mask: np.ndarray | None = None        # bool，悬崖/跌落危险格
+        self.cliff_clearance: np.ndarray | None = None   # 世界米，到最近悬崖格
         # ---- 地形层（S0）----
         # 三个通道默认**全为 None**。None 的含义是"这张图没有地形信息"，
         # 与"有地形信息但判成 UNKNOWN"是**两件不同的事**，必须能区分：
@@ -343,8 +345,11 @@ class NavGrid:
         return m > 0
 
     def build(self, radius_m: float = 0.25, walked: Iterable[np.ndarray] = (),
-              walked_half_m: float = 0.20) -> dict[str, Any]:
-        """``walked``：导航系世界米的折线列表，**调用方已用 OSC 门控切掉位姿跳变**。"""
+              walked_half_m: float = 0.20, *,
+              cliff_mask: np.ndarray | None = None,
+              cliff_margin_m: float = 0.30) -> dict[str, Any]:
+        """``walked``：导航系世界米的折线列表，**调用方已用 OSC 门控切掉位姿跳变**。
+        ``cliff_mask``：已确认的悬崖/陡降/跌落危险格，额外施加 ``cliff_margin_m`` 护栏退让。"""
         g, cw = self.grid, self.meta.cell_world_m
         occ, free_obs = g == OCC, g == FREE
         polys = self._walked_polylines(walked)   # 一次向量化，掩码与中心线共用
@@ -361,6 +366,16 @@ class NavGrid:
         center = dt >= radius_m
         # 身体实际走过的中心线就是"装得下"的证据，但离观测障碍仍需 ≥ 半径。
         center |= (line > 0) & passable & (d_occ >= radius_m)
+        if cliff_mask is not None and cliff_mask.shape == g.shape and bool(cliff_mask.any()):
+            cm = np.asarray(cliff_mask, dtype=bool)
+            d_cliff = cv2.distanceTransform((~cm).astype(np.uint8), cv2.DIST_L2, 5) * cw
+            standoff = float(radius_m) + max(0.0, float(cliff_margin_m))
+            center &= (d_cliff >= standoff)
+            self.cliff_mask = cm.copy()
+            self.cliff_clearance = d_cliff.astype(np.float32, copy=False)
+        else:
+            self.cliff_mask = None
+            self.cliff_clearance = None
         n, labels = cv2.connectedComponents(center.astype(np.uint8), connectivity=8)
         self.center, self.labels, self.clearance, self.radius_m = center, labels, dt, float(radius_m)
         self._invalidate_cache()
@@ -747,10 +762,33 @@ class NavGrid:
         if len(path) <= 2:
             return list(path)
         passable = self._passable()
+        clr = self.clearance
+        # 若原 A* 路径段整体位于宽阔安全区（随角色半径缩放，如 radius=0.32 -> >=0.56 m），
+        # 禁止拉直切入贴崖/贴墙窄边带（>=0.52 m），防止贴墙走时频繁触发双目侧向纠偏与近障中断；
+        # 窄门/窄道（原本净空更小）照常按 passable 拉直，不阻断合法通行。
+        wide_src = max(0.48, float(self.radius_m) + 0.24)
+        wide_pull = max(0.45, float(self.radius_m) + 0.20)
+        n_pts = len(path)
+        first_narrow = [n_pts] * n_pts
+        nxt_narrow = n_pts
+        for idx in range(n_pts - 1, -1, -1):
+            if float(clr[path[idx]]) < wide_src:
+                nxt_narrow = idx
+            first_narrow[idx] = nxt_narrow
+        wide_passable: np.ndarray | None = None
         out, i = [path[0]], 0
-        while i < len(path) - 1:
-            j = len(path) - 1
-            while j > i + 1 and not self._line_ok(path[i], path[j], passable=passable):
+        while i < n_pts - 1:
+            j = n_pts - 1
+            narrow_at = first_narrow[i]
+            while j > i + 1:
+                if j < narrow_at:
+                    if wide_passable is None:
+                        wide_passable = passable & (clr >= wide_pull)
+                    mask = wide_passable
+                else:
+                    mask = passable
+                if self._line_ok(path[i], path[j], passable=mask):
+                    break
                 j -= 1
             out.append(path[j])
             i = j

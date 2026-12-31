@@ -1082,10 +1082,18 @@ class ArdyRetargeter:
             start_origin_xz = frame0_xz.copy()
         origin_err = frame0_xz - start_origin_xz
         origin_err_dist = math.hypot(float(origin_err[0]), float(origin_err[2]))
-        if navigation_settle and (idle_roomscale or turning_roomscale):
-            # 保留已占用的局部空间，不能因为连续转身不断放宽总半径。
+        if navigation_settle and idle_roomscale:
+            # 待机停稳态保留已占用的局部空间，杜绝原地微晃拖滑双脚。
             recenter_thresh_m = math.inf
             roomscale_radius_m = max(origin_err_dist, _NAVIGATION_SETTLE_MAX_RADIUS_M)
+        elif navigation_settle and turning_roomscale:
+            # 原地转身受 BodyScheduler 0.22 m 枢轴补偿上限约束：仅保留入段偏心+自然换脚摆动（+8 cm），
+            # 严禁跨多段连续转身把偏心一路外漂到 1.00 m 导致 SteamVR Playspace 公转把人甩进墙/家具。
+            recenter_thresh_m = math.inf
+            roomscale_radius_m = min(
+                _NAVIGATION_SETTLE_MAX_RADIUS_M,
+                max(_TURNING_ROOMSCALE_RADIUS_M, origin_err_dist + 0.08),
+            )
         if expressive_travel:
             roomscale_radius_m = max(roomscale_radius_m, origin_err_dist)
         if allow_roomscale_xz and origin_err_dist > recenter_thresh_m:
@@ -1302,12 +1310,12 @@ class ArdyRetargeter:
                     base_origin_t[0] = frame0_xz[0] - (c * dx + s * dz)
                     base_origin_t[2] = frame0_xz[2] - (c * dz - s * dx)
                     if turning_roomscale and navigation_settle:
-                        # 另限每段新增的平移，保留自然换脚，防止把过大的原地转身当作步行。
+                        # 另限每段新增的平移（<= 12 cm，足够自然换脚摆动，防止连续转身累积甩出 0.22 m 枢轴包络）。
                         sx, sz = root_positions[t, 0] - frame0_xz[0], root_positions[t, 2] - frame0_xz[2]
                         shift = math.hypot(sx, sz)
-                        if shift > 0.16:
-                            base_origin_t[0] += sx * (1. - 0.16 / shift)
-                            base_origin_t[2] += sz * (1. - 0.16 / shift)
+                        if shift > 0.12:
+                            base_origin_t[0] += sx * (1. - 0.12 / shift)
+                            base_origin_t[2] += sz * (1. - 0.12 / shift)
                 dx_w = float(root_positions[t, 0] - base_origin_t[0])
                 dz_w = float(root_positions[t, 2] - base_origin_t[2])
                 dist_w = math.hypot(dx_w, dz_w)

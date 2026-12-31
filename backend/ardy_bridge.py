@@ -25,6 +25,11 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import uuid
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
 from .config import BodyProfile, SafetyConfig
 from .model import FrameState, neutral_frame
 from .motion import quat_slerp, smoothstep
@@ -526,6 +531,90 @@ def _same_walking_prompt_tier(prompt_a: str, prompt_b: str) -> bool:
     )
 
 
+def _plan_speculative_turn_exit(
+    cur: _MotionChunk | None,
+    cur_elapsed_s: float,
+    ctx: MotionContext,
+) -> tuple[int, float, dict[str, Any]] | None:
+    """原地转身即将跨过 22° 退出阈值（预计 0.15..0.65 s 内对正）时，利用空闲 GPU 投机预取下一段 walking。
+
+    返回 ``(branch_frame, exit_elapsed_s, rotated_path_target)``；不满足安全或时机条件返回 ``None``。
+    """
+    if (
+        cur is None
+        or cur.regime != "turning"
+        or cur.explicit
+        or cur.drive_revoked
+        or cur.started_at is None
+        or cur.seq <= 0
+        or not cur.frame_anchors
+    ):
+        return None
+    if not ctx.navigation or ctx.turn_remaining_deg is None:
+        return None
+    rem_deg = float(ctx.turn_remaining_deg)
+    if not (20.0 < rem_deg <= 55.0) or abs(float(ctx.yaw_rate_rps)) < 0.25:
+        return None
+    pt = ctx.path_target
+    if not isinstance(pt, Mapping):
+        return None
+    raw_pts = pt.get("points_local")
+    if not raw_pts or len(raw_pts) < 2:
+        return None
+    rem_m = float(pt.get("remaining_m") or 0.0)
+    if rem_m < 0.35:
+        return None
+    clr = pt.get("clearance_m")
+    if isinstance(clr, (list, tuple)) and len(clr) >= 1 and float(clr[0]) < 0.85:
+        return None
+
+    fps = max(1.0, float(cur.fps))
+    want_sgn = 1.0 if float(ctx.yaw_rate_rps) > 0.0 else -1.0
+    h0 = _sample_anchor_yaw(cur.frame_anchors, cur_elapsed_s, fps)
+    need_deg = max(4.0, rem_deg - 20.0)
+    start_idx = max(1, int(math.floor(cur_elapsed_s * fps)) + 1)
+    exit_idx: int | None = None
+    delta_at_exit = 0.0
+    for i in range(start_idx, len(cur.frame_anchors)):
+        h_i = float(cur.frame_anchors[i][0])
+        dy = ((h_i - h0 + math.pi) % (2.0 * math.pi)) - math.pi
+        if math.degrees(dy) * want_sgn >= need_deg:
+            exit_idx = i
+            delta_at_exit = dy
+            break
+    if exit_idx is None:
+        return None
+    exit_t = float(exit_idx) / fps
+    lead_s = exit_t - cur_elapsed_s
+    if not (0.15 <= lead_s <= 0.65):
+        return None
+
+    c_d, s_d = math.cos(delta_at_exit), math.sin(delta_at_exit)
+    rot_pts: list[tuple[float, float]] = []
+    for item in raw_pts:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            f_v, r_v = float(item[0]), float(item[1])
+            if math.isfinite(f_v) and math.isfinite(r_v):
+                rot_pts.append((f_v * c_d - r_v * s_d, f_v * s_d + r_v * c_d))
+    if len(rot_pts) < 2:
+        return None
+    rot_goal: tuple[float, float] | None = None
+    gl = pt.get("goal_local")
+    if isinstance(gl, (list, tuple)) and len(gl) >= 2:
+        gf, gr = float(gl[0]), float(gl[1])
+        if math.isfinite(gf) and math.isfinite(gr):
+            rot_goal = (gf * c_d - gr * s_d, gf * s_d + gr * c_d)
+    rot_err = float(pt.get("lookahead_err_rad") or 0.0) - delta_at_exit
+    rot_err = ((rot_err + math.pi) % (2.0 * math.pi)) - math.pi
+    rotated_pt = dict(pt)
+    rotated_pt["points_local"] = tuple(rot_pts)
+    rotated_pt["goal_local"] = rot_goal
+    rotated_pt["lookahead_err_rad"] = rot_err
+    rotated_pt["turning_in_place"] = False
+    branch_frame = min(len(cur.frames), max(1, exit_idx + 1))
+    return branch_frame, exit_t, rotated_pt
+
+
 def project_path_target_for_branch(
     path_target: Mapping[str, Any],
     chunk: _MotionChunk,
@@ -981,6 +1070,81 @@ def _path_target_local_metrics(
     st_raw = path_target.get("sharp_turn_dist_m")
     st_dist = float(st_raw) if isinstance(st_raw, (int, float)) and math.isfinite(float(st_raw)) else None
     return hdg08, hdg15, abs(r08), abs(r15), st_dist
+
+
+def _chunk_remaining_chord_angles_deg(
+    chunk: _MotionChunk,
+    elapsed_s: float,
+) -> tuple[float, float]:
+    """在当前播放时刻的体局部坐标系下，计算当前段剩余轨迹在 0.8 m / 1.5 m 处的弦偏角（度，左正右负）。
+
+    与 ``_path_target_local_metrics`` 采用完全一致的「弧长处弦角」度量，避免把切向偏航角（约为弦角 2 倍）
+    或时间窗口直接与路径距离弦角混比导致过弯误判偏移。
+    """
+    anchors = chunk.frame_anchors
+    vels = chunk.root_vels
+    safe_fps = max(1.0, float(chunk.fps))
+    dt = 1.0 / safe_fps
+    if anchors and vels and len(anchors) >= 2:
+        n = min(len(anchors), len(vels))
+        idx0 = max(0, min(n - 1, int(round(max(0.0, float(elapsed_s)) * safe_fps))))
+        h0 = float(anchors[idx0][0])
+        pts: list[tuple[float, float]] = [(0.0, 0.0)]
+        f_acc = 0.0
+        r_acc = 0.0
+        s_acc = 0.0
+        dh_prev = 0.0
+        h_prev = h0
+        for k in range(idx0 + 1, n):
+            hk = float(anchors[k][0])
+            step_h = ((hk - h_prev + math.pi) % (2.0 * math.pi)) - math.pi
+            dh_cur = dh_prev + step_h
+            dh_mid = 0.5 * (dh_prev + dh_cur)
+            vf, vr = float(vels[k][0]), float(vels[k][1])
+            df = (vf * math.cos(dh_mid) + vr * math.sin(dh_mid)) * dt
+            dr = (-vf * math.sin(dh_mid) + vr * math.cos(dh_mid)) * dt
+            seg = math.hypot(df, dr)
+            f_acc += df
+            r_acc += dr
+            s_acc += seg
+            pts.append((f_acc, r_acc))
+            h_prev = hk
+            dh_prev = dh_cur
+        if s_acc >= 0.20:
+            # 剩余弧长不足 1.5 m 时按当前剩余段平均曲率短程外推，避免段尾 0.9 s 时弦角被截短
+            if s_acc < 1.50:
+                kappa = max(-1.2, min(1.2, dh_prev / max(0.25, s_acc)))
+                dh_ext = dh_prev
+                while s_acc < 1.55:
+                    ds = min(0.10, 1.55 - s_acc)
+                    dh_mid = dh_ext + 0.5 * kappa * ds
+                    f_acc += ds * math.cos(dh_mid)
+                    r_acc += -ds * math.sin(dh_mid)
+                    s_acc += ds
+                    dh_ext += kappa * ds
+                    pts.append((f_acc, r_acc))
+
+            def _chord_at(dist_m: float) -> float:
+                acc = 0.0
+                for a, b in zip(pts, pts[1:]):
+                    seg = math.hypot(b[0] - a[0], b[1] - a[1])
+                    if acc + seg >= dist_m and seg > 1e-6:
+                        u = (dist_m - acc) / seg
+                        fx = a[0] + (b[0] - a[0]) * u
+                        rx = a[1] + (b[1] - a[1]) * u
+                        return math.degrees(math.atan2(-rx, fx)) if math.hypot(fx, rx) > 0.12 else 0.0
+                    acc += seg
+                fx, rx = pts[-1]
+                return math.degrees(math.atan2(-rx, fx)) if math.hypot(fx, rx) > 0.12 else 0.0
+
+            return _chord_at(0.80), _chord_at(1.50)
+    # 兜底：无有效位移锚点时按圆弧弦角≈0.5×切向偏航角估计
+    if anchors and len(anchors) >= 2:
+        y08 = math.degrees(_yaw_span_rad(anchors, elapsed_s, min(chunk.duration_s, elapsed_s + 0.80), safe_fps))
+        y15 = math.degrees(_yaw_span_rad(anchors, elapsed_s, min(chunk.duration_s, elapsed_s + 1.50), safe_fps))
+        return 0.5 * y08, 0.5 * y15
+    c15 = 0.5 * float(chunk.chase_turn_deg)
+    return c15 * 0.53, c15
 
 
 def _turning_onset_offset_s(
@@ -1873,7 +2037,10 @@ class ArdyHttpClient:
             raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
         except (URLError, OSError, TimeoutError) as exc:
             raise ConnectionError(f"motion-service unreachable: {exc}") from exc
-        parsed = json.loads(raw.decode("utf-8"))
+        if _orjson is not None:
+            parsed = _orjson.loads(raw)
+        else:
+            parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise RuntimeError("invalid motion-service response")
         return parsed
@@ -2119,7 +2286,8 @@ class ArdyMotionBridge:
         goal_approach_chunk: bool,
         has_wrist_target: bool,
     ) -> bool:
-        """P2 朝向对照门控：仅在开阔、已对正、非起步非收步的直路整段关闭 waypoint_heading。"""
+        """P2 朝向放松门控（对齐原生 ARDY Demo）：开阔走廊直行与缓弯（<=24°）整段关闭 waypoint_heading，
+        让扩散模型自然协调骨盆偏航与倾身；窄道/大弯/起步/抵近/手腕约束时自动恢复朝向引导。"""
         if not self.settings.relax_open_straight_heading:
             return False
         rem_m = float(path_target.get("remaining_m") or 0.0)
@@ -2137,10 +2305,9 @@ class ArdyMotionBridge:
             and not goal_approach_chunk
             and not path_target.get("short_step")
             and not explicit_heading
-            and not chase_is_curved
-            and abs(chase_turn_deg) <= 10.0
-            and chase_max_lat <= 0.06
-            and lookahead_err <= math.radians(12.0)
+            and abs(chase_turn_deg) <= 24.0
+            and chase_max_lat <= 0.28
+            and lookahead_err <= math.radians(24.0)
             and rem_m > 1.8
             and avoid_bias < 0.20
             and corridor_open
@@ -2850,11 +3017,23 @@ class ArdyMotionBridge:
         prev_chunk = self._current_chunk
         handoff = float(chunk.yaw_handoff_rad)
         local_yaw = 0.0
-        # 若上一段处于 path_chase 连续偏航追踪，先把 _last_emitted_align_theta 到新段 inherited_heading 的
-        # 末帧微小余量补齐进 handoff，确保跨段/切入 idle 的偏航过户严格伸缩守恒（0° 掉角、0° 跳变）。
-        # 若上一段已被撤销驱动（drive_revoked，例如弯道软取消），禁止再向 BodyScheduler 补发偏航，
-        # 改为在局部系将新段反向旋回 +residual，既不产生取消后转动，又保持 1P/3P 朝向 0° 无缝衔接。
-        if (
+        # 若上一段处于 path_chase 连续偏航追踪：
+        # - 仅在真正无缝接棒（chunk.seamless_seam=True）时，把 _last_emitted_align_theta 到新段
+        #   inherited_heading 的末帧微小余量补齐进 handoff，保持跨段严格伸缩守恒（0° 掉角）；
+        # - 若是切目标/重规划后的迟到硬切（not chunk.seamless_seam），旧段已播过 branch_frame，
+        #   _last_emitted_align_theta 已推进了 20°–50°，绝不能把过时的 (inherited_heading - _last_emitted)
+        #   反灌给 BodyScheduler._yaw_rad 造成单帧 -45° 瞬移甩头！此时保持调度器当前朝向不动（handoff=0），
+        #   新段首帧在 retarget 局部系本来就对齐 0° 前向，交给平滑融合自然过渡。
+        late_chase_cutover = bool(
+            prev_chunk is not None
+            and prev_chunk.path_chase
+            and chunk.regime in ("walking", "turning")
+            and not chunk.seamless_seam
+            and not chunk.reanchored
+        )
+        if late_chase_cutover:
+            handoff = 0.0
+        elif (
             prev_chunk is not None
             and prev_chunk.path_chase
             and self._last_emitted_align_theta is not None
@@ -2873,12 +3052,23 @@ class ArdyMotionBridge:
             and chunk.frame_anchors
             and float(chunk.start_offset_s) > 1e-6
             and not chunk.reanchored
+            and not late_chase_cutover
         ):
             # 若 path_chase 跳过第 0 帧起播，同步把 [0 -> start_offset_s] 的微小 align_theta 差并入 handoff，
             # 确保与 _last_emitted_align_theta 严格伸缩守恒（0° 掉角）。
             start_align = _sample_anchor_yaw(chunk.frame_anchors, max(0.0, float(chunk.start_offset_s)), chunk.fps)
             skip_dy = ((start_align - float(chunk.frame_anchors[0][0]) + math.pi) % (2.0 * math.pi)) - math.pi
             handoff += skip_dy
+        if (
+            not chunk.seamless_seam
+            and not chunk.reanchored
+            and prev_chunk is not None
+            and prev_chunk.regime == "walking"
+            and chunk.regime == "walking"
+            and abs(handoff) > math.radians(15.0)
+        ):
+            # 兜底：同为行走段的非无缝切换绝不允许单帧 >15° 偏航瞬移。
+            handoff = 0.0
         plain_idle = chunk.regime == "idle" and not chunk.explicit and not chunk.is_rising
         if prev_chunk is not None and prev_chunk.drive_revoked and abs(handoff) > 1e-6:
             # 上一段驱动已被撤销（软取消或切入原地转向）：禁止把新段首帧 yaw_handoff 灌给 BodyScheduler
@@ -3446,23 +3636,41 @@ class ArdyMotionBridge:
         )
         path_id_changed = bool(req_path_id > 0 and cur is not None and cur.path_id > 0 and req_path_id != cur.path_id)
         goal_id_changed = bool(req_goal_id > 0 and cur is not None and cur.goal_id > 0 and req_goal_id != cur.goal_id)
+        cur_elapsed_now = (
+            max(0.0, now - cur.started_at)
+            if (cur is not None and cur.started_at is not None)
+            else 0.0
+        )
+        cur_rem_now = max(0.0, cur.duration_s - cur_elapsed_now) if cur is not None else 0.0
+        cur_root_speed_now = _sample_chunk_peak_speed_mps(cur, cur_elapsed_now, horizon_s=0.60)
         cruise_path_diverged = True
         if path_id_changed and not goal_id_changed and cur is not None and not cur.goal_approach:
-            # 探索直行时建图每 ~0.5 s 刷新前沿会递增 path_id：仅当新路径相对当前走廊发生实质偏航/绕行、
-            # 进入急弯或终点进视野（<=2.10 m）才紧急抢占，避免顺直走廊每 0.5 s 无故腰斩正在流畅播放的 2 s 步态。
-            hdg08, hdg15, lat08, lat15, st_dist = _path_target_local_metrics(path_target)
+            # 探索过弯时建图与局部子图会频繁递增 path_id：必须把新路径偏航角与「当前段自身剩余计划弯度」对比，
+            # 而非与直线 0° 对比；同向续弯且偏差 <24° 时绝不每 0.35 s 腰斩正在顺滑播放的 2 s 步态。
+            hdg08, hdg15, _lat08, _lat15, st_dist = _path_target_local_metrics(path_target)
             entering_goal_horizon = bool(
                 path_target is not None
                 and bool(path_target.get("reaches_goal"))
                 and float(path_target.get("remaining_m") or 99.0) <= 2.10
             )
+            if cur.started_at is not None:
+                cur_plan_08, cur_plan_15 = _chunk_remaining_chord_angles_deg(cur, cur_elapsed_now)
+            else:
+                cur_plan_15 = 0.5 * float(cur.chase_turn_deg)
+                cur_plan_08 = cur_plan_15 * 0.53
+            err08 = abs(hdg08 - cur_plan_08)
+            err15 = abs(hdg15 - cur_plan_15)
+            sign_flipped = bool(
+                abs(hdg15) >= 20.0
+                and abs(cur_plan_15) >= 10.0
+                and (hdg15 * cur_plan_15) < 0.0
+            )
             cruise_path_diverged = bool(
                 entering_goal_horizon
-                or abs(hdg08) >= 18.0
-                or lat08 >= 0.25
-                or abs(hdg15 - float(cur.chase_turn_deg)) >= 18.0
-                or lat15 >= 0.38
-                or (st_dist is not None and st_dist <= 1.25)
+                or err08 >= 20.0
+                or err15 >= 18.0
+                or sign_flipped
+                or (st_dist is not None and st_dist <= 1.25 and abs(cur_plan_15) < 15.0)
             )
         path_replanned = bool(
             cur is not None
@@ -3486,13 +3694,6 @@ class ArdyMotionBridge:
             _hard_stop_now = now <= self._hard_stop_until
             _soft_inplace_now = now <= self._soft_inplace_stop_until
             _wp_sup_now = self._path_waypoints_supported
-        cur_elapsed_now = (
-            max(0.0, now - cur.started_at)
-            if (cur is not None and cur.started_at is not None)
-            else 0.0
-        )
-        cur_rem_now = max(0.0, cur.duration_s - cur_elapsed_now) if cur is not None else 0.0
-        cur_root_speed_now = _sample_chunk_peak_speed_mps(cur, cur_elapsed_now, horizon_s=0.60)
         goal_approach_urgent = bool(
             cur is not None
             and cur.regime == "walking"
@@ -3632,7 +3833,49 @@ class ArdyMotionBridge:
                 active_mismatch = False
                 regime_changed = False
 
-        if cur is not None and not (pending_reset or urgent or regime_changed):
+        spec_turn_exit = (
+            _plan_speculative_turn_exit(cur, cur_elapsed_now, ctx)
+            if (
+                not pending_reset
+                and not urgent
+                and not regime_changed
+                and not _hard_stop_now
+                and not _soft_inplace_now
+                and _wp_sup_now
+                and explicit is None
+                and nxt is None
+                and cur is not None
+                and cur.regime == "turning"
+                and regime == "turning"
+            )
+            else None
+        )
+        speculative_turn_exit = False
+        spec_bf: int | None = None
+        spec_exit_t: float = 0.0
+        if spec_turn_exit is not None:
+            spec_bf, spec_exit_t, path_target = spec_turn_exit
+            speculative_turn_exit = True
+            live_speed = max(0.75, float(path_target.get("cruise_speed_mps") or 1.2))
+            walk_ctx_spec = MotionContext(
+                v_fwd_mps=live_speed,
+                v_right_mps=0.0,
+                yaw_rate_rps=0.0,
+                nav_mode="walking",
+                mood=ctx.mood,
+                navigation=True,
+                path_target=path_target,
+            )
+            prompt, stab_mode, regime = compile_motion_directive(
+                walk_ctx_spec,
+                explicit_prompt=None,
+                default_prompt=self.settings.default_prompt,
+            )
+            ordinary_walk = True
+            ordinary_turn = False
+            ctx = walk_ctx_spec
+
+        if cur is not None and not (pending_reset or urgent or regime_changed or speculative_turn_exit):
             eff_lead = self._prefetch_lead(cur)
             if goal_landing_in_progress:
                 # 已确认到达/进入落稳收尾（regime 已是 idle）：放宽预取提前量到 ~0.90 s，
@@ -3831,7 +4074,11 @@ class ArdyMotionBridge:
         branch_seq: int | None = None
         branch_target: _MotionChunk | None = cur
         if not pending_reset and cur is not None:
-            if (urgent or regime_changed) and cur.started_at is not None and cur.seq > 0:
+            if speculative_turn_exit and isinstance(spec_bf, int) and cur.seq > 0:
+                branch_target = cur
+                branch_frame = spec_bf
+                branch_seq = cur.seq
+            elif (urgent or regime_changed) and cur.started_at is not None and cur.seq > 0:
                 cur_elapsed = max(0.0, now - cur.started_at)
                 cur_rem = cur.duration_s - cur_elapsed
                 # 显式表演切段按实测 GPU 耗时 EMA 动态收敛提前量（+110 ms 吸收 LAS2 并发抖动），
@@ -4483,11 +4730,11 @@ class ArdyMotionBridge:
             signed_turn_deg = hdg_delta_deg * want_turn_sign
             has_turn_signal = span_m > 1e-4 or abs(hdg_delta_deg) > 0.05
             walk_to_turn_entry = bool(regime == "turning" and cur is not None and cur.regime == "walking")
-            turn_span_limit = 0.62 if walk_to_turn_entry else 0.45
-            turn_origin_limit = 0.80 if walk_to_turn_entry else 0.65
+            turn_span_limit = 0.78 if walk_to_turn_entry else 0.66
+            turn_origin_limit = 0.88 if walk_to_turn_entry else 0.78
             turn_drift_bad = bool(
                 regime == "turning"
-                and (span_m > turn_span_limit or (max_origin_r is not None and max_origin_r > turn_origin_limit and span_m > 0.28))
+                and (span_m > turn_span_limit or (max_origin_r is not None and max_origin_r > turn_origin_limit and span_m > 0.38))
             )
             turn_peak_dps = 0.0
             turn_recoil_deg = 0.0
@@ -4502,11 +4749,11 @@ class ArdyMotionBridge:
                     fps=fps,
                     want_turn_sign=want_turn_sign,
                 )
-                turn_whip = bool(turn_peak_dps > 140.0 or abs(hdg_delta_deg) > 135.0)
-                turn_recoil_bad = bool(turn_recoil_deg > 12.0)
-                if turn_foot_lift_m is not None and turn_foot_lift_m < 0.028:
+                turn_whip = bool(turn_peak_dps > 165.0 or abs(hdg_delta_deg) > 155.0)
+                turn_recoil_bad = bool(turn_recoil_deg > 22.0)
+                if turn_foot_lift_m is not None and turn_foot_lift_m < 0.018:
                     turn_flat_shuffle = True
-                elif signed_turn_deg < 28.0:
+                elif signed_turn_deg < 24.0:
                     fc_raw = pose_dict.get("foot_contacts")
                     if isinstance(fc_raw, (list, tuple)) and len(fc_raw) >= 12:
                         any_step_lift = any(
@@ -4520,7 +4767,7 @@ class ArdyMotionBridge:
                 regime == "turning"
                 and want_turn_sign != 0.0
                 and has_turn_signal
-                and (signed_turn_deg < 16.0 or turn_flat_shuffle or turn_whip or turn_recoil_bad)
+                and (signed_turn_deg < 12.0 or turn_flat_shuffle or turn_whip or turn_recoil_bad)
             )
             turn_runaway = turn_drift_bad or turn_dir_bad
             idle_span_limit = 0.52 if prompt_hard_stop else 0.32
@@ -4569,7 +4816,8 @@ class ArdyMotionBridge:
                     # 3) 反向大转（目标 >10° 却向反方向转 >20°）；
                     # 4) 巡航（>0.45 m/s）与抵近停步（>0.35 m/s）突发体局部横向侧扑（典型螃蟹步/撞墙坏种子）。
                     turn_to_walk_chase = bool(chase_starting and cur is not None and cur.regime == "turning")
-                    over_turn_margin = 38.0 if turn_to_walk_chase else 24.0
+                    is_curved_chase = bool(abs(tgt_net_deg) >= 10.0 or path_replanned)
+                    over_turn_margin = 38.0 if turn_to_walk_chase else (30.0 if is_curved_chase else 24.0)
                     over_turned = act_peak_deg > (abs(tgt_net_deg) + over_turn_margin)
                     wrong_turn = (abs(tgt_net_deg) > 10.0 and act_net_deg * tgt_net_deg < 0.0 and abs(act_net_deg) > 20.0)
                     max_lat_v1 = _pose_peak_lateral_speed_mps(pose_dict, stride_scale=stride_scale, fps=fps)
@@ -4590,12 +4838,14 @@ class ArdyMotionBridge:
                             for i in range(1, 11)
                         ]
                         early_spd = (sum(early_steps) / len(early_steps)) * stride_scale * max(1.0, float(fps))
-                        if early_spd < 0.22:
+                        if early_spd < 0.16:
                             early_stall = True
+                    # 实机遥测表明 82°/s 会误杀 54% 的正常过弯步态（导致 767 ms 双抽延迟与切目标迟到瞬移）：
+                    # 弯道/重规划放宽到 105°/s，直行巡航用 92°/s，只拦截真正甩头坏种子。
                     peak_yaw_limit = (
                         125.0
-                        if (chase_starting and cur is not None and cur.regime == "turning")
-                        else 82.0
+                        if turn_to_walk_chase
+                        else (105.0 if is_curved_chase else 92.0)
                     )
                     yaw_overshoot = bool(
                         peak_yaw_dps > peak_yaw_limit or over_turned or wrong_turn or early_stall or crab_step
@@ -5131,7 +5381,11 @@ class ArdyMotionBridge:
         # 锁外读取，避免和驱动线程反向拿锁。
         live_ctx_done = self._current_context() if (ordinary_walk or ordinary_turn or stale_idle_candidate) else None
         live_regime_done = compile_motion_directive(live_ctx_done)[2] if live_ctx_done is not None else None
-        still_walking = not ordinary_walk or live_regime_done == "walking"
+        still_walking = (
+            not ordinary_walk
+            or live_regime_done == "walking"
+            or (speculative_turn_exit and live_regime_done == "turning")
+        )
         # 激活前复核目标代号：若推理期间目标已取消或已切换为新目标，作废旧目标的迟到步行片段。
         if path_chase_used and req_goal_id > 0 and live_ctx_done is not None:
             live_pt = live_ctx_done.path_target if isinstance(live_ctx_done.path_target, Mapping) else None
@@ -5151,6 +5405,15 @@ class ArdyMotionBridge:
         with self._lock:
             if not self._enabled or session_id != self._session_id:
                 return False
+            if speculative_turn_exit and (
+                walk_gen != self._walk_generation
+                or turn_gen != self._turn_generation
+                or not still_walking
+                or self._current_chunk is not cur
+                or (cur is not None and cur.drive_revoked)
+            ):
+                self._wakeup.set()
+                return True
             if ordinary_walk and (walk_gen != self._walk_generation or not still_walking):
                 self._wakeup.set()
                 return True
@@ -5227,6 +5490,29 @@ class ArdyMotionBridge:
                 self._next_chunk = None
                 self._queued_after_next = None
                 self._activate_chunk_locked(chunk, now_done)
+            elif (
+                speculative_turn_exit
+                and not do_reset
+                and branch_target is not None
+                and self._current_chunk is branch_target
+                and self._current_chunk.started_at is not None
+            ):
+                # 转完起走投机预取命中：未错过预计对正帧才标 seamless_seam；若 GPU 偏慢已错过对正帧，
+                # 退回柔和快切（seamless_seam=False）避免过时 yaw_handoff 瞬移。
+                cur_el_spec = max(0.0, now_done - self._current_chunk.started_at)
+                on_time = cur_el_spec <= (spec_exit_t + 0.06)
+                chunk.start_offset_s = 1.0 / max(1.0, chunk.fps)
+                if on_time:
+                    chunk.cutover_at_elapsed_s = min(self._current_chunk.duration_s, spec_exit_t)
+                    chunk.seamless_seam = True
+                    self._next_chunk = chunk
+                    self._queued_after_next = None
+                else:
+                    chunk.seamless_seam = False
+                    chunk.fast_cutover = True
+                    self._next_chunk = None
+                    self._queued_after_next = None
+                    self._activate_chunk_locked(chunk, now_done)
             elif (
                 (urgent or regime_changed)
                 and not do_reset

@@ -227,6 +227,9 @@ class MapperConfig:
     # **正好劈在那个面上**（lo 堆在自己上沿、mid 堆在自己下沿），两层都拿不到完整的一张面。
     hi_band_m: float = 3.0
     hi_band_top_m: float = 4.5
+    # 悬崖/深坑落差阈值（追踪米）：仅统计低于地面 >= cliff_drop_m 的深落差点（远大于 ground_tol_m=0.30 与浅台阶），
+    # 供 NavSession 封口悬崖边缘与抑制悬崖探索诱饵，不影响 Mapper.rasterize() 的基础三态栅格口径。
+    cliff_drop_m: float = 0.55
 
 
 def _voxelize(p: np.ndarray, xy_m: float, z_m: float) -> tuple[np.ndarray, np.ndarray]:
@@ -517,6 +520,7 @@ _ACC_SLOTS: tuple[tuple[int, str], ...] = (
     (12, "_acc_b0"), (13, "_acc_b1"), (14, "_acc_b2"), (15, "_acc_b3"),
     (16, "_acc_sb_n"), (17, "_acc_sb_h"), (18, "_acc_sb_h2"),
     (19, "_acc_ob_h"), (20, "_acc_ob_h2"),
+    (22, "_acc_cliff"),
 )
 _ACC_NAMES: tuple[str, ...] = tuple(name for _slot, name in _ACC_SLOTS)
 
@@ -741,6 +745,7 @@ class KeyframeGridMapper:
         # 看穿清零削掉，而这里要的恰恰是那些被清零之后**本该留住**的格。
         self._acc_ob_h: np.ndarray | None = None
         self._acc_ob_h2: np.ndarray | None = None
+        self._acc_cliff: np.ndarray | None = None
         self._acc_lo = (0, 0)
         # 最近一次 rasterize 用的栅格↔累加器格偏移 (lx, ly)：栅格列 c ↔ 累加器 x = lx + c，
         # 栅格行 r ↔ 累加器 y = ly + (h-1-r)（栅格行 0 是最大 y）。离屏分析/工具要靠它把
@@ -813,7 +818,7 @@ class KeyframeGridMapper:
 
     def _empty_base(self, t: np.ndarray) -> tuple[Any, ...]:
         z = np.zeros(0, np.int64)
-        return (z, z, z, z, t, self.cam_h, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
+        return (z, z, z, z, t, self.cam_h, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
 
     def add_keyframe(self, node_id: int, points_base: np.ndarray, pose_map_base: np.ndarray,
                      osc_dist_m: float | None = None, t_s: float | None = None) -> None:
@@ -1072,10 +1077,11 @@ class KeyframeGridMapper:
             sbn = np.bincount(flat, w * shb_hi, minlength=size)
             sbh = np.bincount(flat, w * shb_hi * hh, minlength=size)
             sbh2 = np.bincount(flat, w * shb_hi * hh * hh, minlength=size)
+            cliff_pts = np.bincount(flat, w * (hh <= -c.cliff_drop_m), minlength=size)
         else:
             zf = np.zeros(size)
             bands = (zf, zf, zf, zf)
-            sbn = sbh = sbh2 = zf
+            sbn = sbh = sbh2 = cliff_pts = zf
         # 障碍带内的两个矩（仅 ray_near_exempt 启用时消费；关闭时填零免去 2 次无用 bincount）。
         if c.ray_near_exempt:
             obh = np.bincount(flat, w * so * hh, minlength=size)
@@ -1085,12 +1091,12 @@ class KeyframeGridMapper:
             obh = obh2 = zf_ob
         nz = np.flatnonzero((ng > 0) | (no > 0)
                             | (bands[0] > 0) | (bands[1] > 0) | (bands[2] > 0) | (bands[3] > 0)
-                            | (sbn > 0))
+                            | (sbn > 0) | (cliff_pts > 0))
         out = (nz // bw + x0, nz % bw + y0, ng[nz], no[nz], t, self.cam_h, nn[nz], nf[nz],
                on[nz], om[nz], gn[nz], omk[nz],
                bands[0][nz], bands[1][nz], bands[2][nz], bands[3][nz],
                sbn[nz], sbh[nz], sbh2[nz],
-               obh[nz], obh2[nz], rv[nz])
+               obh[nz], obh2[nz], rv[nz], cliff_pts[nz])
         self._base[k] = out
         return out
 
@@ -1301,7 +1307,7 @@ class KeyframeGridMapper:
         active_slots = tuple(
             (slot, name) for slot, name in _ACC_SLOTS
             if (cfg.q_tiers or slot not in (8, 9, 10, 11))
-            and (cfg.hi_bands or slot not in (12, 13, 14, 15, 16, 17, 18))
+            and (cfg.hi_bands or slot not in (12, 13, 14, 15, 16, 17, 18, 22))
             and (cfg.ray_near_exempt or slot not in (19, 20))
         )
         if fast and len(work) > len(self._applied):
@@ -2191,6 +2197,12 @@ class KeyframeGridMapper:
         return np.stack([self._cut_acc(a) for a in
                          (self._acc_b0, self._acc_b1, self._acc_b2, self._acc_b3)])
 
+    def cliff_grid(self) -> np.ndarray | None:
+        """把深落差点计数（``h <= -cliff_drop_m``）按 NavGrid 布局裁好（h, w）。"""
+        if not self.cfg.hi_bands or self._acc_g is None or self._acc_cliff is None:
+            return None
+        return self._cut_acc(self._acc_cliff)
+
     def surface_counts(self) -> dict[str, Any] | None:
         """头顶 ``obst_top_m`` 之上那张面的三个**可加矩**（旁路，不喂导航）。
 
@@ -2326,6 +2338,13 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     unk = (g == UNK).astype(np.uint8)
     touch = cv2.dilate(unk, np.ones((3, 3), np.uint8)) > 0
     edge = (g == FREE) & touch
+    # 紧贴已确认悬崖/陡降封口（<= 0.45 m）的 FREE|UNK 边缘不生成探索前沿，彻底破除悬崖磁铁效应。
+    cliff_m = getattr(ng, "cliff_mask", None)
+    if cliff_m is not None and cliff_m.shape == g.shape and bool(cliff_m.any()):
+        kc = max(1, int(math.ceil(0.45 / max(cw, 1e-6))))
+        c_ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * kc + 1, 2 * kc + 1))
+        near_cliff = cv2.dilate(cliff_m.astype(np.uint8), c_ker) > 0
+        edge &= ~near_cliff
     n, lab = cv2.connectedComponents(edge.astype(np.uint8), connectivity=8)
     rr_e, cc_e = np.nonzero(lab > 0)
     if rr_e.size == 0:
@@ -2546,6 +2565,10 @@ class NavSession:
     LOCAL_TURN_MAX_S = 4.0                      # 单次 local_stop 原地转向兜底上限（防冻结朝向桩无限转）
     STALL_DETOUR_TURNS = 2                      # 扫描预算耗尽后，原地最多允许向几个新绕行方向尝试转身（防 360° 死角抖动）
     BLOCKED_HEADING_RAD = math.radians(35.0)    # 刚被近距障碍堵死的方向扇区半角；扫开后禁止原地 turning 立刻折返
+    CLIFF_MARGIN_M = 0.30                       # 悬崖/跌落危险区相对普通墙的额外护栏退让（总计 ~0.55 m）
+    CLIFF_MIN_PTS = 8                           # 单格深落差点封口门槛（叠 3×3 多数滤波，避免零星噪点误封）
+    VOID_BLACKLIST_R_M = 2.4                    # 实测陡降/虚空崖边的前沿排斥半径（世界米）
+    VOID_BLACKLIST_TTL_S = 180.0                # 虚空崖边前沿排斥时长（秒）
 
     def __init__(self, mapper: KeyframeGridMapper, *, radius_m: float = 0.25,
                  keep_m: float = 1.8, follow_cfg: Any = None,
@@ -2602,6 +2625,9 @@ class NavSession:
         # 已到访/无进展/不可达前沿冷却表（explore_lite 风格黑名单）：[(anchor_or_None, fallback_xy, expires_at), ...]。
         # 挂关键帧锚点以便随回环平移，且跨连续 explore() 调用保留，防止在封不死的角落反复画圈。
         self._frontier_bl: list[tuple[Any, tuple[float, float], float]] = []
+        # 悬崖/虚空边缘的大半径前沿排斥表：[(anchor_or_None, fallback_xy, expires_at, radius_m), ...]。
+        self._void_bl: list[tuple[Any, tuple[float, float], float, float]] = []
+        self._last_observed_free_m2: float = 0.0
         self._exp_target_since: float | None = None
         self._exp_target_free_m2: float | None = None
         self._exp_target_dist_m: float | None = None
@@ -2626,6 +2652,7 @@ class NavSession:
         self._arriving = False      # 两阶段到达：已进入容差，等待停稳确认后再清目标
         self._turning_in_place = False  # 跨异步重规划保留原地转向滞回（即使 follower 暂置为 None）
         self.defer_goto_arrival = False  # 由在线层按需置位，保持 step(est, local_stop=...) 两参签名兼容测试桩
+        self.dynamic_turn_in_place_rad: float | None = None  # 开阔巡航临时放宽中大弯原地转入门槛（None=默认 50°）
         self.follower: Any = None
         self.contract: Any = None
         self.last: dict[str, Any] = {}
@@ -2733,7 +2760,44 @@ class NavSession:
     def clear_frontier_blacklist(self) -> None:
         """清空探索前沿冷却表（如手动重扫或切新区域时调用）。"""
         self._frontier_bl.clear()
+        self._void_bl.clear()
         self._reset_explore_sat()
+
+    def blacklist_void_edge(
+        self,
+        xy: tuple[float, float],
+        *,
+        radius_m: float | None = None,
+        ttl_s: float | None = None,
+        now: float | None = None,
+    ) -> None:
+        """将实测陡降/虚空崖边加入大半径探索前沿排斥表，防止探索器沿悬崖横向一步步擦边。"""
+        x, y = float(xy[0]), float(xy[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return
+        t_now = float(self._clock()) if now is None else float(now)
+        r = max(0.8, float(self.VOID_BLACKLIST_R_M if radius_m is None else radius_m))
+        exp = t_now + max(10.0, float(self.VOID_BLACKLIST_TTL_S if ttl_s is None else ttl_s))
+        if self._void_bl:
+            self._void_bl = [e for e in self._void_bl if e[2] > t_now]
+        for i, (anc, fb, old_exp, old_r) in enumerate(self._void_bl):
+            px, py = (self._resolve(anc) or fb) if anc is not None else fb
+            if math.hypot(px - x, py - y) <= 0.8:
+                self._void_bl[i] = (anc, (x, y), max(old_exp, exp), max(old_r, r))
+                return
+        self._void_bl.append((self._anchor_of((x, y)), (x, y), exp, r))
+        if len(self._void_bl) > 32:
+            self._void_bl = self._void_bl[-32:]
+
+    def _resolved_void_bl(self, now: float) -> list[tuple[float, float, float]]:
+        out: list[tuple[float, float, float]] = []
+        for anc, fb, exp, r in self._void_bl:
+            if exp <= now:
+                continue
+            p = self._resolve(anc) if anc is not None else None
+            px, py = fb if p is None else p
+            out.append((float(px), float(py), float(r)))
+        return out
 
     def _prune_frontier_bl(self, now: float) -> None:
         if self._frontier_bl:
@@ -2781,7 +2845,13 @@ class NavSession:
                 turn_pen = 1.0 + 0.5 * (ang / math.pi)
         # 合成全 FREE 单测中 lu=0，退化为纯 size/dist/turn；实图里大块 UNK 门口显著优于角落小缝。
         unk_gain = 1.0 if lu <= 1e-6 else (0.5 + min(lu, 10.0)) ** 0.55
-        clr_gain = 1.0 if cl <= 0.0 else (0.7 + 0.3 * min(cl / 0.8, 1.5))
+        if cl <= 0.0:
+            clr_gain = 1.0
+        elif cl < 0.42:
+            # 强抑制窄缝死角（通道宽 < 0.84 m，如桌椅腿缝），避免探索主动钻进难转身的小空间。
+            clr_gain = 0.12 + 0.58 * ((cl / 0.42) ** 2)
+        else:
+            clr_gain = 0.7 + 0.3 * min(cl / 0.8, 1.5)
         return (eff_sz ** 1.15) * unk_gain * clr_gain / ((dm + 5.0) * turn_pen)
 
     @staticmethod
@@ -2827,8 +2897,41 @@ class NavSession:
         if len(self._fall_hazards) > 16:
             self._fall_hazards = self._fall_hazards[-16:]
 
+    def _stamp_cliff_drops(
+        self,
+        ng: NavGrid,
+        cliff_grid: np.ndarray | None,
+        here: tuple[float, float] | None,
+        cliff_mask: np.ndarray,
+    ) -> int:
+        """将建图累计观测到的深落差（``h <= -cliff_drop_m``）未知格封口为悬崖 OCC，并写入 cliff_mask。
+
+        仅封口 ``ng.grid == UNK`` 格（绝不覆写已观测平地 FREE）且施加 3×3 多数滤波，排除零星噪点。
+        """
+        if cliff_grid is None or cliff_grid.shape != ng.grid.shape:
+            return 0
+        thr = max(float(self.CLIFF_MIN_PTS), float(self.mapper.cfg.min_pts)) - 0.5
+        raw = (cliff_grid >= thr) & (ng.grid == UNK)
+        if not bool(raw.any()):
+            return 0
+        sealed = majority3(raw) & (ng.grid == UNK)
+        if here is not None and bool(sealed.any()):
+            rc = ng.to_cell(here)
+            if ng.inside(rc):
+                cw = max(float(ng.meta.cell_world_m), 1e-6)
+                k = max(1, int(math.ceil((float(self.radius_m) + 0.10) / cw)))
+                r0, r1 = max(0, rc[0] - k), min(ng.grid.shape[0], rc[0] + k + 1)
+                c0, c1 = max(0, rc[1] - k), min(ng.grid.shape[1], rc[1] + k + 1)
+                sealed[r0:r1, c0:c1] = False
+        cnt = int(np.count_nonzero(sealed))
+        if cnt > 0:
+            ng.grid[sealed] = OCC
+            cliff_mask |= sealed
+        return cnt
+
     def _stamp_fall_hazards(self, ng: NavGrid, here: tuple[float, float] | None,
-                            hazards: Sequence[tuple[float, float, float]]) -> int:
+                            hazards: Sequence[tuple[float, float, float]],
+                            *, cliff_mask: np.ndarray | None = None) -> int:
         if not hazards:
             return 0
         cw = ng.meta.cell_world_m
@@ -2848,12 +2951,13 @@ class NavSession:
             c1 = min(ng.grid.shape[1], rc[1] + k + 1)
             for rr in range(r0, r1):
                 for cc in range(c0, c1):
-                    if ng.grid[rr, cc] == OCC:
-                        continue
                     wx, wy = ng.to_world((rr, cc))
                     if math.hypot(wx - x, wy - y) <= r:
-                        ng.grid[rr, cc] = OCC
-                        painted += 1
+                        if cliff_mask is not None:
+                            cliff_mask[rr, cc] = True
+                        if ng.grid[rr, cc] != OCC:
+                            ng.grid[rr, cc] = OCC
+                            painted += 1
         return painted
 
     def note_physical_bump(
@@ -3062,6 +3166,7 @@ class NavSession:
             "fall_hazards": list(self._fall_hazards),
             "bump_barriers": list(self._bump_barriers),
             "frontier_blacklist": self._resolved_frontier_bl(now),
+            "void_blacklist": self._resolved_void_bl(now),
             "exp_now": now,
             "exp_target_since": self._exp_target_since,
             "exp_target_free_m2": self._exp_target_free_m2,
@@ -3116,9 +3221,12 @@ class NavSession:
             except Exception:  # noqa: BLE001 - 语义危险区刷写失败不拖垮建图
                 haz_n = 0
             _t("semantic_hazards", _t0)
+        cliff_mask = np.zeros(ng.grid.shape, dtype=bool)
+        cliff_sealed = self._stamp_cliff_drops(ng, self.mapper.cliff_grid(), here, cliff_mask)
         fall_hz = snap.get("fall_hazards") or ()
         if fall_hz:
-            self._stamp_fall_hazards(ng, here, fall_hz)
+            self._stamp_fall_hazards(ng, here, fall_hz, cliff_mask=cliff_mask)
+        eff_cliff_mask = cliff_mask if bool(cliff_mask.any()) else None
         bump_cleared: list[tuple[float, float]] = []
         bump_active, _bump_cells = self._stamp_bump_barriers(
             ng, here, snap.get("bump_barriers") or (), cleared_coords=bump_cleared
@@ -3132,7 +3240,12 @@ class NavSession:
         saved = self._stamp_blocks(ng, here=here, blocks=snap_blocks, removed_indices=removed_idx)
         removed_ids: set[int] = {snap_ids[i] for i in removed_idx} if has_ids else set()
         _t0 = time.perf_counter()
-        stats = ng.build(radius_m=self.radius_m, walked=walked)
+        stats = ng.build(
+            radius_m=self.radius_m,
+            walked=walked,
+            cliff_mask=eff_cliff_mask,
+            cliff_margin_m=self.CLIFF_MARGIN_M,
+        )
         _t("build", _t0)
         res: dict[str, Any] = {
             "gen": snap["gen"], "ng": ng, "mode": mode, "anchor": anchor,
@@ -3141,9 +3254,12 @@ class NavSession:
             "blocks_painted": len(saved),
             "blocks_retracted": False,
             "bump_barriers_cleared": tuple(bump_cleared),
+            "observed_free_m2": float((stats or {}).get("observed_free_m2") or 0.0),
         }
         info: dict[str, Any] = {"mode": mode, "grid": stats,
                                 "blocks": len(snap_blocks) - len(removed_idx)}
+        if cliff_sealed > 0:
+            info["cliff_cells_sealed"] = cliff_sealed
         if bump_active > 0:
             info["bump_barriers"] = bump_active
         if prior_info is not None:
@@ -3174,7 +3290,12 @@ class NavSession:
             res["blocks_removed"] = frozenset(removed_ids)
             res["blocks_painted"] = 0
             res["blocks_retracted"] = True
-            stats = ng.build(radius_m=self.radius_m, walked=walked)
+            stats = ng.build(
+                radius_m=self.radius_m,
+                walked=walked,
+                cliff_mask=eff_cliff_mask,
+                cliff_margin_m=self.CLIFF_MARGIN_M,
+            )
             info["grid"] = stats
             info["blocks"] = 0
             info["blocks_retracted"] = True
@@ -3250,9 +3371,13 @@ class NavSession:
                         cur = None
                         info["frontier_stale_blacklisted"] = True
 
+            void_bl = list(snap.get("void_blacklist") or ())
+
             def _is_bl(f: Frontier) -> bool:
                 fx, fy = float(f.goal_xy_m[0]), float(f.goal_xy_m[1])
-                return any(math.hypot(fx - bx, fy - by) <= bl_r for bx, by in bl_pts)
+                if any(math.hypot(fx - bx, fy - by) <= bl_r for bx, by in bl_pts):
+                    return True
+                return any(math.hypot(fx - vx, fy - vy) <= vr for vx, vy, vr in void_bl)
 
             unbl_all = [f for f in fs if not _is_bl(f)]
             info["frontiers_blacklisted"] = len(fs) - len(unbl_all)
@@ -3358,7 +3483,27 @@ class NavSession:
                 id(f): self._frontier_score(f, lu, le, cl, here_xy, cur_th, min_d)
                 for f, (lu, le, cl) in zip(far, metrics)
             }
-            pool = [f for f in far if float(f.path_dist_m) >= pref_d] or far
+            if eff_cliff_mask is not None:
+                cw_c = max(float(ng.meta.cell_world_m), 1e-6)
+                kr_c = max(1, min(64, int(round(1.8 / cw_c))))
+                c_sum = cv2.boxFilter(
+                    eff_cliff_mask.astype(np.uint8),
+                    cv2.CV_32F,
+                    (2 * kr_c + 1, 2 * kr_c + 1),
+                    normalize=False,
+                    borderType=cv2.BORDER_CONSTANT,
+                )
+                cw2_c = cw_c * cw_c
+                for f in far:
+                    rc_f = ng.to_cell(f.goal_xy_m)
+                    if ng.inside(rc_f):
+                        cm2 = float(c_sum[rc_f[0], rc_f[1]]) * cw2_c
+                        if cm2 > 0.0:
+                            scores[id(f)] /= (1.0 + 5.0 * cm2)
+            has_clr_info = any(cl > 0.0 for _lu, _le, cl in metrics)
+            wide_far = [f for f, (_lu, _le, cl) in zip(far, metrics) if cl >= 0.42] if has_clr_info else []
+            wide_pool = [f for f in wide_far if float(f.path_dist_m) >= pref_d] or wide_far
+            pool = wide_pool or [f for f in far if float(f.path_dist_m) >= pref_d] or far
             pick = max(pool, key=lambda f: scores[id(f)])
             best_score = scores[id(pick)]
             if cur is not None:
@@ -3505,6 +3650,8 @@ class NavSession:
         elif res["mode"] not in ("goto", "explore"):
             self._turning_in_place = False
         self.mode, self._anchor, self.follower = res["mode"], res["anchor"], new_follower
+        if "observed_free_m2" in res:
+            self._last_observed_free_m2 = float(res["observed_free_m2"] or 0.0)
         if res["mode"] == "explore" and res["anchor"] is not None:
             if res.get("exp_target_reset"):
                 self._exp_target_since = max(float(self._clock()), self._pause_until)
@@ -3536,6 +3683,187 @@ class NavSession:
     def on_map_update(self, est: dict[str, Any]) -> dict[str, Any]:
         """新关键帧 / 回环之后调用（同步版）。返回本次规划结果（给日志和 LLM 看）。"""
         return self.apply(self.compute(est, self.snapshot()))
+
+    def add_transient_detour_block(
+        self,
+        xy_world: tuple[float, float],
+        *,
+        radius_m: float = 0.35,
+        ttl_s: float = 8.0,
+    ) -> None:
+        """为中距预测绕障添加一块短命临时障碍（不触发卡死扫描，到期自动消失）。"""
+        x, y = float(xy_world[0]), float(xy_world[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return
+        now = float(self._clock())
+        self._prune_blocks(now)
+        exp = now + max(1.0, float(ttl_s))
+        self._sync_block_ids()
+        for i, (bid, (bx, by, old_exp)) in enumerate(self._block_meta):
+            if math.hypot(bx - x, by - y) <= max(0.30, float(radius_m)):
+                self._block_meta[i] = (bid, (x, y, max(old_exp, exp)))
+                self._blocks = [b for _, b in self._block_meta]
+                return
+        self._block_meta.append((self._alloc_block_id(), (x, y, exp)))
+        if len(self._block_meta) > 16:
+            self._block_meta = self._block_meta[-16:]
+        self._blocks = [b for _, b in self._block_meta]
+
+    def _make_follow_cfg(self, mode: str) -> Any:
+        from dataclasses import replace as _dc_replace
+        from .nav_follow import FollowConfig
+
+        fcfg = self.follow_cfg
+        if mode == "explore" and abs(self.explore_speed_scale - 1.0) > 1e-6:
+            return _dc_replace(fcfg or FollowConfig(), speed_scale=self.explore_speed_scale)
+        if mode == "goto":
+            base_cfg = fcfg or FollowConfig()
+            repl: dict[str, Any] = {}
+            if abs(self.goto_speed_scale - 1.0) > 1e-6:
+                repl["speed_scale"] = self.goto_speed_scale
+            if float(getattr(base_cfg, "approach_floor_remain_m", 0.0) or 0.0) <= 0.0:
+                repl["approach_floor_remain_m"] = 0.80
+            return _dc_replace(base_cfg, **repl) if repl else base_cfg
+        return fcfg
+
+    def replan_on_current_grid(
+        self,
+        est: dict[str, Any],
+        *,
+        extra_block: tuple[tuple[float, float], float] | None = None,
+        max_detour_err_rad: float | None = None,
+    ) -> bool:
+        """复用已建好的 ``self.ng`` 在 ~2–8 ms 内直接跑 A* 热重规划，跳过全图 rasterize 与节流等待。
+
+        * 换目标（``extra_block is None``）：零栅格重建，立即产出新 ``PathFollower`` 消除 ``wait_map`` 空窗；
+        * 中距绕障（``extra_block=(obs_xy, r_m)``）：仅在 ``ng.grid`` 浅拷贝上临时盖障并生成平滑绕行曲线；
+        * 若当前无图、未定位或新路径不可达，保持原状态返回 ``False``，平滑回落到后台建图线程。
+        """
+        from .nav_follow import PathFollower
+
+        ng = self.ng
+        if ng is None or est.get("state") != "localized" or est.get("xy") is None:
+            return False
+        mode = self.mode
+        if mode not in ("goto", "explore"):
+            return False
+        here = (float(est["xy"][0]), float(est["xy"][1]))
+        if not (math.isfinite(here[0]) and math.isfinite(here[1])):
+            return False
+        ng_work = ng
+        if extra_block is not None:
+            obs_xy, obs_r = extra_block
+            ox, oy = float(obs_xy[0]), float(obs_xy[1])
+            rr_m = max(0.18, float(obs_r))
+            if not (math.isfinite(ox) and math.isfinite(oy)):
+                return False
+            if math.hypot(ox - here[0], oy - here[1]) <= rr_m + self.radius_m + 0.15:
+                return False
+            ng_work = NavGrid(ng.grid.copy(), ng.meta)
+            cw = max(float(ng_work.meta.cell_world_m), 1e-6)
+            rc = ng_work.to_cell((ox, oy))
+            if not ng_work.inside(rc):
+                return False
+            k = max(1, int(math.ceil(rr_m / cw)))
+            r0, c0 = max(0, rc[0] - k), max(0, rc[1] - k)
+            r1 = min(ng_work.grid.shape[0], rc[0] + k + 1)
+            c1 = min(ng_work.grid.shape[1], rc[1] + k + 1)
+            for rr in range(r0, r1):
+                for cc in range(c0, c1):
+                    wx, wy = ng_work.to_world((rr, cc))
+                    if math.hypot(wx - ox, wy - oy) <= rr_m:
+                        ng_work.grid[rr, cc] = OCC
+            ng_work.build(
+                radius_m=self.radius_m,
+                walked=self.mapper.walked(),
+                cliff_mask=getattr(ng, "cliff_mask", None),
+                cliff_margin_m=self.CLIFF_MARGIN_M,
+            )
+
+        anchor = self._anchor
+        route_anchors = list(self._route_anchors)
+        if mode == "goto":
+            if anchor is None and self._goal_req is not None:
+                anchor = self._anchor_of(self._goal_req)
+            if not route_anchors and self._route_req:
+                route_anchors = [a for a in (self._anchor_of(pt) for pt in self._route_req) if a is not None]
+            goal = self._resolve(anchor) if anchor is not None else self._goal_req
+            if goal is None:
+                return False
+            route_pairs: list[tuple[Any, tuple[float, float]]] = []
+            if route_anchors:
+                for ra in route_anchors:
+                    rp = self._resolve(ra)
+                    if rp is not None:
+                        route_pairs.append((ra, rp))
+            if len(route_pairs) >= 2:
+                prune_i = self._prune_route_start_index(here, [rp for _, rp in route_pairs])
+                if prune_i > 0:
+                    route_pairs = route_pairs[prune_i:]
+                    route_anchors = [ra for ra, _ in route_pairs]
+            route_pts = [rp for _, rp in route_pairs]
+            c = self._plan_stitched_route(ng_work, here, route_pts) if len(route_pts) >= 2 else ng_work.plan(here, goal)
+        else:
+            now_e = float(self._clock())
+            fs = frontiers(ng_work, here, limit=500)
+            if not fs:
+                return False
+            bl_pts = self._resolved_frontier_bl(now_e)
+            void_bl = self._resolved_void_bl(now_e)
+            bl_r = float(self.FRONTIER_BLACKLIST_R_M)
+            unbl = [
+                f for f in fs
+                if not any(math.hypot(f.goal_xy_m[0] - bx, f.goal_xy_m[1] - by) <= bl_r for bx, by in bl_pts)
+                and not any(math.hypot(f.goal_xy_m[0] - vx, f.goal_xy_m[1] - vy) <= vr for vx, vy, vr in void_bl)
+            ]
+            min_d = float(self.MIN_EXPLORE_DIST_M)
+            pref_d = float(self.PREF_EXPLORE_DIST_M)
+            far = [f for f in unbl if float(f.path_dist_m) >= min_d]
+            if not far:
+                return False
+            metrics = self._frontier_metrics(ng_work, far)
+            th_raw = est.get("theta")
+            cur_th = float(th_raw) if (th_raw is not None and math.isfinite(float(th_raw))) else None
+            scores = {
+                id(f): self._frontier_score(f, lu, le, cl, here, cur_th, min_d)
+                for f, (lu, le, cl) in zip(far, metrics)
+            }
+            has_clr_info = any(cl > 0.0 for _lu, _le, cl in metrics)
+            wide_far = [f for f, (_lu, _le, cl) in zip(far, metrics) if cl >= 0.42] if has_clr_info else []
+            wide_pool = [f for f in wide_far if float(f.path_dist_m) >= pref_d] or wide_far
+            pool = wide_pool or [f for f in far if float(f.path_dist_m) >= pref_d] or far
+            pick = max(pool, key=lambda f: scores[id(f)])
+            pick_xy = (float(pick.goal_xy_m[0]), float(pick.goal_xy_m[1]))
+            anchor = self._anchor_of(pick_xy)
+            goal = self._resolve(anchor) if anchor is not None else pick_xy
+            c = ng_work.plan(here, goal)
+
+        if not c.accepted or not c.waypoints_xy_m:
+            return False
+        new_follower = PathFollower(c.waypoints_xy_m, self._make_follow_cfg(mode))
+        if max_detour_err_rad is not None:
+            th_raw = est.get("theta")
+            if th_raw is not None and math.isfinite(float(th_raw)):
+                try:
+                    snap_chk = new_follower.ardy_chase_snapshot(here, float(th_raw), horizon_m=2.5)
+                    err_chk = snap_chk.get("lookahead_err_rad")
+                    if err_chk is not None and abs(float(err_chk)) > float(max_detour_err_rad):
+                        return False
+                except Exception:
+                    return False
+        self.follower = new_follower
+        self.contract = c
+        self._anchor = anchor
+        if anchor is not None:
+            self._goal_req = None
+        if mode == "goto" and route_anchors:
+            self._route_anchors = route_anchors
+            self._route_req = None
+        self._awaiting = False
+        self._applied_gen = self._gen
+        info = {"mode": mode, **c.to_dict(), "fast_replan": True}
+        self.last = info
+        return True
 
     def _need_update(self, est: dict[str, Any]) -> None:
         if self.request_update is None:
@@ -3919,7 +4247,11 @@ class NavSession:
             why = str(self.last.get("reason", "no_plan"))
             return self._stall_scan(est, "blocked", why, idle) or {
                 "state": "blocked", "reason": why, **idle}
-        out = self.follower.step(est, local_stop=local_stop)
+        dyn_turn_rad = self.dynamic_turn_in_place_rad
+        try:
+            out = self.follower.step(est, local_stop=local_stop, turn_in_place_rad=dyn_turn_rad)
+        except TypeError:
+            out = self.follower.step(est, local_stop=local_stop)
         self._turning_in_place = bool(getattr(self.follower, "_turning_in_place", False))
         if out["state"] == "replan":
             self._local_turn_since = None
@@ -4038,9 +4370,23 @@ class NavSession:
             if self.mode == "explore":
                 reached_xy = self.goal_xy()
                 reached_anc = self._anchor
+                gained_free_m2 = (
+                    (self._last_observed_free_m2 - float(self._exp_target_free_m2))
+                    if self._exp_target_free_m2 is not None
+                    else math.inf
+                )
                 self._intent("explore")     # 到了就当看过，下一次更新选新的 frontier
                 if reached_xy is not None:
                     self._blacklist_frontier(reached_xy, now, anchor=reached_anc)
+                    if gained_free_m2 < 0.35:
+                        # 走到前沿后周边平地面积几乎未增长（常见于悬崖/栏杆/玻璃外虚空边），
+                        # 扩大排斥半径防止探索器沿同一悬崖边缘横向一步步贴边走（与常规前沿黑名单同 TTL 到期恢复）。
+                        self.blacklist_void_edge(
+                            reached_xy,
+                            radius_m=self.VOID_BLACKLIST_R_M,
+                            ttl_s=self.FRONTIER_BLACKLIST_TTL_S,
+                            now=now,
+                        )
                 if self.explore_pause_s > 0.0:
                     self._pause_until = now + float(self.explore_pause_s)
                 self._need_update(est)
