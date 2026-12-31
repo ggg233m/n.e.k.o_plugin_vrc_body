@@ -27,7 +27,7 @@ import uuid
 
 from .config import BodyProfile, SafetyConfig
 from .model import FrameState, neutral_frame
-from .motion import smoothstep
+from .motion import quat_slerp, smoothstep
 from .ardy_footwork import (
     InPlaceStop, StanceAlignment, plan_in_place_stop, plan_inplace_stop_joint_targets,
     plan_recenter_targets, plan_stance_alignment, quat_yaw_rad as _quat_yaw_rad, sole_flat, sole_height,
@@ -428,6 +428,21 @@ class _MotionChunk:
             self.tail_start = (now, remaining)
         start, span = self.tail_start
         # 速度由 1 线性降至 0，实际播放时间为 2*span；所有消费者共用修正后的时钟。
+        elapsed = min(2 * span, max(0., now - start))
+        delay = elapsed * elapsed / (4 * span)
+        self.started_at += delay - self.tail_delay
+        self.tail_delay = delay
+
+    def ease_turning_tail(self, now: float) -> None:
+        """原地转身末段尚未接到下一段（如退转等待 walking 推理）时，平滑延展最后 0.35 s 避免 buf=0 雕像冻帧。"""
+        if self.started_at is None or self.explicit or self.regime != "turning" or self.travel_generation is not None:
+            return
+        if self.tail_start is None:
+            remaining = self.duration_s - (now - self.started_at)
+            if not 0 < remaining <= .35:
+                return
+            self.tail_start = (now, remaining)
+        start, span = self.tail_start
         elapsed = min(2 * span, max(0., now - start))
         delay = elapsed * elapsed / (4 * span)
         self.started_at += delay - self.tail_delay
@@ -1290,23 +1305,33 @@ def _plan_hard_stop_footdown(
     ly = sole_height(end_frame, "left_foot", model)
     ry = sole_height(end_frame, "right_foot", model)
     diff_y = abs(ly - ry)
+    lf_py = float(end_frame.devices["left_foot"].position[1])
+    rf_py = float(end_frame.devices["right_foot"].position[1])
+    tracker_diff_y = abs(lf_py - rf_py)
     swing_dev: str | None = None
     support_y = min(ly, ry)
-    # 可靠接触信息优先。双脚支撑时台阶、踮脚都可能产生高度差，双脚离地时也没有支撑平面。
+    # 可靠接触信息优先（尊重双脚支撑台阶/踮脚）；若单脚接触明确指出另一脚离地，
+    # 即使脚尖下垂使最低点 sole_height 略低，只要追踪器高度仍高出支撑脚 >3.5 cm 同样判定为摆动脚滚平落稳。
     if chunk.contacts_reliable and chunk.foot_contacts is not None:
         idx_e = min(len(chunk.foot_contacts) - 1, max(0, int(round(end_el * max(1.0, float(chunk.fps))))))
         c = chunk.foot_contacts[idx_e]
         l_on = max(c[0], c[1]) >= 0.5
         r_on = max(c[2], c[3]) >= 0.5
-        if (not l_on) and r_on and (ly - ry) > 0.020:
+        if (not l_on) and r_on and ((ly - ry) > 0.020 or (lf_py - rf_py) > 0.035):
             swing_dev = "left_foot"
             support_y = ry
-        elif (not r_on) and l_on and (ry - ly) > 0.020:
+        elif (not r_on) and l_on and ((ry - ly) > 0.020 or (rf_py - lf_py) > 0.035):
             swing_dev = "right_foot"
             support_y = ly
+        elif (not l_on) and (not r_on) and (diff_y > 0.025 or tracker_diff_y > 0.045):
+            swing_dev = "left_foot" if (ly > ry if diff_y > 0.010 else lf_py > rf_py) else "right_foot"
+            support_y = ry if swing_dev == "left_foot" else ly
     elif diff_y > 0.025:
         swing_dev = "left_foot" if ly > ry else "right_foot"
         support_y = min(ly, ry)
+    elif tracker_diff_y > 0.045:
+        swing_dev = "left_foot" if lf_py > rf_py else "right_foot"
+        support_y = ry if swing_dev == "left_foot" else ly
     if swing_dev is None:
         return None
     swing_y = ly if swing_dev == "left_foot" else ry
@@ -1345,9 +1370,14 @@ def _apply_hard_stop_footdown(
     if need_swing and swing_dev is not None:
         dev = out.devices.get(swing_dev)
         if dev is not None:
+            # 先把踮脚/勾脚的摆动脚朝水平偏航滚平，再按平放后的鞋底差精确对齐支撑平面（含滚平后抬高防穿地），
+            # 防止脚尖碰地而脚踝/追踪器仍悬高 +6.5 cm 停在半空。
+            half_yaw = 0.5 * _quat_yaw_rad(dev.rotation)
+            flat_rot = (0.0, math.sin(half_yaw), 0.0, math.cos(half_yaw))
+            dev.rotation = quat_slerp(dev.rotation, flat_rot, u)
             px, py, pz = dev.position
             gap = sole_height(out, swing_dev, model or ArdyRetargeter()) - support_y
-            if gap > 0.:
+            if abs(gap) > 1e-6:
                 dev.position = (px, py - gap * u, pz)
     return out
 
@@ -1823,6 +1853,8 @@ class ArdyMotionBridge:
         self._reanchor_count = 0
         self._rejected_chunks = 0
         self._last_reject_reason: str | None = None
+        self._retry_count: int = 0
+        self._last_retry_reason: str | None = None
         self._chunks_generated = 0
         self._last_generation_ms: float | None = None
         self._prefetch_s = settings.prefetch_lead_s
@@ -2158,7 +2190,8 @@ class ArdyMotionBridge:
                     cur.drive_revoked = True
                 cur_el = max(0.0, now - cur.started_at)
                 if self._hard_stop_brake is None or self._hard_stop_brake[2] != cur.seq:
-                    cur.stop_span_s = _stop_span(cur, cur_el, self.retargeter)
+                    # 硬急停上限 0.12 s，只收掉当前即将落地的半步，绝不推进 0.22 s 把下一只脚抬到半空悬停。
+                    cur.stop_span_s = min(0.12, _stop_span(cur, cur_el, self.retargeter))
                     self._hard_stop_brake = (now, cur_el, cur.seq)
                     plan = _plan_hard_stop_footdown(cur, now, cur_el, model=self.retargeter)
                     self._hard_stop_footdown = plan
@@ -2951,6 +2984,13 @@ class ArdyMotionBridge:
             if (self._urgent_cutover and self._explicit_prompt is not None
                     and self._next_chunk is None and self._hard_stop_brake is None):
                 chunk.ease_idle_tail(now)
+            elif (
+                chunk.regime == "turning"
+                and not chunk.explicit
+                and self._next_chunk is None
+                and self._hard_stop_brake is None
+            ):
+                chunk.ease_turning_tail(now)
             elapsed = now - chunk.started_at
             brake = self._hard_stop_brake
             braked_live = bool(
@@ -3088,6 +3128,8 @@ class ArdyMotionBridge:
                 "reanchor_count": self._reanchor_count,
                 "rejected_chunks": self._rejected_chunks,
                 "last_reject_reason": self._last_reject_reason,
+                "retry_count": self._retry_count,
+                "last_retry_reason": self._last_retry_reason,
                 "last_generation_ms": self._last_generation_ms,
                 "step_roundtrip_ms": self._step_ms,
                 "history_free_ms": self._reset_ms,
@@ -4192,6 +4234,10 @@ class ArdyMotionBridge:
         ):
             # 静止/原地转/停稳 goal_approach 首次起走用柔和加速斜坡，杜绝从 0 突冲 1.27 m/s。
             payload["ramp_s"] = 0.55 if (cur is not None and cur.goal_approach and cur_root_speed_now <= 0.20) else 0.36
+            if ctx.navigation and cur is not None and cur.regime == "turning" and float(payload.get("v_fwd_mps", 0.0)) > 1.38:
+                # 刚退出原地转向且暂未启用 path_chase（如 avoid_clear 窗内）时，温和限制首段前向源速，
+                # 避免 0.36 s 斜坡直接拉出 1.28 m/s / 68 cm 劈叉猛扑起步。
+                payload["v_fwd_mps"] = 1.38
         elif braking_from_walk and payload.get("constraint_mode") == "waypoints":
             # 步速自适应减速斜坡（1.3 m/s 走 -> 0.95 s；0.35 m/s 慢走 -> 0.62 s；2.0+ m/s 慢跑 -> 1.15 s）：
             # 前 ~0.9 s 完全不钉路点保证自然抬脚收步（15-20 cm），后半段稀疏锚点 100% 停稳无逃逸。
@@ -4299,8 +4345,8 @@ class ArdyMotionBridge:
             )
             min_y_ratio = _pose_min_root_y_ratio(pose_dict)
             min_head_ratio = _pose_min_head_y_ratio(pose_dict)
-            pelvis_collapse_thresh = 0.85 if regime == "walking" else 0.72
-            head_collapse_thresh = 0.88 if regime == "walking" else (0.84 if regime == "turning" else 0.0)
+            pelvis_collapse_thresh = 0.83 if regime == "walking" else 0.72
+            head_collapse_thresh = 0.86 if regime == "walking" else (0.84 if regime == "turning" else 0.0)
             posture_collapse = bool(
                 (min_y_ratio is not None and min_y_ratio < pelvis_collapse_thresh)
                 or (head_collapse_thresh > 0.0 and min_head_ratio is not None and min_head_ratio < head_collapse_thresh)
@@ -4322,7 +4368,11 @@ class ArdyMotionBridge:
                 and signed_turn_deg < 12.0
             )
             turn_runaway = turn_drift_bad or turn_dir_bad
-            idle_runaway = bool(calm_idle_free and (span_m > 0.32 or tail_speed_mps > 0.25 or abs(hdg_delta_deg) > 25.0))
+            idle_span_limit = 0.52 if prompt_hard_stop else 0.32
+            idle_runaway = bool(
+                calm_idle_free
+                and (span_m > idle_span_limit or tail_speed_mps > 0.25 or abs(hdg_delta_deg) > 25.0)
+            )
             brake_runaway = bool(braking_from_walk and tail_speed_mps > 0.60)
             chase_err_m = 0.0
             chase_yaw_err_deg = 0.0
@@ -4414,17 +4464,40 @@ class ArdyMotionBridge:
                     dz_s = float(roots_s[-1][2]) - float(roots_s[0][2])
                     straight_r1 = abs((-dx_s * math.cos(h0_s) + dz_s * math.sin(h0_s)) * stride_scale)
                     max_lat_v1 = _pose_peak_lateral_speed_mps(pose_dict, stride_scale=stride_scale, fps=fps)
-                    if abs(hdg_delta_deg) > 25.0 or straight_r1 > 0.35 or max_lat_v1 > 0.45:
+                    straight_hdg_limit = 38.0 if (cur is not None and cur.regime == "turning") else 25.0
+                    if abs(hdg_delta_deg) > straight_hdg_limit or straight_r1 > 0.35 or max_lat_v1 > 0.45:
                         straight_drift = True
                         yaw_overshoot = True
                         chase_runaway = True
             if turn_runaway or idle_runaway or brake_runaway or chase_runaway or posture_collapse:
+                retry_tags = [
+                    name
+                    for name, cond in (
+                        ("turn_drift", turn_drift_bad),
+                        ("turn_dir", turn_dir_bad),
+                        ("idle_runaway", idle_runaway),
+                        ("brake_runaway", brake_runaway),
+                        ("posture_collapse", posture_collapse),
+                        ("straight_drift", straight_drift),
+                        ("crab_step", crab_step),
+                        ("yaw_overshoot", yaw_overshoot and not straight_drift and not crab_step),
+                        ("chase_runaway", chase_runaway and not yaw_overshoot),
+                    )
+                    if cond
+                ]
+                with self._lock:
+                    self._retry_count += 1
+                    self._last_retry_reason = ",".join(retry_tags) or "guardrail"
                 retry_payload = dict(payload)
                 retry_bf: int | None = None
                 if branch_target is not None and branch_target.seq > 0 and branch_target.frames:
                     if branch_frame is not None:
                         base_bf = int(used_bf) if isinstance(used_bf, int) else int(branch_frame)
-                        if branch_target.started_at is not None:
+                        # 若 branch_target 已被 _hard_stop_brake 冻结在制动落帧，重抽必须严格钉死原 brake_frame，
+                        # 绝不能按墙钟 live_f 跳到旧弯道 walking 段末帧引发 +111° / 0.85 m 瞬移甩头！
+                        if hard_stop_brake is not None and hard_stop_brake[2] == branch_target.seq:
+                            retry_bf = min(len(branch_target.frames), max(1, base_bf))
+                        elif branch_target.started_at is not None:
                             fps_bt = max(1.0, branch_target.fps)
                             live_f = int(math.floor(max(0.0, self._clock() - branch_target.started_at) * fps_bt))
                             lead_r = max(4, int(self.settings.locomotion_branch_lead_frames))
@@ -4477,6 +4550,8 @@ class ArdyMotionBridge:
                             else "A person turns around briskly in place to the right."
                         )
                 resp2 = self._request_step(retry_payload, session_id)
+                with self._lock:
+                    self._step_ms = round((time.perf_counter() - started) * 1000, 2)
                 if resp2 is None:
                     # 首次结果已经触发质量护栏。服务故障时不能把该候选当作成功的替代品送出。
                     return False
@@ -4609,6 +4684,7 @@ class ArdyMotionBridge:
         navigation_settle = bool(
             cur is not None
             and explicit is None
+            and not branch_missed
             and not (hard_stop_active or do_reset or rising_to_stand or settling)
             and (
                 post_expressive_settle

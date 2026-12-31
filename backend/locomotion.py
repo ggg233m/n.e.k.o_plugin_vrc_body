@@ -1592,6 +1592,11 @@ class LocomotionController:
             model_step = sign * math.degrees(ardy.yaw_delta_rad) if ardy.regime == "turning" else 0.0
             if model_step >= 0.6:
                 speed = min(speed, model_step / 0.10)
+            elif ardy.regime == "walking" and now - self._recovery_since_s < (TurnProgressMonitor.WINDOW_S + 0.65):
+                # 正在从急停 walking 切入原地转身时，禁止对僵停/收脚的旧 walking 段施加平脚硬拧；超时后再低速兜底。
+                speed = 0.0
+            elif ardy.regime == "walking":
+                speed = min(speed, 22.0)
             elif now - self._recovery_since_s < TurnProgressMonitor.WINDOW_S:
                 speed = 0.0
         # 按当前朝向重定向。仅当剩余角度和速度都匹配时去重，避免继承之前的大转角或快转速。

@@ -2266,6 +2266,220 @@ def test_live_1231_round3_footwork_swap_no_pop_counter_turn_and_buf_guards():
         assert bridge._blend_from.devices["right_foot"].position == pytest.approx(rf_before, abs=1e-4)
 
 
+def test_live_1231_round4_retry_brake_pin_flamingo_landing_telemetry_and_turn_tail():
+    """Round 4 实机复测问题回归：
+    1) _hard_stop_brake 冻结弯道 walking 段后触发质量重抽时，retry_bf 必须钉死原 brake_frame（绝不按墙钟跳到第 40 帧引发 +111° / 0.85 m 瞬移）；
+    2) _plan_hard_stop_footdown(pin_support_feet=False)：即使 contacts 误报双脚着地 (1,1,1,1)，右脚悬高 +8.8 cm 仍触发落脚，
+       且 _apply_hard_stop_footdown 把踮脚摆动脚滚平落到地面（消除 +6.5~9.1 cm 火烈鸟悬脚）；
+    3) retry_count / last_retry_reason 暴露在 snapshot()；prompt_hard_stop 0.42 m 惯性减速不误触 idle_runaway；
+       turning->walking 非 path_chase 的 30° 收尾偏航不误触 straight_drift 且限幅 v_fwd_mps <= 1.38；
+    4) _recovery_turn 在 ARDY 仍为旧 walking 段期间（WINDOW_S + 0.65 s 内）不发出平脚硬拧；
+    5) turning 段末尾在 _next_chunk is None 时通过 ease_turning_tail 平滑延展最后 0.35 s 缓冲。"""
+    import math
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        MotionContext,
+        _MotionChunk,
+    )
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.locomotion import (
+        ArdyMotionSample,
+        LocomotionController,
+        MotionFeedbackSample,
+        NavLocomotionSnapshot,
+        SchedulerHeadingSample,
+    )
+    from neko_anyadance_body.backend.ardy_footwork import sole_height
+    from neko_anyadance_body.backend.model import DeviceState
+
+    # 1) _plan_hard_stop_footdown + _apply_hard_stop_footdown：左脚单支撑 (1,1,0,0) 且右脚脚尖下垂悬高 +8.8 cm -> 滚平落稳
+    f_flam = _frame(_STRIDE)
+    hx, hy, hz = f_flam.devices["hip"].position
+    f_flam.devices["left_foot"] = DeviceState(
+        position=(hx - 0.10, 0.262, hz + 0.08),
+        rotation=(0.0, 0.0, 0.0, 1.0),
+    )
+    # 右脚向前下垂 25°（脚尖接近地面但脚踝追踪器悬高至 0.350 m，+8.8 cm）
+    pitch = math.radians(-25.0)
+    f_flam.devices["right_foot"] = DeviceState(
+        position=(hx + 0.10, 0.350, hz + 0.12),
+        rotation=(math.sin(pitch * 0.5), 0.0, 0.0, math.cos(pitch * 0.5)),
+    )
+    plan_flam = _plan_hard_stop_footdown(_chunk(f_flam, (1.0, 1.0, 0.0, 0.0)), 10.0, 0.0, model=_MODEL)
+    assert plan_flam is not None and plan_flam[0] == "right_foot"
+    landed_flam = _apply_hard_stop_footdown(f_flam, plan_flam, 10.20, _MODEL)
+    # 落地后脚底高度与左脚齐平，且俯仰已被滚平（x 旋转分量归零）
+    assert abs(sole_height(landed_flam, "right_foot", _MODEL) - sole_height(landed_flam, "left_foot", _MODEL)) < 0.005
+    assert abs(landed_flam.devices["right_foot"].rotation[0]) < 0.01
+
+    # 2) _hard_stop_brake 冻结在第 16 帧后，wall clock 已过 1.8 s（live_f=36），Attempt 1 触发 turn_dir 重抽：
+    #    Attempt 2 的 branch_frame 必须仍钉死在 ~16 帧，绝不跳到 40 帧，且 retry_count / last_retry_reason 可观测！
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    bad_turn_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.96, 0.0] for _ in range(40)],
+        "root_heading": [math.radians(5.0 * t / 39.0) for t in range(40)],  # 期望右转 (-1)，实际反方向左转 +5° -> turn_dir
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    good_turn_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.96, 0.0] for _ in range(40)],
+        "root_heading": [-math.radians(60.0 * t / 39.0) for t in range(40)],
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+
+    class _RetryCli:
+        def __init__(self):
+            self.payloads: list[dict] = []
+            self.responses: list[dict] = []
+
+        def health(self, *, timeout_s=None):
+            return {"ready": True, "pcvr_supported": True, "pcvr_path_waypoints": True, "text_encoder_mode": "minilm_onnx"}
+
+        def step(self, payload, *, timeout_s=None):
+            self.payloads.append(dict(payload))
+            pose = self.responses.pop(0) if self.responses else good_turn_pose
+            return {
+                "ok": True,
+                "seq": len(self.payloads) + 80,
+                "fps": 20.0,
+                "frames": 40,
+                "branch_frame": payload.get("branch_frame"),
+                "pose": pose,
+            }
+
+        def reset(self, session_id, *, timeout_s=1.5):
+            return {"ok": True}
+
+    now = [300.0]
+    ctx = [MotionContext(v_fwd_mps=0.0, yaw_rate_rps=-1.13, nav_mode="turning", navigation=True)]
+    cli = _RetryCli()
+    cli.responses = [good_turn_pose, bad_turn_pose, good_turn_pose]
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.6),
+        BodyProfile(),
+        SafetyConfig(),
+        client=cli,  # type: ignore[arg-type]
+        context_provider=lambda: ctx[0],
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+
+    # 构造已冻结在第 16 帧（elapsed=0.75 s, stop_span=0.05 s -> brake_el=0.80 s -> frame 16）的左弯 path_chase 段，
+    # 但墙钟已走到 started_at + 1.90 s（live_f = 38）
+    curved_walk = _MotionChunk(
+        seq=77,
+        prompt="A person walks around a left bend upright.",
+        stabilize_mode="walking",
+        fps=20.0,
+        frames=[f_flam.clone() for _ in range(40)],
+        started_at=now[0] - 1.90,
+        regime="walking",
+        navigation=True,
+        path_chase=True,
+        drive_revoked=True,
+        stop_span_s=0.05,
+        frame_anchors=[(math.radians(3.0 * i), (0.0, -0.05 * i)) for i in range(40)],
+    )
+    with bridge._lock:
+        bridge._current_chunk = curved_walk
+        bridge._next_chunk = None
+        bridge._hard_stop_brake = (now[0] - 1.15, 0.75, curved_walk.seq)
+        bridge._urgent_cutover = True
+    cli.payloads.clear()
+    assert bridge.step_once_for_test() is True
+    assert len(cli.payloads) == 2
+    assert int(cli.payloads[0]["branch_frame"]) == 16
+    assert int(cli.payloads[1]["branch_frame"]) == 16  # 钉死在 brake_frame=16，绝不跳到 40！
+    snap = bridge.snapshot()
+    assert snap["retry_count"] >= 1
+    assert "turn_dir" in str(snap["last_retry_reason"])
+
+    # 3) turning -> walking 非 path_chase：30° 收尾偏航不误触 straight_drift，且 v_fwd_mps 限幅 <= 1.38
+    turn_to_walk_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.96, 0.04 * t] for t in range(40)],
+        "root_heading": [math.radians(30.0 * t / 39.0) for t in range(40)],
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    cli.responses = [turn_to_walk_pose]
+    cli.payloads.clear()
+    retries_before = bridge.snapshot()["retry_count"]
+    ctx[0] = MotionContext(v_fwd_mps=1.35, yaw_rate_rps=0.0, nav_mode="walking", navigation=True)
+    assert bridge.step_once_for_test() is True
+    assert len(cli.payloads) == 1  # 未误触 straight_drift 重抽
+    assert bridge.snapshot()["retry_count"] == retries_before
+    assert float(cli.payloads[0]["v_fwd_mps"]) <= 1.38 + 1e-6
+
+    # 4) prompt_hard_stop 0.42 m 惯性减速但尾速 0.05 m/s -> 不误触 idle_runaway 重抽
+    stop_inertia_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.96, min(0.42 / bridge._world_stride_scale(), 0.05 * t)] for t in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    cli.responses = [stop_inertia_pose]
+    cli.payloads.clear()
+    with bridge._lock:
+        bridge._current_chunk = curved_walk
+        bridge._next_chunk = None
+        bridge._hard_stop_until = now[0] + 0.85
+        bridge._hard_stop_brake = (now[0] - 0.1, 0.75, curved_walk.seq)
+    ctx[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)
+    assert bridge.step_once_for_test() is True
+    assert len(cli.payloads) == 1
+
+    # 5) _recovery_turn 在 ARDY 仍为旧 walking 段时（1.20 s < WINDOW_S + 0.65 s）不发出平脚硬拧
+    ctrl = LocomotionController(mode="unified")
+    nav_rec = NavLocomotionSnapshot(
+        snapshot_at_s=10.0,
+        valid_until_s=15.0,
+        running=True,
+        mode="explore",
+        goal_id=9,
+        goal_kind="explore",
+        state="turning",
+        reason="local_obstacle_turn",
+        avoid_turn_rate_rps=-1.13,
+        near_obstacle=True,
+        stop_reason="near_obstacle",
+        pose_xy_m=(0.0, 0.0),
+        pose_theta_rad=0.0,
+        pose_at_s=10.0,
+        pose_stale=False,
+        stereo_stale=False,
+        grounded=True,
+    )
+    ardy_walk = ArdyMotionSample(active=True, chunk_valid=True, regime="walking", yaw_delta_rad=0.0)
+    fb_ok = MotionFeedbackSample(available=True, grounded=True, horizontal_speed_mps=0.0)
+    sched_zero = SchedulerHeadingSample()
+    d0 = ctrl.step(nav_rec, ardy_walk, fb_ok, sched_zero, now_s=10.0)
+    d1 = ctrl.step(nav_rec, ardy_walk, fb_ok, sched_zero, now_s=11.20)
+    assert d0.phase == "recovery_turn" and d0.turn_correction_deg == 0.0
+    assert d1.phase == "recovery_turn" and d1.turn_correction_deg == 0.0
+    # 超过 WINDOW_S + 0.65 s (1.50 s) 才低速兜底 <= 2.2°/拍
+    d2 = ctrl.step(nav_rec, ardy_walk, fb_ok, sched_zero, now_s=11.60)
+    assert d2.phase == "recovery_turn" and abs(d2.turn_correction_deg) <= 2.21
+
+    # 6) ease_turning_tail 在 turning 段最后 0.35 s 无预取段时平滑借用时间避免 buf=0 冻帧
+    turn_tail_chunk = _MotionChunk(
+        seq=99,
+        prompt="A person turns around to the right.",
+        stabilize_mode="turning",
+        fps=20.0,
+        frames=[f_flam.clone() for _ in range(40)],
+        started_at=400.0,
+        regime="turning",
+    )
+    turn_tail_chunk.ease_turning_tail(401.70)  # remaining = 0.25 s <= 0.35 s
+    assert turn_tail_chunk.tail_start is not None
+    turn_tail_chunk.ease_turning_tail(402.00)  # elapsed=0.30 s -> 应推迟 started_at 保持缓冲 > 0
+    assert (turn_tail_chunk.duration_s - (402.00 - turn_tail_chunk.started_at)) > 0.03
+
+
+
 
 
 
