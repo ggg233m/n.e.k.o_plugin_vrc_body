@@ -1163,13 +1163,21 @@ class TurnProgressMonitor:
             # Deduplicate against approved model yaw and in-flight scheduler turn without shrinking target
             model_cover_deg = max(0.0, math.degrees(ardy.yaw_delta_rad) * self.req_sign)
             sched_cover_deg = max(0.0, sched.pending_deg * self.req_sign)
+            # ARDY 在线但尚未切入 turning（如刚从 idle/walking 起转）时，把平脚兜底角速度压到 28°/s，
+            # 已切入 turning 后限幅 38°/s，消除 55°/s 猛甩粘地转盘感同时保住防卡死收敛能力与在途目标连续性。
+            eff_assist_dps = (
+                (28.0 if ardy.regime != "turning" else 38.0)
+                if ardy.active
+                else self.MAX_ASSIST_DPS
+            )
+            eff_assist_dps = min(self.MAX_ASSIST_DPS, eff_assist_dps)
             target_step_deg = min(abs_err_deg, self.MAX_ASSIST_DPS * max(tick_dt, 0.10))
             desired_from_now_deg = (
                 max(0.0, target_step_deg - model_cover_deg)
                 if ardy.path_chase_active
                 else min(abs_err_deg, max(target_step_deg, min(11.5, model_cover_deg)))
             )
-            speed_dps = min(self.MAX_ASSIST_DPS, max(20.0, abs(req_rate_dps) * 0.85))
+            speed_dps = min(eff_assist_dps, max(20.0, abs(req_rate_dps) * 0.85))
             corr_deg, eff_spd = self._compose_turn_command(
                 abs_err_deg=abs_err_deg,
                 desired_from_now_deg=desired_from_now_deg,
@@ -1270,13 +1278,19 @@ class TurnProgressMonitor:
         tick_dt = max(0.02, min(0.20, float(dt_s)))
         model_cover_deg = max(0.0, math.degrees(ardy.yaw_delta_rad) * self.req_sign)
         sched_cover_deg = max(0.0, sched.pending_deg * self.req_sign)
+        eff_assist_dps = (
+            (28.0 if ardy.regime != "turning" else 38.0)
+            if ardy.active
+            else self.MAX_ASSIST_DPS
+        )
+        eff_assist_dps = min(self.MAX_ASSIST_DPS, eff_assist_dps)
         target_step_deg = min(abs_err_deg, self.MAX_ASSIST_DPS * max(tick_dt, 0.10))
         desired_from_now_deg = (
             max(0.0, target_step_deg - model_cover_deg)
             if ardy.path_chase_active
             else min(abs_err_deg, max(target_step_deg, min(11.5, model_cover_deg)))
         )
-        speed_dps = min(self.MAX_ASSIST_DPS, max(20.0, abs(req_rate_dps) * 0.85))
+        speed_dps = min(eff_assist_dps, max(20.0, abs(req_rate_dps) * 0.85))
         corr_deg, eff_spd = self._compose_turn_command(
             abs_err_deg=abs_err_deg,
             desired_from_now_deg=desired_from_now_deg,
@@ -2218,8 +2232,14 @@ class LocomotionController:
                 else:
                     self._clr_cap_mps = None
             else:
-                if meas_stop_d >= tightest_budget and tightest_budget < 1.2:
+                # 终点停距刹车同样采用短窗比例平缓减速（excess_d 0..0.08 m），避免 1 cm 越界时把 axis_v
+                # 直接砸零再弹起造成 av_zero_crossings 急刹-前蹭顿挫；余量 <=0.12 m 或超距 >=0.08 m 仍立即归零硬刹。
+                excess_g = meas_stop_d - tightest_budget
+                if tightest_budget <= 0.12 or (excess_g >= 0.08 and tightest_budget < 1.2):
                     v_max_safe = 0.0
+                elif excess_g > 0.0 and tightest_budget < 1.2:
+                    brake_frac_g = max(0.0, 1.0 - excess_g / 0.08)
+                    v_max_safe = min(v_max_safe, v_stop_cap * brake_frac_g)
                 if math.isfinite(dc) and dc < 1.40 and self._clr_cap_mps is not None:
                     self._clr_cap_mps = min(v_max_safe, self._clr_cap_mps + 1.6 * dt)
                     v_max_safe = min(v_max_safe, self._clr_cap_mps)

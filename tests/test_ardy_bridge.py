@@ -3184,7 +3184,7 @@ def _run_path_chase_yaw_telescoping_check(
     p0 = client.payloads[0]
     assert p0["constraint_mode"] == "waypoints"
     assert p0["waypoint_heading"] is True
-    assert isinstance(p0.get("waypoints_local"), list) and len(p0["waypoints_local"]) == 5
+    assert isinstance(p0.get("waypoints_local"), list) and len(p0["waypoints_local"]) in (2, 5)
 
     f_start = bridge.latest_frame()
     assert f_start is not None
@@ -3210,8 +3210,8 @@ def _run_path_chase_yaw_telescoping_check(
     assert len(client.payloads) == 2
     p1 = client.payloads[1]
     assert p1["waypoint_heading"] is expected_waypoint_heading
-    # 无论开启还是关闭 waypoint_heading，root_indices 与 root_xz 路点结构保持一致
-    assert [w["frame"] for w in p1["waypoints_local"]] == [w["frame"] for w in p0["waypoints_local"]]
+    # 无论开启还是关闭 waypoint_heading，稳态续段均保持标准 5 点 root_indices 结构
+    assert [w["frame"] for w in p1["waypoints_local"]] == [7, 15, 23, 31, 39]
 
     # 跨段切入第 2 段并继续验证逐帧与跨段偏航伸缩连续性
     for step_i in range(24, 52):

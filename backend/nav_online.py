@@ -721,6 +721,7 @@ class OnlineNavigator:
         self._avoid_bias_ema = 0.0
         self._avoid_reset_gen = 0
         self._avoid_seen_gen = 0
+        self._in_goal_tol_goal_id = 0
         # 单槽优先保住关键帧，普通帧取最新，不阻塞位姿线程。
         self._stereo_q: queue.Queue[_StereoJob] = queue.Queue(maxsize=1)
         # 帧序号（仅用于日志/调试）与关键帧编号。解耦线程与位姿线程共享这些计数器，所以取号要在
@@ -7252,10 +7253,17 @@ class OnlineNavigator:
                 except Exception:
                     pass
 
+        was_in_tol = bool(goal_id > 0 and self._in_goal_tol_goal_id == goal_id)
+        # 进入到点容差后施加 +8 cm 退出迟滞（0.30 -> 0.38 m），防止 4 cm 定位抖动把正在收脚的 arriving 踢回 replanning 补走半步。
+        tol_exit_m = goal_tol_m + (0.08 if was_in_tol else 0.0)
         in_goal_tol = bool(
             out.get("state") in ("arriving", "arrived")
-            or (direct_dist is not None and direct_dist <= goal_tol_m)
+            or (direct_dist is not None and direct_dist <= tol_exit_m)
         )
+        if in_goal_tol and goal_id > 0:
+            self._in_goal_tol_goal_id = goal_id
+        elif goal_id <= 0 or (direct_dist is not None and direct_dist > goal_tol_m + 0.08):
+            self._in_goal_tol_goal_id = 0
         avoid_bias = float(getattr(self, "_avoid_bias_ema", 0.0) or 0.0)
 
         # 分离“可用的追目标路点”与“仍有效的停距约束”

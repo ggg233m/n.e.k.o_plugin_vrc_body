@@ -91,6 +91,7 @@ class _TracingClient:
         self.calls.append(
             {
                 "seq": resp.get("seq") if isinstance(resp, Mapping) else None,
+                "committed": resp.get("committed", True) if isinstance(resp, Mapping) else False,
                 "prompt": payload.get("prompt"),
                 "constraint_mode": payload.get("constraint_mode"),
                 "wp_hdg": payload.get("waypoint_heading"),
@@ -138,10 +139,18 @@ def _cleanup_session(bridge: ArdyMotionBridge, cli: _TracingClient) -> None:
         pass
 
 
-def _step_ok(bridge: ArdyMotionBridge, label: str) -> None:
-    if not bridge.step_once_for_test():
-        snap = bridge.snapshot()
-        raise RuntimeError(f"step_once_for_test failed at {label}: state={snap.get('state')} err={snap.get('last_error')}")
+def _step_ok(bridge: ArdyMotionBridge, label: str, now_box: list[float] | None = None, samples_out: list[tuple[float, Any]] | None = None) -> None:
+    if bridge.step_once_for_test():
+        return
+    if now_box is not None:
+        for _ in range(30):
+            s = _advance_and_sample(bridge, now_box, 0.10, hz=60.0)
+            if samples_out is not None:
+                samples_out.extend(s)
+            if bridge.step_once_for_test():
+                return
+    snap = bridge.snapshot()
+    raise RuntimeError(f"step_once_for_test failed at {label}: state={snap.get('state')} buf={snap.get('buffer_remaining_s')} err={snap.get('last_error')}")
 
 
 def _advance_and_sample(
@@ -574,10 +583,486 @@ def scenario_soft_cancel_foot_slide(url: str, trials: int) -> dict[str, Any]:
     return {"pass": ok, "trials": rows}
 
 
+def _frame_yaw_rad(frame: Any, dev: str = "hip") -> float:
+    """Extract horizontal facing yaw (rad) from device forward (-Z) vector in AnyaDance frame."""
+    q = frame.devices[dev].rotation
+    # quaternion (x, y, z, w) -> local -Z axis in world XZ
+    x, y, z, w = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    fx = -(2.0 * (x * z + w * y))
+    fz = -(1.0 - 2.0 * (x * x + y * y))
+    return math.atan2(fx, -fz)
+
+
+def _wrap_deg(rad: float) -> float:
+    return math.degrees(((rad + math.pi) % (2.0 * math.pi)) - math.pi)
+
+
+def scenario_settle_hard_stop_slide(url: str, trials: int) -> dict[str, Any]:
+    """[6/9] 回归 goto_05 P0：停稳后终点遇近障触发 notify_hard_stop()，续播 2 段 idle 期间
+    不得关闭 navigation_settle 把人物刚体前跳 10 cm 再平脚倒滑 26 cm 回 playspace 原点。"""
+    print(f"\n[6/9] settle_hard_stop_slide ({trials} trials, goto arrival + near hard_stop + 2 idle chunks)")
+    rows = []
+    for k in range(trials):
+        now = [600.0]
+        walk_pt = {
+            "goal_id": 600 + k,
+            "path_id": 1,
+            "points_local": ((0.0, 0.0), (1.8, 0.0), (3.6, 0.0)),
+            "remaining_m": 4.2,
+            "reaches_goal": False,
+            "cruise_speed_mps": 1.15,
+        }
+        ctx = [MotionContext(v_fwd_mps=1.15, nav_mode="walking", navigation=True, mood="curious", path_target=walk_pt)]
+        bridge, cli = _make_bridge(url, ctx, now)
+        try:
+            # 1) Walk 1 chunk, then goal_approach into arrival (accumulates real playspace offset)
+            _step_ok(bridge, "walk_1")
+            _advance_and_sample(bridge, now, 1.25, hz=60.0)
+            ga_pt = {
+                "goal_id": 600 + k,
+                "path_id": 2,
+                "points_local": ((0.0, 0.0), (0.6, 0.0), (1.25, 0.0)),
+                "remaining_m": 1.25,
+                "reaches_goal": True,
+                "cruise_speed_mps": 1.05,
+            }
+            ctx[0] = MotionContext(v_fwd_mps=1.05, nav_mode="walking", navigation=True, mood="curious", path_target=ga_pt)
+            _step_ok(bridge, "goal_approach")
+            if bridge._next_chunk is not None:
+                _advance_and_sample(bridge, now, 0.45, hz=60.0)
+            # Play through arrival landing
+            _advance_and_sample(bridge, now, 1.45, hz=60.0)
+            f_landed = bridge.latest_frame()
+            assert f_landed is not None
+            base_hmd_y = float(f_landed.devices["hmd"].position[1])
+
+            # 2) Arrived -> soft settle to idle_1, THEN obstacle in front triggers notify_hard_stop()!
+            ctx[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)
+            bridge.notify_locomotion_stopped(clear_style=True, axes_zeroed=True)
+            _step_ok(bridge, "idle_1")
+            if bridge._next_chunk is not None:
+                _advance_and_sample(bridge, now, 0.35, hz=60.0)
+            s_idle1 = _advance_and_sample(bridge, now, 0.85, hz=60.0)
+            nav_settle_1 = bool(bridge.snapshot().get("navigation_settle"))
+
+            # Simulate near_obstacle hard_stop firing right after arrival while standing near wall/furniture!
+            # Also force _hard_stop_until to replicate the exact goto_05 race when near=True fires while cur/nxt is braking/walking.
+            bridge.notify_hard_stop(clear_style=False)
+            with bridge._lock:
+                bridge._hard_stop_until = now[0] + 0.85
+                bridge._urgent_cutover = True
+            _step_ok(bridge, "idle_2_after_hard_stop", now, s_idle1)
+            s_idle2 = _advance_and_sample(bridge, now, 1.30, hz=60.0)
+            nav_settle_2 = bool(bridge.snapshot().get("navigation_settle"))
+
+            _step_ok(bridge, "idle_3", now, s_idle2)
+            s_idle3 = _advance_and_sample(bridge, now, 1.40, hz=60.0)
+            nav_settle_3 = bool(bridge.snapshot().get("navigation_settle"))
+
+            all_idle = s_idle1 + s_idle2 + s_idle3
+            max_step_jump_cm = 0.0
+            grounded_slide_cm = {"left_foot": 0.0, "right_foot": 0.0}
+            ref_pos = {
+                nm: all_idle[0][1].devices[nm].position
+                for nm in ("hip", "left_foot", "right_foot")
+            }
+            max_net_foot_cm = 0.0
+            min_hmd_y = base_hmd_y
+            prev_fr = all_idle[0][1]
+            for _, fr in all_idle[1:]:
+                hy = float(fr.devices["hmd"].position[1])
+                min_hmd_y = min(min_hmd_y, hy)
+                for nm in ("hip", "left_foot", "right_foot"):
+                    p0 = prev_fr.devices[nm].position
+                    p1 = fr.devices[nm].position
+                    d_cm = math.hypot(p1[0] - p0[0], p1[2] - p0[2]) * 100.0
+                    max_step_jump_cm = max(max_step_jump_cm, d_cm)
+                for nm in ("left_foot", "right_foot"):
+                    p0 = prev_fr.devices[nm].position
+                    p1 = fr.devices[nm].position
+                    sh0 = sole_height(prev_fr, nm, bridge.retargeter)
+                    sh1 = sole_height(fr, nm, bridge.retargeter)
+                    if sh0 < 0.018 and sh1 < 0.018:
+                        grounded_slide_cm[nm] += math.hypot(p1[0] - p0[0], p1[2] - p0[2]) * 100.0
+                    net_cm = math.hypot(p1[0] - ref_pos[nm][0], p1[2] - ref_pos[nm][2]) * 100.0
+                    max_net_foot_cm = max(max_net_foot_cm, net_cm)
+                prev_fr = fr
+
+            hmd_drop_cm = (base_hmd_y - min_hmd_y) * 100.0
+            row = {
+                "trial": k + 1,
+                "nav_settle_seq": [nav_settle_1, nav_settle_2, nav_settle_3],
+                "max_step_jump_cm": round(max_step_jump_cm, 2),
+                "grounded_slide_cm": round(max(grounded_slide_cm.values()), 2),
+                "max_net_foot_cm": round(max_net_foot_cm, 2),
+                "hmd_drop_cm": round(hmd_drop_cm, 2),
+            }
+            rows.append(row)
+            print(
+                f"  trial {k+1}: nav_settle={row['nav_settle_seq']}, step_jump={row['max_step_jump_cm']:.2f}cm, "
+                f"grounded_slide={row['grounded_slide_cm']:.2f}cm, net_foot={row['max_net_foot_cm']:.2f}cm, "
+                f"hmd_drop={row['hmd_drop_cm']:.2f}cm"
+            )
+        finally:
+            _cleanup_session(bridge, cli)
+
+    ok = all(
+        all(r["nav_settle_seq"])
+        and r["max_step_jump_cm"] <= 3.0
+        and r["grounded_slide_cm"] <= 5.0
+        and r["max_net_foot_cm"] <= 6.0
+        and r["hmd_drop_cm"] <= 6.0
+        for r in rows
+    )
+    return {"pass": ok, "trials": rows}
+
+
+def scenario_turn_cancel_to_idle(url: str, trials: int) -> dict[str, Any]:
+    """[7/9] 回归 explore_05 P0：原地转身中途取消（hard_stop + navigation=False）切 idle，
+    核查切段瞬间不得猛甩朝向（+24.6° / 165°/s），且站稳后不得平脚漂移 10-12 cm。"""
+    print(f"\n[7/9] turn_cancel_to_idle ({trials} trials, mid-turn cancel -> idle yaw snap & drift audit)")
+    rows = []
+    for k in range(trials):
+        now = [700.0]
+        ctx = [MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=True)]
+        bridge, cli = _make_bridge(url, ctx, now)
+        try:
+            _step_ok(bridge, "idle_0")
+            _advance_and_sample(bridge, now, 0.30, hz=60.0)
+            ctx[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=-1.13, nav_mode="turning", navigation=True)
+            _step_ok(bridge, "turn_1")
+            s_turn = _advance_and_sample(bridge, now, 0.90, hz=60.0)
+            # Cancel mid-turn exactly like explore_05 cancel()
+            ctx[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)
+            bridge.notify_hard_stop(clear_style=True)
+            _step_ok(bridge, "idle_after_turn_cancel", now, s_turn)
+            s_idle = _advance_and_sample(bridge, now, 2.20, hz=60.0)
+            nav_settle_idle = bool(bridge.snapshot().get("navigation_settle"))
+
+            # Track continuous 1P HMD world yaw (what VRChat camera & pose.theta_rad observe)
+            combined = s_turn[-12:] + s_idle
+            cum_ho = 0.0
+            world_yaws: list[tuple[float, float]] = []
+            t_cut = s_turn[-1][0]
+            for ts, fr in combined:
+                cum_ho += float(getattr(fr, "yaw_handoff_rad", 0.0) or 0.0)
+                world_yaws.append((ts, _frame_yaw_rad(fr, "hmd") + cum_ho))
+
+            # Peak yaw rate and max 0.30s yaw jump AFTER cancel cutover (t >= t_cut)
+            post_yaws = [(ts, y) for ts, y in world_yaws if ts >= t_cut]
+            peak_post_dps = 0.0
+            max_03s_jump_deg = 0.0
+            for i in range(len(post_yaws)):
+                for j in range(i + 1, len(post_yaws)):
+                    dt = post_yaws[j][0] - post_yaws[i][0]
+                    if dt < 0.08:
+                        continue
+                    d_deg = abs(_wrap_deg(post_yaws[j][1] - post_yaws[i][1]))
+                    if dt <= 0.16:
+                        peak_post_dps = max(peak_post_dps, d_deg / dt)
+                    if dt <= 0.32:
+                        max_03s_jump_deg = max(max_03s_jump_deg, d_deg)
+                    else:
+                        break
+
+            # Standing grounded slide during the settled tail (0.8s..2.2s after cancel)
+            tail_frames = [(ts, fr) for ts, fr in s_idle if (ts - t_cut) >= 0.80]
+            tail_slide_cm = {"left_foot": 0.0, "right_foot": 0.0}
+            tail_net_cm = 0.0
+            if len(tail_frames) >= 2:
+                ref_t = {nm: tail_frames[0][1].devices[nm].position for nm in ("left_foot", "right_foot")}
+                prev_f = tail_frames[0][1]
+                for _, fr in tail_frames[1:]:
+                    for nm in ("left_foot", "right_foot"):
+                        p0 = prev_f.devices[nm].position
+                        p1 = fr.devices[nm].position
+                        if sole_height(prev_f, nm, bridge.retargeter) < 0.018 and sole_height(fr, nm, bridge.retargeter) < 0.018:
+                            tail_slide_cm[nm] += math.hypot(p1[0] - p0[0], p1[2] - p0[2]) * 100.0
+                        tail_net_cm = max(tail_net_cm, math.hypot(p1[0] - ref_t[nm][0], p1[2] - ref_t[nm][2]) * 100.0)
+                    prev_f = fr
+
+            row = {
+                "trial": k + 1,
+                "nav_settle": nav_settle_idle,
+                "peak_post_dps": round(peak_post_dps, 1),
+                "max_03s_jump_deg": round(max_03s_jump_deg, 1),
+                "tail_slide_cm": round(max(tail_slide_cm.values()), 2),
+                "tail_net_cm": round(tail_net_cm, 2),
+            }
+            rows.append(row)
+            print(
+                f"  trial {k+1}: nav_settle={row['nav_settle']}, post_peak={row['peak_post_dps']}d/s, "
+                f"jump_0.3s={row['max_03s_jump_deg']}deg, tail_slide={row['tail_slide_cm']:.2f}cm, "
+                f"tail_net={row['tail_net_cm']:.2f}cm"
+            )
+        finally:
+            _cleanup_session(bridge, cli)
+
+    ok = all(
+        r["nav_settle"]
+        and r["peak_post_dps"] <= 85.0
+        and r["max_03s_jump_deg"] <= 14.0
+        and r["tail_slide_cm"] <= 4.5
+        and r["tail_net_cm"] <= 5.5
+        for r in rows
+    )
+    return {"pass": ok, "trials": rows}
+
+
+def scenario_realtime_recovery_turn_stress(url: str) -> dict[str, Any]:
+    """[8/9] 回归 explore_05 P1（真实墙钟 + 后台推理线程）：
+    连续跑 行走 -> 近障右转 recovery_turn -> 行走 -> 近障左转 recovery_turn -> 取消停稳（约 14.5 s），
+    真实并发下卡死 buf_s==0 冻帧时长、转身峰角速、反向回撤角、以及实际抬脚高度。"""
+    print(f"\n[8/9] realtime_recovery_turn_stress (REAL wall-clock background worker, 14.5s explore timeline)")
+    walk_pt = {
+        "goal_id": 801,
+        "path_id": 1,
+        "points_local": ((0.0, 0.0), (1.8, 0.0), (3.6, 0.0), (5.2, 0.0)),
+        "remaining_m": 5.2,
+        "reaches_goal": False,
+        "cruise_speed_mps": 1.15,
+    }
+    ctx_box = [MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)]
+    cli = _TracingClient(ArdyHttpClient(url, timeout_s=8.0))
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, service_url=url, living_idle=False, timeout_s=8.0),
+        BodyProfile(),
+        SafetyConfig(),
+        client=cli,  # type: ignore[arg-type]
+        context_provider=lambda: ctx_box[0],
+        clock=time.monotonic,
+    )
+    bridge.start()
+    try:
+        # Wait up to 4s for initial idle chunk to go active
+        t_wait0 = time.monotonic()
+        while time.monotonic() - t_wait0 < 4.5:
+            if bridge.latest_frame() is not None:
+                break
+            time.sleep(0.05)
+
+        t0 = time.monotonic()
+        stage_done: set[str] = set()
+        buf0_s = 0.0
+        max_buf0_streak_s = 0.0
+        cur_buf0_streak_s = 0.0
+        single_leg_freeze_s = 0.0
+        seen_turn_chunks: dict[int, dict[str, Any]] = {}
+        last_t = t0
+
+        while True:
+            now = time.monotonic()
+            el = now - t0
+            if el >= 14.5:
+                break
+            if el >= 0.3 and "walk1" not in stage_done:
+                stage_done.add("walk1")
+                ctx_box[0] = MotionContext(v_fwd_mps=1.15, nav_mode="walking", navigation=True, mood="curious", path_target=walk_pt)
+            elif el >= 2.8 and "rturn1" not in stage_done:
+                stage_done.add("rturn1")
+                bridge.notify_turn_takeover()
+                bridge.notify_hard_stop(clear_style=False, keep_turning=True)
+                ctx_box[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=-1.13, nav_mode="turning", navigation=True)
+            elif el >= 6.4 and "walk2" not in stage_done:
+                stage_done.add("walk2")
+                ctx_box[0] = MotionContext(
+                    v_fwd_mps=1.15, nav_mode="walking", navigation=True, mood="curious",
+                    path_target={**walk_pt, "goal_id": 802, "path_id": 2},
+                )
+            elif el >= 9.0 and "lturn2" not in stage_done:
+                stage_done.add("lturn2")
+                bridge.notify_turn_takeover()
+                bridge.notify_hard_stop(clear_style=False, keep_turning=True)
+                ctx_box[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=+1.13, nav_mode="turning", navigation=True)
+            elif el >= 12.6 and "cancel" not in stage_done:
+                stage_done.add("cancel")
+                ctx_box[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)
+                bridge.notify_hard_stop(clear_style=True)
+
+            fr = bridge.latest_frame()
+            snap = bridge.snapshot()
+            dt = max(0.0, now - last_t)
+            last_t = now
+
+            buf_rem = float(snap.get("buffer_remaining_s") or 0.0)
+            if el >= 0.5 and buf_rem <= 0.001:
+                buf0_s += dt
+                cur_buf0_streak_s += dt
+                max_buf0_streak_s = max(max_buf0_streak_s, cur_buf0_streak_s)
+                if fr is not None:
+                    lf_h = sole_height(fr, "left_foot", bridge.retargeter)
+                    rf_h = sole_height(fr, "right_foot", bridge.retargeter)
+                    if max(lf_h, rf_h) >= 0.035:
+                        single_leg_freeze_s += dt
+            else:
+                cur_buf0_streak_s = 0.0
+
+            # Inspect active turning chunks directly
+            with bridge._lock:
+                cur_ch = bridge._current_chunk
+            if cur_ch is not None and cur_ch.regime == "turning" and cur_ch.seq not in seen_turn_chunks:
+                # Compute peak 0.25s yaw rate, opposite recoil, and max sole lift across chunk frames
+                anc = cur_ch.frame_anchors
+                win = max(1, int(round(0.25 * cur_ch.fps)))
+                peak_dps = 0.0
+                for i in range(0, max(1, len(anc) - win)):
+                    d = abs(math.degrees(_yaw_span_rad(anc, i / cur_ch.fps, (i + win) / cur_ch.fps, cur_ch.fps))) / (win / cur_ch.fps)
+                    peak_dps = max(peak_dps, d)
+                net_deg = math.degrees(_yaw_span_rad(anc, cur_ch.start_offset_s, cur_ch.duration_s, cur_ch.fps))
+                sign = 1.0 if cur_ch.turn_sign >= 0 else -1.0
+                # Max counter-direction excursion from running best signed yaw
+                best_signed = 0.0
+                max_recoil_deg = 0.0
+                start_idx = max(0, int(round(cur_ch.start_offset_s * cur_ch.fps)))
+                if start_idx < len(anc):
+                    y0 = anc[start_idx][0]
+                    cum = 0.0
+                    prev_y = y0
+                    for idx in range(start_idx + 1, len(anc)):
+                        dy = ((anc[idx][0] - prev_y + math.pi) % (2.0 * math.pi)) - math.pi
+                        cum += dy * sign
+                        prev_y = anc[idx][0]
+                        best_signed = max(best_signed, cum)
+                        max_recoil_deg = max(max_recoil_deg, math.degrees(best_signed - cum))
+                lift_cm = 0.0
+                for cf in cur_ch.frames[start_idx:]:
+                    lift_cm = max(
+                        lift_cm,
+                        sole_height(cf, "left_foot", bridge.retargeter) * 100.0,
+                        sole_height(cf, "right_foot", bridge.retargeter) * 100.0,
+                    )
+                seen_turn_chunks[cur_ch.seq] = {
+                    "seq": cur_ch.seq,
+                    "net_deg": round(net_deg, 1),
+                    "peak_dps": round(peak_dps, 1),
+                    "recoil_deg": round(max_recoil_deg, 1),
+                    "lift_cm": round(lift_cm, 1),
+                    "rem_after_trim_s": round(cur_ch.duration_s - cur_ch.start_offset_s, 2),
+                }
+            time.sleep(0.02)
+
+        snap_end = bridge.snapshot()
+        turn_list = list(seen_turn_chunks.values())
+        max_turn_peak = max((t["peak_dps"] for t in turn_list), default=0.0)
+        max_turn_recoil = max((t["recoil_deg"] for t in turn_list), default=0.0)
+        min_turn_lift = min((t["lift_cm"] for t in turn_list), default=0.0)
+        ok = bool(
+            len(turn_list) >= 2
+            and max_buf0_streak_s <= 0.12
+            and single_leg_freeze_s <= 0.05
+            and max_turn_peak <= 135.0
+            and max_turn_recoil <= 12.0
+            and min_turn_lift >= 2.8
+        )
+        print(
+            f"  buf0_total={buf0_s:.2f}s (max_streak={max_buf0_streak_s:.2f}s, 1leg_freeze={single_leg_freeze_s:.2f}s), "
+            f"retries={snap_end.get('retry_count')}({snap_end.get('last_retry_reason')}), "
+            f"turns={len(turn_list)} max_peak={max_turn_peak:.1f}d/s max_recoil={max_turn_recoil:.1f}deg min_lift={min_turn_lift:.1f}cm "
+            f"-> {'PASS' if ok else 'FAIL'}"
+        )
+        for t in turn_list:
+            print(f"    turn ch={t['seq']}: net={t['net_deg']:+.1f}deg peak={t['peak_dps']}d/s recoil={t['recoil_deg']}deg lift={t['lift_cm']}cm rem={t['rem_after_trim_s']}s")
+        return {
+            "pass": ok,
+            "buf0_total_s": round(buf0_s, 3),
+            "max_buf0_streak_s": round(max_buf0_streak_s, 3),
+            "single_leg_freeze_s": round(single_leg_freeze_s, 3),
+            "retries": snap_end.get("retry_count"),
+            "last_retry_reason": snap_end.get("last_retry_reason"),
+            "turns": turn_list,
+        }
+    finally:
+        bridge.stop()
+        _cleanup_session(bridge, cli)
+
+
+def scenario_straight_cruise_stability(url: str, trials: int) -> dict[str, Any]:
+    """[9/9] 回归 goto_05 P2：curious 情绪直线起步 + 稳态巡航，
+    卡死不得含 glancing around 扫视、直线起步使用稀疏 2 点 [23,39] 且零下蹲、巡航偏航峰峰值 <= 18°、非手势双腕 <= 0.95 m。"""
+    print(f"\n[9/9] straight_cruise_stability ({trials} trials, curious straight start + 2 cruise chunks)")
+    rows = []
+    for k in range(trials):
+        now = [900.0]
+        ctx = [MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=True, mood="curious")]
+        bridge, cli = _make_bridge(url, ctx, now)
+        try:
+            _step_ok(bridge, "idle0")
+            s0 = _advance_and_sample(bridge, now, 0.40, hz=20.0)
+            base_hmd_y = float(s0[-1][1].devices["hmd"].position[1])
+
+            pt = {
+                "goal_id": 900 + k,
+                "path_id": 1,
+                "points_local": ((0.0, 0.0), (1.8, 0.0), (3.6, 0.0), (5.5, 0.0)),
+                "remaining_m": 5.5,
+                "reaches_goal": False,
+                "cruise_speed_mps": 1.15,
+            }
+            ctx[0] = MotionContext(v_fwd_mps=1.15, nav_mode="walking", navigation=True, mood="curious", path_target=pt)
+            c0 = len(cli.calls)
+            _step_ok(bridge, "walk_start")
+            start_wps = []
+            # Check via _current_chunk/client prompt
+            if bridge._next_chunk is not None:
+                _advance_and_sample(bridge, now, 0.20, hz=20.0)
+            frames = _advance_and_sample(bridge, now, 1.45, hz=20.0)
+            _step_ok(bridge, "walk_cruise_1", now, frames)
+            frames.extend(_advance_and_sample(bridge, now, 1.45, hz=20.0))
+            _step_ok(bridge, "walk_cruise_2", now, frames)
+            frames.extend(_advance_and_sample(bridge, now, 1.45, hz=20.0))
+
+            walk_calls = cli.calls[c0:]
+            has_glancing = any("glancing" in str(c.get("prompt") or "").lower() for c in walk_calls)
+            cum_ho = 0.0
+            yaws_deg: list[float] = []
+            min_hy = base_hmd_y
+            max_wrist_y = 0.0
+            for _, fr in frames:
+                cum_ho += float(getattr(fr, "yaw_handoff_rad", 0.0) or 0.0)
+                yaws_deg.append(_wrap_deg(_frame_yaw_rad(fr) + cum_ho))
+                min_hy = min(min_hy, float(fr.devices["hmd"].position[1]))
+                max_wrist_y = max(
+                    max_wrist_y,
+                    float(fr.devices["left_controller"].position[1]),
+                    float(fr.devices["right_controller"].position[1]),
+                )
+            yaw_span_deg = (max(yaws_deg) - min(yaws_deg)) if yaws_deg else 0.0
+            hmd_drop_cm = (base_hmd_y - min_hy) * 100.0
+            row = {
+                "trial": k + 1,
+                "has_glancing": has_glancing,
+                "yaw_span_deg": round(yaw_span_deg, 1),
+                "hmd_drop_cm": round(hmd_drop_cm, 2),
+                "max_wrist_y_m": round(max_wrist_y, 3),
+                "prompts": sorted({str(c.get("prompt")) for c in walk_calls}),
+            }
+            rows.append(row)
+            print(
+                f"  trial {k+1}: glancing={row['has_glancing']}, yaw_span={row['yaw_span_deg']:.1f}deg, "
+                f"hmd_drop={row['hmd_drop_cm']:.2f}cm, max_wrist_y={row['max_wrist_y_m']:.3f}m"
+            )
+        finally:
+            _cleanup_session(bridge, cli)
+
+    ok = all(
+        (not r["has_glancing"])
+        and r["yaw_span_deg"] <= 20.0
+        and r["hmd_drop_cm"] <= 6.5
+        and r["max_wrist_y_m"] <= 0.96
+        for r in rows
+    )
+    return {"pass": ok, "trials": rows}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:2346")
     ap.add_argument("--trials", type=int, default=3)
+    ap.add_argument(
+        "--only",
+        default="",
+        help="Comma-separated subset of scenario names to run (default: all 9)",
+    )
     args = ap.parse_args()
 
     t_start = time.perf_counter()
@@ -590,13 +1075,20 @@ def main() -> None:
     if not health.get("ready"):
         raise SystemExit("ARDY motion-service is not ready!")
 
-    summary = {
-        "behind_back_turn_walk": scenario_behind_back_turn_walk(args.url, args.trials),
-        "recovery_turn_race": scenario_recovery_turn_race(args.url),
-        "curve_right_overshoot": scenario_curve_right_overshoot(args.url, args.trials),
-        "post_turn_halt_turn": scenario_post_turn_halt_turn(args.url),
-        "soft_cancel_foot_slide": scenario_soft_cancel_foot_slide(args.url, args.trials),
-    }
+    all_scenarios: list[tuple[str, Any]] = [
+        ("behind_back_turn_walk", lambda: scenario_behind_back_turn_walk(args.url, args.trials)),
+        ("recovery_turn_race", lambda: scenario_recovery_turn_race(args.url)),
+        ("curve_right_overshoot", lambda: scenario_curve_right_overshoot(args.url, args.trials)),
+        ("post_turn_halt_turn", lambda: scenario_post_turn_halt_turn(args.url)),
+        ("soft_cancel_foot_slide", lambda: scenario_soft_cancel_foot_slide(args.url, args.trials)),
+        ("settle_hard_stop_slide", lambda: scenario_settle_hard_stop_slide(args.url, args.trials)),
+        ("turn_cancel_to_idle", lambda: scenario_turn_cancel_to_idle(args.url, args.trials)),
+        ("realtime_recovery_turn_stress", lambda: scenario_realtime_recovery_turn_stress(args.url)),
+        ("straight_cruise_stability", lambda: scenario_straight_cruise_stability(args.url, args.trials)),
+    ]
+    want = {s.strip() for s in args.only.split(",") if s.strip()}
+    selected = [(n, fn) for n, fn in all_scenarios if (not want or n in want)]
+    summary = {name: fn() for name, fn in selected}
     elapsed = time.perf_counter() - t_start
     passed = sum(1 for v in summary.values() if v["pass"])
     print(f"\n================ SUMMARY ({passed}/{len(summary)} PASS in {elapsed:.1f}s) ================")

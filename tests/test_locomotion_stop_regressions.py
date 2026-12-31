@@ -1854,7 +1854,27 @@ def test_live_1231_start_decel_stop_freeze_replan_gate_and_tight_goal_lateral_cl
         is_starting=True,
     )
     assert reaches_s is False
-    d0_world = math.hypot(wps_start[0]["forward"], wps_start[0]["right"]) * ws_stride
+    # Round 5: 直线起步采用 S1 A/B 胜出的极稀疏 2 点 [23, 39]，且保留 0.65 s 温和斜坡（f23 约 0.93 m，远低于旧 0.36 s 的 ~1.18 m）
+    assert [w["frame"] for w in wps_start] == [23, 39]
+    d23_world = math.hypot(wps_start[0]["forward"], wps_start[0]["right"]) * ws_stride
+    assert 0.80 <= d23_world <= 1.05
+
+    # 弯道起步仍输出 5 点弧线且首点受 0.65 s 温和斜坡约束（0.10-0.22 m）
+    wps_curve_start, reaches_cs, _, _, _ = build_chase_waypoints_local(
+        {
+            "path_id": 1,
+            "points_local": ((0.0, 0.0), (0.8, -0.18), (1.6, -0.65), (2.4, -1.35)),
+            "remaining_m": 4.0,
+            "reaches_goal": False,
+            "cruise_speed_mps": 1.15,
+        },
+        stride_scale=ws_stride,
+        cur_speed_mps=0.0,
+        is_starting=True,
+    )
+    assert reaches_cs is False
+    assert [w["frame"] for w in wps_curve_start] == [7, 15, 23, 31, 39]
+    d0_world = math.hypot(wps_curve_start[0]["forward"], wps_curve_start[0]["right"]) * ws_stride
     assert 0.10 <= d0_world <= 0.22  # 旧 0.36 s 斜坡约 0.27 m 导致首步深蹲冲刺
 
     wps_ga, reaches_ga, _, _, _ = build_chase_waypoints_local(
@@ -2477,6 +2497,407 @@ def test_live_1231_round4_retry_brake_pin_flamingo_landing_telemetry_and_turn_ta
     assert turn_tail_chunk.tail_start is not None
     turn_tail_chunk.ease_turning_tail(402.00)  # elapsed=0.30 s -> 应推迟 started_at 保持缓冲 > 0
     assert (turn_tail_chunk.duration_s - (402.00 - turn_tail_chunk.started_at)) > 0.03
+
+
+def test_live_1231_round5_idle_stoop_guard_flat_turn_retry_sparse_start_and_arrival_hysteresis(tmp_path):
+    """Round 5 实机复测与真实 ARDY A/B 实测驱动的回归：
+    1) 平静待机（calm_idle_free）抽到弯腰低头坏种子（explore_04 ch=177 1.2375 m）时触发 posture_collapse 重抽并注入 root_y=0.94；
+    2) 原地转身抽到平脚不抬腿微转（<28° 且全段双脚着地）触发 turn_dir 重抽，且重抽改用明确迈步句式 + cfg_text=2.1（弃用 briskly 2.4）；
+    3) 直线起步（is_starting=True, |turn|<=10°）输出 S1 A/B 胜出的极稀疏 2 点目标 [23, 39]，弯道起步保留 5 点弧线；
+    4) TurnProgressMonitor 在 ARDY 尚未切入 turning 时把 turn_assist 限速压到 <=28°/s，切入后 <=38°/s；
+    5) OnlineNavigator._build_locomotion_snapshot 进入 goal_tol 后具备 +8 cm 退出迟滞，4 cm 定位微跳不踢回 replanning。"""
+    import math
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        MotionContext,
+        build_chase_waypoints_local,
+    )
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.locomotion import (
+        ArdyMotionSample,
+        SchedulerHeadingSample,
+        TurnProgressMonitor,
+    )
+
+    # 1) 直线起步输出极稀疏 2 点 [23, 39]（无前 0.75 s 硬时间点），弯道起步保留 5 点
+    wps_str, reaches_str, _, _, _ = build_chase_waypoints_local(
+        {
+            "points_local": ((0.0, 0.0), (1.0, 0.0), (2.2, 0.0)),
+            "remaining_m": 2.2,
+            "reaches_goal": False,
+            "cruise_speed_mps": 1.05,
+        },
+        stride_scale=0.628,
+        cur_speed_mps=0.0,
+        is_starting=True,
+    )
+    assert reaches_str is False
+    assert [w["frame"] for w in wps_str] == [23, 39]
+
+    # 2) calm_idle_free 弯腰坏种子触发 posture_collapse + root_y=0.94；平脚微转触发 turn_dir + 迈步句式 cfg=2.1
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    # 脊柱前倾 55° 导致 head_y 比值跌破 0.86（模拟 ch=177 1.2375 m 弯腰待机）
+    rad55 = math.radians(55.0)
+    rx55 = [[1.0, 0.0, 0.0], [0.0, math.cos(rad55), -math.sin(rad55)], [0.0, math.sin(rad55), math.cos(rad55)]]
+    upright_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.95, 0.0] for _ in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    stoop_idle_pose = {
+        "local_rot_mats": [
+            ([eye] * 27 if t == 0 else [eye, rx55] + [eye] * 25)
+            for t in range(40)
+        ],
+        "root_positions": [[0.0, 0.95 if t == 0 else 0.88, 0.0] for t in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    flat_turn_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.95, 0.0] for _ in range(40)],
+        "root_heading": [-math.radians(20.0 * t / 39.0) for t in range(40)],  # 20° < 28° 且全段双脚着地 -> 平脚转盘
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    stepping_turn_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.95, 0.0] for _ in range(40)],
+        "root_heading": [-math.radians(55.0 * t / 39.0) for t in range(40)],
+        "foot_contacts": [
+            ([1.0, 1.0, 0.0, 0.0] if 8 <= t <= 16 else [1.0, 1.0, 1.0, 1.0])
+            for t in range(40)
+        ],
+    }
+
+    class _Cli5:
+        def __init__(self):
+            self.payloads: list[dict] = []
+            self.responses: list[dict] = []
+
+        def health(self, *, timeout_s=None):
+            return {
+                "ready": True,
+                "pcvr_supported": True,
+                "pcvr_path_waypoints": True,
+                "pcvr_root_y": True,
+                "text_encoder_mode": "minilm_onnx",
+            }
+
+        def step(self, payload, *, timeout_s=None):
+            self.payloads.append(dict(payload))
+            pose = self.responses.pop(0) if self.responses else upright_pose
+            return {"ok": True, "seq": len(self.payloads) + 10, "fps": 20.0, "frames": 40, "pose": pose}
+
+        def reset(self, session_id, *, timeout_s=1.5):
+            return {"ok": True}
+
+    now = [500.0]
+    ctx = [MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)]
+    cli = _Cli5()
+    cli.responses = [upright_pose, stoop_idle_pose, upright_pose, flat_turn_pose, stepping_turn_pose]
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.9),
+        BodyProfile(),
+        SafetyConfig(),
+        client=cli,  # type: ignore[arg-type]
+        context_provider=lambda: ctx[0],
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    # 下一段 calm_idle_free 抽到 stoop_idle_pose -> 必须触发 posture_collapse 并带 root_y=0.94 重抽
+    now[0] += 1.25
+    cli.payloads.clear()
+    assert bridge.step_once_for_test() is True
+    assert len(cli.payloads) == 2
+    assert "posture_collapse" in str(bridge.snapshot()["last_retry_reason"])
+    assert cli.payloads[1].get("waypoints_local") and cli.payloads[1]["waypoints_local"][-1].get("root_y") == 0.94
+
+    # 切入原地右转抽到 flat_turn_pose（20° 平脚无离地）-> 必须触发 turn_dir 并换用迈步句式 + cfg_text=2.1
+    ctx[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=-1.13, nav_mode="turning", navigation=True)
+    cli.payloads.clear()
+    assert bridge.step_once_for_test() is True
+    assert len(cli.payloads) == 2
+    assert "turn_dir" in str(bridge.snapshot()["last_retry_reason"])
+    assert cli.payloads[1]["cfg_text"] == pytest.approx(2.1)
+    assert "takes steps and turns around" in cli.payloads[1]["prompt"].lower()
+    assert "briskly" not in cli.payloads[1]["prompt"].lower()
+
+    # 3) TurnProgressMonitor：ARDY 仍在 idle 时 turn_assist 限速 <=28°/s，切入 turning 后 <=38°/s（首拍与锚定拍均生效）
+    mon = TurnProgressMonitor()
+    ardy_idle = ArdyMotionSample(active=True, regime="idle")
+    res_idle = None
+    for k in range(11):
+        res_idle = mon.update(
+            now_s=1.0 + k * 0.1, dt_s=0.1, goal_id=1, lookahead_err_rad=math.radians(55.0),
+            requested_turn_rate_rps=math.radians(65.0), pose_theta_rad=0.0,
+            pose_at_s=1.0 + k * 0.1, pose_stale=False, map_yaw_rev=0, ardy=ardy_idle,
+            sched=SchedulerHeadingSample(available=True),
+        )
+        if k >= 9:
+            assert res_idle.action == "assist"
+            assert res_idle.speed_dps is not None and res_idle.speed_dps <= 28.0 + 1e-6
+
+    mon2 = TurnProgressMonitor()
+    ardy_turn = ArdyMotionSample(active=True, regime="turning", chunk_valid=True, yaw_delta_rad=0.0)
+    res_turn = None
+    for k in range(11):
+        res_turn = mon2.update(
+            now_s=10.0 + k * 0.1, dt_s=0.1, goal_id=2, lookahead_err_rad=math.radians(55.0),
+            requested_turn_rate_rps=math.radians(65.0), pose_theta_rad=0.0,
+            pose_at_s=10.0 + k * 0.1, pose_stale=False, map_yaw_rev=0, ardy=ardy_turn,
+            sched=SchedulerHeadingSample(available=True),
+        )
+        if k >= 9:
+            assert res_turn.action == "assist"
+            assert res_turn.speed_dps is not None and res_turn.speed_dps <= 38.0 + 1e-6
+
+    # 4) OnlineNavigator._build_locomotion_snapshot 到点容差 +8 cm 退出迟滞（0.30 -> 0.38 m）
+    from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+    clk = [600.0]
+    nav = OnlineNavigator(
+        motion_history=lambda: (), send_move=lambda _f, _ms: None,
+        send_turn=lambda _deg: None, stop_motion=lambda: None,
+        drive_block_reason=lambda: None, cfg=OnlineNavConfig(world_scale=0.755),
+        clock=lambda: clk[0], record_root=tmp_path,
+    )
+    nav._pose_at = 600.0
+    nav._stereo_at = 600.0
+
+    def _snap_at(goal_id: int, dist_m: float):
+        return nav._build_locomotion_snapshot(
+            tick=600.0, mode="goto", goal_id=goal_id, goal_kind="goto",
+            goal_xy_m=(dist_m, 0.0), follower=None,
+            out={"state": "replanning", "remaining_m": dist_m},
+            step_info={}, forward_axis=0.0, turn_rate_rps=0.0,
+            est={"state": "localized", "xy": (0.0, 0.0), "theta": 0.0},
+            near_eff=False, steep_drop=False, goal_err_rad=0.0,
+        )
+
+    assert _snap_at(1, 0.34).in_goal_tol is False  # 未进入容差：0.34 > 0.30
+    assert _snap_at(1, 0.27).in_goal_tol is True   # 首次进入：0.27 <= 0.30
+    assert _snap_at(1, 0.35).in_goal_tol is True   # 定位微跳 +8 cm 内（0.35 <= 0.38）仍保持 in_goal_tol
+    assert _snap_at(2, 0.35).in_goal_tol is False  # 换新目标 goal_id=2 不继承旧迟滞
+    assert _snap_at(1, 0.40).in_goal_tol is False  # 超过 0.38 退出迟滞并清空记忆
+    assert _snap_at(1, 0.35).in_goal_tol is False  # 清空后回到严格 0.30 门槛
+
+
+def test_live_1231_round6_hard_stop_preserves_nav_settle_turn_cancel_revokes_handoff_and_turn_quality():
+    """Round 6 实机与离线门禁回归（goto_05 / explore_05 P0/P1/P2）：
+    1) P0：停稳后遇近障置位 _hard_stop_until 时，续播 idle 段仍保持 navigation_settle=True 且零平脚回中倒滑；
+    2) P0：原地转身中途被 notify_hard_stop(keep_turning=False) 打断时置位 cur.drive_revoked=True，
+       切入 idle 不向 BodyScheduler 泄露 yaw_handoff 猛甩朝向；
+    3) P1：原地转身护栏同时拦截 >140°/s 猛甩（turn_whip, cfg_text=2.0）、>12° 反拧（turn_recoil）以及
+       真腿部 FK 抬脚 <2.8 cm 的大角度平脚蹭地转（turn_flat）；
+    4) P1/P2：ease_turning_tail 覆盖 0.55 s，WALK_STYLE_PROMPTS 无 glancing around 且 8 条互不重复；
+    5) P2：goal_stop_distance 在 0..8 cm 轻微超停距时比例平缓减速而非直接砸零。"""
+    import math
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        MotionContext,
+        WALK_STYLE_PROMPTS,
+        _MotionChunk,
+        _pose_turn_quality_metrics,
+    )
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.locomotion import (
+        ArdyMotionSample,
+        LocomotionController,
+        MotionFeedbackSample,
+        NavLocomotionSnapshot,
+        SchedulerHeadingSample,
+    )
+    from neko_anyadance_body.backend.model import neutral_frame
+
+    # 1) WALK_STYLE_PROMPTS 彻底移除 glancing around 且 8 条互不重复
+    all_walk_prompts = [p for group in WALK_STYLE_PROMPTS.values() for p in group]
+    assert len(all_walk_prompts) == 8 and len(set(all_walk_prompts)) == 8
+    assert all("glancing" not in p.lower() for p in all_walk_prompts)
+
+    # 2) ease_turning_tail 支持 0.55 s 尾段平滑延展
+    f0 = neutral_frame()
+    tc = _MotionChunk(
+        seq=1, prompt="turn", stabilize_mode="turning", fps=20.0,
+        frames=[f0.clone() for _ in range(40)], started_at=100.0, regime="turning",
+    )
+    tc.ease_turning_tail(101.45)  # remaining = 0.50 s <= 0.55 s
+    assert tc.tail_start is not None
+    tc.ease_turning_tail(101.95)  # 延展后仍保留缓冲
+    assert (tc.duration_s - (101.95 - tc.started_at)) > 0.10
+
+    # 3) _pose_turn_quality_metrics 精准识别 160°/s 猛甩、15° 反拧、以及大角度低抬脚平脚转
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    def _rx(deg: float):
+        r = math.radians(deg)
+        return [[1.0, 0.0, 0.0], [0.0, math.cos(r), -math.sin(r)], [0.0, math.sin(r), math.cos(r)]]
+
+    # 80° 右转但双腿几乎不弯（仅 2° 屈膝 -> 抬脚 < 1 cm）且带 160°/s 猛甩
+    flat_whip_rots = []
+    flat_whip_hdgs = []
+    for t in range(40):
+        mats = [eye for _ in range(27)]
+        mats[20] = _rx(2.0)  # 非单位阵真实腿骨，但几乎不抬脚
+        flat_whip_rots.append(mats)
+        deg = -10.0 * min(1.0, t / 4.0) if t < 5 else -10.0 - 70.0 * min(1.0, (t - 4) / 8.0)
+        flat_whip_hdgs.append(math.radians(deg))
+    flat_whip_pose = {
+        "local_rot_mats": flat_whip_rots,
+        "root_positions": [[0.0, 0.95, 0.0] for _ in range(40)],
+        "root_heading": flat_whip_hdgs,
+        "foot_contacts": [[1.0, 1.0, 0.0, 0.0] if 10 <= t <= 16 else [1.0, 1.0, 1.0, 1.0] for t in range(40)],
+    }
+    pk, rc, lift = _pose_turn_quality_metrics(flat_whip_pose, stride_scale=0.628, fps=20.0, want_turn_sign=-1.0)
+    assert pk > 140.0
+    assert lift is not None and lift < 0.028
+
+    # 正常慢步右转（60° 匀转 + 45° 屈膝真抬脚 > 6 cm）
+    good_turn_rots = []
+    good_turn_hdgs = []
+    for t in range(40):
+        mats = [eye for _ in range(27)]
+        bend = 45.0 * math.sin(math.pi * (t - 10) / 14.0) if 10 <= t <= 24 else 0.0
+        mats[19] = _rx(-bend * 0.7)
+        mats[20] = _rx(bend)
+        good_turn_rots.append(mats)
+        good_turn_hdgs.append(math.radians(-60.0 * t / 39.0))
+    good_turn_pose = {
+        "local_rot_mats": good_turn_rots,
+        "root_positions": [[0.0, 0.95, 0.0] for _ in range(40)],
+        "root_heading": good_turn_hdgs,
+        "foot_contacts": [[1.0, 1.0, 0.0, 0.0] if 12 <= t <= 22 else [1.0, 1.0, 1.0, 1.0] for t in range(40)],
+    }
+    pk_g, rc_g, lift_g = _pose_turn_quality_metrics(good_turn_pose, stride_scale=0.628, fps=20.0, want_turn_sign=-1.0)
+    assert pk_g < 60.0 and rc_g < 1.0 and lift_g is not None and lift_g > 0.04
+
+    # 4) 端到端验证：
+    #    (a) 停稳态遇 _hard_stop_until 续播 idle 仍保持 navigation_settle=True 且脚滑 < 2 mm；
+    #    (b) 原地转身抽到 flat_whip_pose 触发 turn_whip,turn_flat 重试并用 cfg_text=2.0；
+    #    (c) 原地转身中途 notify_hard_stop(keep_turning=False) 撤销 drive_revoked 且切 idle 不泄露 yaw_handoff。
+    offset_idle_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.95, 0.42] for _ in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    walk_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.95, 0.42 * t / 39.0] for t in range(40)],
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    # 取消后 idle 首帧航向偏离 -60° 末锚点 25°（模拟 explore_05 ch=168），必须转成局部旋回而非泄露 yaw_handoff
+    cancel_idle_pose = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": [[0.0, 0.95, 0.42] for _ in range(40)],
+        "root_heading": [math.radians(-35.0)] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+
+    class _Cli6:
+        def __init__(self):
+            self.payloads: list[dict] = []
+            self.responses: list[dict] = []
+
+        def health(self, *, timeout_s=None):
+            return {"ready": True, "pcvr_supported": True, "pcvr_path_waypoints": True, "pcvr_root_y": True}
+
+        def step(self, payload, *, timeout_s=None):
+            self.payloads.append(dict(payload))
+            pose = self.responses.pop(0) if self.responses else offset_idle_pose
+            return {"ok": True, "seq": len(self.payloads), "fps": 20.0, "frames": 40, "pose": pose}
+
+        def reset(self, session_id, *, timeout_s=1.5):
+            return {"ok": True}
+
+    now = [700.0]
+    ctx = [MotionContext(v_fwd_mps=1.1, nav_mode="walking", navigation=True)]
+    cli = _Cli6()
+    cli.responses = [walk_pose, offset_idle_pose, offset_idle_pose, flat_whip_pose, good_turn_pose, cancel_idle_pose]
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.9),
+        BodyProfile(),
+        SafetyConfig(),
+        client=cli,  # type: ignore[arg-type]
+        context_provider=lambda: ctx[0],
+        clock=lambda: now[0],
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    # 导航停稳进入 idle_1（带 0.42 m playspace 偏移，navigation_settle=True）
+    ctx[0] = MotionContext(v_fwd_mps=0.0, nav_mode="idle", navigation=False)
+    now[0] += 1.25
+    assert bridge.step_once_for_test() is True
+    now[0] += 0.80
+    assert bridge.latest_frame() is not None
+    assert bridge.snapshot()["navigation_settle"] is True
+
+    # 模拟终点近障残留的 _hard_stop_until 窗口内预取 idle_2：绝不能丢失 navigation_settle 导致平脚倒滑！
+    with bridge._lock:
+        bridge._hard_stop_until = now[0] + 0.85
+    now[0] += 1.25
+    assert bridge.step_once_for_test() is True
+    idle2 = bridge._next_chunk or bridge._current_chunk
+    assert idle2 is not None and idle2.navigation is True
+    slide_m = math.hypot(
+        idle2.frames[-1].devices["left_foot"].position[0] - idle2.frames[0].devices["left_foot"].position[0],
+        idle2.frames[-1].devices["left_foot"].position[2] - idle2.frames[0].devices["left_foot"].position[2],
+    )
+    assert slide_m < 0.005
+
+    # 切入原地右转：首抽 flat_whip_pose 触发 turn_whip + turn_flat，用 cfg_text=2.0 重试采用 good_turn_pose
+    ctx[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=-1.13, nav_mode="turning", navigation=True)
+    cli.payloads.clear()
+    assert bridge.step_once_for_test() is True
+    assert len(cli.payloads) == 2
+    assert "turn_whip" in str(bridge.snapshot()["last_retry_reason"])
+    assert "turn_flat" in str(bridge.snapshot()["last_retry_reason"])
+    assert cli.payloads[1]["cfg_text"] == pytest.approx(2.0)
+
+    # 原地转身中途取消：notify_hard_stop(keep_turning=False) 置位 drive_revoked，切入 idle 绝不泄露 +25° yaw_handoff，
+    # 且不把 handoff 反加到 local_yaw 凭空拧转 HMD（HMD 局部朝向跳变 < 3°）！
+    now[0] += 0.40
+    fr_pre = bridge.latest_frame()
+    assert fr_pre is not None
+    from neko_anyadance_body.backend.ardy_bridge import _quat_yaw_rad
+    pre_hmd_yaw = _quat_yaw_rad(fr_pre.devices["hmd"].rotation)
+    ctx[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)
+    bridge.notify_hard_stop(clear_style=True, keep_turning=False)
+    assert bridge._current_chunk is not None and bridge._current_chunk.drive_revoked is True
+    assert bridge.step_once_for_test() is True
+    now[0] += 0.35
+    fr_post = bridge.latest_frame()
+    assert fr_post is not None
+    assert abs(float(getattr(fr_post, "yaw_handoff_rad", 0.0) or 0.0)) < 1e-6
+    hmd_jump_deg = abs(math.degrees(math.remainder(_quat_yaw_rad(fr_post.devices["hmd"].rotation) - pre_hmd_yaw, math.tau)))
+    assert hmd_jump_deg < 3.0
+    assert bridge.snapshot()["navigation_settle"] is True
+
+    # 5) goal_stop_distance 0..8 cm 轻微超停距比例缓降（不骤砸 0），超 >=8 cm 仍立即归零
+    ctrl = LocomotionController(mode="unified")
+    ctrl._last_approved_vel = (0.90, 0.0)
+    # 实测 0.90 m/s 对应停距 ~0.32 m；设 remaining=0.34 m, snap_age=0.06 -> goal_budget=0.286 m -> excess ~0.035 m (< 0.08 m)
+    snap_mild = NavLocomotionSnapshot(
+        snapshot_at_s=30.00, valid_until_s=30.40, running=True, goal_id=12, goal_kind="goto",
+        mode="goto", state="following", remaining_path_m=0.34, direct_goal_dist_m=0.34,
+        desired_forward_axis=0.25, desired_speed_mps=0.90, lookahead_err_rad=0.0,
+        clearance_m=(2.5, 2.5, 2.5), translation_allowed=True, pose_xy_m=(0.0, 0.0),
+        pose_theta_rad=0.0, pose_at_s=30.00, pose_stale=False, stereo_stale=False,
+        grounded=True, path_waypoints_usable=True,
+    )
+    dec_mild = ctrl.step(
+        snap_mild,
+        ArdyMotionSample(active=True, regime="walking", v_fwd_mps=0.85, chunk_goal_id=12),
+        MotionFeedbackSample(available=True, horizontal_speed_mps=0.90, grounded=True),
+        SchedulerHeadingSample(available=True),
+        now_s=30.06,
+    )
+    assert dec_mild.intervention == "clamp_brake"
+    assert dec_mild.axis_vertical > 0.0  # 轻微超停距比例缓降，不直接砸零弹跳
+
 
 
 

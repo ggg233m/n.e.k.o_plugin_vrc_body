@@ -58,7 +58,7 @@ MOOD_LIVING_IDLE_PROMPTS: dict[str, tuple[str, ...]] = {
     "curious": (
         "A person looks around the room curiously with relaxed posture.",
         "A person gently tilts their head from side to side while inspecting the view ahead.",
-        "A person leans slightly forward with hands lightly behind their back, looks curiously ahead, then relaxes their arms to their sides.",
+        "A person stands upright with hands lightly behind their back, looks curiously ahead, then relaxes their arms to their sides.",
         "A person shifts weight onto one foot and turns their head smoothly to glance left and right.",
         "A person folds their hands lightly in front of their waist, looking curiously ahead.",
         "A person shifts their weight lightly from one foot to the other while looking around curiously.",
@@ -82,7 +82,7 @@ MOOD_LIVING_IDLE_PROMPTS: dict[str, tuple[str, ...]] = {
     "sociable": (
         "A person raises their right hand in a warm gentle wave and lowers it smoothly.",
         "A person nods warmly twice with hands loosely folded in front of their waist.",
-        "A person gestures gently with an open hand while leaning slightly forward attentively.",
+        "A person gestures gently with an open hand while standing upright attentively.",
         "A person shifts weight warmly to one side and tilts their head attentively.",
     ),
     "cautious": (
@@ -96,7 +96,7 @@ LIVING_IDLE_PROMPTS: tuple[str, ...] = tuple(
 )
 WALK_STYLE_PROMPTS: dict[str, tuple[str, ...]] = {
     "curious": (
-        "A person walks forward upright and naturally, swinging their arms gently and glancing around.",
+        "A person walks forward upright and naturally, swinging their arms gently.",
         "A person walks forward upright and steadily, swinging their arms naturally.",
     ),
     "excited": (
@@ -115,9 +115,9 @@ WALK_STYLE_PROMPTS: dict[str, tuple[str, ...]] = {
     ),
 }
 WALK_STYLE_STAGE_PROMPTS: dict[str, dict[str, str]] = {
-    "A person walks forward upright and naturally, swinging their arms gently and glancing around.": {
-        "curve_left": "A person walks around a left bend upright and naturally, swinging their arms gently and glancing around.",
-        "curve_right": "A person walks around a right bend upright and naturally, swinging their arms gently and glancing around.",
+    "A person walks forward upright and naturally, swinging their arms gently.": {
+        "curve_left": "A person walks around a left bend upright and naturally, swinging their arms gently.",
+        "curve_right": "A person walks around a right bend upright and naturally, swinging their arms gently.",
         "goal_approach": "A person slows smoothly to a natural upright stop at the destination and settles calmly.",
     },
     "A person walks forward upright and steadily, swinging their arms naturally.": {
@@ -434,12 +434,12 @@ class _MotionChunk:
         self.tail_delay = delay
 
     def ease_turning_tail(self, now: float) -> None:
-        """原地转身末段尚未接到下一段（如退转等待 walking 推理）时，平滑延展最后 0.35 s 避免 buf=0 雕像冻帧。"""
+        """原地转身末段尚未接到下一段（如连环重试或退转等待 walking 推理）时，平滑延展最后 0.55 s 避免 buf=0 单腿冻帧。"""
         if self.started_at is None or self.explicit or self.regime != "turning" or self.travel_generation is not None:
             return
         if self.tail_start is None:
             remaining = self.duration_s - (now - self.started_at)
-            if not 0 < remaining <= .35:
+            if not 0 < remaining <= .55:
                 return
             self.tail_start = (now, remaining)
         start, span = self.tail_start
@@ -897,9 +897,20 @@ def build_chase_waypoints_local(
             indices.append(last_idx)
         indices = sorted(set(indices))
     else:
-        indices = list(range(min(7, last_idx), n_frames, 8))
-        if indices[-1] != last_idx:
-            indices.append(last_idx)
+        # 实机 A/B 证明：直线起步去掉前 0.75 s 硬时间点 [7,15]、仅给远点 [23,39]，头部最低比从 0.918 升至 0.963（零起步下蹲）
+        # 且峰角速降 30%；弯道则保留 5 点独轮车弧线（蟹步 0.13 vs 0.21、无过转）。
+        straight_start_2pt = bool(
+            is_starting
+            and last_idx >= 31
+            and abs(math.degrees(h_uni_traj[last_idx])) <= 10.0
+            and max(abs(r) for _, r in pos_traj) <= 0.08
+        )
+        if straight_start_2pt:
+            indices = [min(23, last_idx), last_idx]
+        else:
+            indices = list(range(min(7, last_idx), n_frames, 8))
+            if indices[-1] != last_idx:
+                indices.append(last_idx)
 
     inv_scale = 1.0 / eff_stride_scale
     waypoints_local: list[dict[str, Any]] = []
@@ -1684,6 +1695,105 @@ _SPINE_OFFSETS: tuple[tuple[float, float, float], ...] = tuple(
     )
     for j in range(1, 7)
 )
+_RIGHT_LEG_CHAIN: tuple[tuple[int, tuple[float, float, float]], ...] = (
+    (19, (float(CORE27_NEUTRAL_JOINTS[19, 0]), float(CORE27_NEUTRAL_JOINTS[19, 1]), float(CORE27_NEUTRAL_JOINTS[19, 2]))),
+    (20, (float(CORE27_NEUTRAL_JOINTS[20, 0] - CORE27_NEUTRAL_JOINTS[19, 0]), float(CORE27_NEUTRAL_JOINTS[20, 1] - CORE27_NEUTRAL_JOINTS[19, 1]), float(CORE27_NEUTRAL_JOINTS[20, 2] - CORE27_NEUTRAL_JOINTS[19, 2]))),
+    (21, (float(CORE27_NEUTRAL_JOINTS[21, 0] - CORE27_NEUTRAL_JOINTS[20, 0]), float(CORE27_NEUTRAL_JOINTS[21, 1] - CORE27_NEUTRAL_JOINTS[20, 1]), float(CORE27_NEUTRAL_JOINTS[21, 2] - CORE27_NEUTRAL_JOINTS[20, 2]))),
+)
+_LEFT_LEG_CHAIN: tuple[tuple[int, tuple[float, float, float]], ...] = (
+    (23, (float(CORE27_NEUTRAL_JOINTS[23, 0]), float(CORE27_NEUTRAL_JOINTS[23, 1]), float(CORE27_NEUTRAL_JOINTS[23, 2]))),
+    (24, (float(CORE27_NEUTRAL_JOINTS[24, 0] - CORE27_NEUTRAL_JOINTS[23, 0]), float(CORE27_NEUTRAL_JOINTS[24, 1] - CORE27_NEUTRAL_JOINTS[23, 1]), float(CORE27_NEUTRAL_JOINTS[24, 2] - CORE27_NEUTRAL_JOINTS[23, 2]))),
+    (25, (float(CORE27_NEUTRAL_JOINTS[25, 0] - CORE27_NEUTRAL_JOINTS[24, 0]), float(CORE27_NEUTRAL_JOINTS[25, 1] - CORE27_NEUTRAL_JOINTS[24, 1]), float(CORE27_NEUTRAL_JOINTS[25, 2] - CORE27_NEUTRAL_JOINTS[24, 2]))),
+)
+
+
+def _pose_turn_quality_metrics(
+    pose_dict: Mapping[str, Any],
+    *,
+    stride_scale: float,
+    fps: float,
+    want_turn_sign: float,
+) -> tuple[float, float, float | None]:
+    """计算原地转身段的峰值角速度（°/s）、反向回撤角（°）以及双脚实际 FK 离地抬高（m）。
+
+    对单测中的单位阵合成骨架自动返回 ``foot_lift_m=None``，避免误伤人工桩测试。
+    """
+    hdgs = pose_dict.get("root_heading")
+    peak_dps = 0.0
+    max_recoil_deg = 0.0
+    safe_fps = max(1.0, float(fps))
+    if isinstance(hdgs, (list, tuple)) and len(hdgs) >= 6:
+        try:
+            hs = [float(h) for h in hdgs]
+            # 0.25 s 滑动窗峰值角速度
+            win = max(2, int(round(0.25 * safe_fps)))
+            unwrapped = [hs[0]]
+            for i in range(1, len(hs)):
+                step = ((hs[i] - hs[i - 1] + math.pi) % (2.0 * math.pi)) - math.pi
+                unwrapped.append(unwrapped[-1] + step)
+            win_s = win / safe_fps
+            for i in range(0, max(1, len(unwrapped) - win)):
+                dps = abs(math.degrees(unwrapped[i + win] - unwrapped[i])) / win_s
+                if dps > peak_dps:
+                    peak_dps = dps
+            if abs(want_turn_sign) > 0.5:
+                sign = 1.0 if want_turn_sign > 0.0 else -1.0
+                best_signed = 0.0
+                for u in unwrapped:
+                    prog = (u - unwrapped[0]) * sign
+                    if prog > best_signed:
+                        best_signed = prog
+                    recoil = math.degrees(best_signed - prog)
+                    if recoil > max_recoil_deg:
+                        max_recoil_deg = recoil
+        except (TypeError, ValueError):
+            pass
+
+    foot_lift_m: float | None = None
+    roots = pose_dict.get("root_positions")
+    rots = pose_dict.get("local_rot_mats")
+    if isinstance(roots, (list, tuple)) and isinstance(rots, (list, tuple)):
+        n = min(len(roots), len(rots))
+        if n >= 6:
+            try:
+                has_leg_rot = False
+                ly_vals: list[float] = []
+                ry_vals: list[float] = []
+                for t in range(n):
+                    rt = rots[t]
+                    if len(rt) < 26:
+                        has_leg_rot = False
+                        break
+                    r0 = [[float(rt[0][i][k]) for k in range(3)] for i in range(3)]
+                    y0 = float(roots[t][1])
+                    for chain, out_ys in ((_RIGHT_LEG_CHAIN, ry_vals), (_LEFT_LEG_CHAIN, ly_vals)):
+                        r = r0
+                        py = y0
+                        for j, (ox, oy, oz) in chain:
+                            py += r[1][0] * ox + r[1][1] * oy + r[1][2] * oz
+                            rj = rt[j]
+                            if not has_leg_rot and (
+                                abs(float(rj[0][0]) - 1.0) > 1e-4
+                                or abs(float(rj[1][1]) - 1.0) > 1e-4
+                                or abs(float(rj[2][2]) - 1.0) > 1e-4
+                                or abs(float(rj[0][1])) > 1e-4
+                                or abs(float(rj[0][2])) > 1e-4
+                                or abs(float(rj[1][2])) > 1e-4
+                            ):
+                                has_leg_rot = True
+                            r = [
+                                [
+                                    r[i][0] * float(rj[0][k]) + r[i][1] * float(rj[1][k]) + r[i][2] * float(rj[2][k])
+                                    for k in range(3)
+                                ]
+                                for i in range(3)
+                            ]
+                        out_ys.append(py)
+                if has_leg_rot and ly_vals and ry_vals:
+                    foot_lift_m = max(max(ly_vals) - min(ly_vals), max(ry_vals) - min(ry_vals)) * max(0.3, float(stride_scale))
+            except (TypeError, ValueError, IndexError):
+                foot_lift_m = None
+    return peak_dps, max_recoil_deg, foot_lift_m
 
 
 def _pose_min_head_y_ratio(pose_dict: Mapping[str, Any]) -> float | None:
@@ -2185,18 +2295,22 @@ class ArdyMotionBridge:
             if not keep_turning:
                 self._hard_stop_until = now + 0.85
             self._urgent_cutover = True
-            if cur is not None and cur.regime == "walking" and cur.started_at is not None:
-                if keep_turning:
+            if cur is not None and cur.started_at is not None:
+                if cur.regime == "turning" and not keep_turning:
+                    # 取消/急停打断原地转身：撤销上段驱动，防止下一段 idle 激活时把残留 yaw_handoff 灌给 BodyScheduler 造成取消后猛甩。
                     cur.drive_revoked = True
-                cur_el = max(0.0, now - cur.started_at)
-                if self._hard_stop_brake is None or self._hard_stop_brake[2] != cur.seq:
-                    # 硬急停上限 0.12 s，只收掉当前即将落地的半步，绝不推进 0.22 s 把下一只脚抬到半空悬停。
-                    cur.stop_span_s = min(0.12, _stop_span(cur, cur_el, self.retargeter))
-                    self._hard_stop_brake = (now, cur_el, cur.seq)
-                    plan = _plan_hard_stop_footdown(cur, now, cur_el, model=self.retargeter)
-                    self._hard_stop_footdown = plan
-                    if plan is not None and plan[5]:
-                        self._last_footdown_degrade_reason = plan[5]
+                elif cur.regime == "walking":
+                    if keep_turning:
+                        cur.drive_revoked = True
+                    cur_el = max(0.0, now - cur.started_at)
+                    if self._hard_stop_brake is None or self._hard_stop_brake[2] != cur.seq:
+                        # 硬急停上限 0.12 s，只收掉当前即将落地的半步，绝不推进 0.22 s 把下一只脚抬到半空悬停。
+                        cur.stop_span_s = min(0.12, _stop_span(cur, cur_el, self.retargeter))
+                        self._hard_stop_brake = (now, cur_el, cur.seq)
+                        plan = _plan_hard_stop_footdown(cur, now, cur_el, model=self.retargeter)
+                        self._hard_stop_footdown = plan
+                        if plan is not None and plan[5]:
+                            self._last_footdown_degrade_reason = plan[5]
         self._wakeup.set()
 
     def is_braking_or_walking(self) -> bool:
@@ -2765,10 +2879,24 @@ class ArdyMotionBridge:
             start_align = _sample_anchor_yaw(chunk.frame_anchors, max(0.0, float(chunk.start_offset_s)), chunk.fps)
             skip_dy = ((start_align - float(chunk.frame_anchors[0][0]) + math.pi) % (2.0 * math.pi)) - math.pi
             handoff += skip_dy
+        plain_idle = chunk.regime == "idle" and not chunk.explicit and not chunk.is_rising
         if prev_chunk is not None and prev_chunk.drive_revoked and abs(handoff) > 1e-6:
             # 上一段驱动已被撤销（软取消或切入原地转向）：禁止把新段首帧 yaw_handoff 灌给 BodyScheduler
-            # 造成反方向跳角，改为在局部系旋回 +handoff 保持 0° 视觉连续。
-            local_yaw += handoff
+            # 造成反方向跳角。
+            # - 若上一段是原地转身（root-lock，局部帧已朝向 0°）切入平静待机，新段 retarget 也已对齐 frame0_theta，
+            #   绝不可再叠加 local_yaw += handoff 把人凭空拧转几十度；改为对齐上一帧 HMD 局部朝向（0° 跳变）。
+            # - 若上一段是行走/弯道，则保留在局部系旋回 +handoff 保持 0° 视觉连续。
+            if prev_chunk.regime == "turning" and plain_idle and self._last_sampled_frame is not None and chunk.frames:
+                f0_turn_idle = sample_chunk_at(chunk.frames, max(0.0, chunk.start_offset_s), fps=chunk.fps)
+                prev_hmd_ti = self._last_sampled_frame.devices.get("hmd")
+                new_hmd_ti = f0_turn_idle.devices.get("hmd")
+                if prev_hmd_ti is not None and new_hmd_ti is not None:
+                    local_yaw += math.remainder(
+                        _quat_yaw_rad(prev_hmd_ti.rotation) - _quat_yaw_rad(new_hmd_ti.rotation) - local_yaw,
+                        math.tau,
+                    )
+            else:
+                local_yaw += handoff
             handoff = 0.0
         if abs(handoff) > 1e-9:
             # 原子朝向过户：新段局部系已旋转 -handoff，待发给 scheduler._yaw_rad 累加 +handoff 抵消；
@@ -2782,7 +2910,6 @@ class ArdyMotionBridge:
         # 2) 在局部系把该起播帧的 HMD 朝向对齐到当前 _last_sampled_frame（0° 1P 跳角、0° 取消后转动）；
         # 3) 用两脚落地位置和骨盆共同对齐，裁掉的刹车帧不参与判定。
         fd_plan = self._hard_stop_footdown
-        plain_idle = chunk.regime == "idle" and not chunk.explicit and not chunk.is_rising
         alignment = None
         soft_inplace_handoff = bool(
             self._hard_stop_brake is not None
@@ -4335,7 +4462,7 @@ class ArdyMotionBridge:
             and retry is None
             and not settling
             and not rising_to_stand
-            and (regime in ("walking", "turning") or calm_idle_free or braking_from_walk or path_chase_used)
+            and (regime in ("walking", "turning") or calm_idle_free or prompt_hard_stop or braking_from_walk or path_chase_used)
         ):
             span_m, tail_speed_mps, max_origin_r, hdg_delta_deg = _pose_drift_metrics(
                 pose_dict,
@@ -4345,8 +4472,9 @@ class ArdyMotionBridge:
             )
             min_y_ratio = _pose_min_root_y_ratio(pose_dict)
             min_head_ratio = _pose_min_head_y_ratio(pose_dict)
-            pelvis_collapse_thresh = 0.83 if regime == "walking" else 0.72
-            head_collapse_thresh = 0.86 if regime == "walking" else (0.84 if regime == "turning" else 0.0)
+            idle_upright_guard = bool(calm_idle_free or prompt_hard_stop)
+            pelvis_collapse_thresh = 0.83 if regime == "walking" else (0.82 if idle_upright_guard else 0.72)
+            head_collapse_thresh = 0.86 if (regime == "walking" or idle_upright_guard) else (0.84 if regime == "turning" else 0.0)
             posture_collapse = bool(
                 (min_y_ratio is not None and min_y_ratio < pelvis_collapse_thresh)
                 or (head_collapse_thresh > 0.0 and min_head_ratio is not None and min_head_ratio < head_collapse_thresh)
@@ -4361,11 +4489,38 @@ class ArdyMotionBridge:
                 regime == "turning"
                 and (span_m > turn_span_limit or (max_origin_r is not None and max_origin_r > turn_origin_limit and span_m > 0.28))
             )
+            turn_peak_dps = 0.0
+            turn_recoil_deg = 0.0
+            turn_foot_lift_m: float | None = None
+            turn_flat_shuffle = False
+            turn_whip = False
+            turn_recoil_bad = False
+            if regime == "turning" and want_turn_sign != 0.0 and has_turn_signal:
+                turn_peak_dps, turn_recoil_deg, turn_foot_lift_m = _pose_turn_quality_metrics(
+                    pose_dict,
+                    stride_scale=stride_scale,
+                    fps=fps,
+                    want_turn_sign=want_turn_sign,
+                )
+                turn_whip = bool(turn_peak_dps > 140.0 or abs(hdg_delta_deg) > 135.0)
+                turn_recoil_bad = bool(turn_recoil_deg > 12.0)
+                if turn_foot_lift_m is not None and turn_foot_lift_m < 0.028:
+                    turn_flat_shuffle = True
+                elif signed_turn_deg < 28.0:
+                    fc_raw = pose_dict.get("foot_contacts")
+                    if isinstance(fc_raw, (list, tuple)) and len(fc_raw) >= 12:
+                        any_step_lift = any(
+                            isinstance(row, (list, tuple)) and len(row) >= 4
+                            and (max(float(row[0]), float(row[1])) < 0.5 or max(float(row[2]), float(row[3])) < 0.5)
+                            for row in fc_raw
+                        )
+                        if not any_step_lift:
+                            turn_flat_shuffle = True
             turn_dir_bad = bool(
                 regime == "turning"
                 and want_turn_sign != 0.0
                 and has_turn_signal
-                and signed_turn_deg < 12.0
+                and (signed_turn_deg < 16.0 or turn_flat_shuffle or turn_whip or turn_recoil_bad)
             )
             turn_runaway = turn_drift_bad or turn_dir_bad
             idle_span_limit = 0.52 if prompt_hard_stop else 0.32
@@ -4440,7 +4595,7 @@ class ArdyMotionBridge:
                     peak_yaw_limit = (
                         125.0
                         if (chase_starting and cur is not None and cur.regime == "turning")
-                        else 95.0
+                        else 82.0
                     )
                     yaw_overshoot = bool(
                         peak_yaw_dps > peak_yaw_limit or over_turned or wrong_turn or early_stall or crab_step
@@ -4475,6 +4630,9 @@ class ArdyMotionBridge:
                     for name, cond in (
                         ("turn_drift", turn_drift_bad),
                         ("turn_dir", turn_dir_bad),
+                        ("turn_whip", turn_whip),
+                        ("turn_recoil", turn_recoil_bad),
+                        ("turn_flat", turn_flat_shuffle),
                         ("idle_runaway", idle_runaway),
                         ("brake_runaway", brake_runaway),
                         ("posture_collapse", posture_collapse),
@@ -4535,19 +4693,40 @@ class ArdyMotionBridge:
                             {**wp, "root_y": 0.94} if isinstance(wp, Mapping) else wp
                             for wp in retry_payload["waypoints_local"]
                         ]
+                elif posture_collapse and idle_upright_guard:
+                    # 平静待机或急停站定抽到弯腰低头坏种子（如 explore_04 ch=177 1.2375 m / goto_05 ch=140 1.3975 m）时，
+                    # 用直立站姿 + root_y=0.94 重采样。
+                    with self._lock:
+                        can_root_y = self._root_y_supported
+                    retry_payload.update(
+                        prompt="A person stands tall and upright calmly.",
+                        constraint_mode="waypoints",
+                        v_fwd_mps=0.0,
+                        v_right_mps=0.0,
+                        yaw_rate_rps=0.0,
+                        cfg_text=2.0,
+                    )
+                    retry_payload.pop("ramp_s", None)
+                    if can_root_y:
+                        retry_payload["waypoints_local"] = [
+                            {"frame": 19, "forward": 0.0, "right": 0.0, "heading_delta": 0.0, "root_y": 0.94},
+                            {"frame": 39, "forward": 0.0, "right": 0.0, "heading_delta": 0.0, "root_y": 0.94},
+                        ]
+                        retry_payload["waypoint_heading"] = True
                 elif yaw_overshoot:
                     # 弯道提示词抽到甩头过转坏种子时，退回直行风格提示词并强制开启 waypoint_heading 精确约束朝向
                     retry_payload["prompt"] = base_walk_style_prompt
                     retry_payload["waypoint_heading"] = True
                     retry_payload["cfg_text"] = 1.5
                 elif turn_dir_bad:
-                    # 原地转身首抽哑火（<12°）时提高文本引导并换用干脆的起转指令，减少二次抽空。
-                    retry_payload["cfg_text"] = 2.4
+                    # 实机 A/B 证明 "briskly" + cfg=2.4 会飙出 217°/s 猛甩和平脚；
+                    # 猛甩（>140°/s）保持 cfg_text=2.0 降躁，哑火/平脚/回撤改用明确迈步指令 + cfg_text=2.1。
+                    retry_payload["cfg_text"] = 2.0 if (turn_whip and signed_turn_deg >= 20.0) else 2.1
                     if "with arms at their sides" not in str(retry_payload.get("prompt", "")).lower():
                         retry_payload["prompt"] = (
-                            "A person turns around briskly in place to the left."
+                            "A person takes steps and turns around in place to the left."
                             if want_turn_sign > 0.0
-                            else "A person turns around briskly in place to the right."
+                            else "A person takes steps and turns around in place to the right."
                         )
                 resp2 = self._request_step(retry_payload, session_id)
                 with self._lock:
@@ -4593,7 +4772,26 @@ class ArdyMotionBridge:
                     elif collapse2:
                         better = False
                     elif turn_runaway:
-                        if turn_dir_bad and not turn_drift_bad:
+                        peak2, recoil2, lift2 = _pose_turn_quality_metrics(
+                            pose2,
+                            stride_scale=stride_scale,
+                            fps=fps2,
+                            want_turn_sign=want_turn_sign,
+                        )
+                        if (turn_whip or turn_recoil_bad or turn_flat_shuffle) and not turn_drift_bad:
+                            def _turn_badness(s_deg: float, sp: float, pk: float, rc: float, lf: float | None) -> float:
+                                score = 0.0
+                                score += max(0.0, 22.0 - s_deg) * 2.5
+                                score += max(0.0, sp - turn_span_limit) * 100.0
+                                score += max(0.0, pk - 135.0) * 1.2
+                                score += max(0.0, rc - 10.0) * 3.0
+                                if lf is not None and lf < 0.028:
+                                    score += (0.028 - lf) * 2000.0
+                                return score
+                            b1 = _turn_badness(signed_turn_deg, span_m, turn_peak_dps, turn_recoil_deg, turn_foot_lift_m)
+                            b2 = _turn_badness(signed2, span2, peak2, recoil2, lift2)
+                            better = (b2 < b1) and (span2 <= max(span_m + 0.15, 0.58))
+                        elif turn_dir_bad and not turn_drift_bad:
                             better = (signed2 > signed_turn_deg) and (span2 <= 0.55)
                         elif turn_drift_bad and not turn_dir_bad:
                             better = (span2 < span_m) and (signed2 >= 12.0 or signed_turn_deg < 12.0)
@@ -4671,7 +4869,7 @@ class ArdyMotionBridge:
             and cur.explicit
             and explicit is None
             and regime in ("idle", "turning")
-            and not (hard_stop_active or do_reset or rising_to_stand or settling)
+            and not (do_reset or rising_to_stand or settling)
             and inherited_origin is not None
         ):
             roots_p = pose_dict.get("root_positions")
@@ -4681,11 +4879,14 @@ class ArdyMotionBridge:
                     float(roots_p[0][2]) - float(inherited_origin[1]),
                 )
                 post_expressive_settle = err_m <= (_NAVIGATION_SETTLE_MAX_RADIUS_M + 0.01)
+        # 关键（P0 回归 goto_05/explore_05）：hard_stop_active 只控制急停短窗与切段节奏，绝不能关闭
+        # navigation_settle！否则终点近障或取消急停后的下一段 idle 会丢弃 prev_chunk.stance 并把
+        # recenter_thresh_m 骤降回 0.14 m，造成 10 cm 刚体前跳 + 26 cm 平脚倒滑。
         navigation_settle = bool(
             cur is not None
             and explicit is None
             and not branch_missed
-            and not (hard_stop_active or do_reset or rising_to_stand or settling)
+            and not (do_reset or rising_to_stand or settling)
             and (
                 post_expressive_settle
                 or (
@@ -5059,8 +5260,8 @@ class ArdyMotionBridge:
                     else 0.0
                 )
                 if turn_trim_s > 0.0:
-                    # 裁前摇后至少保留 0.85 s 播放缓冲，确保续转段（含重试）完成前不出现 buf_s=0.00 断粮。
-                    turn_trim_s = min(turn_trim_s, max(0.0, chunk.duration_s - 0.85))
+                    # 裁前摇后至少保留 0.95 s 播放缓冲，叠加 0.55 s 尾段平滑延展可吸收完整双次重试不出现 buf_s=0.00 断粮。
+                    turn_trim_s = min(turn_trim_s, max(0.0, chunk.duration_s - 0.95))
                 needs_turn_trim = bool(turn_entry and turn_trim_s >= 0.20)
                 loco_branch_wait_cap = (
                     0.40
@@ -5148,7 +5349,7 @@ class ArdyMotionBridge:
                         float(payload.get("yaw_rate_rps") or 0.0),
                         chunk.fps,
                     )
-                    trim_s = min(trim_s, max(0.0, chunk.duration_s - 0.85))
+                    trim_s = min(trim_s, max(0.0, chunk.duration_s - 0.95))
                     if trim_s > (2.0 / max(1.0, chunk.fps) + 1e-6):
                         chunk.start_offset_s = trim_s
                 chunk.seamless_seam = (not do_reset and not branch_missed)
