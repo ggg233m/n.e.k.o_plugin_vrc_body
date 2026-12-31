@@ -25,7 +25,7 @@
 | 层 | 位置 | 怎么搜 |
 |---|---|---|
 | **真值层** | [`FACTS.md`](FACTS.md) | `rg cam_h Docs/FACTS.md` —— 第一条就是答案 |
-| **现役层** | `Docs/*.md`（**77 份已跟踪且全部登记**，不含本索引；另有本地过程稿未入库、见 §四 规矩 11） | `rg <关键词> Docs/` —— **默认行为** |
+| **现役层** | `Docs/*.md`（**78 份已跟踪且全部登记**，不含本索引；另有本地过程稿未入库、见 §四 规矩 11） | `rg <关键词> Docs/` —— **默认行为** |
 | **历史层** | `Docs/archive/`（62 份，按主题分五个子目录） | `rg <关键词> Docs/archive/` —— 只搜历史（显式给路径即可） |
 | **会话记忆层** | `C:\Users\<user>\.claude\projects\H--AI-neko-music-...\memory\`（仓库外，37 份） | `rg <关键词> <memory目录>/` —— **见下方警告** |
 
@@ -63,7 +63,7 @@ rg <关键词> Docs/archive/    # 只搜历史
 | 现在有深度吗？有 SLAM 吗？ | **见 [`CONFLICTS.md`](CONFLICTS.md) C2**（答案：本地避障是 2.5D 增量栅格，需双目深度可用且本地导航已启用；**无跨遮挡全局推理**） |
 | 离线 2.5D 流水线现在还有人用吗？ | **没有** —— [`CONFLICTS.md`](CONFLICTS.md) **C33**（架构位置仍在，当前用途为零） |
 | **建图 / SLAM 精度低，该怎么排查？** | ⚠️ **先看 [`CONFLICTS.md`](CONFLICTS.md) C21**。现役是**镜像双目**链路；`.slam_probe/` 里那批单目探针报告**结论已作废**，别拿它们的"根因"当现役瓶颈 |
-| 某个工具存不存在 | `tool_defs.py` / `__init__.py`（代码），不要信文档里的清单 |
+| 某个工具存不存在 | `integrations/neko/tool_defs.py` / `integrations/neko/__init__.py`（代码），不要信文档里的清单 |
 | 某个标定数值是多少 | 先在本文 §二 找到权威文档，再核对代码 |
 | 某次实验的原始数字 | 对应日期的报告（§三 标 📊 的那些），**数字有效，但"当前状态"描述可能失效** |
 
@@ -79,8 +79,8 @@ rg <关键词> Docs/archive/    # 只搜历史
 | 世界模型（= 持久空间记忆）方案 | `Docs/业界世界模型方案落地评估（2026-09-29）.md` | 术语三分：生成式 / 前馈几何 / 持久空间记忆 |
 | 文档勘误 / 旧路径映射 / 已证伪断言 | `Docs/文档勘误与过时清单（2026-09-29）.md` | 含"能不能删 `.slam_probe`"的重证 |
 | 对外说明（插件能力） | `README.md`（根） | ✅ **2026-12-22 复核并补入 ARDY、新 NavMesh 工具面、3D 语义 OBB、LAS2 AOTI 与当前 VLA 路线入口；发布包状态见其「安装与验证」** |
-| 后端配置与适配器 | `backend/README.md` + `config.py` + `plugin.toml` | 2026-12-22 已更新；**代码默认 ≠ 部署值**，以 `config.py::PluginConfig` 与 `plugin.toml` 交叉核对；面板保存的 `backend.settings.json` 覆盖在后 |
-| 相机内参 —— **OBS / 桌面窗口路径** | `config.py::CAMERA_HORIZONTAL_FOV_DEG = 102.45` | 由正交性自标定得出（fx=385.61@960×540） |
+| 后端配置与适配器 | `backend/README.md` + `backend/config.py`（`BodyConfig`）+ 根 `body.toml`；插件侧 `integrations/neko/plugin_config.py`（`PluginConfig`）+ `integrations/neko/plugin.toml` | 2026-12-31 更新路径；**代码默认 ≠ 部署值**，后端以 `backend/config.py::BodyConfig` 与根 `body.toml` 交叉核对（旧 `plugin.toml` 仅作兼容回退），插件侧看 `integrations/neko/plugin_config.py` 与 `integrations/neko/plugin.toml`；面板保存的 `backend.settings.json` 覆盖在后 |
+| 相机内参 —— **OBS / 桌面窗口路径** | `backend/config.py::CAMERA_HORIZONTAL_FOV_DEG = 102.45` | 由正交性自标定得出（fx=385.61@960×540） |
 | 相机内参 —— **SteamVR 镜像路径** | `openvr_mirror.projection_intrinsics()`（定义 `backend/openvr_mirror.py`；调用点见 `backend/nav_online.py` 中 `OpenVRSensors` 初始化） | `getProjectionRaw`，2880×1620 经 mip 降到 720×405 ⇒ fx=202.5。旧行号已漂移，定位请用符号名；历史见 [`CONFLICTS.md`](CONFLICTS.md) **C20** |
 | 在线导航架构 | `backend/nav_online.py`（2026-12-29/30 拆出 `nav_sensors` / `nav_keyframes` / `nav_landmarks` / `nav_targets` / `nav_mirrors` / `nav_spatial` / `nav_stereo_safety` / `nav_visualization` / `nav_avoidance` / `nav_occlusion` / `nav_map_snapshot` / `nav_odometry` / `nav_recording` / `nav_semantic_bridge` 等；`nav_escape` 已并入 `nav_avoidance`）+ `nav_mapping.py` + `nav_loop.py` + `nav_grid.py` + `nav_follow.py` + `nav_xsession.py` + `nav_memory.py` + `nav_bow.py` + **`nav_semantic.py` / `nav_semantic_vlm.py` / `nav_obb.py`** + **`vrchat_log.py`** + **`locomotion.py`**（统一运动控制器，默认 `unified`） | `nav_xsession` 跨会话 P0 默认开；现行工具面、12 月新能力和 3D 语义层见 `Docs/NavMesh-Agent工具面与当前能力（现行）.md`（含 2026-12-30 工具面补丁）。`nav_follow` 含旧路径跟随与 10Hz 社交跟随；`locomotion` 自 12-28 起接管 `goto`/`goto_relative`（见 `backend/README.md`） |
 | 跨会话重定位现状 | 代码 `backend/nav_xsession.py` / `nav_online.py` / **`nav_prior.py`**；过程记录 `Docs/P0*（2026-10-02~03）` | ⚠️ 拆两行读，见 [`CONFLICTS.md`](CONFLICTS.md) **C18**（检索 ✅ / 采纳下游消费 ✅；**prior/ 注入在线 ✅ 但差 live 端到端**） |
@@ -132,7 +132,7 @@ rg <关键词> Docs/archive/    # 只搜历史
 | `VLA当前路线与G5运行时（2026-12-22）.md` | ⭐ | **2026-12-22 新增（现行）**：旧策略头已退役；G6 路线转折、Qwen3.5-2B/4B 研究选型、G5-v5/v7/G6 运行时与测试 UI 的位置和边界；取代 11-06 VLA 现状定案的“当前”地位 |
 | `G5v5实时推理运行时与测试UI（2026-12-14）.md` | ✅ | G5-v5 实时推理运行时与独立测试 UI；已含 12-15/12-16 的部分 v7 修正（400ms/前向缩放/投影匹配），`map5`/G6 挂钩见 G6 文档与当前 VLA 路线 |
 | `G6-VLA端到端小脑实测定案与路线转折（2026-12-16）.md` | ⭐ | **路线转折定案**：停止 0.8B SFT，转向本地 2B–4B 零样本 VLM + 60Hz 确定性控制器；含 G5-v7/G6 协议与留出基准 |
-| `导航与ARDY运动控制改造计划（2026-12-27）.md` | ⚠️ | 12-27 改造计划（基线 `20d2646`）：P0/P1 统一运动控制器已于 12-28/29 落地（`backend/locomotion.py`，`VRC_NAVMESH_LOCOMOTION_MODE` 默认 `unified`）；文内「以下改造尚未实施」表述已过时，待补实施状态 |
+| `导航与ARDY运动控制改造计划（2026-12-27）.md` | ⚠️ | 12-27 改造计划（基线 `20d2646`）：P0/P1 统一运动控制器已于 12-28/29 落地（`backend/locomotion.py`，`VRC_NAVMESH_LOCOMOTION_MODE` 默认 `unified`）；文首已补 2026-12-30 实施状态块（文内「以下改造尚未实施」只描述 12-27 成稿时），§验收 的实机项目尚未核对 |
 | `Qwen3.5-2B零样本点定位最小验证定案（2026-12-16）.md` | 📊 | Qwen3.5-2B 零样本 2D 点定位最小验证；研究选型证据 |
 | `Qwen3.5-2B与4B零样本接地对比-bbox_2d增补（2026-12-16）.md` | 📊 | 2B/4B 原生 bbox_2d 补测；精度/延迟对比 |
 | `Qwen3.5-2B与4B截停-置信度-镜像与显存实测（2026-12-17）.md` | 📊 | 2B/4B 截停、logprobs 置信度、镜像与显存实测；选定 2B 研究上机、4B 不进实时环 |
@@ -328,10 +328,10 @@ rg <关键词> Docs/archive/    # 只搜历史
    上面第 7 条的漏登记就是它一条告警都没触发的原因。
    **新增文档时请顺手核一次 §三 的份数**，或给 `doc_health.py` 加一条
    "§三 登记项 vs `Docs/*.md` 实际集合"的差集检查。
-9. **🆕 别把「代码默认」写成「默认」**（C19）。`config.py` 是代码默认值、
-   `plugin.toml` 是发行值，同一个键可以有两个值。
-   `backend/README.md` 的习惯是对的（`capture = "desktop_mirror" # 随插件部署的 plugin.toml 用 wgc`），
-   根 `README.md` 照抄这个习惯。
+9. **🆕 别把「代码默认」写成「默认」**（C19）。`backend/config.py` 是代码默认值、
+   根 `body.toml` 是发行值，同一个键可以有两个值（插件清单的同名区分在
+   `integrations/neko/plugin_config.py` + `integrations/neko/plugin.toml`）。
+   `backend/README.md` 把两者分开写的习惯是对的，根 `README.md` 照抄这个习惯。
 10. **🆕 没有实测、没有仓库引用的文档，必须在**文首**声明性质。**
 11. **🆕 日期化过程稿默认不入库。** 2026-11-02~11-06 的 30 余篇实验记录互相冲突、只在写明的日期与代码状态下有效；它们的结论已提炼进 `VLA现状定案（2026-11-06）.md`（历史快照）及 `VLA当前路线与G5运行时（2026-12-22）.md`。⇒ 这些文件**留本地、不 git add**，也不登记进 §三；差集门禁只对「已跟踪且未登记」报错（见 `doc_health.py` D 类），别把未跟踪过程稿算成 FAIL。
     规矩 1 要求的是"自带状态与日期"，但**只写在 §三 索引里不够** ——

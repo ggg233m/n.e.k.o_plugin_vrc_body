@@ -8,7 +8,7 @@
 
 这是一层**默认关闭**、需要云端 VLM 的在线静态场景标注：从双目关键帧的 RGB + 深度生成/合并 3D OBB、房间分区、affordance 和危险区，供 NavMesh `brief` / `act` 接口（`GET /worldmodel/navmesh/brief`、`POST /worldmodel/navmesh/act`；主模型经 `body_goal` 委派中层大脑，2026-12-23 收口后 `vrc_nav_brief` / `vrc_nav_act` 不再注册为独立 LLM 工具）的地标 goto、`find_and_goto`、3D SoM 标注使用；它**不是**旧的 2D 人物语义识别，也不是离线 2.5D 建图。
 
-**打开方式**：在 `/navmesh` 页面启动会话前勾选「语义 3D (VLM)」，或在 `plugin.toml` 的 `[navmesh.semantic]` 设 `enabled = true` 并启动会话。默认 `enabled=false`、`plugin.toml` 也不开启；会话运行中 UI 会锁定该勾选框，不能中途热开。
+**打开方式**：在 `/navmesh` 页面启动会话前勾选「语义 3D (VLM)」，或在 `body.toml` 的 `[navmesh.semantic]` 设 `enabled = true` 并启动会话。默认 `enabled=false`、`body.toml` 也不开启；会话运行中 UI 会锁定该勾选框，不能中途热开。
 
 ## 1. 与旧 2D 语义 / 离线语义的区别
 
@@ -24,9 +24,9 @@
 
 ## 2. 开关、启动与状态
 
-1. **配置默认**：`plugin.toml` 的 `[navmesh.semantic] enabled = false`；`config.py` 的 `NAVMESH_SEMANTIC_KEYS` 允许这些键，`SemanticConfig.enabled` 也是 `False`。
+1. **配置默认**：`body.toml` 的 `[navmesh.semantic] enabled = false`；`backend/config.py` 的 `NAVMESH_SEMANTIC_KEYS` 允许这些键，`SemanticConfig.enabled` 也是 `False`。
 2. **单次开启**：独立后端 `/navmesh` 页勾选「语义 3D (VLM)」后点「启动」。`navmesh.js` 把 `semantic: checkbox` 放进 `POST /worldmodel/navmesh/start`；`navmesh.start(semantic=...)` 只在启动时覆盖配置，**不是在运行中切换**。
-3. **默认开启**：把 `[navmesh.semantic] enabled = true` 写入 `plugin.toml`（或其他后端实际加载的同名配置来源），下一次启动会话生效。
+3. **默认开启**：把 `[navmesh.semantic] enabled = true` 写入 `body.toml`（或其他后端实际加载的同名配置来源），下一次启动会话生效。
 4. **验证是否生效**：看 `GET /worldmodel/navmesh` 返回的 `semantic.enabled/active/reason/vlm`，或 CLI `python research/tools/dsh_nav_ctl.py status`（紧凑字段）。UI 状态条会显示「缺少 VLM API Key」「已关闭（启动前勾选启用）」或实体/在途/完成/估算费用等。
 5. **运行期关闭/退出**：停止 NavMesh 会话（`/navmesh` 的停止或 `POST /worldmodel/navmesh/stop`）即结束当前语义实例并尝试落盘；如需不再启动，务必把 `enabled=false` 或下次不勾选。
 
@@ -34,9 +34,9 @@
 
 ## 3. `[navmesh.semantic]` 配置参考（18 个键）
 
-`config.py::NAVMESH_SEMANTIC_KEYS` 是合法键白名单；其范围与 `backend/nav_semantic.py::SemanticConfig` 的代码默认值如下。`plugin.toml` 只显式写了 5 项；其余取代码默认。
+`backend/config.py::NAVMESH_SEMANTIC_KEYS` 是合法键白名单；其范围与 `backend/nav_semantic.py::SemanticConfig` 的代码默认值如下。`body.toml` 只显式写了 5 项；其余取代码默认。
 
-| 键 | 代码默认 | `plugin.toml` 值 | 合法范围 | 作用 |
+| 键 | 代码默认 | `body.toml` 值 | 合法范围 | 作用 |
 |---|---:|---:|---|---|
 | `enabled` | `false` | `false` | bool | 是否启用本层 |
 | `max_in_flight` | `6` | `6` | 1–10 | 同时最多在途的 VLM 请求/工作线程；达到上限时新请求不被受理（不排队） |
@@ -47,7 +47,7 @@
 | `min_dist_world_m` | `1.25` | 默认 | 0.2–10.0 | 入口覆盖距离门（世界米）：与已有观测的平面距离**低于它**且同时 `Δyaw<min_yaw_deg` 才判为已覆盖/跳过 |
 | `min_yaw_deg` | `35.0` | 默认 | 5–180 | 与 `min_dist_world_m` 联合使用；yaw 差低于它且距离也低于门限时跳过 |
 | `min_novel_ratio` | `0.22` | 默认 | 0–1 | 附近已有观测时，朝向视锥覆盖的新格占比低于它则跳过（首次无附近观测/复检不触发） |
-| `revisit_ttl_s` | `300.0` | `0.0` | 0–86400 | 同一区域的低频复检 TTL；**0 = 禁用复检**（`plugin.toml` 部署为 0） |
+| `revisit_ttl_s` | `300.0` | `0.0` | 0–86400 | 同一区域的低频复检 TTL；**0 = 禁用复检**（`body.toml` 部署为 0） |
 | `max_revisits_per_min` | `1.0` | 默认 | 0–10 | 每分钟复检上限 |
 | `stamp_hazards` | `true` | 默认 | bool | 是否把 `hazard_zone` 实体刷进 `NavGrid`（见 §5） |
 | `hazard_min_kfs` | `2` | 默认 | 1–10 | 至少被 N 个独立关键帧看到的危险区才参与刷写 |
@@ -66,7 +66,7 @@
 | 项 | 环境变量顺序 | 模型默认/说明 |
 |---|---|---|
 | base URL | `VRC_SEMANTIC_VLM_BASE_URL` → `G6_VLM_BASE_URL` → `OPENAI_BASE_URL` | 会自动在末尾补 `/chat/completions` |
-| API key | `VRC_SEMANTIC_VLM_API_KEY` → `G6_VLM_API_KEY` → `OPENAI_API_KEY` | 只从环境变量/根 `.env` 读，不写入 `plugin.toml`/`backend.settings.json` |
+| API key | `VRC_SEMANTIC_VLM_API_KEY` → `G6_VLM_API_KEY` → `OPENAI_API_KEY` | 只从环境变量/根 `.env` 读，不写入 `body.toml`/`backend.settings.json` |
 | model | `VRC_SEMANTIC_VLM_MODEL` → `G6_VLM_MODEL` → 默认 `gpt-6.1-sol` | 没有 `OPENAI_MODEL` 回退项 |
 | reasoning effort | 仅 `VRC_SEMANTIC_VLM_REASONING_EFFORT` → 默认 `low` | 空串则不发送该字段 |
 
@@ -114,7 +114,7 @@
 
 ## 9. 最小检查清单
 
-1. `[navmesh.semantic]` 是否启用（`plugin.toml` 或启动时 UI 勾选）？
+1. `[navmesh.semantic]` 是否启用（`body.toml` 或启动时 UI 勾选）？
 2. `.env` / 环境变量是否至少给了 base_url+api_key（`VRC_SEMANTIC_VLM_*` > `G6_VLM_*` > `OPENAI_*`；模型名仅前两组）？
 3. `GET /worldmodel/navmesh` 的 `semantic.reason` 是否为空、`semantic.active=true`？
 4. `vlm.max_workers/in_flight/calls_ok/calls_err/breaker_open/cost_rmb` 是否在预期内？

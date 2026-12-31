@@ -2,13 +2,15 @@
 
 > **状态**：现行运维/架构参考；审计日期 **2026-12-22**；适用于 HEAD `1320cbe`。
 > 本文只描述当前工作树里已经存在的 ARDY 接入，不重述 12 月 20–21 日的逐次调参过程。**代码是最终真值**；关键证据文件与符号已写在正文中。
-> 相关入口：`config.py` 的 `ArdyMotionConfig` / `PluginConfig.from_mapping`、`backend/ardy_bridge.py` 的 `ArdyMotionBridge` / `CompositeIdleSource` / `compile_motion_directive`、`backend/ardy_retarget.py` 的 `ArdyRetargeter` / `assess_chunk_health`、`backend/service.py` 的 `ardy_status` / `ardy_set_enabled` / `ardy_set_prompt` / `ardy_reset` / `semantic_express` / `_ardy_motion_context`、`backend/process.py` 的 `/ardy/*` 路由、`backend/scheduler.py` 的 `BodyScheduler._sample_idle_relay`、`tool_defs.py` 的 `BODY_EXPRESS.motion_prompt`。
+> 相关入口：`backend/config.py` 的 `ArdyMotionConfig` / `BodyConfig.from_mapping`、`backend/ardy_bridge.py` 的 `ArdyMotionBridge` / `CompositeIdleSource` / `compile_motion_directive`、`backend/ardy_retarget.py` 的 `ArdyRetargeter` / `assess_chunk_health`、`backend/service.py` 的 `ardy_status` / `ardy_set_enabled` / `ardy_set_prompt` / `ardy_reset` / `semantic_express` / `_ardy_motion_context`、`backend/process.py` 的 `/ardy/*` 路由、`backend/scheduler.py` 的 `BodyScheduler._sample_idle_relay`、`integrations/neko/tool_defs.py` 的 `BODY_EXPRESS.motion_prompt`。
 
 > 📌 **2026-12-30 补记（统一运动控制器）**：`1756da8`（12-28）起，NavMesh 的 `goto` / `goto_relative` 默认走统一 `LocomotionController`（`backend/locomotion.py`，`legacy` / `shadow` / `unified`，默认 `unified`；环境变量 `VRC_NAVMESH_LOCOMOTION_MODE`，运行中 `POST /worldmodel/navmesh/locomotion_mode`、`POST /worldmodel/navmesh/locomotion_rollback`）。该控制器接管普通定点移动的限速、停距、收步与转身，`backend/ardy_footwork.py` 负责停步落脚锚定与过渡；§三 描述的 `_step_ardy_vel_drive`（50Hz 根速度→摇杆）与 `CompositeIdleSource` 仍是 ARDY 在线时的姿态/根速度来源，但不再独占导航输出。细节见 [导航与ARDY运动控制改造计划（2026-12-27）](导航与ARDY运动控制改造计划（2026-12-27）.md) 的实施状态块与 `backend/README.md`。
 
+> 📌 **2026-12-31 复核**：§二 的 `[ardy]` 默认值（`default_prompt`、新增 `living_idle` / `living_idle_interval_s`）、§3.2 的根速度闭环常量已按当前 `backend/config.py` 与 `backend/service.py` 更新；插件侧 SDK 路径改为 `sdk/python/vrc_body_sdk.py`（`backend/client.py` 已不存在），后端配置文件名改为 `body.toml`。
+
 ## 一、当前定位与安全边界
 
-- **默认关闭**。`ArdyMotionConfig.enabled = False`，`plugin.toml` 也没有随包写 `[ardy]` 段。显式开启后，ARDY 才作为**待机/行走/表达的主生成源**接入；关闭、离线、尚未就绪或数据过期时，`CompositeIdleSource` 自动回退到原来的 **N.E.K.O VMC 待机中转**。
+- **默认关闭**。`ArdyMotionConfig.enabled = False`，`body.toml` 也没有写 `[ardy]` 段。显式开启后，ARDY 才作为**待机/行走/表达的主生成源**接入；关闭、离线、尚未就绪或数据过期时，`CompositeIdleSource` 自动回退到原来的 **N.E.K.O VMC 待机中转**。
 - **模型服务不在本仓库、也不在发行包内**。`backend/ardy_bridge.py` 文件头写明它是连接本机 `motion-service`（`/pcvr/step`）的 loopback HTTP 桥；默认地址 `http://127.0.0.1:2346`。本仓库不负责启动、安装或管理该服务。`backend/ardy_retarget.py` 负责把 ARDY 的 CoreSkeleton27 输出做 FK 并重定向为 AnyaDance 6 点帧，不含模型推理。
 - **仍需手动启用身体输出与自主授权**。ARDY 的帧只在 `BodyScheduler` 已启用且处于 `idle`、没有活动显式动作时被采样（`BodyScheduler._sample_idle_relay`）。急停、复位、显式动作等原有优先级不变；ARDY 不绕过身体安全边界。
 - **没有独立网络端口或新的入站权限**。后端只向配置的 `service_url` 发 HTTP 请求；对宿主/面板仍是原有后端回环 HTTP 与插件工具面。ARDY 模型本身不随包分发，部署前确认其许可与显存预算。
@@ -16,9 +18,9 @@
 
 ## 二、配置项与默认值
 
-配置段为 `[ardy]`，由 `config.py::ArdyMotionConfig` 读取；可写在部署用 `plugin.toml`，也可写在独立后端的 `backend.settings.json`。当前随包 `plugin.toml` 未写该段，因此运行时取代码默认值。
+配置段为 `[ardy]`，由 `backend/config.py::ArdyMotionConfig` 读取；可写在部署用 `body.toml`，也可写在独立后端的 `backend.settings.json`。当前 `body.toml` 未写该段，因此运行时取代码默认值。
 
-| 键 | 代码默认 | 校验/范围（`PluginConfig.from_mapping`） | 作用 |
+| 键 | 代码默认 | 校验/范围（`BodyConfig.from_mapping`） | 作用 |
 |---|---|---|---|
 | `enabled` | `false` | 布尔；`VRC_ARDY_ENABLED` 也参与启动判定 | 是否启用 ARDY；默认关闭。`1/true/yes/on` 为环境变量真值。 |
 | `service_url` | `http://127.0.0.1:2346` | 非空 `http://` 或 `https://` URL，禁止 NUL；`VRC_ARDY_URL` 可覆盖 | 外部 motion-service 基地址。 |
@@ -27,7 +29,9 @@
 | `crossfade_ms` | `300` | `0`–`2000` 毫秒 | `CompositeIdleSource` 在 ARDY↔VMC 及模式源切换时的帧融合时长。 |
 | `prefetch_lead_s` | `0.90` | `0.1`–`1.8` 秒 | 当前分段播放剩余多久时触发下一段预取。 |
 | `stale_after_s` | `1.50` | `0.2`–`10.0` 秒 | 当前分段播完后超过多久仍无新段则判 `stale`，停止出帧并让 Composite 回退。 |
-| `default_prompt` | `A person stands calmly with relaxed arms.` | 非空字符串，长度不超过 320 字符，禁止 NUL | 无移动/转向且无显式动作提示时的默认待机文本。 |
+| `default_prompt` | `A person stands calmly.` | 非空字符串，长度不超过 320 字符，禁止 NUL | 无移动/转向且无显式动作提示时的默认待机文本。 |
+| `living_idle` | `true` | 布尔 | 待机时是否周期性轮换活人待机提示词（Living Idle 律动）；运行中也可经 `POST /ardy/mode` 的 `living_idle` 字段切换（`ardy_set_living_idle`）。关闭时不轮换，待机沿用 `compile_motion_directive` 给出的 `default_prompt`。 |
+| `living_idle_interval_s` | `5.5` | `3.0`–`120.0` 秒 | 活人待机提示词的平均切换间隔（桥内部按该值上下浮动）。 |
 
 示例（仅当外部服务已部署时启用）：
 
@@ -40,12 +44,14 @@ hmd_stabilize = true
 crossfade_ms = 300
 prefetch_lead_s = 0.90
 stale_after_s = 1.50
-default_prompt = "A person stands calmly with relaxed arms."
+living_idle = true
+living_idle_interval_s = 5.5
+default_prompt = "A person stands calmly."
 ```
 
 - `backend/service.py` 启动时用 `ardy_cfg.enabled or VRC_ARDY_ENABLED` 决定是否立即启动桥线程；`VRC_ARDY_URL` 优先于 `ardy.service_url`。环境变量适用于**启动前**设置；运行中切换用 HTTP `/ardy/mode`。
-- 代码内部还有一组**不从 `[ardy]` 读取**的调参默认值（`ArdyRuntimeSettings`）：`seamless_seam_ms=80`、`locomotion_crossfade_ms=100`、`reanchor_crossfade_ms=800`、`switch_history_frames=4`、`branch_lead_frames=12`、`locomotion_branch_lead_frames=4`、`max_idle_chain=0`、`max_moving_chain=0`。它们属于实现默认值；修改需要改代码/测试，不要误写进 `[ardy]` 配置。
-- `backend/service.py` 的 `_locomotion_start_anticipation_ms=340`、`_ardy_standing_turn_speed_dps=95.0`、`_ardy_walk_pre_stop_lead_ms=320.0`、`_ardy_turn_pre_stop_lead_s=0.24`、`_ARDY_VEL_DRIVE_LEAD_S=0.06`、`_ARDY_VEL_DRIVE_PERIOD_S=0.02`、`_ARDY_VEL_DRIVE_AXIS_TTL_S=0.12`、`_ARDY_VEL_DRIVE_START_GRACE_S=0.55`、`_ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S=0.75` 也是内部常量，不是公开配置键。
+- 代码内部还有一组**不从 `[ardy]` 读取**的调参默认值（`ArdyRuntimeSettings`）：`seamless_seam_ms=80`、`locomotion_crossfade_ms=100`、`reanchor_crossfade_ms=800`、`switch_history_frames=4`、`branch_lead_frames=12`、`locomotion_branch_lead_frames=4`、`max_idle_chain=0`、`max_moving_chain=0`、`relax_open_straight_heading=False`（P2 对照开关，默认关）。它们属于实现默认值；修改需要改代码/测试，不要误写进 `[ardy]` 配置。
+- `backend/service.py` 的 `_locomotion_start_anticipation_ms=340`、`_ardy_standing_turn_speed_dps=95.0`、`_ardy_walk_pre_stop_lead_ms=320.0`、`_ardy_turn_pre_stop_lead_s=0.24`、`_ARDY_VEL_DRIVE_LEAD_S=0.06`、`_ARDY_VEL_DRIVE_BRAKE_LEAD_S=0.14`、`_ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS=0.20`、`_ARDY_VEL_DRIVE_PERIOD_S=0.02`、`_ARDY_VEL_DRIVE_AXIS_TTL_S=0.12`、`_ARDY_VEL_DRIVE_START_GRACE_S=3.50`、`_ARDY_VEL_DRIVE_FALLBACK_MAX_MPS=1.00`、`_ARDY_VEL_DRIVE_DECEL_TAIL_MAX_S=1.65` 也是内部常量，不是公开配置键（2026-12-31 按代码复核）。
 
 ## 三、运行时架构与帧流
 
@@ -90,7 +96,7 @@ BackendService._step_ardy_vel_drive() ── 50Hz 根速度→VRChat 线性摇�
 ### 3.2 ARDY 根速度闭环与转身协作
 
 - ARDY 在线且 `state=active` 时，`BackendService._step_ardy_vel_drive` 以约 **50Hz**（`_ARDY_VEL_DRIVE_PERIOD_S=0.02`）采样 `sample_root_velocity(lead_s=0.06)` 的瞬时根速度，把它换算为 VRChat 的 `move_vertical` / `move_horizontal` 线性摇杆值（轴值 TTL `0.12s`）。这不是 ARDY 直接写 OSC，而是 BackendService 的闭环层。
-- 静止起步时先等 ARDY 真正切入 `walking`（宽限 `0.55s`），避免“人还没迈步、摇杆先走”的滑步；停步时保留短减速尾迹（最多 `0.75s`）；赶不上/超时由原有开环 OSC 交接或停止轴释放。
+- 静止起步时先等 ARDY 真正切入 `walking`（宽限 `3.50s`，覆盖首次 waypoints 编译/GPU 瞬时抖动；服务离线时 0 ms 切回开环 OSC），避免“人还没迈步、摇杆先走”的滑步；停步时保留减速尾迹（最多 `1.65s`，减速阶段前馈 `0.14s` 并在 `≤ 0.20 m/s` 松杆）；赶不上/超时由原有开环 OSC 交接或停止轴释放。
 - ARDY 行走/原地转身会调整调度器转身速度和预停提前量（`_prepare_ardy_standing_turn` 等）；运行时关闭 ARDY、急停、移动停止调用 `_clear_ardy_vel_drive_state(stop_osc=True/False)`，销毁摇杆意图并释放轴。
 
 ## 四、启用、健康检查、关闭与回退
@@ -107,9 +113,9 @@ Invoke-RestMethod -Uri http://127.0.0.1:2346/health -TimeoutSec 3
 
 ### 4.2 三种启用方式
 
-1. **配置启动**：在 `plugin.toml` 或独立后端 `backend.settings.json` 增加上面的 `[ardy] enabled=true` 段并重启后端。适合长期运行。
+1. **配置启动**：在 `body.toml` 或独立后端 `backend.settings.json` 增加上面的 `[ardy] enabled=true` 段并重启后端。适合长期运行。
 2. **环境变量启动**：启动进程前设置 `VRC_ARDY_ENABLED=1`（也可用 `true`/`yes`/`on`）；需要改地址时再设 `VRC_ARDY_URL=http://...`。仅设置环境变量不会热更新运行中的进程。
-3. **运行中开关**：向后端 `POST /ardy/mode` 发送 `{"enabled": true}` 或 `{"enabled": false}`（带后端 token；插件侧封装见 `backend/client.py` 的 `RemoteArdy.set_enabled`）。开启会自动 `start()` 桥并启动根速度闭环线程；关闭会清掉 ARDY 分段、停止根速度驱动并发送移动轴归零。
+3. **运行中开关**：向后端 `POST /ardy/mode` 发送 `{"enabled": true}` 或 `{"enabled": false}`（带后端 token；插件侧封装见 `sdk/python/vrc_body_sdk.py` 的 `RemoteArdy.set_enabled`，`integrations/neko/vrc_body_sdk.py` 为副本）。开启会自动 `start()` 桥并启动根速度闭环线程；关闭会清掉 ARDY 分段、停止根速度驱动并发送移动轴归零。
 
 运行中开启前同样必须先满足健康检查；开启 ARDY 不会自动启用身体输出或自主授权，仍需使用原有的 `body_enable` / 面板授权流程。
 
@@ -128,15 +134,15 @@ Invoke-RestMethod -Uri http://127.0.0.1:2346/health -TimeoutSec 3
 | 方法与路径 | 请求体 | 作用 |
 |---|---|---|
 | `GET /ardy/status` | — | 返回 `ardy_status()`：桥快照 + `vel_drive` + 当次后端状态。 |
-| `POST /ardy/mode` | `{"enabled": true|false}` | 运行中启停 ARDY 桥；关闭时清空轴。 |
+| `POST /ardy/mode` | `enabled` 布尔，或 `living_idle` 布尔（可同时带） | 运行中启停 ARDY 桥（关闭时清空轴）；仅带 `living_idle` 时只切换活人待机轮换；都不带按 `enabled=false` 处理。 |
 | `POST /ardy/prompt` | `{"prompt": "英文动作短句", "duration_s": 4.0, "immediate": true}` | 设置限时显式提示词；`prompt` 为空/`null` 会清除提示词。`duration_s` 被钳制到 `0.5–60s`，默认 `4.0`；`immediate` 默认 `true`。 |
 | `POST /ardy/reset` | `{}` | 丢弃当前/预取分段与显式提示词，生成新的 ARDY session_id 并请求重锚；不改 VMC 基准，也不替代身体 `body_reset`。 |
 
-插件侧对应封装：`backend/client.py::RemoteArdy.status()`、`set_enabled()`、`set_prompt()`、`reset()`。`GET /snapshot` 也返回顶层 `ardy`（完整 `ardy_status`）与 `idle_relay`（`CompositeIdleSource.snapshot()`）；`body_status(include=["body"])` 返回 `body.idle_relay`（调度器 `_idle_relay_snapshot()`：Composite 快照加上 `applied` 与可选 `frame_error`，没有 `body.awareness.idle_relay` 这一层）。
+插件侧对应封装：`sdk/python/vrc_body_sdk.py::RemoteArdy.status()`、`set_enabled()`、`set_prompt()`、`reset()`（`integrations/neko/vrc_body_sdk.py` 为同名副本，`integrations/neko/body_client.py` 转出）。`GET /snapshot` 也返回顶层 `ardy`（完整 `ardy_status`）与 `idle_relay`（`CompositeIdleSource.snapshot()`）；`body_status(include=["body"])` 返回 `body.idle_relay`（调度器 `_idle_relay_snapshot()`：Composite 快照加上 `applied` 与可选 `frame_error`，没有 `body.awareness.idle_relay` 这一层）。
 
 ## 五、`body_express` 的 `motion_prompt` 路由
 
-`tool_defs.py::BODY_EXPRESS` 的 `motion_prompt` 是可选字符串（≤320 字符；建议 6–12 词、具体动词的英文全身动作短句，如 `A person raises both hands and waves enthusiastically.`）。`intent` 仍是 schema 必填项。
+`integrations/neko/tool_defs.py::BODY_EXPRESS` 的 `motion_prompt` 是可选字符串（≤320 字符；建议 6–12 词、具体动词的英文全身动作短句，如 `A person raises both hands and waves enthusiastically.`）。`intent` 仍是 schema 必填项。
 
 实际路由在 `backend/service.py::semantic_express`：
 
@@ -187,5 +193,5 @@ Invoke-RestMethod -Uri http://127.0.0.1:2346/health -TimeoutSec 3
 
 - 相关测试：`tests/test_ardy_bridge.py`（`compile_motion_directive`、配置校验、服务接线与 `semantic_express` 路由、loopback HTTP 端到端、预取/过期回退、看门狗、启动预判、根速度闭环、偏航过户等）与 `tests/test_ardy_retarget.py`（CoreSkeleton27 FK、根锁定重定向、HMD 稳像包络、跨段插值/融合、根速度等）。它们主要用假服务/假时钟，不需要真实 GPU 或 `motion-service`。运行示例：`.venv\Scripts\python.exe -m pytest tests/test_ardy_bridge.py tests/test_ardy_retarget.py -q`。
 - 本轮是文档审计，**未实际启动外部 `motion-service` 或实机 VRChat 验证**；不能把测试通过当作外部服务健康证明。
-- 截至 HEAD，`ui/panel.tsx` 没有 ARDY 专属控件，`plugin.toml` 的能力入口也没有 ARDY 命令；现状只能通过 `[ardy]`/环境变量或后端 HTTP 控制，调试面板仍主要展示 VMC/身体状态。
+- 截至 HEAD，`integrations/neko/ui/panel.tsx` 没有 ARDY 专属控件，`integrations/neko/plugin.toml` 的能力入口也没有 ARDY 命令；现状只能通过 `[ardy]`/环境变量或后端 HTTP 控制，调试面板仍主要展示 VMC/身体状态。
 - ARDY 服务源码、模型权重、版本兼容与模型许可不在本仓库/本文范围；请以实际部署的 `motion-service` 说明为准。

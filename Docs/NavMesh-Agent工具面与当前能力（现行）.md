@@ -2,10 +2,10 @@
 
 > **状态：现行。** 复核日期：2026-12-22；基准 HEAD `1320cbe`（2026-12-22 01:15 +0800）；**2026-12-30 增补工具面补丁**（见下）。
 > 范围：在线 NavMesh 的 Agent/LLM 工具面、只读查询、CLI、权限门与 11–12 月落地能力。
-> 依据：直接核对当前工作树的 `tool_defs.py`、`__init__.py`、`instructions.py`、`backend/service.py`、`backend/nav_online.py`、`backend/nav_memory.py`、`backend/vrchat_log.py`、`backend/standalone_ui/navmesh.*` 与 `research/tools/dsh_nav_ctl.py`。
+> 依据：直接核对当前工作树的 `integrations/neko/tool_defs.py`、`integrations/neko/__init__.py`、`integrations/neko/instructions.py`、`backend/service.py`、`backend/nav_online.py`、`backend/nav_memory.py`、`backend/vrchat_log.py`、`backend/standalone_ui/navmesh.*` 与 `research/tools/dsh_nav_ctl.py`。
 > 语义 OBB 的配置/费用/隐私/持久化细节见 [在线3D语义OBB与云端VLM运维（现行）](在线3D语义OBB与云端VLM运维（现行）.md)。本文不把历史实验报告当现行契约。
 
-> 📌 **2026-12-30 工具面补丁（与下方正文冲突时以本块为准）**：2026-12-23 `21c7717` 收口主对话工具面后，主 LLM 只保留 5 个 `@llm_tool`：`body_goal`、`body_stop`、`body_turn`、`body_look`、`body_chatbox`（`tests/test_smoke.py` 钉死）。在线 NavMesh 的主模型路径变为 **`body_goal(intent=…)` 委派中层大脑**（后端调 `/worldmodel/navmesh/*`）+ `body_look` 拉当前画面 + 每轮注入的 `live_state`。`vrc_nav_brief` / `vrc_nav_act` 的 HTTP 接口（`GET /worldmodel/navmesh/brief`、`POST /worldmodel/navmesh/act`）、`backend/client.py` 封装、`__init__.py` 方法体与 `research/tools/dsh_nav_ctl.py` CLI 仍在，但**不在 `@llm_tool`、`_DEBUG_COMMAND_NAMES`、`_PANEL_SWITCH_NAMES` 任何枚举里**（2026-12-30 复核，决定不加回 debug 枚举），主模型与 Agent 当前不能直接调它们。下文 §2/§3 保留为这两条底层方法/HTTP 接口的契约说明，不再是主模型工具 schema；§1 的入口口径以本块为准。
+> 📌 **2026-12-30 工具面补丁（与下方正文冲突时以本块为准）**：2026-12-23 `21c7717` 收口主对话工具面后，主 LLM 只保留 5 个 `@llm_tool`：`body_goal`、`body_stop`、`body_turn`、`body_look`、`body_chatbox`（`tests/test_smoke.py` 钉死）。在线 NavMesh 的主模型路径变为 **`body_goal(intent=…)` 委派中层大脑**（后端调 `/worldmodel/navmesh/*`）+ `body_look` 拉当前画面 + 每轮注入的 `live_state`。`vrc_nav_brief` / `vrc_nav_act` 的 HTTP 接口（`GET /worldmodel/navmesh/brief`、`POST /worldmodel/navmesh/act`）、`sdk/python/vrc_body_sdk.py` 封装、`integrations/neko/__init__.py` 方法体与 `research/tools/dsh_nav_ctl.py` CLI 仍在，但**不在 `@llm_tool`、`_DEBUG_COMMAND_NAMES`、`_PANEL_SWITCH_NAMES` 任何枚举里**（2026-12-30 复核，决定不加回 debug 枚举），主模型与 Agent 当前不能直接调它们。下文 §2/§3 保留为这两条底层方法/HTTP 接口的契约说明，不再是主模型工具 schema；§1 的入口口径以本块为准。
 
 ## 0. 一句话结论
 
@@ -17,8 +17,8 @@
 
 | 入口 | 类型 | 说明 |
 |---|---|---|
-| `vrc_nav_brief` | 底层方法 `__init__.py` + HTTP `GET /worldmodel/navmesh/brief`（**当前未注册**：不在 `@llm_tool`/调试/面板枚举） | 只读一跳简报。可由中层大脑、CLI 或 HTTP 调用；可未授权调用 |
-| `vrc_nav_act` | 底层方法 `__init__.py` + HTTP `POST /worldmodel/navmesh/act`（**当前未注册**：同上） | 统一高层动作入口；仅做参数校验和转发，不绕过手动武装 |
+| `vrc_nav_brief` | 底层方法 `integrations/neko/__init__.py` + HTTP `GET /worldmodel/navmesh/brief`（**当前未注册**：不在 `@llm_tool`/调试/面板枚举） | 只读一跳简报。可由中层大脑、CLI 或 HTTP 调用；可未授权调用 |
+| `vrc_nav_act` | 底层方法 `integrations/neko/__init__.py` + HTTP `POST /worldmodel/navmesh/act`（**当前未注册**：同上） | 统一高层动作入口；仅做参数校验和转发，不绕过手动武装 |
 | `research/tools/dsh_nav_ctl.py` | 纯标准库 CLI，HTTP IPC | 默认只连回环地址；凭据 `NEKO_BACKEND_URL` / `NEKO_BACKEND_TOKEN` 或 `--url` / `--token` / `--token-file`；不打印密钥 |
 | `/navmesh` 页面 | 独立后端控制台 | 启动/停止会话、录制、语义 3D 开关、探索/取消、LAS2 重拉/加速包编译等 |
 

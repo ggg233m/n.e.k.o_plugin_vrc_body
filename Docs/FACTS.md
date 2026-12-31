@@ -100,7 +100,7 @@
 
 | 键 | 内容 | 状态 | 证据 |
 |---|---|---|---|
-| 导出距离闸 | 三维范数 `np.linalg.norm` → 应为水平半径 `np.hypot`（与 mapper 一致） | 已修 | `pointcloud_view.py` vs `nav_mapping.py`；`tests/test_pointcloud_caliber.py` AST 钉住 |
+| 导出距离闸 | 三维范数 `np.linalg.norm` → 应为水平半径 `np.hypot`（与 mapper 一致） | 已修 | `pointcloud_view.py` vs `nav_mapping.py`；`research/tests/test_pointcloud_caliber.py` AST 钉住 |
 | 度量工具朝向 | 四处把 x 当行、漏 `NavGrid` 上下翻转（`row = H-1-(y-oy)/res`） | 已修 | 抽出 `research/tools/trail_geom.py` 唯一实现；见 C32 |
 | 虚假障碍分层修复（`q_tiers`）的收益 | 走廊障碍 **−33%**（044153 1652→1104、045615 5396→3695）；occ 总数 −71%、环内障碍% 减半 | 定案 | `q_tiers` 默认开（`nav_mapping.py`）；`research/tools/q_tier_ab.py`（2026-10-11 重测）。🔴 **口径**：走廊障碍只能用 `trail_geom.trail_mask` + 现行 `cam_h_hyst_m=0.06` 这一套数；任何 `2168→502` / `505→1,120` 形态的数（朝向错的镜像掩码量的）**不可引用**，见 `CONFLICTS.md` **C32** |
 | 建图线程栅格化尖峰（现行配置） | `cam_h_hyst_m=0.06` 下 **488 ms**（峰值不再进秒级） | 定案 | `建图线程负载与排队延迟实测（2026-10-10）.md` §四；同 `虚假障碍-根因与分层修复（2026-10-05）.md` §8.1 |

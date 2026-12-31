@@ -80,7 +80,7 @@
 - 模块入口等价于 `python backend/process.py --standalone`。直接运行旧脚本且不提供任何配置仍会进入离线模式。
 - 默认配置为 `<config-dir>/body.toml`。仅缺少该文件时兼容旧目录的 `plugin.toml` 并提示迁移。解析失败会停止启动。
 - 可用 `--config-file` 或 `--config-json` 指定另一份基础配置。独立模式再叠加 `<state-dir>/backend.settings.json`，最后应用 `--offline`。状态目录默认等于配置目录。实际来源可查看启动日志的 `config_source` 或 `GET /config` 的 `source`。
-- `backend/config.py` 的 `BodyConfig` 只负责身体服务参数。根目录的 `plugin_config.py` 单独校验连接、聊天转发、取图预算和工具参数。服务令牌由 `--token` 指定，省略时随机生成。
+- `backend/config.py` 的 `BodyConfig` 只负责身体服务参数。`integrations/neko/plugin_config.py` 单独校验连接、聊天转发、取图预算和工具参数。服务令牌由 `--token` 指定，省略时随机生成。
 - 默认接收外部 VMC 流，不调用宿主 API。需要自动管理 N.E.K.O 输出时，设置 `[vmc_idle]` 下的 `manage_host_output = true`。
 - 默认 `vision.semantic_backend = "none"`。配置 `main_llm` 后由客户端领取并回传语义任务，配置 `openai_compatible` 后由后端按需调用模型。已有本地覆盖优先。该选项不控制 LAS2 或行动大脑。
 - 如需临时沿用完整旧参数，使用 `python -m backend --config-file <旧全量包路径>/plugin.toml`。旧版插件的托管子进程仍沿用 `backend/process.py --config-json ...`。
@@ -174,7 +174,7 @@ Bool、Int 和 Float 发送；`chatbox` 默认立即显示，使用 `--deferred`
 
 ## ARDY 生成式全身动作（可选，默认关闭）
 
-`config.py` 的 `ArdyMotionConfig` / `[ardy]` 接入外部 ARDY Core40 动作服务；后端用
+`backend/config.py` 的 `ArdyMotionConfig` / `[ardy]` 接入外部 ARDY Core40 动作服务；后端用
 `backend/ardy_bridge.py`（`ArdyMotionBridge`、`CompositeIdleSource`）和 `backend/ardy_retarget.py`
 把生成的 27 关节动作转成 AnyaDance 六点帧。它与 VMC 待机中转组合：**ARDY 启用且服务就绪时优先，
 没有新帧、超时或未启用时回退 VMC**；切换按 `crossfade_ms` 做融合。默认 `enabled=false`，不改变
@@ -189,7 +189,9 @@ hmd_stabilize = true
 crossfade_ms = 300                      # 0–2000 ms
 prefetch_lead_s = 0.90                  # 0.1–1.8 s
 stale_after_s = 1.50                    # 0.2–10 s
-default_prompt = "A person stands calmly with relaxed arms."  # ≤320 字符
+living_idle = true                      # 待机时周期性轮换活人待机提示词
+living_idle_interval_s = 5.5            # 3.0–120 s
+default_prompt = "A person stands calmly."  # ≤320 字符
 ```
 
 - 模型、权重与动作服务不在本仓库/发行包内；需要另行启动兼容的 `motion-service`，默认走本机回环地址。
