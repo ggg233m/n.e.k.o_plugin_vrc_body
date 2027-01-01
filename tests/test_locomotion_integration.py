@@ -229,7 +229,9 @@ def test_switch_goal_with_new_near_obstacle(sim):
 
 
 def test_bump_stops_the_current_step(sim):
-    sim.svc.ardy = make_bridge(sim.clock)
+    bridge = sim.svc.ardy = make_bridge(sim.clock)
+    # 碰壁发生在首段末尾。备好续段，保证停杆只能由碰壁触发。
+    bridge._next_chunk = replace(bridge._current_chunk, seq=2, started_at=None)
     del sim.svc._sample_ardy_motion_proposal
     for i in range(30):
         sim.tick(100.0 + 0.10 * i)
@@ -334,6 +336,126 @@ def make_bridge(clock, contacts=(0, 0, 1, 1)):
     return bridge
 
 
+def test_held_pose_cannot_drive_during_prefetch_underrun(sim):
+    b = sim.svc.ardy = make_bridge(sim.clock)
+    del sim.svc._sample_ardy_motion_proposal
+    assert sim.tick(100.).axis_vertical > 0
+    end = 100. + b._current_chunk.duration_s
+    sim.clock[0] = end - .11
+    assert 0. < b.sample_root_velocity()[0] < .99
+    sim.clock[0] = end
+    held = b.latest_frame()
+    assert held is not None
+    for dt in (0., .1, .5, 1.49):
+        sim.clock[0] = end + dt
+        assert b.latest_frame() == held
+        assert b.sample_root_velocity(lead_s=0.)[:2] == (0., 0.)
+        assert not b.active_chunk_meta()["valid"]
+        assert sim.tick(sim.clock[0]).axis_vertical == 0.
+        assert sim.svc.osc.log[-1] == (0., 0.)
+
+
+@pytest.mark.parametrize("delay", [2., 3.6])
+def test_timed_walk_cannot_reissue_old_axes_after_playback_ends(sim, delay):
+    svc = sim.svc
+    b = svc.ardy = make_bridge(sim.clock)
+    del svc._sample_ardy_motion_proposal
+    assert svc.set_locomotion(.35, 0., 5000)[0]
+    start = svc._locomotion_intent.created_at
+    assert svc._step_ardy_vel_drive(now=start)
+    assert svc.osc.log[-1][0] > 0.
+    sim.clock[0] += delay
+    b.latest_frame()
+    assert not svc._step_ardy_vel_drive(now=start + delay)
+    assert svc.osc.log[-1] == (0., 0.)
+    assert svc._locomotion_intent is None
+
+
+def test_late_continuation_starts_from_rest():
+    clock = [100.]
+    b = make_bridge(clock)
+    cur = b._current_chunk
+    clock[0] += cur.duration_s + .2
+    assert b.latest_frame() is not None and not b.snapshot()["drive_valid"]
+    b._next_chunk = replace(cur, seq=2, started_at=None, root_vels=[(.3, 0.)] * len(cur.frames))
+    b.latest_frame()
+    assert b.sample_motion(lead_s=0.).v_fwd_mps == 0.
+    assert 0. < b.sample_motion().v_fwd_mps < .3
+    clock[0] += .4
+    assert b.sample_motion().v_fwd_mps == pytest.approx(.3)
+
+
+def test_prefetch_failure_keeps_current_walk_until_its_end(sim, monkeypatch):
+    b = sim.svc.ardy = make_bridge(sim.clock)
+    del sim.svc._sample_ardy_motion_proposal
+    assert sim.tick(100.).axis_vertical > 0.
+    sim.clock[0] = 101.25
+
+    def fail(*args, **kwargs):
+        raise ConnectionError("预取失败")
+
+    monkeypatch.setattr(b.client, "step", fail)
+    assert not b.step_once_for_test()
+    assert not b.snapshot()["service_ready"]
+    assert b.latest_frame() is not None and sim.tick(101.25).axis_vertical > 0.
+    assert sim.tick(102.).axis_vertical == 0.
+
+
+def test_lookahead_matches_late_scheduler_tick_and_preserves_handoff():
+    clock = [100.]
+    b = make_bridge(clock)
+    cur = b._current_chunk
+    b._next_chunk = replace(
+        cur, seq=2, started_at=None, cutover_at_elapsed_s=.8, start_offset_s=.1,
+        root_vels=[(.02 * i, 0.) for i in range(40)], yaw_handoff_rad=.04,
+    )
+    clock[0] = 100.76
+    predicted = b.sample_motion(lead_s=.06)
+    assert predicted.chunk_seq == 2 and b._current_chunk is cur
+    assert b._pending_yaw_handoff_rad == 0.
+    clock[0] = 100.807
+    assert b.latest_frame().yaw_handoff_rad == pytest.approx(.04)
+    assert b.latest_frame().yaw_handoff_rad == 0.
+    assert b.sample_motion(lead_s=.013).v_fwd_mps == pytest.approx(predicted.v_fwd_mps)
+
+
+def test_prediction_and_playback_use_one_seam_and_one_path(sim):
+    b = sim.svc.ardy = make_bridge(sim.clock)
+    del sim.svc._sample_ardy_motion_proposal
+    cur = b._current_chunk
+    cur.goal_id, cur.path_id = 1, 7
+    b._next_chunk = replace(
+        cur, seq=2, started_at=None, path_id=8, path_chase=True, goal_approach=True,
+        root_vels=[(.3, 0.)] * len(cur.frames), seamless_seam=False, start_offset_s=.1,
+    )
+    speeds = []
+    for t in (101.88, 101.90, 101.94, 101.95, 101.96, 102.01, 102.25):
+        sim.clock[0] = t
+        assert b.latest_frame() is not None
+        sample = sim.svc._sample_ardy_motion_proposal()
+        speeds.append(sample.v_fwd_mps)
+        if t >= 101.90:
+            assert sample.chunk_seq == 2 and sample.chunk_path_id == 8
+            assert sample.path_chase_active and sample.goal_approach_active
+        if t < 101.95:
+            assert b._current_chunk is cur
+    assert speeds == sorted(speeds, reverse=True)
+    assert speeds[-1] == pytest.approx(.3)
+    assert max(a - b for a, b in zip(speeds, speeds[1:])) < .6
+
+
+@pytest.mark.parametrize("invalid", [{"committed": False, "seq": 0}, {"committed": True, "seq": 0},
+                                     {"session_id": "other"}])
+def test_uncommitted_or_foreign_response_never_plays(sim, monkeypatch, invalid):
+    b = make_bridge(sim.clock)
+    b.reset()
+    step = b.client.step
+    monkeypatch.setattr(b.client, "step", lambda *a, **kw: {**step(*a, **kw), **invalid})
+    assert not b.step_once_for_test()
+    assert b.latest_frame() is None and b._server_head_seq == 0
+    assert b._next_chunk is None and b._pending_reset
+
+
 def test_stale_ardy_must_not_launch_new_movement(sim):
     b = sim.svc.ardy = make_bridge(sim.clock)
     del sim.svc._sample_ardy_motion_proposal
@@ -353,13 +475,13 @@ def test_stale_ardy_must_not_launch_new_movement(sim):
     assert sim.tick(sim.clock[0] + 0.02).axis_vertical > 0.0
 
 
-@pytest.mark.parametrize("method", ["sample_root_velocity", "active_chunk_meta", "is_standing_idle"])
+@pytest.mark.parametrize("method", ["sample_motion", "_timeline_locked"])
 def test_no_open_loop_drive_on_sampling_error(sim, monkeypatch, method):
     b = sim.svc.ardy = make_bridge(sim.clock)
     del sim.svc._sample_ardy_motion_proposal
     assert sim.tick(100.0).axis_vertical > 0.0
 
-    def fail(**kwargs):
+    def fail(*args, **kwargs):
         raise TimeoutError("本地采样超时")
 
     with monkeypatch.context() as ctx:

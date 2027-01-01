@@ -338,6 +338,7 @@ class ArdyMotionSample:
     chunk_path_id: int = 0
     chunk_valid: bool = True
     awaiting_walk_start: bool = False
+    chunk_seq: int = 0
 
 
 @dataclass(frozen=True)

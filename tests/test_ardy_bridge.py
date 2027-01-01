@@ -1715,7 +1715,11 @@ def test_brake_output_cannot_restart_walk(tmp_path, monkeypatch, timed, sideways
         return (0., -speed) if sideways else (speed, 0.)
 
     def sample(speed, mode):
-        monkeypatch.setattr(bridge, "sample_root_velocity", lambda **kw: (*axes(speed), mode, True))
+        from neko_anyadance_body.backend.locomotion import ArdyMotionSample
+        vf, vr = axes(speed)
+        monkeypatch.setattr(bridge, "sample_motion", lambda **kw: ArdyMotionSample(
+            active=True, regime=mode, v_fwd_mps=vf, v_right_mps=vr, is_braking_or_walking=True,
+        ))
 
     sample(1.4, "walking")
     if sideways:

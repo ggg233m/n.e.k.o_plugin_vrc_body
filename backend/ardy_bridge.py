@@ -2,7 +2,7 @@
 
 Implements the ``IdleFrameSource`` protocol with:
   - Non-blocking background lookahead chunk prefetching (2.0 s @ 20 Hz chunks,
-    resampled continuously at 60 Hz via SLERP in ``latest_frame()``).
+    resampled at the scheduler rate via SLERP in ``latest_frame()``).
   - Automatic locomotion/idle English prompt compilation & stratified HMD
     stabilization driven by live OnlineNavigator / VRChat OSC motion state.
   - Explicit LLM motion prompt overrides with urgent chunk cutover & 300 ms
@@ -33,6 +33,8 @@ except ImportError:
 from .config import BodyProfile, SafetyConfig
 from .model import FrameState, neutral_frame
 from .motion import quat_slerp, smoothstep
+from .locomotion import ArdyMotionSample
+from .ardy_timeline import MotionTimeline, blend_duration, cutover_time, _sample_anchor_yaw, _yaw_span_rad
 from .ardy_footwork import (
     InPlaceStop, StanceAlignment, plan_in_place_stop, plan_inplace_stop_joint_targets,
     plan_recenter_targets, plan_stance_alignment, quat_yaw_rad as _quat_yaw_rad, sole_flat, sole_height,
@@ -417,6 +419,7 @@ class _MotionChunk:
     landing: tuple[InPlaceStop, float] | None = None
     stance: StanceAlignment | None = None
     min_settle_offset_s: float = 0.0
+    planned_blend_s: float | None = None
 
     @property
     def duration_s(self) -> float:
@@ -1197,56 +1200,6 @@ def _turning_onset_offset_s(
                 trim_idx = max(0, i - 1)
                 break
     return float(trim_idx) / safe_fps
-
-
-def _sample_anchor_yaw(
-    anchors: list[tuple[float, tuple[float, float]]],
-    t_s: float,
-    fps: float,
-) -> float:
-    """在离散 frame_anchors 上连续线性插值解卷绕后的 align_theta（rad）。"""
-    n = len(anchors)
-    if n == 0:
-        return 0.0
-    if n == 1:
-        return float(anchors[0][0])
-    pos = max(0.0, min(float(n - 1), float(t_s) * max(1.0, float(fps))))
-    lo = int(math.floor(pos))
-    hi = min(n - 1, lo + 1)
-    frac = pos - lo
-    a0 = float(anchors[lo][0])
-    a1 = float(anchors[hi][0])
-    diff = ((a1 - a0 + math.pi) % (2.0 * math.pi)) - math.pi
-    return a0 + diff * frac
-
-
-def _yaw_span_rad(
-    anchors: list[tuple[float, tuple[float, float]]],
-    t0: float,
-    t1: float,
-    fps: float,
-) -> float:
-    """精确积分 ``[t0, t1]`` 内 frame_anchors 的解卷绕偏航增量（rad，支持跨 pi 边界）。"""
-    if not anchors or len(anchors) < 2 or t1 <= t0:
-        return 0.0
-    safe_fps = max(1.0, float(fps))
-    max_t = float(len(anchors) - 1) / safe_fps
-    a = max(0.0, min(max_t, float(t0)))
-    b = max(0.0, min(max_t, float(t1)))
-    if b <= a + 1e-6:
-        return 0.0
-    # 沿离散帧界分段累加，避免大步长直接做 wrap 把 >pi 的转向折反
-    dt = 1.0 / safe_fps
-    cur_t = a
-    cur_y = _sample_anchor_yaw(anchors, cur_t, safe_fps)
-    total = 0.0
-    while cur_t < b - 1e-6:
-        nxt_t = min(b, cur_t + dt)
-        nxt_y = _sample_anchor_yaw(anchors, nxt_t, safe_fps)
-        total += ((nxt_y - cur_y + math.pi) % (2.0 * math.pi)) - math.pi
-        cur_t = nxt_t
-        cur_y = nxt_y
-    return total
 
 
 def _stationary_prompt(prompt: str) -> str:
@@ -2058,7 +2011,7 @@ class ArdyHttpClient:
 
 
 class ArdyMotionBridge:
-    """Background ARDY chunk producer & 60 Hz IdleFrameSource consumer."""
+    """后台生成动作段，按调度器节拍提供六点姿态。"""
 
     def __init__(
         self,
@@ -2762,188 +2715,119 @@ class ArdyMotionBridge:
             if (chunk is None or chunk.travel_generation != generation
                     or chunk.started_at is None or not chunk.root_vels):
                 return (0.0, 0.0)
-            elapsed = now - chunk.started_at
-            if not 0 <= elapsed < chunk.duration_s:
-                return (0.0, 0.0)
-            return sample_velocity_at(chunk.root_vels, elapsed, fps=chunk.fps)
+            if now < chunk.started_at or self._hard_stop_brake is not None:
+                return (0., 0.)
+            return self._timeline_locked(now).velocity(travel_generation=generation)
 
-    def sample_root_velocity(self, *, lead_s: float = 0.06) -> tuple[float, float, str, bool]:
-        """采样 ``now + lead_s`` 处按身高缩放后的 ARDY 瞬时根速度 ``(v_fwd, v_right, regime, active)``。
-
-        用于 VRChat 线性摇杆闭环反驱：通过 ``lead_s=0.06`` 前馈抵消 VRChat OSC 约 60 ms（3 帧）
-        的物理响应滞后，并在跨段融合或预取切段边界同步插值速度，使支撑脚对地速度恒约 0。
-        """
-        now = self._clock()
-        lead = max(0.0, float(lead_s))
-        with self._lock:
-            if not self._enabled or self._state != "active":
-                return (0.0, 0.0, "idle", False)
-            chunk = self._current_chunk
-            if chunk is None or chunk.started_at is None:
-                return (0.0, 0.0, "idle", False)
-            if chunk.drive_revoked:
-                return (0.0, 0.0, "idle", True)
-            if (
-                self._hard_stop_brake is not None
-                and self._hard_stop_brake[2] == chunk.seq
-                and chunk.regime == "walking"
-            ):
-                return (0.0, 0.0, "idle", True)
-            elapsed = now - chunk.started_at
-            if elapsed - chunk.duration_s > self.settings.stale_after_s:
-                return (0.0, 0.0, "stale", False)
-
-            t_query = max(0.0, elapsed + lead)
-            nxt = self._next_chunk
-            cutover_at = (
-                nxt.cutover_at_elapsed_s
-                if (nxt is not None and nxt.cutover_at_elapsed_s is not None)
-                else chunk.duration_s
+    def _timeline_locked(self, now: float, lead_s: float = 0.) -> MotionTimeline:
+        """姿态、位移和偏航共用切点、起播偏移和融合相位。只有姿态线程能提交预取段。"""
+        cur, nxt = self._current_chunk, self._next_chunk
+        assert cur is not None and cur.started_at is not None
+        query = now + max(0., lead_s)
+        elapsed = max(0., query - cur.started_at)
+        cut = cutover_time(cur, nxt)
+        # 调度器和控制器的采样频率不同。已排程的接缝允许一个模型帧的调度延迟。
+        on_time = now < cur.started_at + cut or (
+            nxt is not None and nxt.planned_blend_s is not None
+            and now <= cur.started_at + cut + 1. / max(1., cur.fps)
+        )
+        if (nxt is not None and lead_s > 0. and elapsed >= cut and not cur.drive_revoked
+                and not nxt.drive_revoked and self._hard_stop_brake is None and on_time):
+            if nxt.planned_blend_s is None:
+                # 在计划切点测接缝，避免控制器每拍用不同的旧帧决定融合时长。
+                prior = sample_chunk_at(cur.frames, cut, fps=cur.fps)
+                if abs(nxt.yaw_handoff_rad) > 1e-9:
+                    prior = rotate_frame_yaw(prior, -nxt.yaw_handoff_rad)
+                nxt.planned_blend_s = blend_duration(self.settings, cur, prior, nxt)
+            remaining_blend = (self._blend_started_at is not None
+                               and self._blend_started_at + self._blend_duration_s > cur.started_at + cut)
+            return MotionTimeline(
+                nxt, elapsed - cut + max(0., nxt.start_offset_s),
+                None if remaining_blend else cur, elapsed, elapsed - cut, nxt.planned_blend_s,
+                self._queued_after_next,
             )
-            if nxt is not None and t_query >= cutover_at and nxt.root_vels:
-                nxt_t = max(0.0, t_query - cutover_at + max(0.0, float(nxt.start_offset_s)))
-                vf, vr = sample_velocity_at(nxt.root_vels, nxt_t, fps=nxt.fps)
-                regime = nxt.regime
-            elif chunk.root_vels:
-                vf, vr = sample_velocity_at(chunk.root_vels, t_query, fps=chunk.fps)
-                regime = chunk.regime
-            else:
-                vf, vr = 0.0, 0.0
-                regime = chunk.regime
+        prev = self._blend_from_chunk
+        prev_t = max(0., query - prev.started_at) if prev and prev.started_at is not None else 0.
+        start = self._blend_started_at
+        return MotionTimeline(
+            cur, elapsed, prev, prev_t, max(0., query - start) if start is not None else 0.,
+            self._blend_duration_s if start is not None else 0., nxt,
+        )
 
-            # 跨段动态融合期间同步按 smoothstep 融合新旧两段根速度，避免速度台阶导致起步/停步抽动。
-            if self._blend_started_at is not None and self._blend_duration_s > 0.0:
-                progress = (now + lead - self._blend_started_at) / self._blend_duration_s
-                if 0.0 <= progress < 1.0:
-                    prev_c = self._blend_from_chunk
-                    if prev_c is not None and not prev_c.drive_revoked and prev_c.started_at is not None and prev_c.root_vels:
-                        prev_t = min(prev_c.duration_s, max(0.0, now + lead - prev_c.started_at))
-                        pvf, pvr = sample_velocity_at(prev_c.root_vels, prev_t, fps=prev_c.fps)
-                    else:
-                        pvf, pvr = 0.0, 0.0
-                    w = smoothstep(progress)
-                    vf = pvf + (vf - pvf) * w
-                    vr = pvr + (vr - pvr) * w
-            return (vf, vr, regime, True)
+    def _sample_motion_locked(self, now: float, lead_s: float, turn_horizon_s: float,
+                              yaw_window_s: float) -> ArdyMotionSample:
+        if not self._enabled:
+            return ArdyMotionSample(active=False)
+        explicit = self._active_explicit_prompt_locked(now)
+        cur = self._current_chunk
+        if cur is None or cur.started_at is None or self._state != "active":
+            return ArdyMotionSample(active=True, regime="unavailable", chunk_valid=False)
+        if now - cur.started_at - cur.duration_s > self.settings.stale_after_s:
+            return ArdyMotionSample(active=True, regime="stale", chunk_valid=False)
+        if cur.drive_revoked or (self._hard_stop_brake and self._hard_stop_brake[2] == cur.seq):
+            return ArdyMotionSample(active=True, regime="idle", chunk_valid=False)
+        pos = self._timeline_locked(now, lead_s)
+        chunk = pos.chunk
+        if not pos.valid:
+            return ArdyMotionSample(active=True, regime="exhausted", chunk_valid=False)
+        vf, vr = pos.velocity()
+        # 摇杆需要补偿传输延迟，偏航由本地调度器执行。两者共用时基，保留各自的前瞻量。
+        present = self._timeline_locked(now) if lead_s > 0. else pos
+        yaw, _ = present.yaw(max(.01, min(.5, yaw_window_s)))
+        upcoming, has_turn = present.yaw(max(.05, min(1.5, turn_horizon_s)), turns_only=True)
+        if not all(math.isfinite(x) for x in (vf, vr, yaw, upcoming)):
+            return ArdyMotionSample(active=True, regime="sample_error", chunk_valid=False)
+        return ArdyMotionSample(
+            active=True, regime=chunk.regime, v_fwd_mps=vf, v_right_mps=vr,
+            yaw_delta_rad=yaw, upcoming_yaw_rad=upcoming, has_generated_turn_chunk=has_turn,
+            path_chase_active=chunk.path_chase, goal_approach_active=chunk.goal_approach,
+            is_braking_or_walking=any(
+                c is not None and not c.drive_revoked and (c.regime == "walking" or c.is_braking)
+                for c in (chunk, pos.successor)
+            ),
+            chunk_goal_id=chunk.goal_id, chunk_path_id=chunk.path_id, chunk_seq=chunk.seq,
+            awaiting_walk_start=explicit is None and chunk.stabilize_mode == "idle",
+        )
 
-    def sample_root_yaw_delta(
-        self,
-        *,
-        window_s: float = 0.10,
-        lead_s: float = 0.0,
-    ) -> tuple[float, str, bool]:
-        """采样 ``[now + lead_s, now + lead_s + window_s]`` 内 ARDY 根偏航净增量 ``(delta_rad, regime, active)``。
-
-        用于原地转身 1:1 偏航速度闭环反驱（与行走 ``sample_root_velocity`` 完全对称）：
-        使 ``BodyScheduler`` 每一拍旋转量与 ARDY 真实 ``align_theta`` 变化精确抵消，
-        支撑脚在世界坐标系下对地零滑动、双脚站稳停顿期零地板空转。
-        """
-        now = self._clock()
-        lead = max(0.0, float(lead_s))
-        win = max(0.01, min(0.50, float(window_s)))
+    def sample_motion(self, *, lead_s: float = .06, turn_horizon_s: float = .60,
+                      yaw_window_s: float = .10) -> ArdyMotionSample:
+        """一次读钟、一次持锁，向控制器交付不含可变动作段引用的采样。"""
         with self._lock:
-            if not self._enabled or self._state != "active":
-                return (0.0, "idle", False)
-            chunk = self._current_chunk
-            if chunk is None or chunk.started_at is None:
-                return (0.0, "idle", False)
-            if chunk.drive_revoked:
-                return (0.0, "idle", True)
-            elapsed = now - chunk.started_at
-            if elapsed - chunk.duration_s > self.settings.stale_after_s:
-                return (0.0, "stale", False)
+            return self._sample_motion_locked(self._clock(), lead_s, turn_horizon_s, yaw_window_s)
 
-            t0 = max(0.0, elapsed + lead)
-            t1 = t0 + win
-            nxt = self._next_chunk
-            cutover_at = (
-                nxt.cutover_at_elapsed_s
-                if (nxt is not None and nxt.cutover_at_elapsed_s is not None)
-                else chunk.duration_s
-            )
-            delta = 0.0
-            regime = chunk.regime
-            eff_turn_sign = chunk.turn_sign if chunk.regime == "turning" else 0.0
-            if nxt is not None and t0 >= cutover_at and nxt.frame_anchors:
-                nxt_t0 = max(0.0, t0 - cutover_at + max(0.0, float(nxt.start_offset_s)))
-                delta = _yaw_span_rad(nxt.frame_anchors, nxt_t0, nxt_t0 + win, nxt.fps)
-                regime = nxt.regime
-                eff_turn_sign = nxt.turn_sign if nxt.regime == "turning" else 0.0
-            elif nxt is not None and t1 > cutover_at and nxt.frame_anchors:
-                if chunk.frame_anchors:
-                    delta += _yaw_span_rad(chunk.frame_anchors, t0, cutover_at, chunk.fps)
-                rem = t1 - cutover_at
-                nxt_t0 = max(0.0, float(nxt.start_offset_s))
-                delta += _yaw_span_rad(nxt.frame_anchors, nxt_t0, nxt_t0 + rem, nxt.fps)
-                if (t0 + 0.5 * win) >= cutover_at:
-                    regime = nxt.regime
-                    eff_turn_sign = nxt.turn_sign if nxt.regime == "turning" else 0.0
-                else:
-                    regime = chunk.regime
-            elif chunk.frame_anchors:
-                max_t = float(len(chunk.frame_anchors) - 1) / max(1.0, float(chunk.fps))
-                if t0 < max_t:
-                    delta = _yaw_span_rad(chunk.frame_anchors, t0, min(t1, max_t), chunk.fps)
-                else:
-                    delta = 0.0
+    def sample_root_velocity(self, *, lead_s: float = .06) -> tuple[float, float, str, bool]:
+        """保留旧接口。已制动的片段仍可显示，速度固定为零。"""
+        sample = self.sample_motion(lead_s=lead_s)
+        if not sample.active or sample.regime == "unavailable":
+            return 0., 0., "idle", False
+        return (sample.v_fwd_mps, sample.v_right_mps, sample.regime,
+                sample.chunk_valid or sample.regime == "idle")
 
-            # 从 idle 切入 turning 的 100 ms 动态融合期间同步加权，避免切入首帧角速度台阶。
-            if self._blend_started_at is not None and self._blend_duration_s > 0.0:
-                mid_progress = (now + lead + 0.5 * win - self._blend_started_at) / self._blend_duration_s
-                if 0.0 <= mid_progress < 1.0:
-                    prev_c = self._blend_from_chunk
-                    prev_delta = 0.0
-                    if (prev_c is not None and not prev_c.drive_revoked and prev_c.started_at is not None
-                            and prev_c.frame_anchors and prev_c.regime == "turning"):
-                        pt0 = max(0.0, now + lead - prev_c.started_at)
-                        prev_delta = _yaw_span_rad(prev_c.frame_anchors, pt0, pt0 + win, prev_c.fps)
-                    w = smoothstep(mid_progress)
-                    delta = prev_delta + (delta - prev_delta) * w
-            # 原地转身段只允许向外输出同向偏航：屏蔽骨盆蓄力/反向抖动被下游误放成反方向平脚硬拧。
-            if regime == "turning" and eff_turn_sign != 0.0 and (delta * eff_turn_sign) < 0.0:
-                delta = 0.0
-            return (delta, regime, True)
-
-    def sample_upcoming_turn_yaw(self, *, horizon_s: float = 0.60) -> tuple[float, bool]:
-        """仅检查**已生成且有效**的转向片段在未来 ``horizon_s`` 内预计自然转过的净偏航角（rad）。
-
-        未生成的片段绝不作为继续等待原地转向的依据。
-        """
-        now = self._clock()
-        win = max(0.05, min(1.50, float(horizon_s)))
+    def sample_root_yaw_delta(self, *, window_s: float = .10, lead_s: float = 0.) -> tuple[float, str, bool]:
+        """保留独立偏航采样的前瞻窗口和转向方向保护。"""
         with self._lock:
-            if not self._enabled or self._state != "active":
-                return (0.0, False)
-            chunk = self._current_chunk
-            if chunk is None or chunk.started_at is None:
-                return (0.0, False)
-            elapsed = now - chunk.started_at
-            if elapsed - chunk.duration_s > self.settings.stale_after_s:
-                return (0.0, False)
-            t0 = max(0.0, elapsed)
-            t1 = t0 + win
-            nxt = self._next_chunk
-            cutover_at = (
-                nxt.cutover_at_elapsed_s
-                if (nxt is not None and nxt.cutover_at_elapsed_s is not None)
-                else chunk.duration_s
-            )
-            delta = 0.0
-            has_turn = False
-            if not chunk.drive_revoked and chunk.regime == "turning" and chunk.frame_anchors:
-                max_t = float(len(chunk.frame_anchors) - 1) / max(1.0, float(chunk.fps))
-                hi = min(t1, cutover_at if nxt is not None else max_t, max_t)
-                if hi > t0 + 1e-4:
-                    delta += _yaw_span_rad(chunk.frame_anchors, t0, hi, chunk.fps)
-                    has_turn = True
-            if nxt is not None and nxt.regime == "turning" and nxt.frame_anchors and t1 > cutover_at:
-                rem = t1 - max(t0, cutover_at)
-                nxt_t0 = max(0.0, float(nxt.start_offset_s)) + max(0.0, t0 - cutover_at)
-                max_nt = float(len(nxt.frame_anchors) - 1) / max(1.0, float(nxt.fps))
-                if rem > 1e-4 and nxt_t0 < max_nt:
-                    delta += _yaw_span_rad(nxt.frame_anchors, nxt_t0, min(max_nt, nxt_t0 + rem), nxt.fps)
-                    has_turn = True
-            return (float(delta), has_turn)
+            now = self._clock()
+            cur = self._current_chunk
+            if not self._enabled or self._state != "active" or cur is None or cur.started_at is None:
+                return 0., "idle", False
+            if cur.drive_revoked or (self._hard_stop_brake and self._hard_stop_brake[2] == cur.seq):
+                return 0., "idle", True
+            pos = self._timeline_locked(now, lead_s)
+            if not pos.valid:
+                return 0., "stale", False
+            delta, _ = pos.yaw(max(.01, min(.5, window_s)))
+            return delta, pos.chunk.regime, True
+
+    def sample_upcoming_turn_yaw(self, *, horizon_s: float = .60) -> tuple[float, bool]:
+        """仅将已经生成且未撤销的转向片段计入等待预算。"""
+        with self._lock:
+            cur = self._current_chunk
+            if not self._enabled or self._state != "active" or cur is None or cur.started_at is None:
+                return 0., False
+            pos = self._timeline_locked(self._clock())
+            if not pos.valid or self._hard_stop_brake is not None:
+                return 0., False
+            return pos.yaw(max(.05, min(1.5, horizon_s)), turns_only=True)
 
     def active_chunk_meta(self) -> dict[str, Any]:
         """返回当前活跃动作段的目标代号、路径版本与接触可靠性元数据（O(1)）。"""
@@ -2959,12 +2843,12 @@ class ArdyMotionBridge:
                     "contacts_reliable": False,
                     "contacts_degrade_reason": None,
                 }
-            elapsed = now - cur.started_at
-            valid = not cur.drive_revoked and (elapsed - cur.duration_s) <= self.settings.stale_after_s
+            valid = self._timeline_locked(now).valid and self._hard_stop_brake is None
             return {
                 "goal_id": int(cur.goal_id),
                 "path_id": int(cur.path_id),
                 "valid": bool(valid),
+                "path_chase": bool(valid and cur.path_chase),
                 "regime": str(cur.regime),
                 "contacts_reliable": bool(cur.contacts_reliable),
                 "contacts_degrade_reason": cur.contacts_degrade_reason,
@@ -2983,6 +2867,7 @@ class ArdyMotionBridge:
         with self._lock:
             self._step_retry_at = 0.0
             self._current_chunk = None
+            self._state = "loading" if self._enabled else "disabled"
             self._next_chunk = None
             self._queued_after_next = None
             self._blend_from = None
@@ -3179,67 +3064,26 @@ class ArdyMotionBridge:
             )
         elif abs(local_yaw) > 1e-6:
             chunk.frames = [rotate_frame_yaw(fr, local_yaw) for fr in chunk.frames]
-        # 衡量全 6 设备（含双手控制器）的位置接缝差 + HMD 四元数角差 + 稳像模式切换：
-        # 同模式真神经接力（<4 cm 且 HMD <5°）走 0 ms 原生直拼不糊动作；跨模式/大角差用动态融合平滑吸收。
-        seam_gap_m = 0.0
-        hand_gap_m = 0.0
-        seam_hmd_ang_deg = 0.0
-        mode_changed = bool(prev_chunk is not None and prev_chunk.stabilize_mode != chunk.stabilize_mode)
-        if self._last_sampled_frame is not None and chunk.frames:
-            f_prev = self._last_sampled_frame
-            f_next = sample_chunk_at(chunk.frames, max(0.0, chunk.start_offset_s), fps=chunk.fps)
-            for dev in ("hmd", "hip", "left_controller", "right_controller", "left_foot", "right_foot"):
-                pa = f_prev.devices[dev].position
-                pb = f_next.devices[dev].position
-                d = math.sqrt((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2 + (pa[2] - pb[2]) ** 2)
-                if d > seam_gap_m:
-                    seam_gap_m = d
-                if dev in ("left_controller", "right_controller") and d > hand_gap_m:
-                    hand_gap_m = d
-            qa = f_prev.devices["hmd"].rotation
-            qb = f_next.devices["hmd"].rotation
-            dot = abs(qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3])
-            seam_hmd_ang_deg = math.degrees(2.0 * math.acos(min(1.0, max(0.0, dot))))
-
-        if chunk.reanchored:
-            blend_ms = max(self.settings.crossfade_ms, self.settings.reanchor_crossfade_ms)
-        elif chunk.seamless_seam:
-            if seam_gap_m <= 0.04 and seam_hmd_ang_deg <= 5.0 and not mode_changed:
-                blend_ms = 0
-            elif seam_gap_m <= 0.10 and seam_hmd_ang_deg <= 10.0 and not mode_changed:
-                blend_ms = min(self.settings.crossfade_ms, self.settings.seamless_seam_ms)
-            elif seam_gap_m <= 0.25 and seam_hmd_ang_deg <= 25.0:
-                blend_ms = min(self.settings.crossfade_ms, 220)
-            else:
-                blend_ms = max(self.settings.crossfade_ms, 340)
-        elif chunk.fast_cutover:
-            # 移动起停快切路径：仅在手部同样贴合（<= 10 cm）时走 100 ms 快融合；
-            # 若刚拍手/挥手切入导致双手存在明显高度/位置差，自动放宽至 260-420 ms 避免硬拽手臂。
-            if hand_gap_m > 0.25:
-                blend_ms = max(self.settings.crossfade_ms, min(420, int(round(260.0 + 300.0 * hand_gap_m))))
-            elif hand_gap_m > 0.10:
-                blend_ms = min(self.settings.crossfade_ms, 260)
-            elif seam_gap_m <= 0.18 and seam_hmd_ang_deg <= 15.0:
-                blend_ms = min(self.settings.crossfade_ms, self.settings.locomotion_crossfade_ms)
-            else:
-                blend_ms = min(self.settings.crossfade_ms, 240)
-            if prev_chunk is not None and prev_chunk.regime == "turning" and chunk.regime == "walking":
-                # turning（允许房间尺度偏移）切入 walking（根偏移归零）保底 220 ms 融合，
-                # 防止 100 ms 快切把髋部/双脚拉齐瞬间引发下肢微蹲（0.3 s 沉膝）。
-                blend_ms = max(blend_ms, min(self.settings.crossfade_ms, 220))
+        # 前瞻与正式播放用同一个接缝方案。急停、落脚校正和重锚必须以实际落点为准。
+        was_held = (prev_chunk is not None and prev_chunk.started_at is not None
+                    and now > prev_chunk.started_at + prev_chunk.duration_s + 1e-9)
+        if (chunk.planned_blend_s is not None and not soft_inplace_handoff and not was_held
+                and alignment is None and not local_yaw and self._hard_stop_brake is None
+                and prev_chunk is not None and not prev_chunk.drive_revoked):
+            blend_ms = round(chunk.planned_blend_s * 1000)
         else:
-            blend_ms = (
-                max(self.settings.crossfade_ms, 340)
-                if (seam_gap_m > 0.25 or seam_hmd_ang_deg > 25.0)
-                else self.settings.crossfade_ms
-            )
+            blend_ms = round(1000 * blend_duration(self.settings, prev_chunk, self._last_sampled_frame, chunk))
         if soft_inplace_handoff:
             blend_ms = max(blend_ms, 420)
+        elif was_held and chunk.regime == "walking":
+            # 断供后从静止重新起步，不把已过期的末帧速度混进新段。
+            blend_ms = max(blend_ms, min(self.settings.crossfade_ms, self.settings.locomotion_crossfade_ms))
 
         if self._last_sampled_frame is not None and blend_ms > 0:
             # 仅当上一段融合已结束且未处于硬急停时间制动时，才挂载 prev_chunk 做双段实时动态融合；
             # 若 prev_chunk 被硬制动冻在原位，则直接从 _last_sampled_frame 静态快照平滑淡入新段，避免旧段跳回未来帧。
-            was_blending = self._blend_started_at is not None
+            was_blending = (self._blend_started_at is not None
+                            and now < self._blend_started_at + self._blend_duration_s)
             was_hard_braked = bool(
                 self._hard_stop_brake is not None
                 and prev_chunk is not None
@@ -3256,6 +3100,7 @@ class ArdyMotionBridge:
                 prev_chunk
                 if (
                     not was_blending
+                    and not was_held
                     and not was_hard_braked
                     and prev_chunk is not None
                     and prev_chunk.started_at is not None
@@ -3298,9 +3143,9 @@ class ArdyMotionBridge:
             self._hard_stop_footdown = None
 
     def latest_frame(self) -> FrameState | None:
-        """Sample the latest 60 Hz retargeted ARDY frame (O(1), non-blocking)."""
-        now = self._clock()
+        """按调度器时钟采样六点姿态，仅在这里消费已排程的切段。"""
         with self._lock:
+            now = self._clock()
             if not self._enabled:
                 return None
 
@@ -3315,13 +3160,14 @@ class ArdyMotionBridge:
             elif self._current_chunk is not None and self._next_chunk is not None:
                 assert self._current_chunk.started_at is not None
                 elapsed = now - self._current_chunk.started_at
-                cutover_at = (
-                    self._next_chunk.cutover_at_elapsed_s
-                    if self._next_chunk.cutover_at_elapsed_s is not None
-                    else self._current_chunk.duration_s
-                )
+                cutover_at = cutover_time(self._current_chunk, self._next_chunk)
                 if elapsed >= cutover_at:
-                    self._activate_chunk_locked(self._next_chunk, now)
+                    # 已前瞻的接缝沿用原定切点，避免在下一拍重置融合相位。真正迟到的段从此刻起播。
+                    start = now
+                    if (self._next_chunk.planned_blend_s is not None
+                            and elapsed - cutover_at <= 1. / max(1., self._current_chunk.fps)):
+                        start = self._current_chunk.started_at + cutover_at
+                    self._activate_chunk_locked(self._next_chunk, start)
                     self._next_chunk = self._queued_after_next
                     self._queued_after_next = None
 
@@ -3339,7 +3185,8 @@ class ArdyMotionBridge:
                 and self._hard_stop_brake is None
             ):
                 chunk.ease_turning_tail(now)
-            elapsed = now - chunk.started_at
+            timeline = self._timeline_locked(now)
+            elapsed = timeline.elapsed
             brake = self._hard_stop_brake
             braked_live = bool(
                 brake is not None
@@ -3380,13 +3227,13 @@ class ArdyMotionBridge:
             if self._blend_from is not None and self._blend_started_at is not None:
                 blend_dur = self._blend_duration_s
                 if blend_dur > 0.0:
-                    progress = (now - self._blend_started_at) / blend_dur
+                    progress = timeline.progress
                     if progress < 1.0:
                         # 双段实时动态融合：旧段继续沿原轨迹推进（播完后自然停在末帧，绝不跳回旧快照），
                         # 避免跨段融合期间把旧动作冻成静止雕塑。
                         prev_c = self._blend_from_chunk
                         if prev_c is not None and prev_c.started_at is not None:
-                            prev_elapsed = min(prev_c.duration_s, max(0.0, now - prev_c.started_at))
+                            prev_elapsed = min(prev_c.duration_s, timeline.previous_elapsed)
                             from_frame = sample_chunk_at(prev_c.frames, prev_elapsed, fps=prev_c.fps)
                             if abs(self._blend_from_yaw_offset_rad) > 1e-9:
                                 from_frame = rotate_frame_yaw(from_frame, self._blend_from_yaw_offset_rad)
@@ -3467,6 +3314,9 @@ class ArdyMotionBridge:
                 "state": self._state if self._enabled else "disabled",
                 "service_url": self.settings.service_url,
                 "service_ready": self._service_ready,
+                "drive_valid": bool(self._enabled and self._state == "active" and cur is not None
+                                    and cur.started_at is not None and self._hard_stop_brake is None
+                                    and self._timeline_locked(now).valid),
                 "retry_after_s": round(max(0., self._step_retry_at - now), 3),
                 "path_waypoints_supported": self._path_waypoints_supported,
                 "path_chase_active": bool(cur is not None and cur.started_at is not None and cur.path_chase),
@@ -3574,9 +3424,14 @@ class ArdyMotionBridge:
         if (offline or isinstance(error, ConnectionError) or self._consecutive_failures >= 3
                 or "generator_failed:" in self._last_error or "generator_process_unavailable" in self._last_error):
             self._defer_service_locked()
-            self._state = "offline"
+            self._set_producer_state_locked("offline")
         else:
-            self._state = "error"
+            self._set_producer_state_locked("error")
+
+    def _set_producer_state_locked(self, state: str) -> None:
+        # 已通过检查的缓冲动作独立播放到期。预取失败由 service_ready 和 last_error 报告。
+        if self._state != "active" or self._current_chunk is None:
+            self._state = state
 
     def _request_step(self, payload: dict[str, Any], session_id: str) -> Mapping[str, Any] | None:
         """首次推理与质量重试共用故障处理。只有能重定向的结果才清除故障记录。"""
@@ -3587,6 +3442,15 @@ class ArdyMotionBridge:
                     or "root_positions" not in pose or "local_rot_mats" not in pose):
                 raise RuntimeError(f"invalid /pcvr/step response: {resp.get('error') or 'missing pose'}")
             seq = int(resp.get("seq") or 0)
+            # 旧服务可能不回显提交字段。显式撤销、无效序号或串会话都不能用作历史分支。
+            if (resp.get("committed", True) is not True or resp.get("session_id", session_id) != session_id
+                    or (("seq" in resp or "committed" in resp) and seq <= 0)):
+                with self._lock:
+                    if self._enabled and self._session_id == session_id:
+                        self._pending_reset = True
+                        self._server_head_seq = 0
+                        self._step_failed_locked(RuntimeError("uncommitted or foreign /pcvr/step response"), offline=True)
+                return None
         except Exception as exc:
             with self._lock:
                 if session_id == self._session_id and self._enabled:
@@ -3595,7 +3459,7 @@ class ArdyMotionBridge:
         with self._lock:
             if session_id != self._session_id or not self._enabled:
                 return None
-            if resp.get("committed", True) and seq > 0:
+            if seq > 0:
                 self._server_head_seq = seq
         return resp
 
@@ -4050,14 +3914,14 @@ class ArdyMotionBridge:
                 self._joint_targets_supported = bool(health.get("pcvr_joint_targets", False))
                 self._root_y_supported = bool(health.get("pcvr_root_y", False))
                 if not pcvr_ok:
-                    self._state = "error"
+                    self._set_producer_state_locked("error")
                     self._last_error = "motion-service does not support /pcvr/step"
                     self._consecutive_failures += 1
                     self._defer_service_locked()
                     return False
                 if not ready:
                     self._defer_service_locked()
-                    self._state = "error" if health.get("state") == "failed" else "loading"
+                    self._set_producer_state_locked("error" if health.get("state") == "failed" else "loading")
                     if health.get("error"):
                         self._last_error = str(health["error"])[:240]
                     return False

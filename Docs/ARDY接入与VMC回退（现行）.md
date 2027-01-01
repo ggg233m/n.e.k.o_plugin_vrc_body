@@ -28,7 +28,7 @@
 | `hmd_stabilize` | `true` | 布尔 | 启用分层 HMD 稳像包络；`false` 时不施加该层限幅。 |
 | `crossfade_ms` | `300` | `0`–`2000` 毫秒 | `CompositeIdleSource` 在 ARDY↔VMC 及模式源切换时的帧融合时长。 |
 | `prefetch_lead_s` | `0.90` | `0.1`–`1.8` 秒 | 当前分段播放剩余多久时触发下一段预取。 |
-| `stale_after_s` | `1.50` | `0.2`–`10.0` 秒 | 当前分段播完后超过多久仍无新段则判 `stale`，停止出帧并让 Composite 回退。 |
+| `stale_after_s` | `1.50` | `0.2`–`10.0` 秒 | 播完后可保留末帧姿态的时间。到期后判 `stale` 并让 Composite 回退。保留期间根速度为零。 |
 | `default_prompt` | `A person stands calmly.` | 非空字符串，长度不超过 320 字符，禁止 NUL | 无移动/转向且无显式动作提示时的默认待机文本。 |
 | `living_idle` | `true` | 布尔 | 待机时是否周期性轮换活人待机提示词（Living Idle 律动）；运行中也可经 `POST /ardy/mode` 的 `living_idle` 字段切换（`ardy_set_living_idle`）。关闭时不轮换，待机沿用 `compile_motion_directive` 给出的 `default_prompt`。 |
 | `living_idle_interval_s` | `5.5` | `3.0`–`120.0` 秒 | 活人待机提示词的平均切换间隔（桥内部按该值上下浮动）。 |
@@ -63,6 +63,10 @@ motion-service (外部, :2346)
 ArdyMotionBridge (后台生产者线程, 预取/切换/重锚/健康看门狗)
         │  ArdyRetargeter: FK → Root-Lock → AnyaDance 六点 FrameState
         ▼
+MotionTimeline (共用分支切点、起播偏移和融合相位)
+        ├─ sample_motion() → 运动控制器 → OSC
+        │  latest_frame() → 六点姿态
+        ▼
 CompositeIdleSource (primary=ARDY, fallback=VMC, crossfade_ms)
         │  latest_frame(): 有 ARDY 帧 → ardy；无帧 → VMC；都没有 → None
         ▼
@@ -95,7 +99,9 @@ BackendService._step_ardy_vel_drive() ── 50Hz 根速度→VRChat 线性摇�
 
 ### 3.2 ARDY 根速度闭环与转身协作
 
-- ARDY 在线且 `state=active` 时，`BackendService._step_ardy_vel_drive` 以约 **50Hz**（`_ARDY_VEL_DRIVE_PERIOD_S=0.02`）采样 `sample_root_velocity(lead_s=0.06)` 的瞬时根速度，把它换算为 VRChat 的 `move_vertical` / `move_horizontal` 线性摇杆值（轴值 TTL `0.12s`）。这不是 ARDY 直接写 OSC，而是 BackendService 的闭环层。
+- `BackendService` 以约 **50 Hz** 读取 `ArdyMotionBridge.sample_motion()`。一次持锁采样返回根速度、动作段序号、目标与路径编号、转向和接近目标状态。摇杆前瞻 60 ms，减速尾迹前瞻 140 ms，本地偏航从当前时刻计算。控制器把速度换算为 VRChat 的 `move_vertical` / `move_horizontal` 轴值，TTL 为 0.12 秒。
+- `backend/ardy_timeline.py` 统一计算预取切点、起播偏移和融合权重。前瞻不消费预取队列，也不发送偏航。预取失败时当前已接受的动作仍可播放。没有续段时，最后两个模型帧内（最多 100 ms）平滑收速，播完即失去根运动驱动权限。迟到的行走段从静止恢复。
+- 外部服务显式返回 `committed=false`、无效序号或其他会话的结果时，桥接层丢弃候选并请求重建历史。首次推理和质量重试遵循同一规则。
 - 静止起步时先等 ARDY 真正切入 `walking`（宽限 `3.50s`，覆盖首次 waypoints 编译/GPU 瞬时抖动；服务离线时 0 ms 切回开环 OSC），避免“人还没迈步、摇杆先走”的滑步；停步时保留减速尾迹（最多 `1.65s`，减速阶段前馈 `0.14s` 并在 `≤ 0.20 m/s` 松杆）；赶不上/超时由原有开环 OSC 交接或停止轴释放。
 - ARDY 行走/原地转身会调整调度器转身速度和预停提前量（`_prepare_ardy_standing_turn` 等）；运行时关闭 ARDY、急停、移动停止调用 `_clear_ardy_vel_drive_state(stop_osc=True/False)`，销毁摇杆意图并释放轴。
 
@@ -159,6 +165,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:2346/health -TimeoutSec 3
 | 字段 | 含义 |
 |---|---|
 | `enabled` / `state` | 是否启用；`disabled` / `offline` / `loading` / `active` / `stale` / `error`。 |
+| `drive_valid` | 当前播放段是否仍可提供根运动。末帧保持期间可同时出现 `state=active` 和 `drive_valid=false`。最终能否移动仍由控制器和安全检查决定。 |
 | `service_url` / `service_ready` / `text_encoder_mode` | 外部服务地址、最近一次 `/health` 的可用性、服务自报文本编码模式。 |
 | `hmd_stabilize` / `stabilize_mode` | 是否启用 HMD 稳像；当前段的 `walking` / `turning` / `idle` / `expressive` 模式。 |
 | `active_prompt` / `explicit_prompt` | 当前播放段文本 / 仍有效的显式提示词（无则 `null`）。 |

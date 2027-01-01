@@ -4212,7 +4212,12 @@ class BackendService:
                 sample_fn = getattr(ardy, "sample_root_velocity", None)
                 if callable(sample_fn):
                     try:
-                        _, _, ardy_regime, ardy_ok = sample_fn(lead_s=0.0)
+                        atomic = getattr(ardy, "sample_motion", None)
+                        turn_sample = atomic(lead_s=0., yaw_window_s=.105) if callable(atomic) else None
+                        if turn_sample is not None:
+                            ardy_regime, ardy_ok = turn_sample.regime, turn_sample.chunk_valid
+                        else:
+                            _, _, ardy_regime, ardy_ok = sample_fn(lead_s=0.0)
                     except Exception:
                         ardy_regime, ardy_ok = "turning", False
                     if ardy_ok and ardy_regime == "turning":
@@ -4224,7 +4229,10 @@ class BackendService:
                         yaw_delta_fn = getattr(ardy, "sample_root_yaw_delta", None)
                         if callable(yaw_delta_fn):
                             try:
-                                dy_rad, dy_regime, dy_ok = yaw_delta_fn(window_s=0.105, lead_s=0.0)
+                                if turn_sample is not None:
+                                    dy_rad, dy_regime, dy_ok = turn_sample.yaw_delta_rad, ardy_regime, ardy_ok
+                                else:
+                                    dy_rad, dy_regime, dy_ok = yaw_delta_fn(window_s=0.105, lead_s=0.0)
                             except Exception:
                                 dy_rad, dy_regime, dy_ok = 0.0, "idle", False
                             if dy_ok and dy_regime == "turning":
@@ -4681,6 +4689,10 @@ class BackendService:
         # 只有没有安装或明确关闭 ARDY 才允许直接使用导航速度。推理延迟、播放过期和
         # 采样失败时仍由 ARDY 持有动作来源，不能在没有配套步态时突然推到巡航速度。
         try:
+            sample = getattr(bridge, "sample_motion", None)
+            if callable(sample):
+                return sample(lead_s=lead_s, turn_horizon_s=turn_horizon_s)
+            # 兼容仅实现旧版分项采样接口的外部动作源。
             if not bridge.is_active():
                 enabled = getattr(bridge, "is_enabled", None)
                 if callable(enabled) and not enabled():
@@ -4872,10 +4884,7 @@ class BackendService:
                 if can_warm_nav and self.ardy is not None:
                     try:
                         meta = self.ardy.active_chunk_meta()
-                        chase_on = bool(
-                            callable(getattr(self.ardy, "is_path_chase_active", None))
-                            and self.ardy.is_path_chase_active()
-                        )
+                        chase_on = bool(meta["path_chase"] if "path_chase" in meta else self.ardy.is_path_chase_active())
                         warm_retarget = bool(
                             chase_on
                             and meta.get("valid")
@@ -5262,8 +5271,13 @@ class BackendService:
                 self._vel_drive_nonzero_since = 0.0
                 return False
 
-            # 若 ARDY 行进中下线/超时，按剩余时长安全移交标准开环 OSC，绝不中断移动或卡死摇杆。
-            if not self._ardy_vel_drive_active() or bridge is None:
+            sample_lead_s = _ARDY_VEL_DRIVE_BRAKE_LEAD_S if (intent is None and decel is not None) else _ARDY_VEL_DRIVE_LEAD_S
+            sample = None
+            if self._ardy_vel_drive_enabled and callable(getattr(bridge, "sample_motion", None)):
+                # 输出线程可能错过整段姿态保留窗。即使已经 stale，也不能把旧指令转成开环推杆。
+                sample = self._sample_ardy_motion_proposal(lead_s=sample_lead_s)
+            drive_active = sample.active if sample is not None else self._ardy_vel_drive_active()
+            if not drive_active or bridge is None:
                 rem = (intent.expires_at - t) if (intent is not None and not intent.awaiting_walk_start) else (
                     intent.duration_s if intent is not None else 0.0
                 )
@@ -5286,22 +5300,15 @@ class BackendService:
                         osc.stop_all_axes()
                 return False
 
-            sample_lead_s = _ARDY_VEL_DRIVE_BRAKE_LEAD_S if (intent is None and decel is not None) else _ARDY_VEL_DRIVE_LEAD_S
-            v_fwd, v_right, regime, ardy_ok = bridge.sample_root_velocity(lead_s=sample_lead_s)
-            path_chase_fn = getattr(bridge, "is_path_chase_active", None)
-            goal_approach_fn = getattr(bridge, "is_goal_approach_active", None)
-            path_chase_active = False
-            goal_approach_active = False
-            if callable(path_chase_fn):
-                try:
-                    path_chase_active = bool(path_chase_fn())
-                except Exception:
-                    path_chase_active = False
-            if callable(goal_approach_fn):
-                try:
-                    goal_approach_active = bool(goal_approach_fn())
-                except Exception:
-                    goal_approach_active = False
+            if sample is None:
+                sample = self._sample_ardy_motion_proposal(lead_s=sample_lead_s)
+            v_fwd, v_right, regime = sample.v_fwd_mps, sample.v_right_mps, sample.regime
+            path_chase_active = sample.path_chase_active
+            goal_approach_active = sample.goal_approach_active
+            # 移步表演在锁外已按代次和地图授权单独采样，不能用导航前瞻覆盖它。
+            ardy_ok = sample.active and (sample.chunk_valid or (
+                travel is not None and sample.regime == "exhausted"
+            ))
             if not ardy_ok:
                 self._locomotion_intent = None
                 self._locomotion_decel_tail = None
@@ -5369,13 +5376,7 @@ class BackendService:
                     elif regime == "idle" and intent.entered_walking:
                         # 若上层发了极小残余摇杆（<0.25 m/s）已把 ARDY 送入自然刹停段，不得用极小 tgt_fwd
                         # 把正在收脚的 ARDY 根速度夹死在原地搓脚；按入刹前巡航上限 1:1 跟随，并在落脚阈值干脆归零。
-                        braking_check = getattr(bridge, "is_braking_or_walking", None)
-                        still_braking = True
-                        if callable(braking_check):
-                            try:
-                                still_braking = bool(braking_check())
-                            except Exception:
-                                still_braking = True
+                        still_braking = sample.is_braking_or_walking
                         sub_walk_cmd = math.hypot(tgt_fwd, tgt_right) < 0.25
                         if still_braking or not sub_walk_cmd:
                             cap_f = max(abs(tgt_fwd) * 1.28, intent.peak_fwd_mps) if still_braking else abs(tgt_fwd) * 1.28
@@ -5537,13 +5538,7 @@ class BackendService:
                                 out_v_right *= sc_b
                                 spd = math.hypot(out_v_fwd, out_v_right)
                             decel.consumed_m += spd * dt_tail
-                        still_braking = True
-                        braking_check = getattr(bridge, "is_braking_or_walking", None)
-                        if callable(braking_check):
-                            try:
-                                still_braking = bool(braking_check())
-                            except Exception:
-                                still_braking = True
+                        still_braking = sample.is_braking_or_walking
                         # 达到落脚阈值（< 0.20 m/s）或 ARDY 已切回平静站立时立刻松杆归零（不再多等 60 ms 发 0.12 非零杆推滑行）。
                         if (in_braking_idle and not still_braking and spd < 0.22) or spd < _ARDY_VEL_DRIVE_BRAKE_CUTOFF_MPS:
                             out_v_fwd = 0.0
