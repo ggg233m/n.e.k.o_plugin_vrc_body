@@ -1,4 +1,4 @@
-"""Pure-NumPy CoreSkeleton27 FK and Root-Locked 6-point AnyaDance retargeting.
+"""CoreSkeleton27 FK and Root-Locked 6-point AnyaDance retargeting.
 
 Converts ARDY Core40 27-joint motion output (right-handed Y-up, +X left, +Z forward)
 into AnyaDance 6-tracker FrameStates (right-handed Y-up, +X right, -Z forward):
@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from . import ardy_native
 from .config import BodyProfile, SafetyConfig
 from .model import (
     CONTROLLER_IDS,
@@ -475,6 +476,35 @@ def assess_chunk_health(
     return True, None, metrics
 
 
+def chain_heights(
+    rotations: Any, root_y: list[float], first: int, last: int,
+) -> tuple[list[float], float]:
+    """从髋关节沿连续的脊柱或腿链求高度，同时识别没有腿部旋转的占位数据。"""
+    offsets = _CORE27_REL_OFFSETS[first:last+1]
+    if isinstance(rotations, np.ndarray):
+        result = ardy_native.chain_heights(rotations, root_y, first, offsets)
+        if result is not None:
+            return result
+
+    # 只传播旋转矩阵的第二行，求高度无需算另外两行。
+    chain = list(enumerate(offsets.tolist(), first))
+    heights = []
+    deviation = 0.0
+    for t, y in enumerate(root_y):
+        frame = rotations[t]
+        x, u, z = map(float, frame[0][1])
+        for j, (ox, oy, oz) in chain:
+            y += x * ox + u * oy + z * oz
+            m = frame[j]
+            deviation = max(deviation, abs(float(m[0][0]) - 1), abs(float(m[1][1]) - 1),
+                            abs(float(m[2][2]) - 1), abs(float(m[0][1])),
+                            abs(float(m[0][2])), abs(float(m[1][2])))
+            x, u, z = (x * float(m[0][i]) + u * float(m[1][i]) + z * float(m[2][i])
+                       for i in range(3))
+        heights.append(y)
+    return heights, deviation
+
+
 def fk_core27(
     local_rot_mats: np.ndarray,
     root_positions: np.ndarray,
@@ -848,6 +878,51 @@ class ArdyRetargeter:
             "left_foot": joints_27[_IDX_LEFT_FOOT],
             "right_foot": joints_27[_IDX_RIGHT_FOOT],
         }
+
+    def _project_devices(
+        self, global_rots: np.ndarray, posed_joints: np.ndarray,
+        transforms: np.ndarray, support: dict[str, np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """两条路径输出相同的六点位置、非头显四元数和原始头部旋转矩阵。"""
+        if DEVICE_IDS == ("hmd", "left_controller", "right_controller", "hip", "left_foot", "right_foot"):
+            batch = ardy_native.project_devices(
+                global_rots, posed_joints, transforms, support,
+                indices=tuple(_DEVICE_JOINT_INDEX[d] for d in DEVICE_IDS) + (_IDX_LEFT_ARM, _IDX_RIGHT_ARM),
+                offsets=(_LEFT_PALM_OFFSET, _RIGHT_PALM_OFFSET, *(self._fbt_mount_offsets[d] for d in DEVICE_IDS[3:])),
+                grip=(INDEX_TPOSE_LEFT_QUAT, INDEX_TPOSE_RIGHT_QUAT),
+                params=(self._scale, self.hand_reach_scale, self._hand_drop_y, self._head_lift_y),
+            )
+            if batch is not None:
+                return batch
+
+        rows = np.empty((len(transforms), len(DEVICE_IDS), 7), dtype=np.float64)
+        heads = np.empty((len(transforms), 3, 3), dtype=np.float64)
+        for t, transform in enumerate(transforms):
+            r_align = _r_align_matrix(float(transform[0]))
+            origin = transform[1:]
+            anchors = self._extract_device_anchors_single(posed_joints[t], global_rots[t])
+            for foot, offsets in support.items():
+                anchors[foot] = anchors[foot] + offsets[t]
+            for i, dev in enumerate(DEVICE_IDS):
+                r_delta = r_align @ global_rots[t, _DEVICE_JOINT_INDEX[dev]] @ _R_180_Y
+                pos = (r_align @ (anchors[dev] - origin)) * self._scale
+                if dev == "hmd":
+                    pos[1] += self._head_lift_y
+                    heads[t] = r_delta
+                    quat = IDENTITY_QUAT
+                else:
+                    if dev in CONTROLLER_IDS:
+                        pos[1] -= self._hand_drop_y
+                    elif dev in self._fbt_mount_offsets:
+                        pos += r_delta @ self._fbt_mount_offsets[dev]
+                    quat = rotmat_to_quat_xyzw(r_delta)
+                    if dev == "left_controller":
+                        quat = quat_multiply(quat, INDEX_TPOSE_LEFT_QUAT)
+                    elif dev == "right_controller":
+                        quat = quat_multiply(quat, INDEX_TPOSE_RIGHT_QUAT)
+                rows[t, i, :3] = pos
+                rows[t, i, 3:] = quat
+        return rows, heads
 
     def aligned_anchor(
         self, heading: float, origin: tuple[float, float], yaw: float, shift: tuple[float, float],
@@ -1251,7 +1326,10 @@ class ArdyRetargeter:
             idx_arr = np.arange(t_len, dtype=np.float64)
             end_taper = np.minimum(1.0, np.minimum(idx_arr, (t_len - 1.0) - idx_arr) / 2.0)
             smooth_walk_headings = lin_h + dev_smooth * end_taper
-        frames: list[FrameState] = []
+        # 先完成整段的航向、落脚和原点决策，数值映射只需跨一次原生边界。
+        transforms = np.empty((t_len, 4), dtype=np.float64)
+        root_offsets: list[tuple[float, float]] = []
+        relative_yaws: list[float] = []
         denom = float(max(1, t_len - 1))
         for t in range(t_len):
             u = smoothstep(t / denom)
@@ -1383,41 +1461,27 @@ class ArdyRetargeter:
                 float(root_positions[t, 2] - root_xz_origin[2]),
             ), dtype=np.float64)) * self._scale
 
-            anchors = self._extract_device_anchors_single(posed_joints[t], global_rots[t])
-            for foot, offsets in support.items():
-                anchors[foot] = anchors[foot] + offsets[t]
-            hip_play_pos = (r_align @ (anchors["hip"] - root_xz_origin)) * self._scale
-            hip_horiz_xz = (float(hip_play_pos[0]), float(hip_play_pos[2]))
-            # 缓归偏航期间同步保持颈部相对骨盆的限幅，避免头与躯干反向拧转。
-            hmd_preserve_yaw = preserve_relative_yaw or abs(body_rel_yaw_deg) > 1.0
+            transforms[t, 0] = align_theta
+            transforms[t, 1:] = root_xz_origin
+            root_offsets.append((float(root_play_pos[0]), float(root_play_pos[2])))
+            relative_yaws.append(body_rel_yaw_deg)
+
+        rows, heads = self._project_devices(global_rots, posed_joints, transforms, support)
+        frames: list[FrameState] = []
+        for t, body_rel_yaw_deg in enumerate(relative_yaws):
             devices: dict[str, DeviceState] = {}
-            for dev in DEVICE_IDS:
-                j_idx = _DEVICE_JOINT_INDEX[dev]
-                # Delta rotation in Root-Locked AnyaDance space (rest T-pose -> I).
-                r_delta = r_align @ global_rots[t, j_idx] @ _R_180_Y
-                pos = (r_align @ (anchors[dev] - root_xz_origin)) * self._scale
+            for i, dev in enumerate(DEVICE_IDS):
+                pos = rows[t, i, :3]
                 if dev == "hmd":
-                    pos = pos + np.asarray((0.0, self._head_lift_y, 0.0), dtype=np.float64)
+                    # Core27 的髋关节即根节点。头显限幅依赖关节位置，不能叠加腰部追踪器安装偏移。
                     pos, quat = self._stabilize_hmd(
-                        pos,
-                        r_delta,
-                        stabilize_mode,
+                        pos, heads[t], stabilize_mode,
                         body_rel_yaw_deg=body_rel_yaw_deg,
-                        preserve_relative_yaw=hmd_preserve_yaw,
-                        hip_horiz_xz=hip_horiz_xz,
+                        preserve_relative_yaw=preserve_relative_yaw or abs(body_rel_yaw_deg) > 1.0,
+                        hip_horiz_xz=root_offsets[t],
                     )
                 else:
-                    if dev in CONTROLLER_IDS and self._hand_drop_y != 0.0:
-                        pos = pos - np.asarray((0.0, self._hand_drop_y, 0.0), dtype=np.float64)
-                    elif dev in self._fbt_mount_offsets:
-                        pos = pos + (r_delta @ self._fbt_mount_offsets[dev])
-                    q_delta = rotmat_to_quat_xyzw(r_delta)
-                    if dev == "left_controller":
-                        quat = quat_multiply(q_delta, INDEX_TPOSE_LEFT_QUAT)
-                    elif dev == "right_controller":
-                        quat = quat_multiply(q_delta, INDEX_TPOSE_RIGHT_QUAT)
-                    else:
-                        quat = q_delta
+                    quat = tuple(rows[t, i, 3:].tolist())
                 devices[dev] = DeviceState(
                     position=self._clamp_position(pos),
                     rotation=quat,
@@ -1432,7 +1496,7 @@ class ArdyRetargeter:
                         name: ControllerState(finger_bends=dict(bends_template))
                         for name in CONTROLLER_IDS
                     },
-                    root_offset_xz=(float(root_play_pos[0]), float(root_play_pos[2])),
+                    root_offset_xz=root_offsets[t],
                 )
             )
         return frames

@@ -109,6 +109,22 @@ BackendService._step_ardy_vel_drive() ── 50Hz 根速度→VRChat 线性摇�
 - 静止起步时先等 ARDY 真正切入 `walking`（宽限 `3.50s`，覆盖首次 waypoints 编译/GPU 瞬时抖动；服务离线时 0 ms 切回开环 OSC），避免“人还没迈步、摇杆先走”的滑步；停步时保留减速尾迹（最多 `1.65s`，减速阶段前馈 `0.14s` 并在 `≤ 0.20 m/s` 松杆）；赶不上/超时由原有开环 OSC 交接或停止轴释放。
 - ARDY 行走/原地转身会调整调度器转身速度和预停提前量（`_prepare_ardy_standing_turn` 等）；运行时关闭 ARDY、急停、移动停止调用 `_clear_ardy_vel_drive_state(stop_osc=True/False)`，销毁摇杆意图并释放轴。
 
+### 3.3 可选 Rust 加速模块
+
+在仓库根目录使用稳定版 Rust 工具链构建。Windows 上使用与 Python 同架构的 MSVC 工具链。
+
+```powershell
+cargo build --locked --release --manifest-path native/ardy/Cargo.toml
+.\.venv\Scripts\python.exe -c "from backend.ardy_native import STATUS; print(STATUS)"
+.\.venv\Scripts\python.exe -m pytest -q tests/test_ardy_native.py
+```
+
+模块由 VRC Body 后端在导入时加载。Windows 构建产物位于 `native/ardy/target/release/vrc_ardy.dll`，二进制不入库。更新时先退出已加载 DLL 的 VRC Body 进程，再构建并启动后端。保持外部 `motion-service` 运行即可。启动前设置 `$env:VRC_ARDY_RUST="0"` 可关闭加速，删除该环境变量后恢复自动检测。
+
+- 桥内的 `/pcvr/step` 将 1 到 128 帧的 Core27 旋转矩阵直接解到连续的双精度数组。其他字段沿用原 JSON 解析器。旧格式、超长段和错误响应沿用完整 JSON 解析。独立 `ArdyHttpClient` 默认仍返回可序列化的列表。
+- 低头和抬脚检查使用骨骼链的垂直分量。完整骨架 FK 仍使用 NumPy。Rust 批量计算六点位置、设备旋转和头部矩阵。原生调用期间释放 GIL，数值异常或布局不兼容时回退到 Python 公式。
+- 两条路径共用动作质量阈值、重试、落脚、头显稳定和安全限幅。头显以髋关节为参考，计算时排除腰部追踪器安装偏移。播放线程、急停和移动授权逻辑不变。
+
 ## 四、启用、健康检查、关闭与回退
 
 ### 4.1 前置条件与健康检查
@@ -171,6 +187,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:2346/health -TimeoutSec 3
 | `enabled` / `state` | 是否启用；`disabled` / `offline` / `loading` / `active` / `stale` / `error`。 |
 | `drive_valid` | 当前播放段是否仍可提供根运动。末帧保持期间可同时出现 `state=active` 和 `drive_valid=false`。最终能否移动仍由控制器和安全检查决定。 |
 | `service_url` / `service_ready` / `text_encoder_mode` | 外部服务地址、最近一次 `/health` 的可用性、服务自报文本编码模式。 |
+| `rust_kernel` | 动作桥创建后显示模块加载状态。`ready` 已加载，`disabled` 手动关闭，`not_built` 缺少构建产物，`incompatible` 无法加载或接口版本不匹配。单段仍可独立回退。 |
 | `hmd_stabilize` / `stabilize_mode` | 是否启用 HMD 稳像；当前段的 `walking` / `turning` / `idle` / `expressive` 模式。 |
 | `active_prompt` / `explicit_prompt` | 当前播放段文本 / 仍有效的显式提示词（无则 `null`）。 |
 | `chunks_generated` / `chain_len` / `reanchor_count` | 已生成段数、当前自回归链长、累计重锚次数。 |

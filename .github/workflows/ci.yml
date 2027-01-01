@@ -56,5 +56,14 @@ jobs:
       - name: Run core test suite
         run: .venv\Scripts\python.exe -m pytest --tb=short
 
+      - name: Build optional ARDY Rust kernel
+        run: cargo build --locked --release --manifest-path native/ardy/Cargo.toml
+
+      - name: Check native ARDY against Python
+        run: |
+          .venv\Scripts\python.exe -c "from backend.ardy_native import STATUS; assert STATUS == 'ready', STATUS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .venv\Scripts\python.exe -m pytest --tb=short tests/test_ardy_native.py tests/test_ardy_retarget.py tests/test_ardy_quality.py tests/test_locomotion_integration.py
+
       - name: Smoke-check thin-shell export CLI
         run: .venv\Scripts\python.exe packaging/sync_shell.py --dest "$env:RUNNER_TEMP\neko_anyadance_body_shell"

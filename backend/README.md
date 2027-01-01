@@ -180,6 +180,11 @@ Bool、Int 和 Float 发送；`chatbox` 默认立即显示，使用 `--deferred`
 没有新帧、超时或未启用时回退 VMC**；切换按 `crossfade_ms` 做融合。默认 `enabled=false`，不改变
 原有 VMC 待机行为。
 
+可选的 Rust 加速模块在 VRC Body 后端进程内处理动作响应和六点映射。在仓库根目录运行
+`cargo build --locked --release --manifest-path native/ardy/Cargo.toml`，下次启动后端时自动加载。
+已创建动作桥时可在 `GET /ardy/status` 查看 `rust_kernel`。没有构建产物时自动使用 Python，
+也可在启动前设置 `VRC_ARDY_RUST=0` 强制使用 Python。外部 ARDY 推理服务无需改动。
+
 ```toml
 [ardy]
 enabled = false                         # 默认关闭；也可用 VRC_ARDY_ENABLED=1/true/yes/on 启用

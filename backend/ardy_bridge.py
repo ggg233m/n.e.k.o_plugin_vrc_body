@@ -26,11 +26,14 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import uuid
 
+import numpy as np
+
 try:
     import orjson as _orjson
 except ImportError:
     _orjson = None
 
+from . import ardy_native
 from .config import BodyProfile, SafetyConfig
 from .model import FrameState, neutral_frame
 from .motion import quat_slerp, smoothstep
@@ -42,7 +45,7 @@ from .ardy_footwork import (
 )
 from .ardy_retarget import (
     _NAVIGATION_SETTLE_MAX_RADIUS_M,
-    CORE27_NEUTRAL_JOINTS,
+    chain_heights,
     ArdyRetargeter,
     assess_chunk_health,
     repair_idle_wrists,
@@ -1838,26 +1841,6 @@ def _pose_peak_lateral_speed_mps(
     return peak
 
 
-_SPINE_OFFSETS: tuple[tuple[float, float, float], ...] = tuple(
-    (
-        float(CORE27_NEUTRAL_JOINTS[j, 0] - CORE27_NEUTRAL_JOINTS[j - 1, 0]),
-        float(CORE27_NEUTRAL_JOINTS[j, 1] - CORE27_NEUTRAL_JOINTS[j - 1, 1]),
-        float(CORE27_NEUTRAL_JOINTS[j, 2] - CORE27_NEUTRAL_JOINTS[j - 1, 2]),
-    )
-    for j in range(1, 7)
-)
-_RIGHT_LEG_CHAIN: tuple[tuple[int, tuple[float, float, float]], ...] = (
-    (19, (float(CORE27_NEUTRAL_JOINTS[19, 0]), float(CORE27_NEUTRAL_JOINTS[19, 1]), float(CORE27_NEUTRAL_JOINTS[19, 2]))),
-    (20, (float(CORE27_NEUTRAL_JOINTS[20, 0] - CORE27_NEUTRAL_JOINTS[19, 0]), float(CORE27_NEUTRAL_JOINTS[20, 1] - CORE27_NEUTRAL_JOINTS[19, 1]), float(CORE27_NEUTRAL_JOINTS[20, 2] - CORE27_NEUTRAL_JOINTS[19, 2]))),
-    (21, (float(CORE27_NEUTRAL_JOINTS[21, 0] - CORE27_NEUTRAL_JOINTS[20, 0]), float(CORE27_NEUTRAL_JOINTS[21, 1] - CORE27_NEUTRAL_JOINTS[20, 1]), float(CORE27_NEUTRAL_JOINTS[21, 2] - CORE27_NEUTRAL_JOINTS[20, 2]))),
-)
-_LEFT_LEG_CHAIN: tuple[tuple[int, tuple[float, float, float]], ...] = (
-    (23, (float(CORE27_NEUTRAL_JOINTS[23, 0]), float(CORE27_NEUTRAL_JOINTS[23, 1]), float(CORE27_NEUTRAL_JOINTS[23, 2]))),
-    (24, (float(CORE27_NEUTRAL_JOINTS[24, 0] - CORE27_NEUTRAL_JOINTS[23, 0]), float(CORE27_NEUTRAL_JOINTS[24, 1] - CORE27_NEUTRAL_JOINTS[23, 1]), float(CORE27_NEUTRAL_JOINTS[24, 2] - CORE27_NEUTRAL_JOINTS[23, 2]))),
-    (25, (float(CORE27_NEUTRAL_JOINTS[25, 0] - CORE27_NEUTRAL_JOINTS[24, 0]), float(CORE27_NEUTRAL_JOINTS[25, 1] - CORE27_NEUTRAL_JOINTS[24, 1]), float(CORE27_NEUTRAL_JOINTS[25, 2] - CORE27_NEUTRAL_JOINTS[24, 2]))),
-)
-
-
 def _pose_turn_quality_metrics(
     pose_dict: Mapping[str, Any],
     *,
@@ -1903,45 +1886,16 @@ def _pose_turn_quality_metrics(
     foot_lift_m: float | None = None
     roots = pose_dict.get("root_positions")
     rots = pose_dict.get("local_rot_mats")
-    if isinstance(roots, (list, tuple)) and isinstance(rots, (list, tuple)):
+    if isinstance(roots, (list, tuple)) and isinstance(rots, (list, tuple, np.ndarray)):
         n = min(len(roots), len(rots))
         if n >= 6:
             try:
-                has_leg_rot = False
-                ly_vals: list[float] = []
-                ry_vals: list[float] = []
-                for t in range(n):
-                    rt = rots[t]
-                    if len(rt) < 26:
-                        has_leg_rot = False
-                        break
-                    r0 = [[float(rt[0][i][k]) for k in range(3)] for i in range(3)]
-                    y0 = float(roots[t][1])
-                    for chain, out_ys in ((_RIGHT_LEG_CHAIN, ry_vals), (_LEFT_LEG_CHAIN, ly_vals)):
-                        r = r0
-                        py = y0
-                        for j, (ox, oy, oz) in chain:
-                            py += r[1][0] * ox + r[1][1] * oy + r[1][2] * oz
-                            rj = rt[j]
-                            if not has_leg_rot and (
-                                abs(float(rj[0][0]) - 1.0) > 1e-4
-                                or abs(float(rj[1][1]) - 1.0) > 1e-4
-                                or abs(float(rj[2][2]) - 1.0) > 1e-4
-                                or abs(float(rj[0][1])) > 1e-4
-                                or abs(float(rj[0][2])) > 1e-4
-                                or abs(float(rj[1][2])) > 1e-4
-                            ):
-                                has_leg_rot = True
-                            r = [
-                                [
-                                    r[i][0] * float(rj[0][k]) + r[i][1] * float(rj[1][k]) + r[i][2] * float(rj[2][k])
-                                    for k in range(3)
-                                ]
-                                for i in range(3)
-                            ]
-                        out_ys.append(py)
-                if has_leg_rot and ly_vals and ry_vals:
-                    foot_lift_m = max(max(ly_vals) - min(ly_vals), max(ry_vals) - min(ry_vals)) * max(0.3, float(stride_scale))
+                root_y = [float(roots[t][1]) for t in range(n)]
+                right, r_delta = chain_heights(rots, root_y, 19, 21)
+                left, l_delta = chain_heights(rots, root_y, 23, 25)
+                if max(l_delta, r_delta) > 1e-4:
+                    lift = max(max(left) - min(left), max(right) - min(right))
+                    foot_lift_m = lift * max(0.3, float(stride_scale))
             except (TypeError, ValueError, IndexError):
                 foot_lift_m = None
     return peak_dps, max_recoil_deg, foot_lift_m
@@ -1957,24 +1911,7 @@ def _pose_min_head_y_ratio(pose_dict: Mapping[str, Any]) -> float | None:
         n = min(len(roots), len(rots))
         if n < 2:
             return None
-        head_ys: list[float] = []
-        for t in range(n):
-            rt = rots[t]
-            if len(rt) < 7:
-                return None
-            r = [[float(rt[0][i][k]) for k in range(3)] for i in range(3)]
-            py = float(roots[t][1])
-            for j, (ox, oy, oz) in enumerate(_SPINE_OFFSETS, start=1):
-                py += r[1][0] * ox + r[1][1] * oy + r[1][2] * oz
-                rj = rt[j]
-                r = [
-                    [
-                        r[i][0] * float(rj[0][k]) + r[i][1] * float(rj[1][k]) + r[i][2] * float(rj[2][k])
-                        for k in range(3)
-                    ]
-                    for i in range(3)
-                ]
-            head_ys.append(py)
+        head_ys, _ = chain_heights(rots, [float(roots[t][1]) for t in range(n)], 1, 6)
         if head_ys[0] <= 1.05:
             return None
         return min(head_ys) / max(head_ys[0], 1.55)
@@ -2002,9 +1939,10 @@ def _pose_min_root_y_ratio(pose_dict: Mapping[str, Any]) -> float | None:
 class ArdyHttpClient:
     """Minimal loopback HTTP JSON client for motion-service /health and /pcvr/*."""
 
-    def __init__(self, base_url: str, *, timeout_s: float = 3.0) -> None:
+    def __init__(self, base_url: str, *, timeout_s: float = 3.0, array_pose: bool = False) -> None:
         self.base_url = str(base_url).rstrip("/")
         self.timeout_s = max(0.3, float(timeout_s))
+        self._array_pose = array_pose
 
     def _request(self, method: str, path: str, payload: Mapping[str, Any] | None = None, *, timeout_s: float | None = None) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
@@ -2024,10 +1962,9 @@ class ArdyHttpClient:
             raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
         except (URLError, OSError, TimeoutError) as exc:
             raise ConnectionError(f"motion-service unreachable: {exc}") from exc
-        if _orjson is not None:
-            parsed = _orjson.loads(raw)
-        else:
-            parsed = json.loads(raw.decode("utf-8"))
+        # 仅桥内消费的动作响应允许数组；独立 HTTP 客户端仍返回可直接序列化的 JSON 对象。
+        loads = _orjson.loads if _orjson is not None else json.loads
+        parsed = ardy_native.decode_step(raw, loads) if self._array_pose and path == "/pcvr/step" else loads(raw)
         if not isinstance(parsed, dict):
             raise RuntimeError("invalid motion-service response")
         return parsed
@@ -2060,7 +1997,9 @@ class ArdyMotionBridge:
     ) -> None:
         self.settings = settings
         self.retargeter = ArdyRetargeter(profile, safety, hmd_stabilize=settings.hmd_stabilize)
-        self.client = client if client is not None else ArdyHttpClient(settings.service_url, timeout_s=settings.timeout_s)
+        self.client = client if client is not None else ArdyHttpClient(
+            settings.service_url, timeout_s=settings.timeout_s, array_pose=True,
+        )
         self._context_provider = context_provider
         self._path_limit = path_limit
         self._world_scale_provider = world_scale_provider
@@ -3370,6 +3309,7 @@ class ArdyMotionBridge:
                 "state": self._state if self._enabled else "disabled",
                 "service_url": self.settings.service_url,
                 "service_ready": self._service_ready,
+                "rust_kernel": ardy_native.STATUS,
                 "drive_valid": bool(self._enabled and self._state == "active" and cur is not None
                                     and cur.started_at is not None and self._hard_stop_brake is None
                                     and self._timeline_locked(now).valid),
