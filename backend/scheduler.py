@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import copy
+import gc
 import itertools
 import math
 import queue
@@ -36,6 +37,7 @@ from .motion import (
     smoothstep,
 )
 from .protocol import encode_frame, encode_head_frame, validate_frame
+from .stage_profile import StageProfiler
 from .expression_motion import (
     EXPRESSION_GESTURES,
     ExpressionOverlay,
@@ -115,6 +117,68 @@ class SequenceSegment:
     duration_s: float
     sampler: Callable[[float], FrameState]
     end_frame: FrameState
+
+
+class _SchedulerTiming:
+    """仅观察调度时序。跳过槽位时记录上拍工作和两次调度之间的回收，不推断因果。"""
+
+    def __init__(self) -> None:
+        self.stages = StageProfiler(capacity=240)
+        self.thread_id: int | None = None
+        self.gc_start: float | None = None
+        self.gc_count = self.gc_on_thread = 0
+        self.gc_total_ms = self.gc_max_ms = 0.
+        self.prev_gc_count = 0
+        self.prev_gc_ms = 0.
+        self.work_ms = self.slowest_ms = 0.
+        self.slowest = ""
+        self.last_skip: dict[str, Any] | None = None
+
+    def on_gc(self, phase: str, info: dict[str, int]) -> None:
+        # 回收可能发生在任意线程、甚至在统计锁内，回调不取锁也不调用 profiler。
+        if phase == "start":
+            self.gc_start = time.perf_counter()
+        elif phase == "stop" and self.gc_start is not None:
+            ms = (time.perf_counter() - self.gc_start) * 1000.
+            self.gc_start = None
+            self.gc_count += 1
+            self.gc_on_thread += int(threading.get_ident() == self.thread_id)
+            self.gc_total_ms += ms
+            self.gc_max_ms = max(self.gc_max_ms, ms)
+
+    def begin(self, late_ms: float, skipped: int) -> None:
+        self.started = self.mark = time.perf_counter()
+        count, total = self.gc_count, self.gc_total_ms
+        if skipped:
+            self.last_skip = {
+                "slots": skipped, "lateness_ms": round(late_ms, 3),
+                "previous_work_ms": round(self.work_ms, 3),
+                "slowest_stage": self.slowest, "slowest_ms": round(self.slowest_ms, 3),
+                "gc_count": count - self.prev_gc_count, "gc_ms": round(total - self.prev_gc_ms, 3),
+            }
+        self.prev_gc_count, self.prev_gc_ms = count, total
+        self.slowest, self.slowest_ms = "", 0.
+        self.stages.record("lateness", late_ms)
+
+    def stage(self, name: str) -> None:
+        end = time.perf_counter()
+        ms = (end - self.mark) * 1000.
+        if ms > self.slowest_ms:
+            self.slowest, self.slowest_ms = name, ms
+        self.stages.record(name, ms)
+        self.mark = end
+
+    def finish(self) -> None:
+        self.work_ms = (time.perf_counter() - self.started) * 1000.
+        self.stages.record("work", self.work_ms)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "timing_ms": self.stages.window_ms(),
+            "gc": {"count": self.gc_count, "scheduler_count": self.gc_on_thread,
+                   "total_ms": round(self.gc_total_ms, 3), "max_ms": round(self.gc_max_ms, 3)},
+            "last_skip": self.last_skip,
+        }
 
 
 def advance_deadline(deadline: float, now: float, period: float) -> tuple[float, int]:
@@ -200,6 +264,7 @@ class BodyScheduler:
         self._last_input_release_latency_ms = 0.0
         self._max_input_release_latency_ms = 0.0
         self._snapshot_lock = threading.Lock()
+        self._timing = _SchedulerTiming()
         self._snapshot: Dict[str, Any] = self._initial_snapshot()
         # 快照构建会深拷贝感知、行为与状态。供 UI/LLM 消费者使用，但不应置于 60Hz 控制路径上，因此以受限的 10Hz 发布。
         self._snapshot_interval_s = 0.1
@@ -311,7 +376,8 @@ class BodyScheduler:
                 "last_decision": None,
                 "policy_version": 1,
             },
-            "metrics": {"actual_hz": 0.0, "skipped_frames": 0, "last_lateness_ms": 0.0, "max_lateness_ms": 0.0},
+            "metrics": {"actual_hz": 0.0, "skipped_frames": 0, "last_lateness_ms": 0.0,
+                        "max_lateness_ms": 0.0, **self._timing.snapshot()},
             "last_error": None,
             "error_count": 0,
             "concurrent_sender_detection": "unsupported",
@@ -527,6 +593,9 @@ class BodyScheduler:
     def _run(self) -> None:
         period = 1.0 / self.config.rate_hz
         deadline = self._clock()
+        timing = self._timing
+        timing.thread_id = threading.get_ident()
+        gc.callbacks.append(timing.on_gc)
         try:
             if self._transport is None:
                 self._transport = UdpTransport()
@@ -541,17 +610,23 @@ class BodyScheduler:
                 next_deadline, skipped = advance_deadline(deadline, now, period)
                 deadline = next_deadline
                 self._skipped_frames += skipped
-
+                timing.begin(lateness_ms, skipped)
                 try:
                     self._process_one_command(now)
+                    timing.stage("command")
                     self._sample_active_motion(now)
+                    timing.stage("motion")
                     self._sample_idle_relay()
+                    timing.stage("relay")
                     self._sample_expression_motion(now)
                     self._apply_controller_input_overlay(now)
+                    timing.stage("expression")
                     self._advance_yaw(now)
                     self._apply_play_space_yaw()
+                    timing.stage("yaw")
                     if self._enabled:
                         self._send_current_frame(now)
+                        timing.stage("send")
                         if self._disable_frames_remaining > 0:
                             self._disable_frames_remaining -= 1
                             if self._disable_frames_remaining == 0:
@@ -565,11 +640,19 @@ class BodyScheduler:
                         # 保留最后收到的一帧，别的发送端（AnyaDance UI、探针脚本）
                         # 插一帧中立姿态就会让朝向固定偏掉，直到下次转向才恢复。
                         self._send_head_frame(now)
+                        timing.stage("send")
+                    previous_snapshot = self._last_snapshot_at
                     self._publish_snapshot_if_due(now)
+                    if self._last_snapshot_at != previous_snapshot:
+                        timing.stage("snapshot")
                 except Exception as exc:  # scheduler must fail safe instead of dying
                     self._enter_fault(exc)
                     self._publish_snapshot()
+                finally:
+                    timing.finish()
         finally:
+            if timing.on_gc in gc.callbacks:
+                gc.callbacks.remove(timing.on_gc)
             self._shutdown_output(period)
 
     def _process_one_command(self, now: float) -> None:
@@ -1986,6 +2069,7 @@ class BodyScheduler:
                 "skipped_frames": self._skipped_frames,
                 "last_lateness_ms": round(self._last_lateness_ms, 3),
                 "max_lateness_ms": round(self._max_lateness_ms, 3),
+                **self._timing.snapshot(),
             },
             "last_error": self._last_error,
             "error_count": self._error_count,

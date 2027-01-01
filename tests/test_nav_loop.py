@@ -391,6 +391,67 @@ class BowCandidateTest(unittest.TestCase):
             self.assertIn(0, lc._bow_candidates(63, lc._nodes[63]))
 
 
+class PositionCandidateTest(unittest.TestCase):
+    @staticmethod
+    def reference(lc, b):
+        """按原逐帧算法对照，尤其保留半径、角度临界值和距离相同时的编号顺序。"""
+        cfg = lc.cfg
+        nb = lc._nodes[b]
+        fb = nb.R[:2, 0] / max(1e-9, float(np.hypot(*nb.R[:2, 0])))
+        found = []
+        for a in lc._order[:-1]:
+            na = lc._nodes[a]
+            path = nb.dist_m - na.dist_m
+            if path < cfg.min_path_m or na.feat is None or len(na.feat.des3d) < cfg.min_inliers:
+                continue
+            gap = float(np.linalg.norm((lc._x[b] - lc._x[a])[:2]))
+            if gap * cfg.world_scale > lc._drift_radius(path) + cfg.max_offset_m * cfg.world_scale:
+                continue
+            fa = na.R[:2, 0] / max(1e-9, float(np.hypot(*na.R[:2, 0])))
+            if math.degrees(math.acos(float(np.clip(fa @ fb, -1., 1.)))) <= cfg.max_view_deg:
+                found.append((gap, a))
+        return [a for _, a in sorted(found)[:cfg.max_candidates]]
+
+    def test_batch_matches_scalar_after_pose_updates(self):
+        rng = np.random.default_rng(2301)
+        f = feat()
+        short = feat()
+        short.des3d = short.des3d[:12]
+        for dim in (2, 3):
+            lc = LoopCloser(LoopConfig(enable_z=dim == 3, bow_candidates=0))
+            for i in range(512):
+                k = 2 * i
+                lc._order.append(k)
+                xy = rng.uniform(-12., 12., size=dim)
+                lc._x[k] = xy
+                lc._nodes[k] = nav_loop._Node(yaw_R(rng.uniform(-180., 180.)), xy[:2], .25*i,
+                                              None if i % 13 == 0 else short if i % 17 == 0 else f)
+            for limit in (0, 1, 4, 40, 600):
+                lc.cfg.max_candidates = limit
+                lc._x[k] = rng.uniform(-4., 4., size=dim)
+                self.assertEqual(lc._candidates(k), self.reference(lc, k))
+
+    def test_boundary_ties_and_bow_merge(self):
+        lc = LoopCloser(LoopConfig(world_scale=1., search_base_m=1., search_frac=0.,
+                                   max_offset_m=0., max_candidates=3, bow_candidates=0))
+        f = feat()
+        for k, (gap, yaw) in enumerate([(0., 180.)] * 64 + [
+            (1., 60.), (1., -60.), (1., 0.), (1., 0.), (np.nextafter(1., 2.), 0.),
+            (.8, 60.00000000001), (0., 0.),
+        ]):
+            lc._order.append(k)
+            lc._x[k] = np.array([gap, 0.])
+            lc._nodes[k] = nav_loop._Node(yaw_R(yaw), lc._x[k], 0., f)
+        lc._nodes[k].dist_m = lc.cfg.min_path_m
+        expected = self.reference(lc, k)
+        self.assertEqual(expected, [64, 65, 66])
+        lc._bow_ready = True
+        with mock.patch.object(lc, "_bow_candidates", return_value=[65, 0, 67]):
+            self.assertEqual(lc._candidates(k), expected + [0, 67])
+            lc.cfg.max_candidates = 0
+            self.assertEqual(lc._candidates(k), [65, 0, 67])
+
+
 class SearchRadiusTest(unittest.TestCase):
     """回环搜索半径的硬上限必须跟得上长录制的漂移。
 

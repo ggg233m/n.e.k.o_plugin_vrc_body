@@ -827,20 +827,42 @@ class LoopCloser:
             return d[:2]
         return np.array([d[0], d[1], float(a.dr_z) - float(b.dr_z)])
 
-    def _candidates(self, b: int) -> list[int]:
+    def _position_candidates(self, b: int, nb: _Node) -> list[int]:
+        """先批量排除明显不合格的历史帧，再按距离复核原判据。"""
         c, s = self.cfg, self.cfg.world_scale
-        nb = self._nodes[b]
-        if nb.feat is None or not len(nb.feat.des):
+        if c.max_candidates == 0:
             return []
-        fb = nb.R[:2, 0] / max(1e-9, float(np.hypot(*nb.R[:2, 0])))
-        out = []
+        ids = []
         for a in self._order[:-1]:
             na = self._nodes[a]
-            path = nb.dist_m - na.dist_m
-            if path < c.min_path_m or na.feat is None or len(na.feat.des3d) < c.min_inliers:
+            if na.feat is None or len(na.feat.des3d) < c.min_inliers or nb.dist_m - na.dist_m < c.min_path_m:
                 continue
-            # ⚠️ 不能用 `np.hypot(*v)`：三维时它只接受 2 个参数会 TypeError。
-            # 这里只关心**水平**候选半径（DR 漂移是水平量），所以显式取前两维。
+            ids.append(a)
+        if not ids:
+            return []
+
+        # 回环优化会改写历史位置，每次取最新坐标。高度参与图优化时仍只比较水平距离。
+        xy = np.asarray([self._x[a] for a in ids])[:, :2]
+        gaps = np.linalg.norm(xy - self._x[b][:2], axis=1)
+        fb = nb.R[:2, 0] / max(1e-9, float(np.hypot(*nb.R[:2, 0])))
+        # 仅用于粗筛。浮点边界留余量，最终仍按原来的标量计算和 (距离, 编号) 排序。
+        eps = 1e-10
+        keep = gaps * s <= c.search_max_m + c.max_offset_m * s + eps
+        if len(ids) > 32 and 0. <= c.max_view_deg < 180.:
+            # 反向经过旧路线时可能连续数千帧朝向不符，避免逐帧调用 NumPy。
+            forward = np.asarray([self._nodes[a].R for a in ids])[:, :2, 0]
+            norms = np.maximum(1e-9, np.hypot(forward[:, 0], forward[:, 1]))
+            dots = (forward[:, 0] * fb[0] + forward[:, 1] * fb[1]) / norms
+            keep &= dots >= math.cos(math.radians(c.max_view_deg)) - eps
+        indices = np.flatnonzero(keep)
+        out = []
+        for i in indices[np.argsort(gaps[indices])]:
+            # 同距离的帧必须全部复核，不能依赖 argsort 对并列元素的次序。
+            if 0 < c.max_candidates <= len(out) and gaps[i] > out[-1][0] + eps:
+                break
+            a = ids[i]
+            na = self._nodes[a]
+            path = nb.dist_m - na.dist_m
             gap = float(np.linalg.norm((self._x[b] - self._x[a])[:2]))
             if gap * s > self._drift_radius(path) + c.max_offset_m * s:
                 continue
@@ -848,7 +870,13 @@ class LoopCloser:
             if math.degrees(math.acos(float(np.clip(fa @ fb, -1.0, 1.0)))) > c.max_view_deg:
                 continue
             out.append((gap, a))
-        res = [a for _g, a in sorted(out)[:c.max_candidates]]
+        return [a for _g, a in sorted(out)[:c.max_candidates]]
+
+    def _candidates(self, b: int) -> list[int]:
+        nb = self._nodes[b]
+        if nb.feat is None or not len(nb.feat.des):
+            return []
+        res = self._position_candidates(b, nb)
         if self._bow_ready:
             res += self._bow_candidates(b, nb)
         seen: set[int] = set()

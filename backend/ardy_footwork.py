@@ -54,14 +54,14 @@ def sole_height(frame: FrameState, name: str, model: ArdyRetargeter) -> float:
     return min(_point(frame.devices[name], p)[1] for p in model.sole_offsets[name])
 
 
-def sole_flat(frame: FrameState, model: ArdyRetargeter) -> bool:
+def sole_flat(frame: FrameState, model: ArdyRetargeter, *, max_height: float = .055) -> bool:
     """静止的翘脚不能当作已站稳。允许小幅踮脚及两脚不同的外展角。"""
     scale = model.profile.height_m / 1.50
     for key in _FEET:
         foot = frame.devices[key]
         heel, toe = model.sole_offsets[key]
         heel_y, toe_y = _point(foot, heel)[1], _point(foot, toe)[1]
-        if abs(heel_y - toe_y) > .035 * scale or min(heel_y, toe_y) > .055 * scale:
+        if abs(heel_y - toe_y) > .035 * scale or min(heel_y, toe_y) > max_height * scale:
             return False
     return True
 
@@ -92,23 +92,33 @@ class InPlaceStop:
     support: _Landing
     swing: _Landing
     hip_shift: tuple[float, float]
+    step_s: float = _STEP_S
+    # 硬停时不再跟随下一步抬髋。若制动起点已经腾空，随脚底共同回落。
+    hip_limit: tuple[float, float] | None = None
 
     @property
     def duration_s(self) -> float:
-        return _STEP_S * (2 if self.support.lift > 0. else 1)
+        return self.step_s * (2 if self.support.lift > 0. else 1)
 
     def place_feet(self, frame: FrameState, elapsed: float) -> None:
         # 第一只脚落地后才允许原支撑脚离地。普通短步只做第一拍。
-        first = smoothstep(elapsed / _STEP_S)
-        second = smoothstep((elapsed - _STEP_S) / _STEP_S)
+        first = smoothstep(elapsed / self.step_s)
+        second = smoothstep((elapsed - self.step_s) / self.step_s)
         self.support.apply(frame, second, first)
         self.swing.apply(frame, first, first)
 
     def apply(self, frame: FrameState, elapsed: float) -> None:
         self.place_feet(frame, elapsed)
-        first = smoothstep(elapsed / _STEP_S)
+        first = smoothstep(elapsed / self.step_s)
         dx, dz = self.hip_shift
         _shift(frame.devices["hip"], dx * first, dz * first)
+        if self.hip_limit is not None:
+            start_y, drop = self.hip_limit
+            dy = min(0., start_y - drop * first - frame.devices["hip"].position[1])
+            for name, dev in frame.devices.items():
+                if name not in _FEET:
+                    x, y, z = dev.position
+                    dev.position = x, max(0., y + dy), z
 
     def finish_landing(self, frame: FrameState, elapsed: float) -> None:
         """推理提前返回时，先完成两脚交替落地，再把下肢交回站姿。"""
@@ -124,6 +134,25 @@ class InPlaceStop:
             dev, dst = frame.devices[name], goal.devices[name]
             dev.position = vec_lerp(dev.position, dst.position, alpha)
             dev.rotation = quat_slerp(dev.rotation, dst.rotation, alpha)
+
+
+def plan_quick_landing(frame: FrameState, model: ArdyRetargeter) -> InPlaceStop | None:
+    """硬停或断供时只滚平落脚，不迈第二步。以画面中的脚跟或脚尖为支点。"""
+    feet = []
+    for name in _FEET:
+        foot = frame.devices[name]
+        pivot = min(model.sole_offsets[name], key=lambda p: _point(foot, p)[1])
+        start = _point(foot, pivot)
+        flat = _yaw_rotation(quat_yaw_rad(foot.rotation))
+        feet.append(_Landing(name, pivot, start, (start[0], 0., start[2]), foot.rotation, flat, 0.))
+    feet.sort(key=lambda p: p.start[1])
+    scale = model.profile.height_m / 1.50
+    low = feet[0].start[1]
+    if low < -.08 * scale:
+        # 外部片段的地板原点可能不同，不能强制抬到校准平面。
+        return None
+    drop = min(.08 * scale, max(0., low - .01 * scale))
+    return InPlaceStop(*feet, (0., 0.), step_s=.18, hip_limit=(frame.devices["hip"].position[1], drop))
 
 
 def plan_in_place_stop(

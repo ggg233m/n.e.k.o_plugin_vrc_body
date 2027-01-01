@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import gc
 import json
 import math
 from pathlib import Path
@@ -69,6 +71,28 @@ def wait_until(predicate, timeout: float = 2.0) -> None:
     raise AssertionError("condition was not reached before timeout")
 
 
+class FrameCopyTests(unittest.TestCase):
+    def test_clone_keeps_metadata_and_isolates_mutable_state(self):
+        src = neutral_frame()
+        src.in_place = True
+        src.yaw_handoff_rad = .7
+        src.root_offset_xz = (.12, -.08)
+        hand = src.controllers["left_controller"]
+        hand.grip_click = True
+        hand.trigger_value = .6
+        hand.finger_bends["index"] = .87
+        expected = copy.deepcopy(src)
+        out = src.clone()
+        self.assertEqual(vars(out), vars(expected))
+        out.devices["hip"].position = (0., 1., 0.)
+        out.devices["hmd"].valid = False
+        out.controllers["left_controller"].grip_click = False
+        out.controllers["left_controller"].finger_bends.clear()
+        self.assertEqual(vars(src), vars(expected))
+        self.assertIsNot(src.devices, out.devices)
+        self.assertIsNot(src.controllers, out.controllers)
+
+
 class SchedulerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.transport = FakeTransport()
@@ -88,6 +112,37 @@ class SchedulerTests(unittest.TestCase):
         deadline, skipped = advance_deadline(10.0, 10.025, 0.01)
         self.assertAlmostEqual(deadline, 10.03)
         self.assertEqual(skipped, 2)
+
+    def test_timing_reports_skips_and_unregisters_gc_observer(self):
+        self.scheduler.shutdown()
+        callbacks = list(gc.callbacks)
+        tick = [0.]
+        source = FakeIdleFrameSource()
+
+        def relay():
+            if tick[0] == 0.:
+                gc.collect(0)
+                # 模拟一次 25 ms 的工作，下一拍必须直接跳过两个过期槽位。
+                tick[0] = .0251
+            else:
+                sched._stop_event.set()
+            return source.frame.clone()
+
+        source.latest_frame = relay
+        sched = BodyScheduler(BodyConfig(rate_hz=120), transport=FakeTransport(),
+                              idle_frame_source=source, clock=lambda: tick[0], sleeper=lambda _: None)
+        sched._enabled = True
+        sched._state = "idle"
+        sched._run()
+        self.assertEqual(gc.callbacks, callbacks)
+        metrics = sched.snapshot()["metrics"]
+        self.assertEqual(metrics["skipped_frames"], 2)
+        self.assertEqual(metrics["last_skip"]["slots"], 2)
+        self.assertGreaterEqual(metrics["gc"]["scheduler_count"], 1)
+        self.assertGreaterEqual(metrics["last_skip"]["gc_count"], 1)
+        self.assertGreater(metrics["timing_ms"]["lateness"]["max"], 16.)
+        for key in ("relay", "expression", "yaw", "send", "snapshot", "work"):
+            self.assertGreaterEqual(metrics["timing_ms"][key]["max"], metrics["timing_ms"][key]["p95"])
 
     def test_disabled_rejects_motion(self) -> None:
         result = self.scheduler.submit("arm_pose", {

@@ -38,6 +38,13 @@ class StageProfilerTests(unittest.TestCase):
         profiler.reset()
         self.assertEqual(profiler.snapshot(), {})
 
+    def test_window_reports_nearest_rank_and_forgets_expired_peak(self):
+        profiler = StageProfiler(capacity=20)
+        profiler.record("work", 999.)
+        for i in range(1, 21):
+            profiler.record("work", i)
+        self.assertEqual(profiler.window_ms(), {"work": {"p95": 19., "max": 20.}})
+
 
 if __name__ == "__main__":
     unittest.main()

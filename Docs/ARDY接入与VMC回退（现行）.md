@@ -27,8 +27,8 @@
 | `timeout_s` | `3.0` | `0.3`–`30.0` 秒 | `/pcvr/step` 等请求超时；`/health` 另有较短上限。 |
 | `hmd_stabilize` | `true` | 布尔 | 启用分层 HMD 稳像包络；`false` 时不施加该层限幅。 |
 | `crossfade_ms` | `300` | `0`–`2000` 毫秒 | `CompositeIdleSource` 在 ARDY↔VMC 及模式源切换时的帧融合时长。 |
-| `prefetch_lead_s` | `0.90` | `0.1`–`1.8` 秒 | 当前分段播放剩余多久时触发下一段预取。 |
-| `stale_after_s` | `1.50` | `0.2`–`10.0` 秒 | 播完后可保留末帧姿态的时间。到期后判 `stale` 并让 Composite 回退。保留期间根速度为零。 |
+| `prefetch_lead_s` | `0.90` | `0.1`–`1.8` 秒 | 常规预取的基础提前量。追路径、原地转身和到站收尾有独立窗口，实际值见 `prefetch_s`。 |
+| `stale_after_s` | `1.50` | `0.2`–`10.0` 秒 | 播完后可收脚和保持姿态的时间。到期后判 `stale` 并让 Composite 回退。保留期间根速度为零。 |
 | `default_prompt` | `A person stands calmly.` | 非空字符串，长度不超过 320 字符，禁止 NUL | 无移动/转向且无显式动作提示时的默认待机文本。 |
 | `living_idle` | `true` | 布尔 | 待机时是否周期性轮换活人待机提示词（Living Idle 律动）；运行中也可经 `POST /ardy/mode` 的 `living_idle` 字段切换（`ardy_set_living_idle`）。关闭时不轮换，待机沿用 `compile_motion_directive` 给出的 `default_prompt`。 |
 | `living_idle_interval_s` | `5.5` | `3.0`–`120.0` 秒 | 活人待机提示词的平均切换间隔（桥内部按该值上下浮动）。 |
@@ -83,6 +83,10 @@ BackendService._step_ardy_vel_drive() ── 50Hz 根速度→VRChat 线性摇�
 - **`CompositeIdleSource`**：严格主备关系。只要 `primary.latest_frame()` 有值就标 `ardy` 并返回；返回 `None` 才读 `fallback.latest_frame()`；源从 ardy 切到 vmc（或反向）时，用 `crossfade_ms` 在两端帧之间平滑过渡，并处理 ARDY 的 `yaw_handoff_rad`。
 - **帧率/所有权**：ARDY 只提供 `idle_frame_source` 的六点姿态，不直接发送 UDP。真实 `BodyScheduler` 仍以自己的发送节拍输出，并对活动显式动作（精确姿态、VMD、序列、抓取、急停等）保持原有优先级；ARDY 不覆盖正在执行的显式动作。
 - **偏航原子过户**（`backend/scheduler.py::_sample_idle_relay`）：ARDY 帧携带 `yaw_handoff_rad` 时，调度器把同一角度加到 `_yaw_rad` 与 `_yaw_target_rad`；这样帧内 `align_theta` 与 playspace 朝向等量对冲，SteamVR 最终朝向不会双倍旋转。这是 ARDY 表演/待机/行走切换时避免“转盘回正/躺卧”的关键约束。
+
+行走遇障急停或切入原地转身时，桥接层从最近输出的姿态估算脚跟与脚尖的支点，在 180 ms 内原地落脚并限制骨盆上抬。连续多帧双脚接触且高差稳定时保留台阶站姿。软停仍可分两拍收拢双脚。
+
+普通行走或转身播完仍未接上续段时，悬空的脚会原地落下。迟到的续段从实际输出姿态淡入。收脚不延长移动授权，也不延长 `stale_after_s`。显式表演和带位移的表演不使用这套断供落脚逻辑。
 
 ### 3.1 生成指令由什么决定
 
@@ -172,10 +176,24 @@ Invoke-RestMethod -Uri http://127.0.0.1:2346/health -TimeoutSec 3
 | `chunks_generated` / `chain_len` / `reanchor_count` | 已生成段数、当前自回归链长、累计重锚次数。 |
 | `rejected_chunks` / `last_reject_reason` | 看门狗拒收段数及最近原因。 |
 | `last_generation_ms` / `buffer_remaining_s` | 最近段生成耗时（ms）/ 当前剩余缓冲秒数。 |
+| `supply_p95_ms` / `prefetch_s` | 行走、转身、表演和待机各自最近 32 次成功续段的 P95 耗时（毫秒），以及当前段的基础预取窗口（秒）。从请求发出计到续段可用，包含重抽与重定向，排除首段和重置。临近转身结束和目标到达时，生产线程还会按导航状态调整窗口。 |
 | `last_error` | 最近一次桥/HTTP/返回格式错误。 |
 | `vel_drive`（仅 `ardy_status()` 顶层） | `enabled`、`active`、`intent_active`、`awaiting_walk_start`、`decel_tail_active`、`lead_ms`、`last_ardy_v_fwd_mps`、`last_ardy_v_right_mps`、`last_axis_vertical`、`last_axis_horizontal`、`vrc_fwd_max_mps`、`vrc_right_max_mps`。 |
 
 `GET /snapshot` 的顶层 `idle_relay` 是 `CompositeIdleSource.snapshot()`：VMC 的监听/连接字段，加 `active_source`（`ardy` / `vmc` / `none`）和嵌套 `ardy`（同桥快照）。`body_status(include=["body"])` 里的 `body.idle_relay` 来自调度器 `_idle_relay_snapshot()`：在 Composite 快照上另加 `applied` 与可选 `frame_error`（`body` 是扁平对象，没有 `body.awareness` 嵌套）。
+
+#### 区分动作断供和调度跳帧
+
+在 `GET /snapshot` 中同时看 `ardy.buffer_remaining_s`、`ardy.drive_valid` 和 `body.metrics`。动作缓冲耗尽时，调度器仍能按时发送收脚或站定姿态。反过来，动作有余量时也可能因为调度延迟跳帧。
+
+| `body.metrics` 字段 | 读法 |
+|---|---|
+| `actual_hz` / `skipped_frames` | 最近最多 120 个发送间隔估算的频率，以及累计跳过的调度槽位。后者按绝对截止时间计算，不代表网络丢包。 |
+| `timing_ms` | 各阶段最近最多 240 次执行的 P95 和峰值，单位为毫秒。`lateness` 是调度开始相对计划时刻的延迟，`work` 是单拍处理耗时。120 Hz 下每拍预算约 8.33 ms。 |
+| `gc` | 调度器运行期间进程内 Python 循环垃圾回收的累计次数、总耗时和峰值。`scheduler_count` 只统计在调度线程上触发的次数。 |
+| `last_skip` | 尚未跳帧时为空。跳帧后保留最近一次跳过的槽位数、调度延迟、上一拍总耗时及最慢阶段、两次调度之间结束的垃圾回收次数和耗时。时间重叠只能作为排查线索。 |
+
+若 `work` 超出预算，查看 `command`（命令）、`motion`（活动动作）、`relay`（ARDY/VMC 采样及校验）、`expression`（表情和输入叠加）、`yaw`（朝向）、`send`（编码与发送）及 `snapshot`（状态发布）。若上一拍耗时很短而下一拍严重迟到，优先核对同时段的线程调度、回环检索和垃圾回收。
 
 ### 6.2 排查顺序
 

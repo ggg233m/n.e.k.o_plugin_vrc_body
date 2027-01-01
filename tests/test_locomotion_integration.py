@@ -336,6 +336,101 @@ def make_bridge(clock, contacts=(0, 0, 1, 1)):
     return bridge
 
 
+@pytest.mark.parametrize("contacts", [None, (0, 0, 0, 0), (1, 1, 1, 1), (1, 1, 0, 0)])
+@pytest.mark.parametrize("takeover", [False, True])
+def test_hard_stop_during_liftoff_lands_on_calibrated_floor(contacts, takeover):
+    from neko_anyadance_body.backend.ardy_footwork import sole_height
+    clock = [100.]
+    b = make_bridge(clock)
+    c = b._current_chunk
+    c.goal_id = 4
+    c.contacts_reliable = contacts is not None
+    c.foot_contacts = (contacts,) * len(c.frames) if contacts else None
+    # 逼近换脚时急停，制动末帧比当前画面高，甚至可能双脚接触标记同时为真。
+    for i, f in enumerate(c.frames):
+        for name, h in (("left_foot", .08), ("right_foot", 0. if i <= 10 else .07)):
+            x, _, z = f.devices[name].position
+            f.devices[name].position = x, .26 + h, z
+        if i > 10:
+            x, y, z = f.devices["hip"].position
+            f.devices["hip"].position = x, y + .06, z
+    clock[0] = 100.5
+    before = b.latest_frame()
+    if takeover:
+        b.notify_turn_takeover()
+    b.notify_hard_stop(keep_turning=takeover)
+    for i in range(61):
+        clock[0] = 100.5 + i / 120.
+        f = b.latest_frame()
+        assert b.sample_root_velocity()[:2] == (0., 0.)
+        assert abs(sole_height(f, "right_foot", b.retargeter)) < .002
+        assert f.devices["hip"].position[1] <= before.devices["hip"].position[1] + .005
+        if i >= 24:
+            assert abs(sole_height(f, "left_foot", b.retargeter)) < .002
+    b.notify_locomotion_resumed(goal_id=4)
+    assert b._hard_stop_brake is None
+    assert b.latest_frame().devices["left_foot"].position == pytest.approx(f.devices["left_foot"].position)
+
+
+@pytest.mark.parametrize("kind", ["walking", "turning"])
+def test_exhausted_stride_lands_before_late_walk_blends_from_actual_pose(kind):
+    from neko_anyadance_body.backend.ardy_footwork import sole_height
+    clock = [100.]
+    b = make_bridge(clock)
+    c = b._current_chunk
+    c.regime = kind
+    c.frames[-1].devices["left_foot"].position = (-.09, .36, .1)
+    clock[0] += c.duration_s
+    assert sole_height(b.latest_frame(), "left_foot", b.retargeter) > .09
+    clock[0] += .10
+    assert .01 < sole_height(b.latest_frame(), "left_foot", b.retargeter) < .09
+    clock[0] += .13
+    landed = b.latest_frame()
+    assert abs(sole_height(landed, "left_foot", b.retargeter)) < .002
+    assert not b.sample_motion().chunk_valid
+    b._next_chunk = replace(c, seq=2, started_at=None, seamless_seam=True, underrun_landing=None)
+    assert b.latest_frame().devices["left_foot"].position == pytest.approx(landed.devices["left_foot"].position)
+    assert b.sample_root_velocity(lead_s=0.)[:2] == (0., 0.)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_underrun_only_lands_ordinary_motion_and_does_not_extend_ttl(explicit):
+    clock = [100.]
+    b = make_bridge(clock)
+    c = b._current_chunk
+    c.explicit = explicit
+    for name in ("left_foot", "right_foot"):
+        x, _, z = c.frames[-1].devices[name].position
+        c.frames[-1].devices[name].position = (x, .30, z)
+    clock[0] += c.duration_s + .30
+    landed = b.latest_frame()
+    for name in ("left_foot", "right_foot"):
+        assert landed.devices[name].position[1] == pytest.approx(.30 if explicit else .26)
+        assert c.frames[-1].devices[name].position[1] == .30
+    clock[0] += b.settings.stale_after_s
+    assert b.latest_frame() is None
+
+
+def test_prefetch_uses_recent_p95_by_motion_kind():
+    b = make_bridge([100.])
+    walk = replace(b._current_chunk, path_chase=True)
+    turn = replace(walk, regime="turning", path_chase=False)
+    show = replace(walk, explicit=True, path_chase=False)
+    base = [b._prefetch_lead(c) for c in (walk, turn, show)]
+    for dt in [.33] * 16 + [.83, .84, .34, .33]:
+        b._record_supply_time(turn, dt)
+    assert b._prefetch_lead(turn) >= .9
+    assert b._prefetch_lead(walk) == base[0]
+    assert b._prefetch_lead(show) == base[2]
+    for _ in range(40):
+        b._record_supply_time(turn, .33)
+    assert b._prefetch_lead(turn) <= .62
+    for _ in range(10):
+        b._record_supply_time(walk, 1.05)
+    assert b._prefetch_lead(walk) > 1.1
+    assert b._prefetch_lead(replace(walk, goal_approach=True)) <= .45
+
+
 def test_held_pose_cannot_drive_during_prefetch_underrun(sim):
     b = sim.svc.ardy = make_bridge(sim.clock)
     del sim.svc._sample_ardy_motion_proposal

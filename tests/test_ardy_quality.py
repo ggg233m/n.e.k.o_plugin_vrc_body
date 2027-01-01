@@ -215,7 +215,8 @@ def test_side_retry_uses_direction_and_map():
 
 def test_adaptive_lead_keeps_one_chunk_queue(monkeypatch):
     b, client, now = bridge_fixture()
-    times = iter([30., 31.1, 32., 32.2])
+    # 依次模拟发起请求、收到响应、重定向完成。第二次很快也不能立刻遗忘第一次慢请求。
+    times = iter([30., 31., 31.1, 32., 32.15, 32.2])
     monkeypatch.setattr(ardy_bridge.time, "perf_counter", lambda: next(times))
     now[0] += .7
     assert b.step_once_for_test()
@@ -225,7 +226,9 @@ def test_adaptive_lead_keeps_one_chunk_queue(monkeypatch):
     b.latest_frame()
     now[0] += .8
     assert b.step_once_for_test()
-    assert .9 < b.snapshot()["prefetch_s"] < 1.28
+    assert b.snapshot()["supply_p95_ms"]["idle"] == pytest.approx(1100.)
+    assert b.snapshot()["prefetch_s"] == pytest.approx(1.28)
+    assert not b.step_once_for_test()
 
 
 def test_support_across_last_frame_has_no_snap():

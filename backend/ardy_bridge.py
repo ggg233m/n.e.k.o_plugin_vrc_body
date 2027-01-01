@@ -13,6 +13,7 @@ Implements the ``IdleFrameSource`` protocol with:
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import json
 import math
@@ -37,7 +38,7 @@ from .locomotion import ArdyMotionSample
 from .ardy_timeline import MotionTimeline, blend_duration, cutover_time, _sample_anchor_yaw, _yaw_span_rad
 from .ardy_footwork import (
     InPlaceStop, StanceAlignment, plan_in_place_stop, plan_inplace_stop_joint_targets,
-    plan_recenter_targets, plan_stance_alignment, quat_yaw_rad as _quat_yaw_rad, sole_flat, sole_height,
+    plan_quick_landing, plan_recenter_targets, plan_stance_alignment, quat_yaw_rad as _quat_yaw_rad, sole_flat, sole_height,
 )
 from .ardy_retarget import (
     _NAVIGATION_SETTLE_MAX_RADIUS_M,
@@ -417,6 +418,7 @@ class _MotionChunk:
     contacts_degrade_reason: str | None = None
     waypoint_heading: bool = True
     landing: tuple[InPlaceStop, float] | None = None
+    underrun_landing: InPlaceStop | None = None
     stance: StanceAlignment | None = None
     min_settle_offset_s: float = 0.0
     planned_blend_s: float | None = None
@@ -1398,6 +1400,30 @@ def _settled_idle_start_offset_s(
     return (min_k / fps) if min_k > 0 else 0.0
 
 
+def _stable_split_support(chunk: _MotionChunk, elapsed: float, end: float, model: ArdyRetargeter) -> bool:
+    """仅保留稳定的双脚高差（台阶）。换脚阶段单帧双接触不能证明空中有支撑。"""
+    if not chunk.contacts_reliable or not chunk.foot_contacts:
+        return False
+    lo = max(0, min(len(chunk.frames) - 1, math.floor(elapsed * chunk.fps)))
+    hi = min(len(chunk.frames) - 1, math.ceil(end * chunk.fps))
+    if hi <= lo or hi >= len(chunk.foot_contacts):
+        return False
+    scale = model.profile.height_m / 1.50
+    initial = None
+    for i in range(lo, hi + 1):
+        c = chunk.foot_contacts[i]
+        if max(c[:2]) < .5 or max(c[2:]) < .5:
+            return False
+        pair = tuple(sole_height(chunk.frames[i], key, model) for key in ("left_foot", "right_foot"))
+        if min(pair) > .02 * scale or abs(pair[0] - pair[1]) < .035 * scale:
+            return False
+        if initial is None:
+            initial = pair
+        elif any(abs(a - b) > .01 * scale for a, b in zip(initial, pair)):
+            return False
+    return True
+
+
 def _plan_hard_stop_footdown(
     chunk: _MotionChunk,
     brake_started_at: float,
@@ -1408,7 +1434,7 @@ def _plan_hard_stop_footdown(
     displayed: FrameState | None = None,
 ) -> tuple[Any, ...] | None:
     """检查急停/原地收步制动段：
-    - ``pin_support_feet=False``（瞬态硬急停）：保留原 65 ms 制动进度并为悬空摆动脚规划 <=0.18 s 原地落脚；
+    - 瞬态硬停从显示帧直接落脚，外部相对地面片段沿用原支撑面；
     - ``pin_support_feet=True``（软取消/停步摇杆已归零）：先围绕支撑脚接触点放平，
       摆动脚落地后才允许前一只支撑脚收回。
     """
@@ -1417,6 +1443,8 @@ def _plan_hard_stop_footdown(
     model = model or ArdyRetargeter()
     degrade_reason = None if chunk.contacts_reliable else (chunk.contacts_degrade_reason or "foot_contacts_missing")
 
+    end_el = min(chunk.duration_s, brake_elapsed + chunk.stop_span_s)
+    stop = None
     if pin_support_feet:
         start_frame = displayed or sample_chunk_at(chunk.frames, max(0.0, brake_elapsed), fps=chunk.fps)
         contacts = None
@@ -1424,13 +1452,17 @@ def _plan_hard_stop_footdown(
             idx = round(brake_elapsed * max(1.0, chunk.fps))
             contacts = chunk.foot_contacts[min(len(chunk.foot_contacts) - 1, max(0, idx))]
         stop = plan_in_place_stop(start_frame, model, contacts)
+    elif displayed is not None and not chunk.explicit and chunk.travel_generation is None:
+        if _stable_split_support(chunk, brake_elapsed, end_el, model):
+            return None
+        stop = plan_quick_landing(displayed, model)
+    if stop is not None:
         # 保留制动计划前六项供硬停与诊断共用。收脚后的站姿在真实接触点上衔接。
         support = stop.support
         pinned = ((support.name, support.start[0], support.start[2]),)
         return (stop.swing.name, stop.swing.start[1], stop.swing.end[1], brake_started_at,
                 stop.duration_s, degrade_reason, pinned, stop)
 
-    end_el = min(chunk.duration_s, brake_elapsed + chunk.stop_span_s)
     end_frame = sample_chunk_at(chunk.frames, end_el, fps=chunk.fps)
     ly = sole_height(end_frame, "left_foot", model)
     ry = sole_height(end_frame, "right_foot", model)
@@ -2089,7 +2121,8 @@ class ArdyMotionBridge:
         self._last_retry_reason: str | None = None
         self._chunks_generated = 0
         self._last_generation_ms: float | None = None
-        self._prefetch_s = settings.prefetch_lead_s
+        self._supply_times: dict[str, deque[float]] = {}
+        self._supply_p95: dict[str, float] = {}
         self._step_ms: float | None = None
         self._reset_ms: float | None = None
         self._wrist_repairs = 0
@@ -2301,6 +2334,19 @@ class ArdyMotionBridge:
         elif queued is not None and queued.regime in discard and not queued.explicit:
             self._queued_after_next = None
 
+    def _brake_walk_locked(self, cur: _MotionChunk, now: float, elapsed: float,
+                           max_span_s: float, *, gather: bool = False) -> None:
+        """急停和转向接管只在原地落脚，确认停步时才允许分两拍收拢。"""
+        cur.stop_span_s = min(max_span_s, _stop_span(cur, elapsed, self.retargeter))
+        self._hard_stop_brake = (now, elapsed, cur.seq)
+        plan = _plan_hard_stop_footdown(
+            cur, now, elapsed, pin_support_feet=gather, model=self.retargeter,
+            displayed=self._last_sampled_frame or sample_chunk_at(cur.frames, elapsed, fps=cur.fps),
+        )
+        self._hard_stop_footdown = plan
+        if plan is not None and plan[5]:
+            self._last_footdown_degrade_reason = plan[5]
+
     def notify_turn_takeover(self) -> None:
         """统一导航由行走切入原地转向时，0 ms 撤销旧 walking 段的 path_chase 偏航过户并原地刹脚，
         同时立即唤醒生成原地转身段（不清除本目标行走风格，不递增 _turn_generation）。"""
@@ -2321,15 +2367,7 @@ class ArdyMotionBridge:
                     # 切入原地转向瞬间前进摇杆已归零：立即把旧 walking 段的双腿原地收脚刹稳，
                     # 杜绝等待 turning 段生成的 0.35–0.85 s 里“原地干走路不前进”。
                     cur_el = max(0.0, now - cur.started_at)
-                    cur.stop_span_s = min(0.08, _stop_span(cur, cur_el, self.retargeter))
-                    self._hard_stop_brake = (now, cur_el, cur.seq)
-                    plan = _plan_hard_stop_footdown(
-                        cur, now, cur_el, pin_support_feet=True, model=self.retargeter,
-                        displayed=self._last_sampled_frame,
-                    )
-                    self._hard_stop_footdown = plan
-                    if plan is not None and plan[5]:
-                        self._last_footdown_degrade_reason = plan[5]
+                    self._brake_walk_locked(cur, now, cur_el, .08)
             if self._next_chunk is not None and not self._next_chunk.explicit and self._next_chunk.regime == "walking":
                 self._next_chunk = None
                 self._queued_after_next = None
@@ -2382,15 +2420,7 @@ class ArdyMotionBridge:
                     self._soft_inplace_stop_until = now + 0.85
                     self._urgent_cutover = True
                     if self._hard_stop_brake is None or self._hard_stop_brake[2] != cur.seq:
-                        cur.stop_span_s = min(0.08, _stop_span(cur, cur_el, self.retargeter))
-                        self._hard_stop_brake = (now, cur_el, cur.seq)
-                        plan = _plan_hard_stop_footdown(
-                            cur, now, cur_el, pin_support_feet=True, model=self.retargeter,
-                            displayed=self._last_sampled_frame,
-                        )
-                        self._hard_stop_footdown = plan
-                        if plan is not None and plan[5]:
-                            self._last_footdown_degrade_reason = plan[5]
+                        self._brake_walk_locked(cur, now, cur_el, .08, gather=True)
         self._wakeup.set()
 
     def notify_hard_stop(self, *, clear_style: bool = False, keep_turning: bool = False) -> None:
@@ -2439,12 +2469,7 @@ class ArdyMotionBridge:
                     cur_el = max(0.0, now - cur.started_at)
                     if self._hard_stop_brake is None or self._hard_stop_brake[2] != cur.seq:
                         # 硬急停上限 0.12 s，只收掉当前即将落地的半步，绝不推进 0.22 s 把下一只脚抬到半空悬停。
-                        cur.stop_span_s = min(0.12, _stop_span(cur, cur_el, self.retargeter))
-                        self._hard_stop_brake = (now, cur_el, cur.seq)
-                        plan = _plan_hard_stop_footdown(cur, now, cur_el, model=self.retargeter)
-                        self._hard_stop_footdown = plan
-                        if plan is not None and plan[5]:
-                            self._last_footdown_degrade_reason = plan[5]
+                        self._brake_walk_locked(cur, now, cur_el, .12)
         self._wakeup.set()
 
     def is_braking_or_walking(self) -> bool:
@@ -2514,6 +2539,8 @@ class ArdyMotionBridge:
                 self._state = "disabled"
                 self._invalidate_prompt_locked()
                 self._hard_stop_brake = None
+                self._hard_stop_footdown = None
+                self._last_sampled_frame = None
                 self._current_chunk = None
                 self._next_chunk = None
                 self._queued_after_next = None
@@ -2632,6 +2659,13 @@ class ArdyMotionBridge:
                     self._last_emitted_align_theta = _sample_anchor_yaw(cur.frame_anchors, resumed_el, cur.fps)
             elif cur.started_at is not None:
                 cur.started_at = now - resumed_el
+            if self._hard_stop_footdown and self._hard_stop_footdown[6] and self._last_sampled_frame:
+                # 短暂停车后沿原相位续走，旧轨迹的抬脚帧不能覆盖已经落地的画面。
+                self._blend_from = self._last_sampled_frame.clone()
+                self._blend_from_chunk = None
+                self._blend_from_yaw_offset_rad = 0.
+                self._blend_started_at = now
+                self._blend_duration_s = .12
         self._hard_stop_brake = None
         self._hard_stop_footdown = None
         return cur is not None and cur.seq == brake[2] and cur.regime == "walking"
@@ -2867,6 +2901,7 @@ class ArdyMotionBridge:
         with self._lock:
             self._step_retry_at = 0.0
             self._current_chunk = None
+            self._last_sampled_frame = None
             self._state = "loading" if self._enabled else "disabled"
             self._next_chunk = None
             self._queued_after_next = None
@@ -3011,7 +3046,7 @@ class ArdyMotionBridge:
             if self._last_sampled_frame is not None:
                 self._last_sampled_frame = rotate_frame_yaw(self._last_sampled_frame, -handoff)
 
-        # 若刚从软取消原地收脚切入站定段：
+        # 若刚从原地收脚切入站定段：
         # 1) 跳过前半段因旧行走历史残留的冗余刹车步，直接从平静双脚着地帧起播；
         # 2) 在局部系把该起播帧的 HMD 朝向对齐到当前 _last_sampled_frame（0° 1P 跳角、0° 取消后转动）；
         # 3) 用两脚落地位置和骨盆共同对齐，裁掉的刹车帧不参与判定。
@@ -3075,7 +3110,7 @@ class ArdyMotionBridge:
             blend_ms = round(1000 * blend_duration(self.settings, prev_chunk, self._last_sampled_frame, chunk))
         if soft_inplace_handoff:
             blend_ms = max(blend_ms, 420)
-        elif was_held and chunk.regime == "walking":
+        elif was_held and chunk.regime in ("walking", "turning"):
             # 断供后从静止重新起步，不把已过期的末帧速度混进新段。
             blend_ms = max(blend_ms, min(self.settings.crossfade_ms, self.settings.locomotion_crossfade_ms))
 
@@ -3252,13 +3287,25 @@ class ArdyMotionBridge:
                     self._blend_started_at = None
 
             # 上身先按原逻辑混合，最后再约束足底，避免旧行走段在融合中把脚拉回去。
+            exhausted = (
+                not braked_live and overflow >= -1e-9 and self._next_chunk is None
+                and chunk.regime in ("walking", "turning") and not chunk.explicit
+                and chunk.travel_generation is None
+            )
             if braked_live and self._hard_stop_footdown is not None:
                 frame = _apply_hard_stop_footdown(frame, self._hard_stop_footdown, now, self.retargeter)
+            elif exhausted:
+                # 只改变姿态，不延长片段授权或重置过期计时。站稳的末帧无需再动。
+                if chunk.underrun_landing is None and not sole_flat(frame, self.retargeter, max_height=.02):
+                    if not _stable_split_support(chunk, chunk.duration_s - .10, chunk.duration_s, self.retargeter):
+                        chunk.underrun_landing = plan_quick_landing(frame, self.retargeter)
+                if chunk.underrun_landing is not None:
+                    chunk.underrun_landing.apply(frame, max(0., overflow))
             elif chunk.landing is not None:
                 stop, started = chunk.landing
                 stop.finish_landing(frame, now - started)
             # 调度器不能把转身末尾、待机换脚和原地收脚的脚速视为前进。
-            frame.in_place = braked_live or (chunk.regime != "walking" and chunk.travel_generation is None)
+            frame.in_place = braked_live or exhausted or (chunk.regime != "walking" and chunk.travel_generation is None)
             self._last_sampled_frame = frame
             handoff_out = self._pending_yaw_handoff_rad
             if abs(handoff_out) > 1e-9:
@@ -3268,30 +3315,39 @@ class ArdyMotionBridge:
                 return out_frame
             return frame
 
+    @staticmethod
+    def _supply_kind(chunk: _MotionChunk) -> str:
+        if chunk.explicit or chunk.travel_generation is not None:
+            return "expression"
+        return chunk.regime
+
+    def _record_supply_time(self, chunk: _MotionChunk, elapsed_s: float) -> None:
+        """生产线程只记成功续段，包含质量重抽和重定向。播放线程无需排序。"""
+        kind = self._supply_kind(chunk)
+        samples = self._supply_times.setdefault(kind, deque(maxlen=32))
+        samples.append(elapsed_s)
+        self._supply_p95[kind] = sorted(samples)[math.ceil(.95 * len(samples)) - 1]
+
     def _prefetch_lead(self, chunk: _MotionChunk | None) -> float:
-        """移动段覆盖实测约 1.1 秒的偶发慢帧，同时只预取一段。"""
+        """短段保留换意图的时间，慢请求只扩大同类动作的续段窗口。"""
         if chunk is None:
-            return self._prefetch_s
+            return self.settings.prefetch_lead_s
+        kind = self._supply_kind(chunk)
+        p95 = self._supply_p95.get(kind, .35)
         if chunk.goal_approach:
             # 自带目标停步的追目标段已包含完整减速到站稳过程；延迟到末段（剩余 <= 0.45 s）再预取，
             # 避免走了一半时导航仍在 following 就提前预取第二段多余的行走。
             return min(0.45, max(0.25, chunk.duration_s * 0.35))
-        if chunk.regime == "turning":
-            # 原地转身大多在 0.7-1.4 s 内完成；仅保留覆盖单次推理的紧凑预取窗（~0.48-0.62 s），
-            # 避免剩余 ~1 s 时浪费 GPU 预取多余的第二段 turning，把随后的 turning->walking 堵死 300+ ms。
-            step_s = (self._step_ms / 1000.0) if (self._step_ms and self._step_ms > 0.0) else 0.35
-            turn_lead = max(0.45, min(0.62, step_s + 0.16))
-            return min(turn_lead, chunk.duration_s * 0.45)
-        lead = self._prefetch_s
-        if chunk.regime == "walking" and chunk.path_chase and chunk.travel_generation is None and not chunk.is_braking:
-            # path_chase 巡航按实测单步耗时自适应紧预取（~0.82–0.95 s，取代硬保底 1.25 s），
-            # 把总缓冲压回 ~1.2–1.8 s，显著降低前推超前量与弯道提前抢弯，同时保留 >2.3× 单步容错。
-            step_s = (self._step_ms / 1000.0) if (self._step_ms and self._step_ms > 0.0) else 0.36
-            lead = max(0.82, min(0.95, step_s + 0.32))
+        if kind == "turning":
+            return min(max(.45, p95 + .16), 1.15, chunk.duration_s * (.70 if p95 > .46 else .45))
+        lead = max(self.settings.prefetch_lead_s, min(1.55, p95 + .18))
+        if kind == "walking" and chunk.path_chase and not chunk.is_braking:
+            # 正常巡航保持紧凑窗口，只有长尾超出原预算才提前补段，限制弯道前推量。
+            lead = max(.82, min(.95, p95 + .32), min(1.40, p95 + .16))
             limit = self.settings.max_moving_chain
             if self._reset_ms and limit > 0 and self._chain_len >= limit:
                 lead = max(lead, self._reset_ms / 1000 + .2)
-            return min(lead, chunk.duration_s * .55)
+            return min(lead, chunk.duration_s * (.70 if p95 > .79 else .55))
         if chunk.regime == "walking" or chunk.travel_generation is not None or chunk.is_braking:
             lead = max(lead, 1.25)
         limit = self.settings.max_idle_chain if chunk.regime == "idle" else self.settings.max_moving_chain
@@ -3341,6 +3397,7 @@ class ArdyMotionBridge:
                 "step_roundtrip_ms": self._step_ms,
                 "history_free_ms": self._reset_ms,
                 "prefetch_s": round(self._prefetch_lead(self._current_chunk), 3),
+                "supply_p95_ms": {k: round(v * 1000, 2) for k, v in self._supply_p95.items()},
                 "wrist_repairs": self._wrist_repairs,
                 "gesture_result": self._gesture_result,
                 "settle_gesture_result": self._settle_gesture_result,
@@ -3843,7 +3900,8 @@ class ArdyMotionBridge:
             if goal_landing_in_progress:
                 # 已确认到达/进入落稳收尾（regime 已是 idle）：放宽预取提前量到 ~0.90 s，
                 # 避免只剩 0.45 s 才开始生成下一段待机而在慢帧时播空 buf=0.00 僵冻。
-                eff_lead = max(eff_lead, min(max(0.85, self._prefetch_s), cur.duration_s * 0.70))
+                eff_lead = max(eff_lead, min(max(0.85, self.settings.prefetch_lead_s,
+                                                  self._supply_p95.get("idle", 0.) + .18), cur.duration_s * 0.70))
             elif (
                 cur.goal_approach
                 and regime == "walking"
@@ -3853,7 +3911,8 @@ class ArdyMotionBridge:
                 )
             ):
                 # 探索/欠走期间 goal_approach 段已减速但导航仍在续走：恢复正常预取提前量避免播空 buf=0.00。
-                eff_lead = max(eff_lead, min(max(0.95, self._prefetch_s), cur.duration_s * 0.70))
+                eff_lead = max(eff_lead, min(max(0.95, self.settings.prefetch_lead_s,
+                                                  self._supply_p95.get("walking", 0.) + .18), cur.duration_s * 0.70))
             elif (
                 cur.regime == "turning"
                 and regime == "turning"
@@ -4604,9 +4663,6 @@ class ArdyMotionBridge:
             self._step_ms = round(elapsed_s * 1000, 2)
             if cur is None or do_reset:
                 self._reset_ms = self._step_ms
-            else:
-                self._prefetch_s = max(self.settings.prefetch_lead_s,
-                                       min(1.55, max(elapsed_s + .18, self._prefetch_s * .98)))
             # 取消前尚在推理的表演不能再触发健康重置、冲掉正在等待的收步分支。
             if session_id != self._session_id or not self._enabled:
                 return False
@@ -5444,6 +5500,8 @@ class ArdyMotionBridge:
                     chunk.seamless_seam = (not do_reset)
                     self._next_chunk = chunk
                 return True
+            if cur is not None and not do_reset:
+                self._record_supply_time(chunk, time.perf_counter() - started)
             if settle_target:
                 self._settle_gesture_result = {"target": settle_target, "hit": settle_hit}
             if stationary_retry:

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import copy
+from dataclasses import dataclass, field, replace
 import math
 from typing import Dict, Iterable, Tuple
 
@@ -95,7 +94,14 @@ class FrameState:
     root_offset_xz: tuple[float, float] = field(default=(0.0, 0.0), compare=False)
 
     def clone(self) -> "FrameState":
-        return copy.deepcopy(self)
+        # 每拍会复制多次。位置、旋转和根偏移是不可变元组，只隔离后续会修改的对象。
+        return FrameState(
+            devices={k: DeviceState(d.position, d.rotation, d.valid, d.connected) for k, d in self.devices.items()},
+            controllers={k: replace(c, finger_bends=c.finger_bends.copy()) for k, c in self.controllers.items()},
+            yaw_handoff_rad=self.yaw_handoff_rad,
+            in_place=self.in_place,
+            root_offset_xz=self.root_offset_xz,
+        )
 
 
 def neutral_frame() -> FrameState:

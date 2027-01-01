@@ -74,5 +74,17 @@ class StageProfiler:
             self._counts.clear()
             self._totals.clear()
 
+    def window_ms(self) -> dict[str, dict[str, float]]:
+        """只发布窗口内的 P95 与峰值，减小高频状态读取时的复制量。"""
+        with self._lock:
+            result = {}
+            for name, bucket in self._samples.items():
+                values = sorted(bucket)
+                if values:
+                    # 最近秩：ceil(0.95 * n) - 1。
+                    result[name] = {"p95": round(values[(95 * len(values) - 1) // 100], 3),
+                                    "max": round(values[-1], 3)}
+            return result
+
 
 __all__ = ["StageProfiler"]
