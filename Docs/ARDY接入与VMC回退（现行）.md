@@ -207,10 +207,14 @@ Invoke-RestMethod -Uri http://127.0.0.1:2346/health -TimeoutSec 3
 |---|---|
 | `actual_hz` / `skipped_frames` | 最近最多 120 个发送间隔估算的频率，以及累计跳过的调度槽位。后者按绝对截止时间计算，不代表网络丢包。 |
 | `timing_ms` | 各阶段最近最多 240 次执行的 P95 和峰值，单位为毫秒。`lateness` 是调度开始相对计划时刻的延迟，`work` 是单拍处理耗时。120 Hz 下每拍预算约 8.33 ms。 |
-| `gc` | 调度器运行期间进程内 Python 循环垃圾回收的累计次数、总耗时和峰值。`scheduler_count` 只统计在调度线程上触发的次数。 |
+| `gc` | 调度器运行期间进程内 Python 循环垃圾回收的累计次数、总耗时和峰值。`scheduler_count` 只统计在调度线程上触发的次数。`frozen_at_start` 是调度器初始化时永久代的对象数。`full_count`、`full_last_ms`、`full_max_ms`、`full_total_ms` 分别是第 2 代完整回收次数和最近、最大、累计耗时。 |
 | `last_skip` | 尚未跳帧时为空。跳帧后保留最近一次跳过的槽位数、调度延迟、上一拍总耗时及最慢阶段、两次调度之间结束的垃圾回收次数和耗时。时间重叠只能作为排查线索。 |
 
 若 `work` 超出预算，查看 `command`（命令）、`motion`（活动动作）、`relay`（ARDY/VMC 采样及校验）、`expression`（表情和输入叠加）、`yaw`（朝向）、`send`（编码与发送）及 `snapshot`（状态发布）。若上一拍耗时很短而下一拍严重迟到，优先核对同时段的线程调度、回环检索和垃圾回收。
+
+独立后端在配置加载完成后、创建会话和播放线程前执行一次完整回收并冻结启动期对象。自动回收保持开启。仅导入模块或嵌入 `BackendService` 不会冻结宿主。启动前设置 `VRC_BODY_GC_FREEZE=0` 可关闭本进程的冻结。长期运行中若私有内存持续增长，可关闭后复测。
+
+外部动作服务有独立的 `ARDY_GC_FREEZE=0` 回退开关。支持该功能的版本在 `GET /health` 的 `gc.service`、`gc.worker` 中分别返回主进程和推理进程的完整回收统计。结合 `/pcvr/step` 的 `generation_ms` 判断供给延迟，和播放端的 `body.metrics.gc` 分开看。
 
 ### 6.2 排查顺序
 

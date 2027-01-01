@@ -33,12 +33,14 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 from tests import _bootstrap  # noqa: F401
 from neko_anyadance_body.backend.process import (
     BackendHttpServer,
     BackendRequestHandler,
+    _freeze_startup_objects,
 )
 from neko_anyadance_body.backend.webui import StandaloneConfigStore
 
@@ -219,6 +221,18 @@ class _BackendProcess:
 
 
 class StandaloneProjectTests(unittest.TestCase):
+    def test_gc_freeze_only_at_process_start_and_can_be_disabled(self) -> None:
+        with patch.dict(os.environ), patch("gc.collect") as collect, patch("gc.freeze") as freeze:
+            os.environ.pop("VRC_BODY_GC_FREEZE", None)
+            _freeze_startup_objects()
+            collect.assert_called_once_with(2)
+            freeze.assert_called_once_with()
+            for value in ("0", "false", "OFF", " no "):
+                os.environ["VRC_BODY_GC_FREEZE"] = value
+                _freeze_startup_objects()
+            collect.assert_called_once_with(2)
+            freeze.assert_called_once_with()
+
     def test_body_only_tree_loads_settings_without_plugin_or_host_adapter(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "vrc.body"

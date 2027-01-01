@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import gc
 import json
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1043,6 +1044,14 @@ def standalone_config_path(config_dir: Path) -> Path:
     raise FileNotFoundError(f"找不到独立配置 {body}，请检查 --config-dir 或提供 --config-file")
 
 
+def _freeze_startup_objects() -> None:
+    """只在后端进程入口冻结一次，避免嵌入式调用修改宿主的回收策略。"""
+    if os.getenv("VRC_BODY_GC_FREEZE", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    gc.collect(2)
+    gc.freeze()
+
+
 def main(*, standalone: bool = False) -> int:
     parser = argparse.ArgumentParser(description="VRChat Embody 本地身体服务")
     parser.add_argument("--host", default="127.0.0.1")
@@ -1135,6 +1144,8 @@ def main(*, standalone: bool = False) -> int:
             source=config_source,
             offline=offline,
         )
+        # 模块和配置已加载，尚未创建运行期会话、调度线程或任何设备连接。
+        _freeze_startup_objects()
         service = BackendService(config_data, config_dir, state_dir=state_dir, dry_run=offline)
         server: BackendHttpServer | None = None
         try:

@@ -144,6 +144,19 @@ class SchedulerTests(unittest.TestCase):
         for key in ("relay", "expression", "yaw", "send", "snapshot", "work"):
             self.assertGreaterEqual(metrics["timing_ms"][key]["max"], metrics["timing_ms"][key]["p95"])
 
+    def test_full_gc_timing_separates_young_collections(self):
+        self.scheduler.shutdown()
+        timing = self.scheduler._timing
+        previous = timing.snapshot()["gc"]["full_count"]
+        for generation in (0, 1, 2):
+            timing.on_gc("start", {"generation": generation})
+            timing.on_gc("stop", {"generation": generation})
+        metrics = timing.snapshot()["gc"]
+        self.assertEqual(metrics["full_count"], previous + 1)
+        self.assertGreaterEqual(metrics["full_total_ms"], metrics["full_max_ms"])
+        self.assertGreaterEqual(metrics["full_max_ms"], metrics["full_last_ms"])
+        self.assertGreaterEqual(metrics["frozen_at_start"], 0)
+
     def test_disabled_rejects_motion(self) -> None:
         result = self.scheduler.submit("arm_pose", {
             "side": "right", "elevation_deg": 160.0, "plane": "front", "reach": 0.9,

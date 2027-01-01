@@ -128,6 +128,10 @@ class _SchedulerTiming:
         self.gc_start: float | None = None
         self.gc_count = self.gc_on_thread = 0
         self.gc_total_ms = self.gc_max_ms = 0.
+        self.gc_full_count = 0
+        # 统计永久代需要遍历对象，仅在线程启动前执行一次。
+        self.gc_frozen_at_start = gc.get_freeze_count()
+        self.gc_full_last_ms = self.gc_full_max_ms = self.gc_full_total_ms = 0.
         self.prev_gc_count = 0
         self.prev_gc_ms = 0.
         self.work_ms = self.slowest_ms = 0.
@@ -145,6 +149,11 @@ class _SchedulerTiming:
             self.gc_on_thread += int(threading.get_ident() == self.thread_id)
             self.gc_total_ms += ms
             self.gc_max_ms = max(self.gc_max_ms, ms)
+            if info["generation"] == 2:
+                self.gc_full_count += 1
+                self.gc_full_last_ms = ms
+                self.gc_full_max_ms = max(self.gc_full_max_ms, ms)
+                self.gc_full_total_ms += ms
 
     def begin(self, late_ms: float, skipped: int) -> None:
         self.started = self.mark = time.perf_counter()
@@ -176,7 +185,11 @@ class _SchedulerTiming:
         return {
             "timing_ms": self.stages.window_ms(),
             "gc": {"count": self.gc_count, "scheduler_count": self.gc_on_thread,
-                   "total_ms": round(self.gc_total_ms, 3), "max_ms": round(self.gc_max_ms, 3)},
+                   "total_ms": round(self.gc_total_ms, 3), "max_ms": round(self.gc_max_ms, 3),
+                   "frozen_at_start": self.gc_frozen_at_start, "full_count": self.gc_full_count,
+                   "full_last_ms": round(self.gc_full_last_ms, 3),
+                   "full_max_ms": round(self.gc_full_max_ms, 3),
+                   "full_total_ms": round(self.gc_full_total_ms, 3)},
             "last_skip": self.last_skip,
         }
 
