@@ -5579,6 +5579,7 @@ class Batch5AOnlineFixesTest(unittest.TestCase):
                     perf[0] += 0.620
                     nav.session.last_timing = {
                         "rasterize": 410.14, "build": 180.56, "plan": 19.26,
+                        "rasterize_cpu": 150.0,
                         "bad_nan": float("nan"), "flag": True,
                     }
                 else:
@@ -5616,6 +5617,13 @@ class Batch5AOnlineFixesTest(unittest.TestCase):
             self.assertEqual(first["seg"]["build"], 180.6)
             self.assertEqual(first["seg"]["plan"], 19.3)
             self.assertAlmostEqual(first["seg"]["comp_ms"], 620.0, places=1)
+            # rasterize_cpu=150ms 与本线程 CPU 重复计量；unaccounted 必须只扣墙钟分段，
+            # 不能因 *_cpu 计入 _measured 被钳成 0（真实剩余 = 620 - 609.96 = 10.04ms）。
+            self.assertAlmostEqual(first["seg"]["unaccounted"], 10.04, places=1)
+            self.assertAlmostEqual(first["seg"]["rasterize_cpu"], 150.0, places=1)
+            self.assertTrue(math.isfinite(first["seg"]["compute_cpu_ms"]))
+            self.assertIn("batch_ms", first["seg"])
+            self.assertIn("flush_ms", first["seg"])
             self.assertNotIn("bad_nan", first["seg"])
             self.assertNotIn("flag", first["seg"])
             for k in ("wait_snap", "est", "apply", "unaccounted",

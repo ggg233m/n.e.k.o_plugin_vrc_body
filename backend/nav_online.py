@@ -759,6 +759,9 @@ class OnlineNavigator:
         self._avoid_pivot_locked = False
         self._avoid_pivot_since = -math.inf
         self._avoid_pivot_used = False
+        self._boxed_pivot_hold_until = -math.inf
+        self._boxed_pivot_deadline = -math.inf
+        self._boxed_pivot_hold_xy: tuple[float, float] | None = None
         self._avoid_clear_until = -math.inf
         self._avoid_clear_dir = 0.0
         self._avoid_clear_xy: tuple[float, float] | None = None
@@ -3318,6 +3321,9 @@ class OnlineNavigator:
         self._avoid_pivot_locked = False
         self._avoid_pivot_since = -math.inf
         self._avoid_pivot_used = False
+        self._boxed_pivot_hold_until = -math.inf
+        self._boxed_pivot_deadline = -math.inf
+        self._boxed_pivot_hold_xy = None
         self._avoid_clear_until = -math.inf
         self._avoid_clear_dir = 0.0
         self._avoid_clear_xy = None
@@ -4472,7 +4478,16 @@ class OnlineNavigator:
                             return
                         # 括号外的等待（GIL / 锁）单独记：rasterize+build 只要 100 ms 量级，
                         # 若总和远超它，差就出在等锁或等 GIL，不在算法。
-                        _measured = sum(seg.values())      # compute 内部各阶段（rasterize/build/plan…）
+                        # compute 内部各阶段墙钟之和。必须排除 *_cpu（本线程 CPU 时间）等
+                        # 与墙钟同区间重复计量的键，否则 _measured 会超过 _total 导致
+                        # unaccounted 永远被钳成 0；同时忽略非有限/布尔诊断值。
+                        _measured = sum(
+                            float(sv) for sk, sv in seg.items()
+                            if not str(sk).endswith("_cpu")
+                            and isinstance(sv, (int, float))
+                            and not isinstance(sv, bool)
+                            and math.isfinite(float(sv))
+                        )
                         seg["wait_snap"] = (t_lock1 - t_lock0) * 1000.0
                         seg["est"] = (t_est - t_lock1) * 1000.0
                         seg["apply"] = (t_apply - t_comp) * 1000.0
@@ -4480,6 +4495,21 @@ class OnlineNavigator:
                         _total = (t_apply - t0) * 1000.0
                         seg["unaccounted"] = max(0.0, _total - _measured
                                                  - seg["wait_snap"] - seg["est"] - seg["apply"])
+                        # 即使未开录制，状态页 map_segments_ms 也能看到批前/flush/回环同步等
+                        # 额外分段（录制 map_slow 仅在 >=500ms 时写盘，这里始终保留最近一次）。
+                        seg["batch_ms"] = max(0.0, _batch_ms)
+                        if _batch_cpu_ms is not None:
+                            seg["batch_cpu_ms"] = max(0.0, _batch_cpu_ms)
+                        seg["flush_ms"] = max(0.0, _flush_ms)
+                        seg["loop_sync_ms"] = max(0.0, progress.loop_sync_ms)
+                        seg["loop_sync_cpu_ms"] = max(0.0, progress.loop_sync_cpu_ms)
+                        if _cpu_ms is not None:
+                            seg["compute_cpu_ms"] = max(0.0, _cpu_ms)
+                        if _proc_cpu_ms is not None:
+                            seg["process_cpu_ms"] = max(0.0, _proc_cpu_ms)
+                        _stereo_at_now = getattr(self, "_stereo_at", None)
+                        if _stereo_at_now is not None:
+                            seg["stereo_age_ms"] = max(0.0, (self._clock() - float(_stereo_at_now)) * 1000.0)
                         self._cam_h = self.mapper.cam_h
                         map_ms = (time.perf_counter() - t0) * 1000.0
                         self._map_ms = map_ms
@@ -5223,7 +5253,7 @@ class OnlineNavigator:
             goal_id_cur = int(self._nav_goal_id)
             goal_kind_cur = str(self._nav_goal_kind)
             goal_err_rad: float | None = None
-            if cur_xy is not None and th_cur is not None and out.get("state") in ("following", "turning"):
+            if cur_xy is not None and th_cur is not None and out.get("state") in ("following", "turning", "stopped"):
                 fn_ge = getattr(self.session, "_follower_goal_err", None)
                 if callable(fn_ge):
                     ge = fn_ge(cur_xy, th_cur)
@@ -5258,6 +5288,9 @@ class OnlineNavigator:
         if c.local_avoid:
             if out.get("state") == "stalled_scan":
                 self._avoid_pivot_used = False
+                self._boxed_pivot_hold_until = -math.inf
+                self._boxed_pivot_deadline = -math.inf
+                self._boxed_pivot_hold_xy = None
                 self._avoid_clear_until = -math.inf
             elif released_near:
                 # 刚通过 pivot 把障碍转出检测锥：仅在 pivot 有效窗内（<= 2.6 s）、前方已建栅格无 OCC、
@@ -5289,7 +5322,15 @@ class OnlineNavigator:
             with self._nav_lock:
                 if self._avoid_reset_gen == step_avoid_gen:
                     self._last_step = dict(step_info)
-        elif c.local_avoid and dc < 9.0:
+        elif c.local_avoid and (
+            dc < 9.0
+            or (
+                not near_eff
+                and not steep_drop
+                and st_out == "turning"
+                and tick < self._boxed_pivot_hold_until
+            )
+        ):
             in_clear = (not near_eff and tick < self._avoid_clear_until
                         and dc >= c.stop_ahead_m + 0.15 and self._avoid_clear_dir != 0.0)
             if in_clear and cur_xy is not None and self._avoid_clear_xy is not None:
@@ -5301,6 +5342,31 @@ class OnlineNavigator:
             ):
                 self._avoid_clear_until = -math.inf
                 in_clear = False
+            # 离开 near_eff 后若脱困锁存尚未到期、位移未达 0.45 m、且未进入开阔区或对准目标（<=45°），
+            # 禁止 PathFollower 在边界上立刻反向甩回墙内；仅在原地 turning 试图反方向反转时保持同一转向。
+            if self._boxed_pivot_hold_until > -math.inf and (
+                (not near_eff and tick >= self._boxed_pivot_hold_until)
+                or (
+                    self._boxed_pivot_hold_xy is not None
+                    and cur_xy is not None
+                    and math.hypot(
+                        cur_xy[0] - self._boxed_pivot_hold_xy[0],
+                        cur_xy[1] - self._boxed_pivot_hold_xy[1],
+                    ) >= 0.45
+                )
+                or (
+                    not near_eff
+                    and (
+                        steep_drop
+                        or max(dl, dr) > 1.50
+                        or (goal_err_rad is not None and abs(goal_err_rad) <= math.radians(45.0))
+                        or (st_out == "turning" and turn_rate * self._avoid_pivot_sign >= 0.0)
+                    )
+                )
+            ):
+                self._boxed_pivot_hold_until = -math.inf
+                self._boxed_pivot_deadline = -math.inf
+                self._boxed_pivot_hold_xy = None
             if in_clear and st_out in ("following", "turning"):
                 # 脱困切过窗口：即使 PathFollower 要求原地 turning 往回拐，也先向前缓行半步、
                 # 并禁止朝刚绕开的障碍侧回转，直到该侧也空旷或已前进 0.50 m。
@@ -5457,7 +5523,13 @@ class OnlineNavigator:
                     elif (tick - self._tight_stall_since) >= 0.80:
                         esc_sign = 1.0 if dl >= dr else -1.0
                         if cur_xy is not None and th_cur is not None and ng_cur is not None:
-                            esc_h_st = nav_avoidance.grid_escape_heading(ng_cur, cur_xy, 4.0)
+                            esc_min_dist = max(
+                                0.12,
+                                1.5 * float(getattr(getattr(ng_cur, "meta", None), "cell_world_m", 0.0) or 0.0),
+                            )
+                            esc_h_st = nav_avoidance.grid_escape_heading(
+                                ng_cur, cur_xy, 4.0, min_dist_m=esc_min_dist,
+                            )
                             if esc_h_st is not None:
                                 e_ang_st = _wrap(esc_h_st[0] - th_cur)
                                 if abs(e_ang_st) > math.radians(18.0):
@@ -5467,10 +5539,26 @@ class OnlineNavigator:
                         self._avoid_pivot_since = tick
                         forward = 0.0
                         turn_rate = esc_sign * math.radians(45.0)
+                        step_info["forward"] = 0.0
+                        step_info["turn_rate"] = round(turn_rate, 3)
                         step_info["avoid_pivot"] = round(turn_rate, 3)
                         step_info["boxed_escape_pivot"] = True
                 else:
                     self._tight_stall_since = -math.inf
+            elif (
+                not near_eff
+                and not steep_drop
+                and st_out == "turning"
+                and tick < self._boxed_pivot_hold_until
+                and turn_rate * self._avoid_pivot_sign < 0.0
+            ):
+                self._tight_stall_since = -math.inf
+                forward = 0.0
+                turn_rate = self._avoid_pivot_sign * math.radians(45.0)
+                step_info["forward"] = 0.0
+                step_info["turn_rate"] = round(turn_rate, 3)
+                step_info["avoid_pivot"] = round(turn_rate, 3)
+                step_info["boxed_escape_pivot"] = True
             elif near_eff and v_cur < 1.5 and (near or dc < dyn_stop + 0.05):
                 self._tight_stall_since = -math.inf
                 # 小区域/三面受堵（正前近障且两侧净空 <= 1.25 m）时，立刻沿已建图 center 出口方向做最长 5.0 s
@@ -5483,11 +5571,34 @@ class OnlineNavigator:
                     and th_cur is not None
                     and ng_cur is not None
                 ):
-                    esc_h = nav_avoidance.grid_escape_heading(ng_cur, cur_xy, 4.0)
+                    esc_min_dist = max(
+                        0.12,
+                        1.5 * float(getattr(getattr(ng_cur, "meta", None), "cell_world_m", 0.0) or 0.0),
+                    )
+                    esc_h = nav_avoidance.grid_escape_heading(
+                        ng_cur, cur_xy, 4.0, min_dist_m=esc_min_dist,
+                    )
                     if esc_h is not None:
-                        e_ang = _wrap(esc_h[0] - th_cur)
-                        if abs(e_ang) > math.radians(22.0):
-                            boxed_esc_err = e_ang
+                        if (
+                            goal_err_rad is not None
+                            and abs(goal_err_rad) > math.radians(22.0)
+                            and esc_h[1] < 0.50
+                        ):
+                            # 已在 center 邻域（<0.50 m）且 A* 路径给出了明确大角度撤离方向时，
+                            # 优先服从路径方向，避免最近 center 格的横向偏移把转向符号拉反。
+                            boxed_esc_err = goal_err_rad
+                        else:
+                            e_ang = _wrap(esc_h[0] - th_cur)
+                            if abs(e_ang) > math.radians(22.0):
+                                boxed_esc_err = e_ang
+                    elif (
+                        goal_err_rad is not None
+                        and abs(goal_err_rad) > math.radians(22.0)
+                        and hasattr(ng_cur, "snap_to_center")
+                        and ng_cur.snap_to_center(cur_xy, 0.50) is not None
+                    ):
+                        # 已站在 center 格内或相邻 1 格内（<=esc_min_dist），直接沿路径方向脱困。
+                        boxed_esc_err = goal_err_rad
                 pivot_max_s = 5.0 if boxed_esc_err is not None else 2.2
                 osc_ok = (tick >= self._avoid_osc_cooldown_until) or (boxed_esc_err is not None)
                 pivot_can_run = (
@@ -5521,12 +5632,23 @@ class OnlineNavigator:
                         self._avoid_pivot_used = True
                         forward = 0.0
                         turn_rate = self._avoid_pivot_sign * math.radians(45.0)
+                        step_info["forward"] = 0.0
+                        step_info["turn_rate"] = round(turn_rate, 3)
                         step_info["avoid_pivot"] = round(turn_rate, 3)
                         if boxed_esc_err is not None:
                             step_info["boxed_escape_pivot"] = True
+                            if self._boxed_pivot_deadline == -math.inf:
+                                self._boxed_pivot_deadline = tick + 5.0
+                            hold_end = min(tick + 2.0, self._boxed_pivot_deadline)
+                            if hold_end > tick:
+                                self._boxed_pivot_hold_until = hold_end
+                                self._boxed_pivot_hold_xy = cur_xy
                 elif is_local_turn and turn_rate * self._avoid_pivot_sign < 0.0:
                     self._avoid_pivot_used = False
                     self._avoid_pivot_since = -math.inf
+                    self._boxed_pivot_hold_until = -math.inf
+                    self._boxed_pivot_deadline = -math.inf
+                    self._boxed_pivot_hold_xy = None
             else:
                 self._tight_stall_since = -math.inf
             if len(step_info) != step_base_len:

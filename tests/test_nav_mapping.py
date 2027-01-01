@@ -2268,3 +2268,46 @@ class RobustnessGM9Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PoseFarFromBoxTests(unittest.TestCase):
+    """_pose_far_from_box 的快速边界路径必须与原先的 reach 保守判定逐例一致。"""
+
+    @staticmethod
+    def _reference(mapper, k: int, box: tuple[int, int, int, int]) -> bool:
+        T = mapper._pose[k]
+        tx, ty = float(T[0, 3]), float(T[1, 3])
+        res = mapper.cfg.res_m
+        pts = mapper._pts.get(k)
+        if pts is not None and len(pts):
+            with np.errstate(over="ignore", invalid="ignore"):
+                reach = 3.0 * float(np.abs(pts).max()) * float(np.abs(T[:3, :3]).max())
+            if not math.isfinite(reach):
+                return False
+        else:
+            reach = 0.0
+        x0, y0, x1, y1 = box
+        dx = max(0.0, x0 * res - (tx + reach), (tx - reach) - x1 * res)
+        dy = max(0.0, y0 * res - (ty + reach), (ty - reach) - y1 * res)
+        return dx > (4096 + 64) * res or dy > (4096 + 64) * res
+
+    def test_fast_bound_matches_reference(self) -> None:
+        mapper = KeyframeGridMapper(MapperConfig(res_m=0.1))
+        box = (0, 0, 10, 10)  # 世界坐标 [0, 1] m
+        cases = [
+            (0.5, 0.5, np.zeros((1, 3))),
+            (-50.0, 0.5, np.zeros((1, 3))),
+            (10000.0, 10000.0, np.zeros((1, 3))),
+            (1000.0, 1000.0, np.array([[2000.0, 0.0, 0.0]])),  # reach 足够大 -> False
+            (-5000.0, 5000.0, np.array([[10.0, 20.0, 30.0]])),
+            (0.5, 0.5, None),
+            (10000.0, 10000.0, None),
+        ]
+        for i, (x, y, pts) in enumerate(cases):
+            k = 100 + i
+            mapper._pose[k] = pose(x, y)
+            if pts is None:
+                mapper._pts.pop(k, None)
+            else:
+                mapper._pts[k] = pts
+            self.assertEqual(mapper._pose_far_from_box(k, box), self._reference(mapper, k, box), (x, y))

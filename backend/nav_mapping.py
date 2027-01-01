@@ -802,6 +802,14 @@ class KeyframeGridMapper:
         T = self._pose[k]
         tx, ty = float(T[0, 3]), float(T[1, 3])
         res = self.cfg.res_m
+        x0, y0, x1, y1 = box
+        limit = (_MAX_GRID_SIDE + _ACC_MARGIN) * res
+        # 快速充分条件：只要位姿中心还落在 box 外扩 limit 的范围内，无论正的非负 reach
+        # 多大都不可能让 dx/dy 超过 limit（dx 取 0 与两项的最大；tx 在区间内时两项均 ≤ limit）。
+        # 正常地图几乎全部走这里，省去对每帧点云求 abs().max() 与旋转矩阵 max()。
+        if (x0 * res - limit <= tx <= x1 * res + limit
+                and y0 * res - limit <= ty <= y1 * res + limit):
+            return False
         pts = self._pts.get(k)
         if pts is not None and len(pts):
             with np.errstate(over="ignore", invalid="ignore"):
@@ -810,10 +818,9 @@ class KeyframeGridMapper:
                 return False
         else:
             reach = 0.0
-        x0, y0, x1, y1 = box
         dx = max(0.0, x0 * res - (tx + reach), (tx - reach) - x1 * res)
         dy = max(0.0, y0 * res - (ty + reach), (ty - reach) - y1 * res)
-        return dx > (_MAX_GRID_SIDE + _ACC_MARGIN) * res or dy > (_MAX_GRID_SIDE + _ACC_MARGIN) * res
+        return dx > limit or dy > limit
 
     @staticmethod
     def _xy_near_box(x: float, y: float, box: tuple[int, int, int, int], res: float) -> bool:
@@ -1331,19 +1338,28 @@ class KeyframeGridMapper:
         by0, by1 = int(iy.min()) - y0, int(iy.max()) - y0 + 1
         bH, bW = by1 - by0, bx1 - bx0
         flat = (iy - (y0 + by0)) * bW + (ix - (x0 + bx0))
-        _lens = [len(b[0]) for b, _sx, _sy, _g in work]
-        _buf = np.empty(len(flat), np.float64)
-        for slot, name in active_slots:
-            off = 0
-            for (b, _sx, _sy, sg), n in zip(work, _lens):
-                col = b[slot]
-                if sg > 0:
-                    np.copyto(_buf[off:off + n], col)
-                else:
-                    np.negative(col, out=_buf[off:off + n])
-                off += n
-            acc = getattr(self, name)
-            acc[by0:by1, bx0:bx1] += np.bincount(flat, _buf, minlength=bH * bW).reshape(bH, bW)
+        all_positive = all(g > 0 for _b, _sx, _sy, g in work)
+        if all_positive and len(work) >= 4:
+            # 纯正权（回环全量重建/新帧批）：每槽一次 concat + bincount，省去逐帧 copyto 循环；
+            # 权重拼接顺序与旧 _buf 逐帧填充完全一致，浮点累加顺序不变。
+            for slot, name in active_slots:
+                vals = np.concatenate([b[slot] for b, _sx, _sy, _g in work])
+                acc = getattr(self, name)
+                acc[by0:by1, bx0:bx1] += np.bincount(flat, weights=vals, minlength=bH * bW).reshape(bH, bW)
+        else:
+            _lens = [len(b[0]) for b, _sx, _sy, _g in work]
+            _buf = np.empty(len(flat), np.float64)
+            for slot, name in active_slots:
+                off = 0
+                for (b, _sx, _sy, sg), n in zip(work, _lens):
+                    col = b[slot]
+                    if sg > 0:
+                        np.copyto(_buf[off:off + n], col)
+                    else:
+                        np.negative(col, out=_buf[off:off + n])
+                    off += n
+                acc = getattr(self, name)
+                acc[by0:by1, bx0:bx1] += np.bincount(flat, _buf, minlength=bH * bW).reshape(bH, bW)
         return keys
 
     def _ray_z(self) -> int:
@@ -1551,13 +1567,15 @@ class KeyframeGridMapper:
         for r, _sx, _sy, _g in work:
             self._encode_ray(r)
         for i, acc in ((3, self._ray_hit), (4, self._ray_mis)):
-            parts = [(r[i], sy * W + sx, g) for r, sx, sy, g in work if len(r[i])]
-            if not parts:
-                continue
-            idx = np.concatenate([f + off for f, off, _g in parts])
-            sg = np.repeat(np.array([g for _f, _o, g in parts], np.int32), [len(f) for f, _o, _g in parts])
-            # 一维下标 np.add.at（numpy ≥2 已向量化）：比 np.unique 去重快一个量级，也不用分配整块三维 bincount。
-            np.add.at(acc.reshape(-1), idx, sg)
+            flat = acc.reshape(-1)
+            # 正负权分开做标量 add.at：回环全量重建时不再构造与全部射线体素等长的 sg 数组
+            # （省掉 np.repeat）；混合增量则各做一次 ±1 标量写入，整数结果与逐帧加减完全一致。
+            for sign, delta in ((1, np.int32(1)), (-1, np.int32(-1))):
+                parts = [(r[i], sy * W + sx) for r, sx, sy, g in work if g == sign and len(r[i])]
+                if not parts:
+                    continue
+                idx = np.concatenate([f + off for f, off in parts])
+                np.add.at(flat, idx, delta)
 
     def _near_plane_parts(self) -> dict[str, np.ndarray]:
         """``_near_plane`` 的逐项判据（**累加器行序**）。返回各条的掩码，供归因用。"""
