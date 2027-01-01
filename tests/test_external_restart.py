@@ -53,9 +53,11 @@ def test_world_restarts_at_zero_without_losing_first_outcome():
     plugin._llm_consumed_revision = plugin._llm_pending_revision = 98
     plugin._semantic_request_id = "old-task"
     calls = []
+    kwargs_seen = []
 
     def delta(rev, **kwargs):
         calls.append(rev)
+        kwargs_seen.append(kwargs)
         return {
             "instance_id": "new", "revision": 1, "capture_active": True,
             "navigation": {"behavior": {"outcome_sequence": 1, "last_outcome": {"reason": "depart_complete"}}},
@@ -67,6 +69,7 @@ def test_world_restarts_at_zero_without_losing_first_outcome():
     plugin._vision = SimpleNamespace(delta=delta)
     asyncio.run(asyncio.wait_for(plugin._world_context_loop_run(), timeout=2))
     assert calls == [99, 0]
+    assert kwargs_seen[0] == {"wait_ms": 250, "limit": 16, "compact": True}
     assert plugin._world_bridge_revision == 1
     assert plugin._world_bridge_navigation_outcome_sequence == 1
     plugin.push_message.assert_called_once()
@@ -129,3 +132,128 @@ def test_reload_discards_inflight_world_poll():
     assert cancelled.is_set()
     assert plugin._world_bridge_thread is None
     assert plugin._world_bridge_task is None
+
+
+def test_llm_tool_watch_start_returns_before_probe_and_probes_in_worker_thread():
+    import time
+    plugin = _plugin()
+    plugin.logger = Mock()
+    plugin._llm_tool_watch_thread = None
+    plugin._llm_tool_watch_stop = threading.Event()
+    entered = threading.Event()
+    release = threading.Event()
+    seen = []
+
+    def fake_watch_once(*, initial=False, stop=None):
+        seen.append((threading.current_thread().name, initial))
+        entered.set()
+        release.wait(3.0)
+        return 0
+
+    plugin._llm_tool_watch_once = fake_watch_once
+    try:
+        started = time.monotonic()
+        plugin._start_llm_tool_reassert_loop()
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.2, "启动路径不得同步等待首次探测"
+        assert entered.wait(2.0)
+        assert seen[0] == ("anyadance.llm_tool_watch", True)
+        assert plugin._llm_tool_watch_thread.daemon is True
+    finally:
+        release.set()
+        asyncio.run(plugin._stop_llm_tool_reassert_loop())
+    assert plugin._llm_tool_watch_thread is None
+
+
+def test_llm_tool_watch_restart_uses_fresh_stop_event():
+    plugin = _plugin()
+    plugin.logger = Mock()
+    plugin._llm_tool_watch_thread = None
+    plugin._llm_tool_watch_stop = threading.Event()
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def first_watch(*, initial=False, stop=None):
+        calls.append((initial, stop, threading.get_ident()))
+        entered.set()
+        release.wait(3.0)
+        return 0
+
+    plugin._llm_tool_watch_once = first_watch
+    plugin._start_llm_tool_reassert_loop()
+    try:
+        assert entered.wait(2.0)
+        old_thread = plugin._llm_tool_watch_thread
+        old_stop = plugin._llm_tool_watch_stop
+        assert calls[0][0] is True and calls[0][1] is old_stop
+        release.set()
+        asyncio.run(plugin._stop_llm_tool_reassert_loop())
+        assert old_stop.is_set()
+        assert plugin._llm_tool_watch_thread is None
+
+        second_entered = threading.Event()
+
+        def second_watch(*, initial=False, stop=None):
+            calls.append((initial, stop, threading.get_ident()))
+            second_entered.set()
+            return 0
+
+        plugin._llm_tool_watch_once = second_watch
+        plugin._start_llm_tool_reassert_loop()
+        assert second_entered.wait(2.0)
+        assert plugin._llm_tool_watch_stop is not old_stop
+        assert not plugin._llm_tool_watch_stop.is_set()
+        assert calls[-1][0] is True
+        assert calls[-1][1] is plugin._llm_tool_watch_stop
+        assert calls[-1][2] != threading.get_ident()
+        if old_thread is not None:
+            assert calls[-1][2] != old_thread.ident
+    finally:
+        release.set()
+        asyncio.run(plugin._stop_llm_tool_reassert_loop())
+    assert plugin._llm_tool_watch_stop.is_set()
+
+
+def test_llm_tool_watch_once_skips_reassert_when_stop_set_during_probe():
+    plugin = _plugin()
+    plugin._llm_tools = {"probe": SimpleNamespace(name="probe")}
+    plugin._reassert_llm_tools = Mock()
+    stop = threading.Event()
+
+    def registry_names():
+        stop.set()
+        return set()
+
+    plugin._host_tool_registry_names = registry_names
+    assert plugin._llm_tool_watch_once(initial=True, stop=stop) == 0
+    plugin._reassert_llm_tools.assert_not_called()
+
+
+def test_llm_tool_watch_once_skips_probe_and_reassert_when_stopped():
+    plugin = _plugin()
+    plugin._llm_tools = {"probe": SimpleNamespace(name="probe")}
+    plugin._host_tool_registry_names = Mock(return_value=set())
+    plugin._reassert_llm_tools = Mock()
+    stop = threading.Event()
+    stop.set()
+    assert plugin._llm_tool_watch_once(stop=stop) == 0
+    plugin._host_tool_registry_names.assert_not_called()
+    plugin._reassert_llm_tools.assert_not_called()
+
+
+def test_llm_tool_watch_once_reasserts_only_when_host_lost_tools():
+    plugin = _plugin()
+    plugin._llm_tools = {"probe": SimpleNamespace(name="probe")}
+    plugin._host_tool_registry_names = Mock(return_value=set())
+    plugin._reassert_llm_tools = Mock(return_value=1)
+    plugin.logger = Mock()
+    stop = threading.Event()
+    assert plugin._llm_tool_watch_once(initial=True, stop=stop) == 1
+    plugin._host_tool_registry_names.assert_called_once_with()
+    plugin._reassert_llm_tools.assert_called_once_with()
+    plugin._host_tool_registry_names.reset_mock()
+    plugin._reassert_llm_tools.reset_mock()
+    plugin._host_tool_registry_names.return_value = {"probe"}
+    assert plugin._llm_tool_watch_once(stop=stop) == 0
+    plugin._reassert_llm_tools.assert_not_called()

@@ -7,7 +7,7 @@ const headers = token ? {"X-Neko-Backend-Token": token} : {};
 const $ = (id) => document.getElementById(id);
 const num = (v, d = 2) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : "—";
 
-let meta = null, view = null, pending = null, lastPng = null, pollBusy = false, las2RestartBusy = false, las2AotiBuildBusy = false, ardyToggleBusy = false, recoverBusy = false;
+let meta = null, view = null, pending = null, lastPng = null, gridVersion = null, pollBusy = false, las2RestartBusy = false, las2AotiBuildBusy = false, ardyToggleBusy = false, recoverBusy = false;
 let lastStereoBackend = null, lastArdyStatus = null;
 let semData = {entities: [], frontiers: [], active_landmark: null}, semRev = -1, semInitChecked = false, navRunning = false;
 const SEM_COLORS = {hazard_zone: "#f54137", soft_ground: "#6baf73", mirror: "#28dcf5",
@@ -665,12 +665,23 @@ function render(s, auto, ardy) {
     ? `规划：${lp.accepted === true ? "已接受" : lp.accepted === false ? "被拒" : "—"}${lp.reason ? " · " + lp.reason : ""}${lp.length_m != null ? " · 路径 " + num(lp.length_m) + " m" : ""}${lp.frontiers != null ? " · frontier " + lp.frontiers : ""}${lp.grid && lp.grid.walkable_center_m2 != null ? " · 可走 " + num(lp.grid.walkable_center_m2, 1) + " m²" : ""}`
     : "规划：还没有";
   $("errors").textContent = (s.errors || []).map(e => typeof e === "string" ? e : JSON.stringify(e)).join("\n");
-  meta = s.grid_meta || null;
-  const png = s.grid_png_base64 || null;
-  if (!png) { lastPng = null; draw(); }
-  else if (png !== lastPng) { lastPng = png; img.src = `data:image/png;base64,${png}`; }
-  else draw();
-  paintLegend(meta);
+  if (s.grid_version) gridVersion = s.grid_version;
+  else if (s.grid_unchanged !== true) gridVersion = null;
+  if (s.grid_unchanged === true && meta && lastPng) {
+    // 后端确认底图/叠加未变：保留上一帧图像与元信息，只刷新其它状态字段。
+    draw();
+  } else if (s.grid_unchanged === true) {
+    // 缓存命中但本页没有对应的图（例如刷新或清空过）：丢弃版本，下轮强制取完整图。
+    gridVersion = null;
+    draw();
+  } else {
+    meta = s.grid_meta || null;
+    const png = s.grid_png_base64 || null;
+    if (!png) { lastPng = null; draw(); }
+    else if (png !== lastPng) { lastPng = png; img.src = `data:image/png;base64,${png}`; }
+    else draw();
+    paintLegend(meta);
+  }
   if (!pending) {
     $("clickInfo").textContent = meta ? "点击栅格选择目标。" : running
       ? "等待生成首张栅格。" : "还没有栅格：先点「启动」，再手动走几步生成关键帧。";
@@ -762,7 +773,8 @@ async function poll() {
   try {
     const layer = ($("layer") && $("layer").value) || "tristate";
     const [nav, auto, ardy] = await Promise.allSettled([
-      api(`/worldmodel/navmesh?grid=1&layer=${encodeURIComponent(layer)}`),
+      api(`/worldmodel/navmesh?grid=1&layer=${encodeURIComponent(layer)}` +
+        (gridVersion && meta && lastPng ? `&grid_version=${encodeURIComponent(gridVersion)}` : "")),
       api("/autonomy"),
       api("/ardy/status"),
     ]);
@@ -927,11 +939,12 @@ if ($("showSemantic")) $("showSemantic").addEventListener("change", () => draw()
 if ($("showOverhead")) $("showOverhead").addEventListener("change", () => { semRev = -1; loadLandmarks(); });
 if ($("lmFilter")) $("lmFilter").addEventListener("input", () => renderLandmarks());
 if ($("lmRefresh")) $("lmRefresh").addEventListener("click", () => { semRev = -1; loadLandmarks(); });
-if ($("layer")) $("layer").addEventListener("change", () => { lastPng = null; poll(); });
+if ($("layer")) $("layer").addEventListener("change", () => { lastPng = null; gridVersion = null; poll(); });
 
 if ($("memoryLink") && token) $("memoryLink").href = `/navmesh/memory#token=${encodeURIComponent(token)}`;
 if ($("consoleLink") && token) $("consoleLink").href = `/ui#token=${encodeURIComponent(token)}`;
 if (!token) $("msg").textContent = "URL 里没有 token：用 /navmesh#token=… 打开。";
 loadWorldIdentity();
 poll();
-setInterval(poll, 500);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+setInterval(() => { if (!document.hidden) poll(); }, 500);

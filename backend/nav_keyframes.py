@@ -187,6 +187,9 @@ class MappingProgress:
     loop_poses_dirty: bool = False
     loop_sync_at: float = -math.inf
     loop_sync_accum_m: float = 0.0
+    # 观测用：本批 compute 前累计的回环位姿同步 wall/本线程 CPU（毫秒）。
+    loop_sync_ms: float = 0.0
+    loop_sync_cpu_ms: float = 0.0
 
     def sync_due(self, now: float, cfg: OnlineNavConfig) -> bool:
         return (now - self.loop_sync_at >= cfg.loop_mapper_min_interval_s

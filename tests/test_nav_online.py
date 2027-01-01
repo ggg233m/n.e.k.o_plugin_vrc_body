@@ -5618,7 +5618,9 @@ class Batch5AOnlineFixesTest(unittest.TestCase):
             self.assertAlmostEqual(first["seg"]["comp_ms"], 620.0, places=1)
             self.assertNotIn("bad_nan", first["seg"])
             self.assertNotIn("flag", first["seg"])
-            for k in ("wait_snap", "est", "apply", "unaccounted"):
+            for k in ("wait_snap", "est", "apply", "unaccounted",
+                      "batch_ms", "batch_cpu_ms", "flush_ms", "loop_sync_ms",
+                      "loop_sync_cpu_ms", "compute_cpu_ms"):
                 self.assertIn(k, first["seg"])
                 self.assertTrue(math.isfinite(first["seg"][k]))
             json.dumps(first, allow_nan=False)

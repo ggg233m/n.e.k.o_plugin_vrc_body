@@ -51,7 +51,7 @@ _EDITABLE_FIELDS = {
         "frame_cache_interval_s", "frame_max_width", "frame_jpeg_quality",
         "frame_max_per_minute", "monitor_index", "dxcam_device_idx",
         "dxcam_output_idx", "dxcam_backend", "interval_ms", "queue_size",
-        "detector_threads", "detector_interval_ms",
+        "detector_threads", "opencv_threads", "detector_interval_ms",
         "detector_accelerator_interval_ms", "lifecycle_watermark_limit",
         "window_title", "window_track_interval_ms",
     }),

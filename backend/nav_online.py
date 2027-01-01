@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import itertools
 import math
 import os
@@ -121,6 +122,28 @@ def _rot_z_3x3(rad: float) -> np.ndarray:
 _EXTREME_TILT_COS = math.cos(math.radians(40.0))
 _EXTREME_LOW_HEAD_RATIO = 0.72
 _EXTREME_ROOMSCALE_OFFSET_M = 0.50
+
+
+def _cpu_clock_now() -> float | None:
+    """本线程 CPU 时钟；缺失/不可用时返回 None（测试 fake time 兼容）。"""
+    getter = getattr(time, "thread_time", None)
+    if not callable(getter):
+        return None
+    try:
+        return float(getter())
+    except Exception:
+        return None
+
+
+def _cpu_elapsed_ms(start: float | None, end: float | None = None) -> float | None:
+    """两个本线程 CPU 时钟读数之间的毫秒数；任一端不可用返回 None。"""
+    if start is None:
+        return None
+    if end is None:
+        end = _cpu_clock_now()
+    if end is None:
+        return None
+    return max(0.0, (end - start) * 1000.0)
 
 
 _SCIPY_PREWARM_LOCK = threading.Lock()
@@ -876,6 +899,8 @@ class OnlineNavigator:
         self._band_snap: dict[str, Any] | None = None
         self._layer_snap: dict[str, Any] | None = None
         self._layer_snap_at = -math.inf
+        # 栅格视图版本缓存（按图层分槽；_reset 时清空）。
+        self._grid_view_cache: dict[str, dict[str, Any]] = {}
         self._layer_view_at = -math.inf
         self._last_trail_pt: tuple[int, float, float] | None = None
         # 多模态标注俯视图与编号大前沿快照（mapping 线程发布，HTTP 线程只读引用，绝不碰活 mapper）。
@@ -4076,57 +4101,82 @@ class OnlineNavigator:
             )
             now_lp = self._clock()
             if progress.sync_due(now_lp, c):
+                _ls_t0 = time.perf_counter()
+                _ls_c0 = _cpu_clock_now()
                 self._apply_loop_poses(c.world_scale, {"keyframe": k, "loops": found})
+                progress.loop_sync_ms += max(0.0, (time.perf_counter() - _ls_t0) * 1000.0)
+                _ls_cpu = _cpu_elapsed_ms(_ls_c0)
+                if _ls_cpu is not None:
+                    progress.loop_sync_cpu_ms += _ls_cpu
                 progress.mark_synced(now_lp)
             else:
                 self._last_loop = {"keyframe": k, "loops": found,
                                    "map_shift_m": round(max_corr_m, 3),
                                    "deferred": True}
         _tkf_sem0 = time.perf_counter()
+        _tkf_sem_c0 = _cpu_clock_now()
         self._map_semantic_keyframe(frame, refresh, gen, stop_ev)
         _tkf_end = time.perf_counter()
+        _tkf_sem_c1 = _cpu_clock_now()
         _kf_ms = (_tkf_end - _tkf0) * 1000.0
-        if rec is not None and math.isfinite(_kf_ms) and _kf_ms >= 250.0:
-            try:
-                rec.line("events", {
-                    "kind": "kf_slow", "k": int(k), "t": t_kf,
-                    "ms": round(_kf_ms, 1), "refresh": bool(refresh),
-                    "seg": {
-                        "loop": round((_tkf_l1 - _tkf_l0) * 1000.0, 1),
-                        "mapper": round((_tkf_m1 - _tkf_l1) * 1000.0, 1),
-                        "mem": round((_tkf_xs0 - _tkf_mem0) * 1000.0, 1),
-                        "xs": round((_tkf_rec0 - _tkf_xs0) * 1000.0, 1),
-                        "rec": round((_tkf_up0 - _tkf_rec0) * 1000.0, 1),
-                        "up": round((_tkf_sem0 - _tkf_up0) * 1000.0, 1),
-                        "sem": round((_tkf_end - _tkf_sem0) * 1000.0, 1),
-                    },
-                })
-            except Exception:  # noqa: BLE001 - 诊断日志不得拖垮建图线程
-                pass
-        if self.loops is not None:
-            loop_status = self.loops.status()
-            new_off = np.asarray(self.loops.offset(), dtype=float).copy()
-            with self._state_lock:
-                if not self._is_stale(gen, stop_ev):
-                    self._loop_status = loop_status
-                    cur_off = np.asarray(
-                        self._offset if progress.pending_offset is None else progress.pending_offset,
-                        dtype=float,
-                    )
-                    off_changed = (cur_off.shape != new_off.shape
-                                   or not np.allclose(cur_off, new_off, rtol=0.0, atol=1e-9))
-                    if found or off_changed:
-                        progress.pending_offset = new_off
-                        if (not found) or (not progress.loop_poses_dirty):
-                            progress.loop_updated = True
-        self._rate_kf.mark(self._clock())
-        self._keyframes += 1
-        if fast_turn:
-            self._kf_fast_turn += 1
-        if trust[1]:
-            self._kf_frozen += 1
-        self._last_mapped_kf = (int(k), T_arr.copy())
-        progress.pending_obs = _MapObservation(int(k), t_kf, dist, math.atan2(T_arr[1, 0], T_arr[0, 0]))
+        _tkf_tail_c0 = _tkf_sem_c1
+        try:
+            if self.loops is not None:
+                loop_status = self.loops.status()
+                new_off = np.asarray(self.loops.offset(), dtype=float).copy()
+                with self._state_lock:
+                    if not self._is_stale(gen, stop_ev):
+                        self._loop_status = loop_status
+                        cur_off = np.asarray(
+                            self._offset if progress.pending_offset is None else progress.pending_offset,
+                            dtype=float,
+                        )
+                        off_changed = (cur_off.shape != new_off.shape
+                                       or not np.allclose(cur_off, new_off, rtol=0.0, atol=1e-9))
+                        if found or off_changed:
+                            progress.pending_offset = new_off
+                            if (not found) or (not progress.loop_poses_dirty):
+                                progress.loop_updated = True
+            self._rate_kf.mark(self._clock())
+            self._keyframes += 1
+            if fast_turn:
+                self._kf_fast_turn += 1
+            if trust[1]:
+                self._kf_frozen += 1
+            self._last_mapped_kf = (int(k), T_arr.copy())
+            progress.pending_obs = _MapObservation(int(k), t_kf, dist, math.atan2(T_arr[1, 0], T_arr[0, 0]))
+        finally:
+            # 即使尾部（loops.status/状态锁）抛异常，也先写出已测得的慢帧诊断。
+            if rec is not None and math.isfinite(_kf_ms):
+                _end_wall = time.perf_counter()
+                _total_ms = max(0.0, (_end_wall - _tkf0) * 1000.0)
+                # ms 保持旧口径（done_t 之前）；total_ms 覆盖尾部，纯尾部慢帧也能被记录。
+                if _kf_ms >= 250.0 or _total_ms >= 250.0:
+                    try:
+                        event: dict[str, Any] = {
+                            "kind": "kf_slow", "k": int(k), "t": t_kf,
+                            "ms": round(_kf_ms, 1), "refresh": bool(refresh),
+                            "seg": {
+                                "loop": round((_tkf_l1 - _tkf_l0) * 1000.0, 1),
+                                "mapper": round((_tkf_m1 - _tkf_l1) * 1000.0, 1),
+                                "mem": round((_tkf_xs0 - _tkf_mem0) * 1000.0, 1),
+                                "xs": round((_tkf_rec0 - _tkf_xs0) * 1000.0, 1),
+                                "rec": round((_tkf_up0 - _tkf_rec0) * 1000.0, 1),
+                                "up": round((_tkf_sem0 - _tkf_up0) * 1000.0, 1),
+                                "sem": round((_tkf_end - _tkf_sem0) * 1000.0, 1),
+                            },
+                            "total_ms": round(_total_ms, 1),
+                            "tail_ms": round(max(0.0, (_end_wall - _tkf_end) * 1000.0), 1),
+                        }
+                        _tail_cpu = _cpu_elapsed_ms(_tkf_tail_c0)
+                        if _tail_cpu is not None:
+                            event["tail_cpu_ms"] = round(_tail_cpu, 1)
+                        _sem_cpu = _cpu_elapsed_ms(_tkf_sem_c0, _tkf_sem_c1)
+                        if _sem_cpu is not None:
+                            event["sem_cpu_ms"] = round(_sem_cpu, 1)
+                        rec.line("events", event)
+                    except Exception:  # noqa: BLE001 - 诊断日志不得拖垮建图线程
+                        pass
 
     def _map_trail(self, item: tuple, rec: SessionRecorder | None) -> None:
         """轨迹照常录制，只有稳定且有效的位移才更新地图。"""
@@ -4178,6 +4228,8 @@ class OnlineNavigator:
                 # 2026-10-26 实机就是这个：610 关键帧只建了 76 次图（平均每批 8 帧），
                 # 面板「建图耗时 29551 ms」。实测 418 帧一次性全量 build = 21.9 s，
                 # 610 帧外推 ≈ 32 s，与 29551 吻合。
+                _batch_t0 = time.perf_counter()
+                _batch_c0 = _cpu_clock_now()
                 _kf_seen = 0
                 has_kick = False
                 for i, (kind, item) in enumerate(pending):
@@ -4214,8 +4266,13 @@ class OnlineNavigator:
                         progress.dirty = True
                 if self._is_stale(gen, stop_ev):
                     return
+                _flush_ms = 0.0
                 if rec is not None:
+                    _flush_t0 = time.perf_counter()
                     rec.flush()
+                    _flush_ms = (time.perf_counter() - _flush_t0) * 1000.0
+                _batch_ms = (time.perf_counter() - _batch_t0) * 1000.0
+                _batch_cpu_ms = _cpu_elapsed_ms(_batch_c0)
                 if self._is_stale(gen, stop_ev):
                     return
                 with self._state_lock:
@@ -4253,7 +4310,13 @@ class OnlineNavigator:
                 if progress.loop_poses_dirty and self.loops is not None and not self._is_stale(gen, stop_ev):
                     now_ls = self._clock()
                     if progress.sync_due(now_ls, c):
+                        _ls_t0 = time.perf_counter()
+                        _ls_c0 = _cpu_clock_now()
                         self._apply_loop_poses(c.world_scale)
+                        progress.loop_sync_ms += max(0.0, (time.perf_counter() - _ls_t0) * 1000.0)
+                        _ls_cpu = _cpu_elapsed_ms(_ls_c0)
+                        if _ls_cpu is not None:
+                            progress.loop_sync_cpu_ms += _ls_cpu
                         progress.pending_offset = np.asarray(self.loops.offset(), dtype=float).copy()
                         progress.mark_synced(now_ls)
                         progress.loop_updated = True
@@ -4289,6 +4352,9 @@ class OnlineNavigator:
                         if elapsed < c.map_min_interval_s:
                             self._map_throttle_skips += 1
                         t0 = time.perf_counter()
+                        _c0 = _cpu_clock_now()
+                        _proc_time = getattr(time, "process_time", None)
+                        _p0 = _proc_time() if callable(_proc_time) else None
                         t_lock0 = time.perf_counter()
                         with self._nav_lock:
                             snap = self.session.snapshot()
@@ -4369,6 +4435,11 @@ class OnlineNavigator:
                         was_loop_updated = bool(progress.loop_updated)
                         progress.loop_updated = False
                         t_apply = time.perf_counter()
+                        _cpu_ms = _cpu_elapsed_ms(_c0)
+                        _proc_cpu_ms = (
+                            (_proc_time() - _p0) * 1000.0
+                            if callable(_proc_time) and _p0 is not None else None
+                        )
                         if self._is_stale(gen, stop_ev):
                             return
                         # 括号外的等待（GIL / 锁）单独记：rasterize+build 只要 100 ms 量级，
@@ -4396,6 +4467,19 @@ class OnlineNavigator:
                                 comp_ms = (t_comp - t_est) * 1000.0
                                 if math.isfinite(comp_ms):
                                     seg_out.setdefault("comp_ms", round(max(0.0, comp_ms), 1))
+                                seg_out["batch_ms"] = round(max(0.0, _batch_ms), 1)
+                                if _batch_cpu_ms is not None:
+                                    seg_out["batch_cpu_ms"] = round(max(0.0, _batch_cpu_ms), 1)
+                                seg_out["flush_ms"] = round(max(0.0, _flush_ms), 1)
+                                seg_out["loop_sync_ms"] = round(max(0.0, progress.loop_sync_ms), 1)
+                                seg_out["loop_sync_cpu_ms"] = round(max(0.0, progress.loop_sync_cpu_ms), 1)
+                                if _cpu_ms is not None:
+                                    seg_out["compute_cpu_ms"] = round(max(0.0, _cpu_ms), 1)
+                                if _proc_cpu_ms is not None:
+                                    seg_out["process_cpu_ms"] = round(max(0.0, _proc_cpu_ms), 1)
+                                _stereo_at = getattr(self, "_stereo_at", None)
+                                if _stereo_at is not None:
+                                    seg_out["stereo_age_ms"] = round(max(0.0, (self._clock() - float(_stereo_at)) * 1000.0), 1)
                                 rec.line("events", {
                                     "kind": "map_slow",
                                     "t": last_update,
@@ -4407,6 +4491,8 @@ class OnlineNavigator:
                             except Exception:  # noqa: BLE001 - 诊断日志不得拖垮建图线程
                                 pass
                         progress.batch_kf = 0
+                        progress.loop_sync_ms = 0.0
+                        progress.loop_sync_cpu_ms = 0.0
                         progress.dirty = False
                         self._map_updates += 1
                         # 2026-10-29 修：判据原来是「因 map_max_kf_per_batch 上限被截断的 kf 数」，
@@ -8504,3 +8590,126 @@ class OnlineNavigator:
             img, ng, layer, ramp, est, contract=contract, goal=goal, walked_snap=walked_snap,
             annotations=annotations, semantic=self._semantic,
         )
+
+    def grid_view_checked(
+        self, layer: str = "tristate", *, known_version: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None, bool]:
+        """带版本 token 的栅格视图（仅 annotate=False）。返回 (view, token, unchanged)。
+
+        token 只包含该图层真正依赖的状态：prior 图层纳入同一份 prior overlay/applied_mask，
+        surface/bands 才纳入高度快照；token 与渲染复用同一份 prior 视图。缓存按图层分槽，
+        写回前复核地图状态未推进，旧请求不覆盖新缓存；编码失败不广播可用 token。
+        """
+        uses_layer = layer in ("surface", "bands")
+        uses_prior = layer == "prior"
+        with self._nav_lock:
+            ng = self.session.ng
+            if ng is None:
+                self._grid_view_cache = {}
+                return None, None, False
+            if uses_layer:
+                self._layer_view_at = self._clock()
+            est = self._est()
+            contract = self.session.contract
+            goal = self.session.goal_xy()
+            layer_snap = self._layer_snap
+            if uses_prior and self._prior is not None:
+                overlay_view = self._prior.view()
+                if not (isinstance(overlay_view, tuple) and len(overlay_view) == 2):
+                    overlay_view = (None, None)
+            else:
+                overlay_view = (None, None)
+            ovl, pst = overlay_view
+            applied_mask = getattr(ovl, "applied_mask", None) if (uses_prior and ovl is not None) else None
+            est_cell = None
+            if est.get("state") == "localized" and est.get("xy") is not None:
+                try:
+                    er, ec = ng.to_cell((float(est["xy"][0]), float(est["xy"][1])))
+                    est_cell = (int(er), int(ec))
+                except Exception:  # noqa: BLE001
+                    est_cell = (round(float(est["xy"][0]), 2), round(float(est["xy"][1]), 2))
+            goal_cell = None
+            if goal is not None:
+                try:
+                    gr, gc = ng.to_cell(goal)
+                    goal_cell = (int(gr), int(gc))
+                except Exception:  # noqa: BLE001
+                    goal_cell = (round(float(goal[0]), 2), round(float(goal[1]), 2))
+            contract_sig = None
+            if contract is not None:
+                try:
+                    pts: list[tuple[int, int]] = []
+                    if bool(getattr(contract, "accepted", False)):
+                        for p in list(getattr(contract, "waypoints_xy_m", ()))[:512]:
+                            r, cc = ng.to_cell((float(p[0]), float(p[1])))
+                            pts.append((int(r), int(cc)))
+                    contract_sig = (id(contract), bool(getattr(contract, "accepted", False)), tuple(pts))
+                except Exception:  # noqa: BLE001
+                    contract_sig = id(contract)
+            pst_map = pst if isinstance(pst, Mapping) else {}
+            prior_info = pst_map.get("prior") if isinstance(pst_map.get("prior"), Mapping) else {}
+            map_sig = (int(self._map_updates), int(self._map_yaw_rev), int(self._map_shift_rev), id(ng))
+            key = (
+                layer,
+                map_sig,
+                (id(layer_snap), getattr(self, "_layer_snap_at", None)) if uses_layer else None,
+                (
+                    id(ovl) if ovl is not None else None,
+                    id(applied_mask) if applied_mask is not None else None,
+                    pst_map.get("state"),
+                    (prior_info or {}).get("base_sid"),
+                ) if uses_prior else None,
+                (est.get("state"), est_cell),
+                goal_cell,
+                contract_sig,
+            )
+            token = hashlib.sha1(repr(key).encode("utf-8", "replace")).hexdigest()[:16]
+            caches = getattr(self, "_grid_view_cache", None)
+            if not isinstance(caches, dict):
+                caches = {}
+                self._grid_view_cache = caches
+            cached = caches.get(layer)
+            if (
+                known_version is not None and known_version == token and cached is not None
+                and cached.get("token") == token and cached.get("ng") is ng
+                and cached.get("layer") == layer
+                and (not uses_layer or cached.get("layer_snap") is layer_snap)
+                and (
+                    not uses_prior
+                    or (cached.get("ovl") is ovl and cached.get("applied_mask") is applied_mask)
+                )
+            ):
+                return None, token, True
+            img, ramp = render_grid_layer(
+                ng, layer, prior=self._prior, layer_snap=layer_snap,
+                prior_view=overlay_view if uses_prior else None,
+            )
+        view = encode_grid_view(
+            img, ng, layer, ramp, est, contract=contract, goal=goal, walked_snap=(),
+            annotations=None, semantic=self._semantic,
+        )
+        if view is None:
+            with self._nav_lock:
+                caches = getattr(self, "_grid_view_cache", None)
+                if isinstance(caches, dict):
+                    caches.pop(layer, None)
+            return None, None, False
+        with self._nav_lock:
+            # 写回前复核状态未推进：慢请求的旧图不得覆盖新状态缓存。
+            if (
+                self.session.ng is ng and self._map_updates == map_sig[0]
+                and self._map_yaw_rev == map_sig[1] and self._map_shift_rev == map_sig[2]
+                and (not uses_layer or self._layer_snap is layer_snap)
+            ):
+                caches = getattr(self, "_grid_view_cache", None)
+                if not isinstance(caches, dict):
+                    caches = {}
+                    self._grid_view_cache = caches
+                caches[layer] = {
+                    "token": token, "ng": ng, "layer": layer,
+                    "layer_snap": layer_snap if uses_layer else None,
+                    "ovl": ovl if uses_prior else None,
+                    "applied_mask": applied_mask if uses_prior else None,
+                    "view": view,
+                }
+        return dict(view), token, False

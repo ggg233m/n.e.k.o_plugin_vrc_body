@@ -75,6 +75,7 @@ class BackendClient:
         self.logger = logger
         self._last_health_ok = False
         self._fast_connection: http.client.HTTPConnection | None = None
+        self._urgent_connection: http.client.HTTPConnection | None = None
         self.osc_config = osc_config or RemoteOscConfig()
         self.scheduler = RemoteScheduler(self)
         self.osc = RemoteOsc(self)
@@ -88,6 +89,7 @@ class BackendClient:
         self.ardy = RemoteArdy(self)
         self.executive = RemoteExecutive(self)
         self._request_lock = threading.RLock()
+        self._urgent_lock = threading.Lock()
 
     @property
     def base_url(self) -> str:
@@ -116,7 +118,7 @@ class BackendClient:
         """探测一次服务状态。后端尚未就绪时，后续请求仍可继续尝试连接。"""
         probe_timeout = min(max(0.2, float(self.health_timeout_s)), max(0.2, float(timeout_s)))
         try:
-            response = self.request("GET", "/health", timeout_s=probe_timeout)
+            response = self.request("GET", "/health", timeout_s=probe_timeout, concurrent=True)
             self._last_health_ok = bool(response.get("ok") is True)
             if self.logger is not None:
                 self.logger.info(
@@ -135,33 +137,37 @@ class BackendClient:
 
     def stop(self) -> None:
         """释放可复用连接，保留地址和令牌，允许重新连接。"""
-        with self._request_lock:
+        # 固定锁序 _request_lock -> _urgent_lock；两条请求泳道各自只持一把锁，不会死锁。
+        with self._request_lock, self._urgent_lock:
             self._close_fast_connection()
+            self._close_urgent_connection()
             self._last_health_ok = False
 
-    def _close_fast_connection(self) -> None:
-        connection = self._fast_connection
-        self._fast_connection = None
+    def _close_connection(self, attr: str) -> None:
+        connection = getattr(self, attr)
+        setattr(self, attr, None)
         if connection is not None:
             try:
                 connection.close()
             except OSError:
                 pass
 
-    def fast_request(
+    def _close_fast_connection(self) -> None:
+        self._close_connection("_fast_connection")
+
+    def _close_urgent_connection(self) -> None:
+        self._close_connection("_urgent_connection")
+
+    def _lane_request(
         self,
         method: str,
         path: str,
-        payload: Mapping[str, Any] | None = None,
+        payload: Mapping[str, Any] | None,
         *,
-        timeout_s: float = 1.0,
+        timeout_s: float,
+        attr: str,
+        lock: Any,
     ) -> dict[str, Any]:
-        """通过复用连接发送低延迟本地请求。
-
-        普通 ``request`` 方法刻意保留基于 urllib 的行为，以兼容旧调用和诊断。
-        控制面调用方使用本方法，使重复的 OSC/动作命令无需重新连接回环 HTTP
-        服务。过期的 keep-alive 套接字会重试一次。
-        """
         if not self.port or not self.token:
             self._last_health_ok = False
             raise BackendUnavailable("backend is not started")
@@ -172,10 +178,10 @@ class BackendClient:
             "Connection": "keep-alive",
             "X-Neko-Backend-Token": self.token,
         }
-        with self._request_lock:
+        with lock:
             for attempt in range(2):
                 try:
-                    connection = self._fast_connection
+                    connection = getattr(self, attr)
                     if connection is None:
                         conn_cls = (
                             http.client.HTTPSConnection
@@ -187,7 +193,7 @@ class BackendClient:
                             self.port,
                             timeout=timeout_s,
                         )
-                        self._fast_connection = connection
+                        setattr(self, attr, connection)
                     else:
                         connection.timeout = timeout_s
                     connection.request(method, f"{self.base_path}{path}", body=body, headers=headers)
@@ -218,12 +224,49 @@ class BackendClient:
                     TimeoutError,
                     http.client.HTTPException,
                 ) as exc:
-                    self._close_fast_connection()
+                    self._close_connection(attr)
                     if attempt == 0:
                         continue
                     self._last_health_ok = False
                     raise BackendUnavailable(str(exc)) from exc
         raise BackendUnavailable("fast backend request failed")
+
+    def fast_request(
+        self,
+        method: str,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float = 1.0,
+    ) -> dict[str, Any]:
+        """通过复用连接发送低延迟本地请求。
+
+        普通 ``request`` 方法刻意保留基于 urllib 的行为，以兼容旧调用和诊断。
+        控制面调用方使用本方法，使重复的 OSC/动作命令无需重新连接回环 HTTP
+        服务。过期的 keep-alive 套接字会重试一次。
+        """
+        return self._lane_request(
+            method, path, payload, timeout_s=timeout_s,
+            attr="_fast_connection", lock=self._request_lock,
+        )
+
+    def urgent_request(
+        self,
+        method: str,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float = 1.0,
+    ) -> dict[str, Any]:
+        """急停/撤输入专用泳道：独立连接与锁，不等待读取或普通写在途请求。
+
+        与 ``fast_request`` 同语义（失败重试、错误映射一致）；等待锁时阻塞而不超时失败，
+        避免把锁竞争伪装成急停发送失败。
+        """
+        return self._lane_request(
+            method, path, payload, timeout_s=timeout_s,
+            attr="_urgent_connection", lock=self._urgent_lock,
+        )
 
     def semantic_express(self, params: Mapping[str, Any]) -> dict[str, Any]:
         try:
@@ -241,7 +284,7 @@ class BackendClient:
 
     def list_clips(self) -> dict[str, Any]:
         try:
-            return self.request("POST", "/clips/list", {})
+            return self.request("POST", "/clips/list", {}, concurrent=True)
         except BackendUnavailable as exc:
             return {"clips": [], "invalid_clips": [], "reason": str(exc)}
 
@@ -321,8 +364,14 @@ def _control_request(
     method: str,
     path: str,
     payload: Mapping[str, Any] | None = None,
+    *,
+    urgent: bool = False,
 ) -> dict[str, Any]:
-    """客户端提供持久控制通道时，优先使用该通道。"""
+    """客户端提供持久控制通道时，优先使用该通道；urgent 走急停专用泳道。"""
+    if urgent:
+        urgent_request = getattr(client, "urgent_request", None)
+        if callable(urgent_request):
+            return urgent_request(method, path, payload)
     fast_request = getattr(client, "fast_request", None)
     if callable(fast_request):
         return fast_request(method, path, payload)
@@ -351,7 +400,10 @@ class RemoteScheduler:
                 # 保留原 JSON 类型，让后端严格 schema 统一生成结构化拒绝；
                 # 在客户端 list(...) 会让标量异常逃出动作结果协议。
                 payload["preconditions"] = preconditions
-            return _control_request(self.client, "POST", "/action", payload)
+            return _control_request(
+                self.client, "POST", "/action", payload,
+                urgent=isinstance(kind, str) and kind in {"stop", "cancel"},
+            )
         except BackendUnavailable as exc:
             return {
                 "accepted": False,
@@ -364,7 +416,7 @@ class RemoteScheduler:
 
     def snapshot(self) -> dict[str, Any]:
         try:
-            response = self.client.request("GET", "/snapshot")
+            response = self.client.request("GET", "/snapshot?fields=body,control_latency", concurrent=True)
             body = dict(response.get("body", {}))
             if "control_latency" in response:
                 body["control_latency"] = response["control_latency"]
@@ -407,13 +459,13 @@ class RemoteOsc:
 
     def snapshot(self, include_parameters: bool = True) -> dict[str, Any]:
         try:
-            return self.client.request("GET", "/snapshot").get("vrchat_osc", {})
+            return self.client.request("GET", "/snapshot?fields=vrchat_osc", concurrent=True).get("vrchat_osc", {})
         except BackendUnavailable as exc:
             return {"enabled": self.config.enabled, "connection": "unknown", "last_error": str(exc)}
 
     def awareness(self) -> dict[str, Any]:
         try:
-            return self.client.request("GET", "/awareness").get("vrchat_osc", {})
+            return self.client.request("GET", "/awareness", concurrent=True).get("vrchat_osc", {})
         except BackendUnavailable as exc:
             return {
                 "enabled": self.config.enabled,
@@ -474,7 +526,7 @@ class RemoteOsc:
 
     def stop_movement(self) -> tuple[bool, str | None]:
         try:
-            result = _control_request(self.client, "POST", "/osc/stop_movement", {})
+            result = _control_request(self.client, "POST", "/osc/stop_movement", {}, urgent=True)
             return bool(result.get("accepted")), result.get("reason")
         except BackendUnavailable as exc:
             return False, str(exc)
@@ -499,7 +551,7 @@ class RemoteOsc:
 
     def cancel_scheduled_inputs(self, *, release: bool = True) -> None:
         try:
-            _control_request(self.client, "POST", "/osc/cancel", {})
+            _control_request(self.client, "POST", "/osc/cancel", {}, urgent=True)
         except BackendUnavailable:
             return
 
@@ -512,7 +564,7 @@ class RemoteControllerInput:
 
     def snapshot(self) -> dict[str, Any]:
         try:
-            return self.client.request("GET", "/snapshot").get("body", {}).get("controller_input", {})
+            return self.client.request("GET", "/snapshot?fields=body", concurrent=True).get("body", {}).get("controller_input", {})
         except BackendUnavailable as exc:
             return {"mode": "unknown", "axes": {}, "buttons": {}, "error": str(exc)}
 
@@ -555,7 +607,7 @@ class RemoteControllerInput:
 
     def release(self, side: str = "all") -> tuple[bool, str | None]:
         try:
-            result = _control_request(self.client, "POST", "/input/release", {"side": side})
+            result = _control_request(self.client, "POST", "/input/release", {"side": side}, urgent=True)
             return bool(result.get("accepted")), result.get("reason")
         except BackendUnavailable as exc:
             return False, str(exc)
@@ -569,7 +621,7 @@ class RemoteAutonomy:
 
     def snapshot(self) -> dict[str, Any]:
         try:
-            return self.client.request("GET", "/autonomy")
+            return self.client.request("GET", "/autonomy", concurrent=True)
         except BackendUnavailable as exc:
             return {"state": "disarmed", "armed": False, "reason": str(exc)}
 
@@ -666,7 +718,7 @@ class RemoteAutonomy:
 
     def stop(self, reason: str = "autonomy_stop") -> dict[str, Any]:
         try:
-            return _control_request(self.client, "POST", "/autonomy/stop", {"reason": reason})
+            return _control_request(self.client, "POST", "/autonomy/stop", {"reason": reason}, urgent=True)
         except BackendUnavailable as exc:
             return {"accepted": False, "reason": str(exc), **self.snapshot()}
 
@@ -677,7 +729,7 @@ class RemoteDriverLog:
 
     def snapshot(self) -> dict[str, Any]:
         try:
-            return self.client.request("GET", "/snapshot").get("driver_log", {})
+            return self.client.request("GET", "/snapshot?fields=driver_log", concurrent=True).get("driver_log", {})
         except BackendUnavailable as exc:
             return {"enabled": False, "connection": "unknown", "last_error": str(exc)}
 
@@ -688,7 +740,7 @@ class RemoteVmcIdle:
 
     def snapshot(self) -> dict[str, Any]:
         try:
-            return self.client.request("GET", "/snapshot").get("idle_relay", {})
+            return self.client.request("GET", "/snapshot?fields=idle_relay", concurrent=True).get("idle_relay", {})
         except BackendUnavailable as exc:
             return {"enabled": False, "connection": "unknown", "last_error": str(exc)}
 
@@ -724,7 +776,7 @@ class RemoteHostVmc:
 
     def snapshot(self) -> dict[str, Any]:
         try:
-            return self.client.request("GET", "/snapshot").get("host_vmc", {})
+            return self.client.request("GET", "/snapshot?fields=host_vmc", concurrent=True).get("host_vmc", {})
         except BackendUnavailable as exc:
             return {"managed": False, "active": False, "last_error": str(exc)}
 
@@ -735,13 +787,13 @@ class RemoteVision:
 
     def snapshot(self) -> dict[str, Any]:
         try:
-            return self.client.request("GET", "/snapshot").get("world", {})
+            return self.client.request("GET", "/snapshot?fields=world", concurrent=True).get("world", {})
         except BackendUnavailable as exc:
             return {"available": False, "uncertainties": ["backend_unavailable"], "error": str(exc)}
 
     def perception(self) -> dict[str, Any]:
         try:
-            return self.client.request("GET", "/perception")
+            return self.client.request("GET", "/perception", concurrent=True)
         except BackendUnavailable as exc:
             return {"world": self.snapshot(), "worker": {"enabled": False, "error": str(exc)}}
 
@@ -776,12 +828,17 @@ class RemoteVision:
                 "worker": {"enabled": False, "running": False, "reason": "backend_unavailable"},
             }
 
-    def delta(self, after_revision: int = 0, *, wait_ms: int = 250, limit: int = 16) -> dict[str, Any]:
+    def delta(self, after_revision: int = 0, *, wait_ms: int = 250, limit: int = 16,
+              compact: bool = False) -> dict[str, Any]:
         try:
+            query = f"/world/delta?after_revision={int(after_revision)}&wait_ms={int(wait_ms)}&limit={int(limit)}"
+            if compact:
+                query += "&compact=1"
             return self.client.request(
                 "GET",
-                f"/world/delta?after_revision={int(after_revision)}&wait_ms={int(wait_ms)}&limit={int(limit)}",
+                query,
                 timeout_s=max(1.0, min(5.0, wait_ms / 1000.0 + 1.0)),
+                concurrent=True,
             )
         except BackendUnavailable as exc:
             return {
@@ -819,7 +876,7 @@ class RemoteVision:
             query = f"/vision/frame?max_age_ms={int(max_age_ms)}"
             if overlay:
                 query += "&overlay=1"
-            return self.client.request("GET", query)
+            return self.client.request("GET", query, concurrent=True)
         except BackendUnavailable as exc:
             return {
                 "available": False,
@@ -834,7 +891,7 @@ class RemoteVision:
             query = "/semantic/request"
             if after_request_id:
                 query += f"?after_request_id={quote(str(after_request_id)[:128], safe='')}"
-            return self.client.request("GET", query)
+            return self.client.request("GET", query, concurrent=True)
         except BackendUnavailable as exc:
             return {
                 "available": False,
@@ -858,6 +915,7 @@ class RemoteVision:
                     "frame_revision": int(frame_revision),
                     "entities": [dict(item) for item in entities],
                 },
+                concurrent=True,
             )
         except BackendUnavailable as exc:
             return {"accepted": False, "reason": str(exc)}
@@ -883,7 +941,7 @@ class RemoteVision:
         if ack_only:
             payload["ack_only"] = True
         try:
-            return self.client.request("POST", "/world/ingest", payload)
+            return self.client.request("POST", "/world/ingest", payload, concurrent=True)
         except BackendRejected as exc:
             if exc.status_code not in {400, 422}:
                 return {

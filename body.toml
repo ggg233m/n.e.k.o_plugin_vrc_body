@@ -279,30 +279,25 @@ dxcam_backend = "auto"
 # 约 30 Hz 轮询，重复帧不进入检测队列。
 interval_ms = 33
 queue_size = 1
-# 检测器的 CPU 上限，三个旋钮拧的是三个不同的池子，缺一个就收不住。
+# 检测器的 CPU 上限。三个旋钮对应不同池子：
+# - detector_threads：OpenVINO/ORT 检测器自身线程数（0=不设，只留给基准）；
+# - detector_interval_ms：CPU/未知设备推理间隔（见下）；
+# - opencv_threads：进程级 OpenCV 线程池（SGBM/ORB/resize/OpenCV DNN 共用）。
 #
-# 排查结论（20 核机器，1161x766 采集区，实测）：吃满 CPU 的**主因不是 YOLO**。
-# numpy 的 BLAS（scipy-openblas，OpenMP 线程模型）按逻辑核数开线程并且**自旋
-# 等待**，采集与前后处理全走它。把检测器换成空实现、一次推理都不做，仅采集路径
-# 就空转掉 7.23 核：
+# 历史记录：旧版 scipy-openblas 的自旋曾把仅采集路径吃到 7.23 核，
+# OMP_WAIT_POLICY=PASSIVE 后降到 0.11 核。当前 .venv/vendor 的 numpy 2.5.3/2.4.6
+# 自带 scipy-openblas 是 pthreads 构建（openblas_get_parallel()==1），OMP_* 对 numpy
+# BLAS 不起作用；真正保护 numpy BLAS、避免 Windows 上 cblas_sgemv 并发死锁的是
+# backend/__init__.py 顶部的 OPENBLAS_NUM_THREADS=1（a704705）。OMP_WAIT_POLICY=PASSIVE
+# 仍在包入口 setdefault，只用于之后新加载的 OpenMP 运行时。
 #
-#   默认                        7.23 核   6.8 帧/秒
-#   OMP_NUM_THREADS=2          0.87 核   6.8 帧/秒
-#   OMP_WAIT_POLICY=PASSIVE    0.11 核   6.9 帧/秒   <- 三行吞吐一样
-#
-# 吞吐完全不变，所以那 7 核是纯空转，不是计算。这两个环境变量由
-# backend/local_perception.py 的 cap_openmp_threads() 在 BackendService.__init__
-# 里设（必须早于 numpy 被导入），detector_threads 同时作为 OMP_NUM_THREADS 的值。
-#
-# detector_threads 还限 ONNX Runtime 自己的线程池（SessionOptions），
-# detector_interval_ms 限「一秒里推几次」。ORT 在这个模型上并行效率很差——单次
-# 推理的总 CPU 开销 10 线程要 1.44 CPU·秒，2 线程只要 0.52，6→10 线程甚至是负
-# 收益，所以砍线程数几乎不牺牲延迟。0 表示沿用 ONNX Runtime 默认（=物理核数），
-# 同时也关掉上面的 OpenMP 收口——只留给需要裸速度的基准测量。
-#
-# 全部装上之后的整条流水线实测：7.04 核 → 1.22 核，单次延迟反而从 469ms 降到
-# 328ms（少了 18 个线程抢核）。
+# detector_threads 同时限 ONNX Runtime 自己的线程池（SessionOptions）：单次推理总 CPU
+# 开销 10 线程约 1.44 CPU·秒、2 线程约 0.52，砍线程数几乎不牺牲延迟；0 表示沿用
+# ONNX Runtime 默认（=物理核数），只留给需要裸速度的基准测量。
 detector_threads = 2
+# OpenCV 进程级线程数（0=沿用 OpenCV 默认）。实测 720x405 SGBM：20/8/2 线程约
+# 18.0/18.2/43.3ms —— 2 线程会明显拖慢 SGBM；8 线程兼顾延迟与少抢核（混合负载可再 A/B）。
+opencv_threads = 8
 # CPU/未知设备的推理最小间隔。只限检测，不限给 agent 看的帧缓存（那个由
 # frame_cache_interval_s 独立控制）。跳过的帧不写世界状态：补空观测会把
 # 「这一帧没看」伪造成「这一帧什么都没有」。0 表示不限速。CPU 单次推理

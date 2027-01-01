@@ -35,6 +35,7 @@ from .navigator import LocalNavigator
 from .openvr_source import OpenVRFrameSource
 from .vision import (
     cap_openmp_threads,
+    configure_opencv_threads,
     preload_inference_runtime,
     DesktopMirrorFrameSource,
     DxcamFrameSource,
@@ -377,6 +378,10 @@ class _DryRunDatagramTransport:
         return
 
 
+class UnknownSnapshotField(ValueError):
+    """snapshot(fields=...) 收到未知字段名；仅该异常应对应 HTTP 400。"""
+
+
 class BackendService:
     """在插件进程之外持有所有长期运行的身体与视觉资源。"""
 
@@ -422,12 +427,16 @@ class BackendService:
         self.state_dir = Path(state_dir) if state_dir is not None else self.config_dir
         self.logger = logger
         self.dry_run = bool(dry_run)
-        # 必须在这里，而且必须在建采集源／检测器之前：OpenMP 只在初始化时读一次
-        # 环境变量，而本仓的 numpy 全是函数内惰性导入，所以此刻还没人导入过它。
-        # 往后挪一行到 _build_configured_vision_source 之后就晚了——dxcam 会先把
-        # numpy 拉进来，环境变量随之失效，只剩 ctypes 那条降级路。
-        # 收的是 numpy/BLAS 的池，不是 YOLO 的：实测采集路径空转自旋就吃 7.23 核。
+        # numpy/cv2 此时已由顶层导入链加载，环境变量只对之后新加载的 OpenMP 运行时有效；
+        # 这里通过已加载模块句柄做运行时收口（OpenBLAS 只下调、绝不加载新 DLL），并
+        # 统一设置进程级 OpenCV 线程池（SGBM/ORB/resize/DNN 共用）。
         self._openmp = cap_openmp_threads(self.config.vision.detector_threads)
+        self._opencv_threads = configure_opencv_threads(self.config.vision.opencv_threads)
+        if self.config.vision.opencv_threads > 0 and not self._opencv_threads.get("applied"):
+            self.logger.warning(
+                "OpenCV thread configuration was not applied (%s): %s",
+                self.config.vision.opencv_threads, self._opencv_threads.get("error"),
+            )
         # 同样必须早于建采集源：WinRT/WGC 会话的 is_border_required 只在
         # duplicator 的 __post_init__ 里读一次环境变量，相机建完再设就没用了。
         # 不设时 WGC 会沿屏幕外沿画一圈黄色捕获指示框（Windows 的采集提示），
@@ -779,7 +788,8 @@ class BackendService:
         return None
 
     def navmesh_status(self, include_grid: bool = False,
-                       layer: str = "tristate", annotate: bool = False) -> dict[str, Any]:
+                       layer: str = "tristate", annotate: bool = False,
+                       grid_version: str | None = None) -> dict[str, Any]:
         status = self.navmesh.status()
         vl = getattr(self, "vrchat_log", None)
         status["vrchat_log"] = vl.status() if vl is not None else {"active": False}
@@ -789,9 +799,23 @@ class BackendService:
             loco_st["safety_fault"] = getattr(self, "_navmesh_safety_fault", None)
             status["locomotion"] = loco_st
         if include_grid:
-            view = self.navmesh.grid_view(layer, annotate=True) if annotate else self.navmesh.grid_view(layer)
-            status["grid_png_base64"] = None if view is None else view.pop("png_base64")
-            status["grid_meta"] = view
+            if not annotate and hasattr(self.navmesh, "grid_view_checked"):
+                view, version, unchanged = self.navmesh.grid_view_checked(
+                    layer, known_version=grid_version,
+                )
+                if version is not None:
+                    status["grid_version"] = version
+                if unchanged:
+                    status["grid_unchanged"] = True
+                    return status
+                if grid_version is not None:
+                    status["grid_unchanged"] = False
+                status["grid_png_base64"] = None if view is None else view.pop("png_base64")
+                status["grid_meta"] = view
+            else:
+                view = self.navmesh.grid_view(layer, annotate=True) if annotate else self.navmesh.grid_view(layer)
+                status["grid_png_base64"] = None if view is None else view.pop("png_base64")
+                status["grid_meta"] = view
         return status
 
     def navmesh_locomotion_status(self) -> dict[str, Any]:
@@ -2089,14 +2113,19 @@ class BackendService:
         self._vision_source = None
         self._vision_stop_reason = str(reason or "stopped")
 
-    def _cognition_sources(self) -> dict[str, dict[str, Any]]:
-        """暴露各数据源健康状况，且不会递归调用 ``snapshot``。"""
-        body = self.scheduler.snapshot() if self.scheduler else {"state": "shutdown"}
-        osc = self.osc.snapshot() if self.osc else {"enabled": False}
-        driver = self.driver_log.snapshot() if self.driver_log else {"enabled": False}
-        vmc = self.vmc_idle.snapshot() if self.vmc_idle else {"enabled": False}
-        world = self.vision.snapshot()
-        worker = self._vision_worker_status()
+    _SNAPSHOT_FIELD_ORDER: tuple[str, ...] = (
+        "body", "vrchat_osc", "driver_log", "action_timeline", "idle_relay",
+        "ardy", "host_vmc", "world", "vision_worker", "cognition",
+        "autonomy", "navigation", "turn_trace", "control_latency",
+        "stereo_backend", "backend",
+    )
+
+    @staticmethod
+    def _cognition_source_summary(
+        *, body: Mapping[str, Any], osc: Mapping[str, Any], driver: Mapping[str, Any],
+        vmc: Mapping[str, Any], world: Mapping[str, Any], worker: Mapping[str, Any],
+    ) -> dict[str, dict[str, Any]]:
+        """把一次采集到的各子系统快照裁剪成 cognition 的来源健康状况（纯函数）。"""
         return {
             "body": {
                 "state": body.get("state"),
@@ -2139,6 +2168,28 @@ class BackendService:
             "vision_worker": worker,
         }
 
+    def _cognition_sources(self) -> dict[str, dict[str, Any]]:
+        """暴露各数据源健康状况，且不会递归调用 ``snapshot``。"""
+        return self._cognition_source_summary(
+            body=self.scheduler.snapshot() if self.scheduler else {"state": "shutdown"},
+            osc=self.osc.snapshot() if self.osc else {"enabled": False},
+            driver=self.driver_log.snapshot() if self.driver_log else {"enabled": False},
+            vmc=self.vmc_idle.snapshot() if self.vmc_idle else {"enabled": False},
+            world=self.vision.snapshot(),
+            worker=self._vision_worker_status(),
+        )
+
+    def _runtime_config_summary(self) -> dict[str, Any]:
+        cfg = self.config
+        return {
+            "anyadance_target": f"{cfg.host}:{cfg.port}",
+            "rate_hz": cfg.rate_hz,
+            "prefer_vmd_expressions": cfg.behavior.prefer_vmd_expressions,
+            "vmc_idle_listen_address": f"{cfg.vmc_idle.listen_host}:{cfg.vmc_idle.listen_port}",
+            "osc_send_target": f"{cfg.vrchat_osc.send_host}:{cfg.vrchat_osc.send_port}",
+            "osc_listen_address": f"{cfg.vrchat_osc.listen_host}:{cfg.vrchat_osc.listen_port}",
+            "driver_log_address": f"{cfg.driver_log.multicast_group}:{cfg.driver_log.listen_port}",
+        }
     def _apply_driver_sender_conflict(self, body: dict[str, Any], driver: Mapping[str, Any]) -> None:
         """利用驱动遥测检测是否有其他进程写入 UDP 最新状态。"""
         senders = [str(item) for item in (driver.get("senders") or ()) if item]
@@ -3819,30 +3870,43 @@ class BackendService:
         self._apply_driver_sender_conflict(body, driver_log)
         return body, driver_log
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, fields: list[str] | None = None) -> dict[str, Any]:
+        if fields is not None:
+            requested = [str(name).strip() for name in fields if str(name).strip()]
+            if requested:
+                unknown = sorted(set(requested) - set(self._SNAPSHOT_FIELD_ORDER))
+                if unknown:
+                    raise UnknownSnapshotField("unknown snapshot field(s): " + ", ".join(unknown))
+                return self._partial_snapshot(requested)
         body, driver_log = self._body_and_driver_snapshot()
         # 只公开控制面板用到的运行参数，客户端无需携带或猜测服务的配置。
-        cfg = self.config
-        body["runtime_config"] = {
-            "anyadance_target": f"{cfg.host}:{cfg.port}",
-            "rate_hz": cfg.rate_hz,
-            "prefer_vmd_expressions": cfg.behavior.prefer_vmd_expressions,
-            "vmc_idle_listen_address": f"{cfg.vmc_idle.listen_host}:{cfg.vmc_idle.listen_port}",
-            "osc_send_target": f"{cfg.vrchat_osc.send_host}:{cfg.vrchat_osc.send_port}",
-            "osc_listen_address": f"{cfg.vrchat_osc.listen_host}:{cfg.vrchat_osc.listen_port}",
-            "driver_log_address": f"{cfg.driver_log.multicast_group}:{cfg.driver_log.listen_port}",
-        }
+        body["runtime_config"] = self._runtime_config_summary()
+        # 各子系统只采集一次：同一批快照既用于顶层返回，也供 cognition 复用，
+        # 不再让 cognition 内部再拉一遍 scheduler/osc/vision 等。
+        osc_snapshot = self.osc.snapshot() if self.osc else {"enabled": False}
+        vmc_snapshot = self.vmc_idle.snapshot() if self.vmc_idle else {"enabled": False}
+        world_snapshot = self.vision.snapshot()
+        worker_snapshot = self._vision_worker_status()
+        idle_relay = self._idle_source.snapshot() if self._idle_source else vmc_snapshot
+        cognition_sources = self._cognition_source_summary(
+            body=body,
+            osc=osc_snapshot,
+            driver=driver_log,
+            vmc=vmc_snapshot,
+            world=world_snapshot,
+            worker=worker_snapshot,
+        )
         return {
             "body": body,
-            "vrchat_osc": self.osc.snapshot() if self.osc else {"enabled": False},
+            "vrchat_osc": osc_snapshot,
             "driver_log": driver_log,
             "action_timeline": self.action_timeline_status(),
-            "idle_relay": self._idle_source.snapshot() if self._idle_source else (self.vmc_idle.snapshot() if self.vmc_idle else {"enabled": False}),
+            "idle_relay": idle_relay,
             "ardy": self.ardy_status(),
             "host_vmc": self.host_vmc.snapshot() if self.host_vmc else {"managed": False, "active": False},
-            "world": self.vision.snapshot(),
-            "vision_worker": self._vision_worker_status(),
-            "cognition": self.cognition.snapshot(),
+            "world": world_snapshot,
+            "vision_worker": worker_snapshot,
+            "cognition": self.cognition.snapshot(source_status=cognition_sources),
             "autonomy": self.autonomy.snapshot(),
             "navigation": self.navigator.snapshot(),
             "turn_trace": self.turn_trace_snapshot(),
@@ -3856,6 +3920,57 @@ class BackendService:
                 "pid": __import__("os").getpid(),
             },
         }
+
+    def _partial_snapshot(self, requested: list[str]) -> dict[str, Any]:
+        """按字段构建快照：只采集请求的 section；默认无字段仍走完整 snapshot。
+
+        注意：不请求 body/driver_log 的部分快照不会执行 _apply_driver_sender_conflict()
+        的发送端冲突检测（该副作用由完整快照或包含 body/driver_log 的请求触发）；
+        需要这项安全检测的调用方应请求 body 或 driver_log，或走完整快照。
+        """
+        wanted = set(requested)
+        cache: dict[str, Any] = {}
+        if "body" in wanted or "driver_log" in wanted:
+            body, driver_log = self._body_and_driver_snapshot()
+            cache["body"] = body
+            cache["driver_log"] = driver_log
+        if "body" in wanted:
+            cache["body"]["runtime_config"] = self._runtime_config_summary()
+        if "vrchat_osc" in wanted:
+            cache["vrchat_osc"] = self.osc.snapshot() if self.osc else {"enabled": False}
+        if "action_timeline" in wanted:
+            cache["action_timeline"] = self.action_timeline_status()
+        if "idle_relay" in wanted:
+            vmc_snapshot = self.vmc_idle.snapshot() if self.vmc_idle else {"enabled": False}
+            cache["idle_relay"] = self._idle_source.snapshot() if self._idle_source else vmc_snapshot
+        if "ardy" in wanted:
+            cache["ardy"] = self.ardy_status()
+        if "host_vmc" in wanted:
+            cache["host_vmc"] = self.host_vmc.snapshot() if self.host_vmc else {"managed": False, "active": False}
+        if "world" in wanted:
+            cache["world"] = self.vision.snapshot()
+        if "vision_worker" in wanted:
+            cache["vision_worker"] = self._vision_worker_status()
+        if "cognition" in wanted:
+            cache["cognition"] = self.cognition.snapshot()
+        if "autonomy" in wanted:
+            cache["autonomy"] = self.autonomy.snapshot()
+        if "navigation" in wanted:
+            cache["navigation"] = self.navigator.snapshot()
+        if "turn_trace" in wanted:
+            cache["turn_trace"] = self.turn_trace_snapshot()
+        if "control_latency" in wanted:
+            cache["control_latency"] = self.control_metrics_snapshot()
+        if "stereo_backend" in wanted:
+            cache["stereo_backend"] = self.navmesh.stereo_backend_status()
+        if "backend" in wanted:
+            cache["backend"] = {
+                "started": self._started,
+                "dry_run": self.dry_run,
+                "last_error": self._last_error,
+                "pid": __import__("os").getpid(),
+            }
+        return {key: cache[key] for key in self._SNAPSHOT_FIELD_ORDER if key in wanted and key in cache}
 
     def record_control_dispatch(self, operation: str, started_at: float) -> float:
         """记录控制面请求在服务端的分发延迟。"""
@@ -3893,9 +4008,13 @@ class BackendService:
         awareness["vrchat_osc"] = self.osc.awareness() if self.osc else {"enabled": False}
         return awareness
 
-    def world_delta(self, after_revision: Any = 0, *, wait_ms: Any = 250, limit: Any = 16) -> dict[str, Any]:
-        """长轮询世界存储，不进入身体控制路径。"""
-        result = self.vision.delta(after_revision, wait_ms=wait_ms, limit=limit)
+    def world_delta(self, after_revision: Any = 0, *, wait_ms: Any = 250, limit: Any = 16,
+                    compact: bool = False) -> dict[str, Any]:
+        """长轮询世界存储，不进入身体控制路径。compact 为可选轻量模式（默认关）。"""
+        if compact:
+            result = self.vision.delta(after_revision, wait_ms=wait_ms, limit=limit, compact=True)
+        else:
+            result = self.vision.delta(after_revision, wait_ms=wait_ms, limit=limit)
         self.autonomy.update_world(result.get("world"))
         # 导航结果是离散内存状态，不进入视觉 revision 账本、不落盘。宿主可据此
         # 只在完成/受阻/丢失时通知主 LLM，而不用注入每个控制 tick。
@@ -3907,6 +4026,7 @@ class BackendService:
             "world": self.vision.snapshot(),
             "navigation": self.navigator.snapshot(),
             "worker": self._vision_worker_status(),
+            "opencv_threads": dict(getattr(self, "_opencv_threads", None) or {}),
         }
 
     def vision_frame(self, *, max_age_ms: Any = 3000, overlay: Any = False) -> dict[str, Any]:
@@ -4326,14 +4446,7 @@ class BackendService:
 
     def _navigator_turn_state(self) -> dict[str, Any]:
         """给导航器返回虚拟 HMD 转向是否仍在执行或收尾。"""
-        scheduler = self.scheduler
-        if scheduler is None:
-            return {"available": False, "turning": False}
-        try:
-            snapshot = scheduler.snapshot()
-        except Exception:
-            return {"available": False, "turning": False}
-        heading = snapshot.get("heading") if isinstance(snapshot, Mapping) else None
+        heading = self._scheduler_heading(self.scheduler)
         if not isinstance(heading, Mapping):
             return {"available": False, "turning": False}
         return {"available": True, **dict(heading)}
@@ -4776,15 +4889,23 @@ class BackendService:
             awaiting_walk_start=awaiting_start,
         )
 
-    def _sample_scheduler_heading(self) -> SchedulerHeadingSample:
-        scheduler = getattr(self, "scheduler", None)
+    def _scheduler_heading(self, scheduler: Any) -> Mapping[str, Any] | None:
+        """读取已发布朝向视图；优先轻量 heading_snapshot，旧测试桩回退 snapshot。"""
         if scheduler is None:
-            return SchedulerHeadingSample(available=False)
+            return None
         try:
-            snap = scheduler.snapshot()
+            fast = getattr(scheduler, "heading_snapshot", None)
+            if callable(fast):
+                heading = fast()
+            else:
+                snap = scheduler.snapshot()
+                heading = snap.get("heading") if isinstance(snap, Mapping) else None
         except Exception:
-            return SchedulerHeadingSample(available=False)
-        heading = snap.get("heading") if isinstance(snap, Mapping) else None
+            return None
+        return heading if isinstance(heading, Mapping) else None
+
+    def _sample_scheduler_heading(self) -> SchedulerHeadingSample:
+        heading = self._scheduler_heading(getattr(self, "scheduler", None))
         if not isinstance(heading, Mapping):
             return SchedulerHeadingSample(available=False)
         return SchedulerHeadingSample(
@@ -6680,25 +6801,20 @@ class BackendService:
         ):
             yaw_rate = float(self._nav_curve_yaw_rps)
 
-        scheduler = self.scheduler
-        if scheduler is not None:
-            try:
-                heading = scheduler.snapshot().get("heading")
-            except Exception:
-                heading = None
-            if isinstance(heading, Mapping) and heading.get("turning"):
-                cur_deg = float(heading.get("yaw_deg") or 0.0)
-                tgt_deg = float(heading.get("target_yaw_deg") or 0.0)
-                diff = ((tgt_deg - cur_deg + 180.0) % 360.0) - 180.0
-                turn_spd_dps = float(heading.get("turn_speed_dps") or self._ardy_standing_turn_speed_dps)
-                # 原地转身预停提前量：接近目标角进入末段平滑减速区（95°/s 时约剩 22.8°，对应 ~0.38 s 减速收尾）时，
-                # 提前把 yaw_rate 归零（同时屏蔽残留 AngularY 反馈），让 ARDY 提前算出收势 idle 段并在停转瞬间落地。
-                pre_stop_deg = min(24.0, max(10.0, turn_spd_dps * self._ardy_turn_pre_stop_lead_s))
-                if not has_cmd_move and not turn_prewarm_active and not nav_turn_active and abs(diff) <= pre_stop_deg:
-                    yaw_rate = 0.0
-                elif not has_cmd_move and abs(yaw_rate) < 0.05 and abs(diff) > 3.0:
-                    # 仅原地转身时兜底读取调度器转速；直走期间绝不把上一段转身的残余角速度漏进 walking 步态。
-                    yaw_rate = math.copysign(min(1.65, max(0.80, math.radians(turn_spd_dps))), diff)
+        heading = self._scheduler_heading(self.scheduler)
+        if isinstance(heading, Mapping) and heading.get("turning"):
+            cur_deg = float(heading.get("yaw_deg") or 0.0)
+            tgt_deg = float(heading.get("target_yaw_deg") or 0.0)
+            diff = ((tgt_deg - cur_deg + 180.0) % 360.0) - 180.0
+            turn_spd_dps = float(heading.get("turn_speed_dps") or self._ardy_standing_turn_speed_dps)
+            # 原地转身预停提前量：接近目标角进入末段平滑减速区（95°/s 时约剩 22.8°，对应 ~0.38 s 减速收尾）时，
+            # 提前把 yaw_rate 归零（同时屏蔽残留 AngularY 反馈），让 ARDY 提前算出收势 idle 段并在停转瞬间落地。
+            pre_stop_deg = min(24.0, max(10.0, turn_spd_dps * self._ardy_turn_pre_stop_lead_s))
+            if not has_cmd_move and not turn_prewarm_active and not nav_turn_active and abs(diff) <= pre_stop_deg:
+                yaw_rate = 0.0
+            elif not has_cmd_move and abs(yaw_rate) < 0.05 and abs(diff) > 3.0:
+                # 仅原地转身时兜底读取调度器转速；直走期间绝不把上一段转身的残余角速度漏进 walking 步态。
+                yaw_rate = math.copysign(min(1.65, max(0.80, math.radians(turn_spd_dps))), diff)
         speed = math.hypot(v_fwd, v_right)
         if speed >= 0.25:
             nav_mode = "walking"

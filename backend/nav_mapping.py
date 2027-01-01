@@ -3193,6 +3193,18 @@ class NavSession:
         def _t(name: str, t0: float) -> None:
             _timing[name] = _timing.get(name, 0.0) + (time.perf_counter() - t0) * 1000.0
 
+        def _tc(name: str, c0: float | None) -> None:
+            if c0 is None:
+                return
+            getter = getattr(time, "thread_time", None)
+            if not callable(getter):
+                return
+            try:
+                delta = (float(getter()) - c0) * 1000.0
+            except Exception:
+                return
+            _timing[name] = _timing.get(name, 0.0) + max(0.0, delta)
+
 
         mode, anchor = snap["mode"], snap["anchor"]
         here = est.get("xy") if est.get("state") == "localized" else None
@@ -3203,8 +3215,14 @@ class NavSession:
         if ovl is not None:
             extra = ovl.corners if extra is None else np.vstack([extra, ovl.corners])
         _t0 = time.perf_counter()
+        _cpu_getter = getattr(time, "thread_time", None)
+        try:
+            _c0 = float(_cpu_getter()) if callable(_cpu_getter) else None
+        except Exception:
+            _c0 = None
         ng = self.mapper.rasterize(extra)
         _t("rasterize", _t0)
+        _tc("rasterize_cpu", _c0)
         walked = self.mapper.walked()
         # 脚下 ~1.6 m 双目看不到，身体走过的走廊（OSC 门控）是当前位置可走的唯一证据。
         # 先验必须在 build 之前叠：可走区/中心区都从三态图算，晚一步等于没叠。

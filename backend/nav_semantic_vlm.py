@@ -42,6 +42,10 @@ _PRICE_IN_PER_M = 0.4
 _PRICE_CACHED_PER_M = 0.04
 _PRICE_OUT_PER_M = 2.0
 
+# 内部洞填充混合阈值：少量洞（<=6）走原循环更快，多洞走一次 LUT 布尔索引；
+# 两条路径输出逐像素等价（606x1080 实测交叉点约 6~8 个内部洞）。
+_DIMMING_HOLE_LOOP_MAX = 6
+
 _HARD_MAX_CONCURRENCY = 10
 _DEFAULT_TIMEOUT_S = 25.0
 _MAX_ATTEMPT_TIMEOUT_S = 25.0
@@ -257,6 +261,35 @@ def build_semantic_system_prompt(max_landmarks: int = 15, *, dimmed_far: bool = 
     )
 
 
+def _fill_enclosed_holes(mask: np.ndarray) -> np.ndarray:
+    """把不接触图像四边的 0 连通域填成 255（原地修改并返回 mask）。
+
+    少量内部洞沿用逐标签循环；内部洞较多时用一次 LUT 布尔索引，避免
+    O(内部洞数 * 全图像素) 的退化。两条路径语义逐像素一致。
+    """
+    bg = (mask == 0).astype(np.uint8)
+    n_cc, cc_labels = cv2.connectedComponents(bg, connectivity=4)
+    if n_cc > 1:
+        border_lbls = {
+            int(x) for x in np.unique(np.concatenate([
+                cc_labels[0, :], cc_labels[-1, :], cc_labels[:, 0], cc_labels[:, -1],
+            ]))
+        }
+        border_lbls.discard(0)
+        interior_n = (n_cc - 1) - len(border_lbls)
+        if interior_n <= _DIMMING_HOLE_LOOP_MAX:
+            for lbl_id in range(1, n_cc):
+                if lbl_id not in border_lbls:
+                    mask[cc_labels == lbl_id] = 255
+        else:
+            keep = np.ones(n_cc, dtype=bool)
+            keep[0] = False
+            for lbl_id in border_lbls:
+                keep[lbl_id] = False
+            mask[keep[cc_labels]] = 255
+    return mask
+
+
 def apply_near_depth_dimming(
     rgb: np.ndarray,
     pts_cam_track: np.ndarray,
@@ -289,19 +322,9 @@ def apply_near_depth_dimming(
     mask[v[in_img], u[in_img]] = 255
     k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29))
     mask = cv2.dilate(mask, k_dil)
-    # 封闭内部空洞（不接触图像四边的远距洞）保留全亮，防止近墙镜面被压暗伪装成暗门洞
-    bg = (mask == 0).astype(np.uint8)
-    n_cc, cc_labels = cv2.connectedComponents(bg, connectivity=4)
-    if n_cc > 1:
-        border_lbls = {
-            int(x) for x in np.unique(np.concatenate([
-                cc_labels[0, :], cc_labels[-1, :], cc_labels[:, 0], cc_labels[:, -1],
-            ]))
-        }
-        border_lbls.discard(0)
-        for lbl_id in range(1, n_cc):
-            if lbl_id not in border_lbls:
-                mask[cc_labels == lbl_id] = 255
+    # 封闭内部空洞（不接触图像四边的远距洞）保留全亮，防止近墙镜面被压暗伪装成暗门洞；
+    # 少量洞走原循环、多洞走 LUT，见 _fill_enclosed_holes。
+    mask = _fill_enclosed_holes(mask)
     alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (41, 41), 0)
     gain = float(far_gain) + (1.0 - float(far_gain)) * alpha
     if rgb.ndim == 2:

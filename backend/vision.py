@@ -3792,11 +3792,15 @@ class VisionRuntime:
         *,
         wait_ms: int = 250,
         limit: int = 16,
+        compact: bool = False,
     ) -> dict[str, Any]:
-        """返回受采集生命周期门控的世界增量。"""
-        return self._mask_stopped_delta(
+        """返回受采集生命周期门控的世界增量；compact 仅裁剪 world 大字段。"""
+        raw = (
+            self.store.delta(after_revision, wait_ms=wait_ms, limit=limit, compact=True)
+            if compact else
             self.store.delta(after_revision, wait_ms=wait_ms, limit=limit)
         )
+        return self._mask_stopped_delta(raw)
 
 
 # 原有适配器保留在上方，以兼容源码级引用；实际部署实现位于面向模型的模块中。
@@ -3804,11 +3808,13 @@ class VisionRuntime:
 # 已经完成初始化。
 from .local_perception import OpenVinoLocalDetector as OpenVinoLocalDetector  # noqa: E402,F401
 from .local_perception import cap_openmp_threads as cap_openmp_threads  # noqa: E402,F401
+from .local_perception import configure_opencv_threads as configure_opencv_threads  # noqa: E402,F401
 from .local_perception import preload_inference_runtime as preload_inference_runtime  # noqa: E402,F401
 
 
 __all__ = [
     "cap_openmp_threads",
+    "configure_opencv_threads",
     "preload_inference_runtime",
     "CapturedFrame",
     "draw_detection_overlay",

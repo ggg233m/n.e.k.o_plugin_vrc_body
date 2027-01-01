@@ -1530,6 +1530,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                     self._world_bridge_revision,
                     wait_ms=250,
                     limit=16,
+                    compact=True,
                 )
             except asyncio.CancelledError:
                 raise
@@ -1619,6 +1620,7 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                         last_push = time.monotonic()
                         if semantic_wake:
                             last_wake = last_push
+                await asyncio.sleep(0.05)
                 continue
             salience = classify_world_delta(filtered_changes, self._world_bridge_entity_states)
             self._world_bridge_entity_states = salience["entity_states"]
@@ -1638,8 +1640,10 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             if not wake and not semantic_request_id:
                 if not reasons and last_push > 0.0:
                     self._world_bridge_signature = signature
+                    await asyncio.sleep(0.05)
                     continue
                 if last_push > 0.0 and (now - last_push) < _WORLD_READ_MIN_INTERVAL_S:
+                    await asyncio.sleep(0.05)
                     continue
             self._world_bridge_signature = signature
             wait_s = max(0.0, 0.5 - (now - last_push))
@@ -1759,17 +1763,19 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         每隔 ``_LLM_TOOL_WATCH_INTERVAL_S`` 一次只读的 ``GET /api/tools``。
 
         探测使用标准库 ``urllib``：它是一次短循环的只读请求，为它引入 httpx
-        依赖不值得，而插件进程里没有现成的 HTTP 客户端。
+        依赖不值得，而插件进程里没有现成的 HTTP 客户端。首次探测也在本线程里
+        执行，绝不阻塞宿主启动事件循环（启动入口的临时 asyncio.run 返回即关闭）。
         """
-        if self._llm_tool_watch_thread is not None:
+        existing = self._llm_tool_watch_thread
+        if existing is not None and existing.is_alive():
             return
-        try:
-            self._llm_tool_watch_once(initial=True)
-        except Exception as exc:
-            self.logger.warning("Initial LLM tool re-registration failed: %s", exc)
-        self._llm_tool_watch_stop.clear()
+        # 每个看门狗线程独立 stop event：旧线程 join 超时后，新线程不能 clear 掉
+        # 旧线程的停止信号，否则两个看门狗会同时运行。
+        stop = threading.Event()
+        self._llm_tool_watch_stop = stop
         thread = threading.Thread(
             target=self._llm_tool_watch_loop,
+            args=(stop,),
             name="anyadance.llm_tool_watch",
             daemon=True,
         )
@@ -1778,11 +1784,15 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
 
     async def _stop_llm_tool_reassert_loop(self) -> None:
         thread = self._llm_tool_watch_thread
+        stop = getattr(self, "_llm_tool_watch_stop", None)
         self._llm_tool_watch_thread = None
-        self._llm_tool_watch_stop.set()
+        if stop is not None:
+            stop.set()
         if thread is not None:
             # 线程只做带超时的只读请求，join 有界，不会拖住 shutdown。
             await asyncio.to_thread(thread.join, 2.0)
+            if thread.is_alive():
+                self.logger.warning("LLM tool watch thread did not stop within 2 seconds")
 
     def _host_tool_registry_names(self) -> set[str] | None:
         """读取宿主 registry 里的工具名；探测失败返回 ``None``。
@@ -1811,13 +1821,15 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
                         names.add(str(tool.get("name") or ""))
         return names
 
-    def _llm_tool_watch_once(self, *, initial: bool = False) -> int:
+    def _llm_tool_watch_once(self, *, initial: bool = False, stop: threading.Event | None = None) -> int:
         """探测一次；只在宿主缺少本插件工具时重发。返回重发条数。
 
         main_server 全程不在时应保持静默：那是重启窗口或未启动，既然拿不到有效
         探测结果就无从判断注册是否丢了。但启动时的首次探测例外——用户正是从
         "工具全部调不动"才来看日志的，让这一次把 main_server 不可达说出来。
         """
+        if stop is not None and stop.is_set():
+            return 0
         expected = {
             getattr(meta, "name", "")
             for meta in getattr(self, "_llm_tools", {}).values()
@@ -1839,6 +1851,8 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
             return 0
         if actual is None or expected.issubset(actual):
             return 0
+        if stop is not None and stop.is_set():
+            return 0
         missing = sorted(expected - actual)
         count = self._reassert_llm_tools()
         self.logger.warning(
@@ -1849,12 +1863,23 @@ class NekoAnyadanceBodyPlugin(NekoPluginBase):
         )
         return count
 
-    def _llm_tool_watch_loop(self) -> None:
-        while not self._llm_tool_watch_stop.wait(_LLM_TOOL_WATCH_INTERVAL_S):
+    def _llm_tool_watch_loop(self, stop: threading.Event | None = None) -> None:
+        if stop is None:
+            stop = self._llm_tool_watch_stop
+        initial = True
+        while not stop.is_set():
             try:
-                self._llm_tool_watch_once()
+                # 首次探测（可能阻塞在 urlopen 3s）也放在这个守护线程里，
+                # 不占用 on_startup 的宿主事件循环。
+                self._llm_tool_watch_once(initial=initial, stop=stop)
             except Exception as exc:
-                self.logger.warning("LLM tool watch iteration failed: %s", exc)
+                if initial:
+                    self.logger.warning("Initial LLM tool re-registration failed: %s", exc)
+                else:
+                    self.logger.warning("LLM tool watch iteration failed: %s", exc)
+            initial = False
+            if stop.wait(_LLM_TOOL_WATCH_INTERVAL_S):
+                break
         self.logger.info("LLM tool watch loop stopped")
 
 

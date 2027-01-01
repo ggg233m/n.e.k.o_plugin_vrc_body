@@ -89,6 +89,15 @@ class BodyCommand:
     params: Dict[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class _ControlState:
+    """submit/拒绝路径需要的发布态标量；与 _snapshot 同锁同拍替换。"""
+
+    state: str = "disabled"
+    safety_state: str = "normal"
+    behavior_base_mode: str = ""
+
+
 @dataclass(order=True)
 class PrioritizedCommand:
     priority: int
@@ -279,6 +288,7 @@ class BodyScheduler:
         self._snapshot_lock = threading.Lock()
         self._timing = _SchedulerTiming()
         self._snapshot: Dict[str, Any] = self._initial_snapshot()
+        self._control = _ControlState()
         # 快照构建会深拷贝感知、行为与状态。供 UI/LLM 消费者使用，但不应置于 60Hz 控制路径上，因此以受限的 10Hz 发布。
         self._snapshot_interval_s = 0.1
         self._last_snapshot_at: Optional[float] = None
@@ -428,39 +438,68 @@ class BodyScheduler:
 
     def snapshot(self) -> Dict[str, Any]:
         with self._snapshot_lock:
-            return copy.deepcopy(self._snapshot)
+            current = self._snapshot
+        # 已发布快照图发布后只整体替换、不原地修改（见 _publish_snapshot），
+        # 因此锁内只取引用，锁外深拷贝。
+        return copy.deepcopy(current)
+
+    def heading_snapshot(self) -> Dict[str, Any]:
+        """已发布朝向视图的浅拷（全部为标量），与 snapshot()["heading"] 同值同新鲜度。"""
+        with self._snapshot_lock:
+            heading = self._snapshot.get("heading")
+        return dict(heading) if isinstance(heading, dict) else {}
+
+    def _control_state(self) -> _ControlState:
+        with self._snapshot_lock:
+            return self._control
 
     def submit(self, kind: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         action_id = str(uuid.uuid4())
-        current = self.snapshot()
-        state = current["state"]
+        control = self._control_state()
+        state = control.state
         try:
             params = dict(params or {})
         except (TypeError, ValueError) as exc:
-            return self._rejection(action_id, state, f"invalid command parameters: {exc}")
+            return self._rejection(action_id, state, f"invalid command parameters: {exc}",
+                                   safety_state=control.safety_state)
         if not self.thread_alive:
-            return self._rejection(action_id, state, "scheduler is not running")
+            return self._rejection(action_id, state, "scheduler is not running",
+                                   safety_state=control.safety_state)
         if (
             (kind in self.NORMAL_COMMANDS or kind in self.INPUT_COMMANDS) and state in self.BLOCKED_STATES
         ) or (kind == "turn" and state in self.LATCHED_STATES):
-            return self._rejection(action_id, state, f"body output cannot accept motions while state is {state}")
+            return self._rejection(action_id, state, f"body output cannot accept motions while state is {state}",
+                                   safety_state=control.safety_state)
         if kind == "reset" and state == "disabled":
-            return self._rejection(action_id, state, "body output is disabled; call body_enable first")
+            return self._rejection(action_id, state, "body output is disabled; call body_enable first",
+                                   safety_state=control.safety_state)
         if kind == "enable" and state != "disabled":
             if state in {"stopped_latched", "fault_latched"}:
                 return self._rejection(
                     action_id,
                     state,
                     f"body output is {state}; call body_reset before enabling it again",
+                    safety_state=control.safety_state,
                 )
-            return self._rejection(action_id, state, "body output is already enabled")
+            return self._rejection(action_id, state, "body output is already enabled",
+                                   safety_state=control.safety_state)
         if kind == "disable" and state == "disabled":
-            return self._rejection(action_id, state, "body output is already disabled")
+            return self._rejection(action_id, state, "body output is already disabled",
+                                   safety_state=control.safety_state)
         if kind in {"express", "semantic_clip"} and self.config.behavior.protect_full_body_motion:
             gesture = str(params.get("gesture", "")) if kind == "express" else "__full_body_clip__"
-            allowed, reason = expression_admission(current, gesture)
+            # 与 expression_admission 读取的字段完全一致（state + behavior.base.mode）。
+            admission = {
+                "state": state,
+                "behavior": {
+                    "base": {"mode": control.behavior_base_mode}
+                    if control.behavior_base_mode else None
+                },
+            }
+            allowed, reason = expression_admission(admission, gesture)
             if not allowed:
-                return self._rejection(action_id, state, reason or "expression is blocked by current behavior")
+                return self._rejection(action_id, state, reason or "expression is blocked by current behavior",
+                                       safety_state=control.safety_state)
 
         if kind == "stop":
             priority = 0
@@ -487,7 +526,7 @@ class BodyScheduler:
                 "normalized_params": public_params,
                 "target_pose_summary": self._target_pose_summary(kind, public_params),
                 "reason": None,
-                "safety_state": current["safety_state"],
+                "safety_state": control.safety_state,
             }
         if kind == "input_release":
             # Release is a safety edge, not ordinary work: keep only the
@@ -502,7 +541,7 @@ class BodyScheduler:
                 "normalized_params": public_params,
                 "target_pose_summary": self._target_pose_summary(kind, public_params),
                 "reason": None,
-                "safety_state": current["safety_state"],
+                "safety_state": control.safety_state,
             }
         if kind == "input_axes":
             # Axis updates are state, not work items. Overwrite the previous
@@ -517,14 +556,15 @@ class BodyScheduler:
                 "normalized_params": public_params,
                 "target_pose_summary": self._target_pose_summary(kind, public_params),
                 "reason": None,
-                "safety_state": current["safety_state"],
+                "safety_state": control.safety_state,
             }
         with self._submit_lock:
             item = PrioritizedCommand(priority, next(self._sequence), command)
             try:
                 self._commands.put_nowait(item)
             except queue.Full:
-                return self._rejection(action_id, state, "motion command queue is full")
+                return self._rejection(action_id, state, "motion command queue is full",
+                                       safety_state=control.safety_state)
         if kind == "enable":
             predicted = "idle"
         elif kind == "cancel":
@@ -542,17 +582,20 @@ class BodyScheduler:
             "normalized_params": public_params,
             "target_pose_summary": self._target_pose_summary(kind, public_params),
             "reason": None,
-            "safety_state": current["safety_state"],
+            "safety_state": control.safety_state,
         }
 
-    def _rejection(self, action_id: str, state: str, reason: str) -> Dict[str, Any]:
+    def _rejection(
+        self, action_id: str, state: str, reason: str, *,
+        safety_state: str = "normal",
+    ) -> Dict[str, Any]:
         return {
             "accepted": False,
             "action_id": action_id,
             "state": state,
             "normalized_params": {},
             "reason": reason,
-            "safety_state": self.snapshot().get("safety_state", "normal"),
+            "safety_state": safety_state,
         }
 
     @staticmethod
@@ -2038,6 +2081,10 @@ class BodyScheduler:
             mean_interval = sum(self._send_intervals) / len(self._send_intervals)
             actual_hz = 1.0 / mean_interval if mean_interval > 0 else 0.0
         behavior = self._behavior.snapshot(runtime_state=self._state, now=now)
+        behavior_base = behavior.get("base") if isinstance(behavior, Mapping) else None
+        behavior_base_mode = (
+            str(behavior_base.get("mode", "")) if isinstance(behavior_base, Mapping) else ""
+        )
         idle_relay = self._idle_relay_snapshot()
         transport = self._transport
         local_port = transport.local_port if transport is not None else None
@@ -2090,8 +2137,10 @@ class BodyScheduler:
             "controller_input": self.controller_input_snapshot(),
             "offset_diagnostics": self.offset_diagnostics(),
         }
+        control = _ControlState(self._state, self._safety_state, behavior_base_mode)
         with self._snapshot_lock:
             self._snapshot = snapshot
+            self._control = control
         self._last_snapshot_at = now
 
     def _publish_snapshot_if_due(self, now: float) -> None:

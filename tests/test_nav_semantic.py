@@ -4894,6 +4894,8 @@ def test_schedule_semantic_save_and_kf_slow_event(tmp_path: Path, monkeypatch: p
     assert len(slow) == 1 and slow[0]["k"] == 4 and slow[0]["ms"] >= 250.0
     assert set(slow[0]["seg"].keys()) == {"loop", "mapper", "mem", "xs", "rec", "up", "sem"}
     assert slow[0]["seg"]["xs"] >= 200.0
+    for key in ("tail_ms", "tail_cpu_ms", "sem_cpu_ms"):
+        assert key in slow[0] and slow[0][key] >= 0.0
 
 
 def test_blind_spot_exit_wait_map() -> None:

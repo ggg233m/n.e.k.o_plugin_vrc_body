@@ -85,6 +85,16 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _dumps_json(value: Any) -> str:
+    """先直接严格序列化；仅当含 NaN/Infinity 时回退 _json_safe 降级为 null。"""
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except ValueError:
+        return json.dumps(
+            _json_safe(value), ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+        )
+
+
 def _log_event(event: str, **fields: Any) -> None:
     """退出路径上的结构化事件日志。
 
@@ -302,7 +312,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             init_line = (
                 f"id: {snap_cursor}\n"
                 f"event: snapshot\n"
-                f"data: {json.dumps(_json_safe(snap), ensure_ascii=False, separators=(',', ':'), allow_nan=False)}\n\n"
+                f"data: {_dumps_json(snap)}\n\n"
             ).encode("utf-8")
             self.wfile.write(init_line)
             self.wfile.flush()
@@ -318,12 +328,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                     for ev in events:
                         ev_id = int(ev.get("cursor") or 0)
                         ev_kind = str(ev.get("kind") or "event").replace("\n", "")
-                        data = json.dumps(
-                            _json_safe(ev),
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                            allow_nan=False,
-                        )
+                        data = _dumps_json(ev)
                         chunks.append(f"id: {ev_id}\nevent: {ev_kind}\ndata: {data}\n\n".encode("utf-8"))
                     self.wfile.write(b"".join(chunks))
                     self.wfile.flush()
@@ -341,12 +346,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         # JSON 标准不允许 NaN/Infinity；深度模型在“没有非地面点”时可能产生
         # nearest_nonfloor_m=NaN，统一在 HTTP 边界降级为 null，不能让整个页面
         # 因 JSON.parse 失败而不可用。
-        body = json.dumps(
-            _json_safe(payload),
-            ensure_ascii=False,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
+        body = _dumps_json(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -445,8 +445,11 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             if layer not in _GRID_LAYERS:
                 layer = "tristate"
             annotate = str(q.get("annotate", ["0"])[0]).lower() in {"1", "true", "yes"}
-            self._json(200, self.server.service.navmesh_status(
-                include_grid=str(grid).lower() in {"1", "true", "yes"}, layer=layer, annotate=annotate))
+            grid_version = str(q.get("grid_version", [""])[0] or "").strip() or None
+            kwargs = {"include_grid": str(grid).lower() in {"1", "true", "yes"}, "layer": layer, "annotate": annotate}
+            if grid_version is not None:
+                kwargs["grid_version"] = grid_version
+            self._json(200, self.server.service.navmesh_status(**kwargs))
             return
         if path == "/worldmodel/navmesh/frontiers":
             q = parse_qs(urlsplit(self.path).query)
@@ -553,7 +556,21 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             self._json(200, self.server.config_store.snapshot())
             return
         if path in {"/snapshot", "/state"}:
-            self._json(200, {**self.server.service.snapshot(), "instance_id": self.server.instance_id})
+            query = parse_qs(urlsplit(self.path).query)
+            raw_fields = str(query.get("fields", [""])[0] or "").strip()
+            fields = [name.strip() for name in raw_fields.split(",") if name.strip()] or None
+            try:
+                payload = (
+                    self.server.service.snapshot(fields)
+                    if fields is not None else self.server.service.snapshot()
+                )
+            except ValueError as exc:
+                # 只有字段名校验失败映射为 400；子系统抛出的其他 ValueError 不应伪装成客户端字段错误。
+                if type(exc).__name__ != "UnknownSnapshotField":
+                    raise
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, {**payload, "instance_id": self.server.instance_id})
             return
         if path == "/awareness":
             self._json(200, self.server.service.awareness())
@@ -577,11 +594,20 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                     return int(query.get(name, [default])[0])
                 except (TypeError, ValueError, OverflowError):
                     return default
-            delta = self.server.service.world_delta(
-                query_int("after_revision", 0),
-                wait_ms=query_int("wait_ms", 250),
-                limit=query_int("limit", 16),
-            )
+            compact = str(query.get("compact", ["0"])[0]).lower() in {"1", "true", "yes"}
+            if compact:
+                delta = self.server.service.world_delta(
+                    query_int("after_revision", 0),
+                    wait_ms=query_int("wait_ms", 250),
+                    limit=query_int("limit", 16),
+                    compact=True,
+                )
+            else:
+                delta = self.server.service.world_delta(
+                    query_int("after_revision", 0),
+                    wait_ms=query_int("wait_ms", 250),
+                    limit=query_int("limit", 16),
+                )
             self._json(200, {**delta, "instance_id": self.server.instance_id})
             return
         if path == "/vision/frame":

@@ -836,10 +836,14 @@ class CognitionRuntime:
                 self._replan_reason = kind
         return self.snapshot()
 
-    def snapshot(self) -> dict[str, Any]:
-        now = self._clock()
+    def snapshot(
+        self, *, now: float | None = None,
+        source_status: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """估计快照；source_status 由调用方注入时不再重复采集各子系统。"""
+        now = self._clock() if now is None else now
         try:
-            sources = self._source_provider()
+            sources = self._source_provider() if source_status is None else source_status
         except Exception as exc:
             sources = {"runtime": {"error": f"{type(exc).__name__}: {exc}"[:256]}}
         with self._lock:

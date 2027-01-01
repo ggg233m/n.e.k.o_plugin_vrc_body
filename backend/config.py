@@ -545,17 +545,20 @@ class VisionConfig:
     # 约 30 Hz 的采集轮询；队列仍只保留最新帧，避免处理跟不上时积压延迟。
     interval_ms: int = 33
     queue_size: int = 1
-    # 检测器的 CPU 上限。``detector_threads`` 同时拧两个池子：ONNX Runtime 自己的
-    # ``SessionOptions``，以及 numpy/BLAS 的进程级 OpenMP 池（见
-    # ``backend.local_perception.cap_openmp_threads``）。实测后者才是大头——仅采集
-    # 路径（检测器换成空实现、零次推理）就空转自旋掉 7.23 核，收口后 0.11 核，而
-    # 吞吐一模一样。``detector_interval_ms`` 管的是另一个轴：一秒里推几次。
-    # 整条流水线实测 7.04 核 → 1.22 核，单次延迟 469ms → 328ms（少了抢核的线程）。
-    # ``detector_threads`` 取 0 表示两个池子都不设上限，只留给基准测量。
+    # 线程上限按三个池子分开：``detector_threads`` 只管检测器自身（OpenVINO/ORT，
+    # 0=不设上限）；numpy/BLAS 由 backend/__init__.py 的 OPENBLAS_NUM_THREADS=1 保护
+    # （当前 scipy-openblas 为 pthreads 构建，OMP_* 不影响它）；OpenCV 进程级线程池
+    # 由下方独立的 opencv_threads 管理（SGBM/ORB/resize/OpenCV DNN 共用）。
+    # ``detector_threads`` 取 0 表示检测器自身（OpenVINO/ORT）不设上限，只留给基准测量；
+    # OpenCV 线程池由独立的 opencv_threads 管理。
     # ``detector_interval_ms`` 是 CPU/未知设备的安全间隔；实际解析到 OpenVINO
     # GPU/NPU 或 ORT CUDA 时改用 ``detector_accelerator_interval_ms``。两者取 0
     # 都表示对应设备不限速；它们只限推理，不限给 agent 看的帧缓存。
     detector_threads: int = 2
+    # OpenCV 进程级线程池（SGBM/ORB/resize/OpenCV DNN 后备共用）；0 = 不改 OpenCV 默认值。
+    # 8 是候选默认：720x405 SGBM 在 20/8/2 线程下约 18.0/18.2/43.3ms，2 线程会明显拖慢；
+    # 独立于 detector_threads，DNN 后备分支不再改写全局 cv2 线程数。
+    opencv_threads: int = 8
     detector_interval_ms: int = 500
     detector_accelerator_interval_ms: int = 500
     lifecycle_watermark_limit: int = 4096
@@ -1018,6 +1021,13 @@ class BodyConfig:
                 minimum=0,
                 maximum=32,
                 name="vision.detector_threads",
+            ),
+            opencv_threads=_bounded_int(
+                vision.get("opencv_threads"),
+                8,
+                minimum=0,
+                maximum=32,
+                name="vision.opencv_threads",
             ),
             detector_interval_ms=detector_interval_ms,
             detector_accelerator_interval_ms=_bounded_int(

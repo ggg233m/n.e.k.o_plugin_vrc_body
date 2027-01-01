@@ -933,7 +933,7 @@ class BackendClientTests(unittest.TestCase):
         calls = []
 
         class RecordingClient:
-            def request(self, method, path, payload=None):
+            def request(self, method, path, payload=None, **_kwargs):
                 calls.append((method, path, payload))
                 return {"available": True} if method == "GET" else {"accepted": True}
 

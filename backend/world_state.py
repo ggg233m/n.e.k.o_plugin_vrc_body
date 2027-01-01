@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import itertools
 import json
 import math
 import threading
@@ -432,11 +433,22 @@ class WorldStateStore:
 
     def _journal_since_locked(self, cursor: int, limit: int) -> dict[str, Any]:
         """返回 cursor 之后的账本页；调用方必须持有 ``_lock``。"""
-        entries = list(self._revision_journal)
-        earliest = int(entries[0]["revision"]) if entries else self._revision + 1
-        latest = int(entries[-1]["revision"]) if entries else self._revision
-        eligible = [item for item in entries if int(item.get("revision", 0)) > cursor]
-        page = eligible[:limit]
+        # 账本内 revision 连续递增（_revision += 1 后紧跟 _append_revision_locked），
+        # 用下标直接取页，避免每次 list(全表)+列表推导过滤 512 条。
+        entries = self._revision_journal
+        n = len(entries)
+        if n:
+            earliest = int(entries[0]["revision"])
+            latest = int(entries[-1]["revision"])
+            start = max(0, int(cursor) + 1 - earliest)
+            end = min(n, start + max(0, int(limit)))
+            page = list(itertools.islice(entries, start, end)) if start < end else []
+            has_more = (start + len(page)) < n
+        else:
+            earliest = self._revision + 1
+            latest = self._revision
+            page = []
+            has_more = False
         through = int(page[-1]["revision"]) if page else min(cursor, self._revision)
         return {
             "storage": "memory_bounded",
@@ -446,8 +458,8 @@ class WorldStateStore:
             "latest_revision": latest,
             "after_revision": cursor,
             "through_revision": through,
-            "truncated": bool(entries and cursor < earliest - 1),
-            "has_more": len(eligible) > len(page),
+            "truncated": bool(n and cursor < earliest - 1),
+            "has_more": has_more,
             # 返回副本，避免调用方改写账本里仍在等待其他消费者读取的嵌套列表。
             "entries": [
                 {
@@ -1098,6 +1110,7 @@ class WorldStateStore:
         *,
         wait_ms: int = 250,
         limit: int = 16,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Wait for a newer revision and return a bounded world delta.
 
@@ -1130,12 +1143,20 @@ class WorldStateStore:
             revision = int((snapshot.get("status") or {}).get("revision", self._revision))
             change_payload = dict(self._last_changes)
             journal = self._journal_since_locked(cursor, min(256, max(1, item_limit)))
+            world_payload: dict[str, Any] = snapshot
+            if compact:
+                # 可选轻量模式：只省略大列表/诊断块；autonomy.update_world 需要的
+                # status/events/available/uncertainties/capture_* 全部保留。
+                world_payload = {
+                    key: value for key, value in snapshot.items()
+                    if key not in ("entities", "backends", "memory")
+                }
             return {
                 "revision": revision,
                 "after_revision": cursor,
                 "changed": revision > cursor,
                 "coalesced": revision > cursor + 1,
-                "world": snapshot,
+                "world": world_payload,
                 "navigation": {
                     "status": "unknown",
                     "safe_navigation": (

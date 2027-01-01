@@ -37,14 +37,34 @@ from .world_state import stable_track_entity_id
 from .config import CAMERA_HORIZONTAL_FOV_DEG
 
 
-# 可能被载入的 OpenMP 运行时。numpy 的 scipy-openblas 用 OpenMP 线程模型，
-# 具体是哪个 DLL 取决于 wheel 怎么构建，所以按序探测而不是假定一个。
+# 可能已被外部加载的 OpenMP 运行时名。这里只用于查询“已加载模块”，绝不按名字
+# 加载新 DLL：当前 numpy 的 scipy-openblas 是 pthreads 构建（openblas_get_parallel()
+# == 1），真正保护 numpy BLAS 的是 backend/__init__.py 的 OPENBLAS_NUM_THREADS=1；
+# OMP_* 只约束之后新加载的 OpenMP 运行时。
 _OPENMP_RUNTIME_DLLS: tuple[str, ...] = ("vcomp140", "libiomp5md", "libomp", "vcomp")
 
-# 第一次成功的收口结果。OpenMP 是进程级的，所以「有没有限住」也是进程级的事实：
-# 之后 BackendService 之外的调用方（检测器自己、基准脚本）再调一次必然报
-# too_late=True，用它覆盖记录会让 status() 反过来污蔑一次成功的收口。
+# 已加载 OpenBLAS 导出的符号名；vendor numpy 没有无前缀版本，必须优先 scipy_openblas_*64_。
+_OPENBLAS_GETTER_SYMBOLS: tuple[str, ...] = (
+    "scipy_openblas_get_num_threads64_",
+    "scipy_OPENBLAS_GET_NUM_THREADS64_",
+    "scipy_openblas_get_num_threads",
+    "openblas_get_num_threads64_",
+    "openblas_get_num_threads",
+)
+_OPENBLAS_SETTER_SYMBOLS: tuple[str, ...] = (
+    "scipy_openblas_set_num_threads64_",
+    "scipy_OPENBLAS_SET_NUM_THREADS64_",
+    "scipy_openblas_set_num_threads",
+    "openblas_set_num_threads64_",
+    "openblas_set_num_threads",
+)
+
+# 第一次收口结果。运行时是进程级的，之后检测器/基准再调一次不能覆盖这次记录。
 _OPENMP_STATE: dict[str, Any] = {}
+_RUNTIME_LOCK = threading.Lock()
+# OpenCV 线程配置结果（requested/applied/error）；detector.status()/perception 直接读它。
+_OPENCV_STATE: dict[str, Any] = {}
+_HMODULE = ctypes.c_void_p
 
 
 # ONNX Runtime 的进程级导入结果。``module`` 与 ``error`` 至多有一个存在。
@@ -156,97 +176,269 @@ def preload_inference_runtime() -> dict[str, Any]:
 
 
 
-def cap_openmp_threads(threads: int) -> dict[str, Any]:
-    """收住**进程级** OpenMP 线程池，返回实际做到了什么。
+def _loaded_process_modules() -> list[tuple[str, int]]:
+    """当前进程已加载模块的 (路径, 基址)。只查询 kernel32，绝不加载任何 DLL。"""
+    if os.name != "nt":
+        return []
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        enum = k32.K32EnumProcessModules
+        enum.argtypes = [_HMODULE, ctypes.POINTER(_HMODULE), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+        enum.restype = ctypes.c_int
+        file_name = k32.K32GetModuleFileNameExW
+        file_name.argtypes = [_HMODULE, _HMODULE, ctypes.c_wchar_p, ctypes.c_uint32]
+        file_name.restype = ctypes.c_uint32
+        get_current = k32.GetCurrentProcess
+        get_current.restype = _HMODULE
+        handle = get_current()
+        array = (_HMODULE * 4096)()
+        needed = ctypes.c_uint32(0)
+        if not enum(handle, array, ctypes.sizeof(array), ctypes.byref(needed)):
+            return []
+        count = min(4096, int(needed.value) // ctypes.sizeof(_HMODULE))
+        buffer = ctypes.create_unicode_buffer(1024)
+        out: list[tuple[str, int]] = []
+        for index in range(count):
+            if file_name(handle, array[index], buffer, 1024):
+                out.append((buffer.value, int(array[index] or 0)))
+        return out
+    except Exception:
+        return []
 
-    这里限的不是 YOLO 自己的线程池——那个由 ``SessionOptions`` 管（见
-    ``OpenVinoLocalDetector._onnx_session_options``）。numpy 的 BLAS
-    （scipy-openblas，OpenMP 线程模型）是**另一个**池子：采集、缩放、前后处理
-    全走它，它默认按逻辑核数开线程**并且自旋等待**。
 
-    实测（20 核，1161x766 采集区，检测器换成空实现，所以下面这些开销里没有一次
-    推理）：
+def _loaded_dll(path: str, base: int) -> Any | None:
+    """从已加载模块的基址构造 ctypes 句柄（不会再 LoadLibrary）。"""
+    if not base:
+        return None
+    try:
+        return ctypes.CDLL("", handle=base)
+    except Exception:
+        return None
 
-    | 设置 | 占用 | 吞吐 |
-    |---|---|---|
-    | 默认 | 7.23 核 | 6.8 帧/秒 |
-    | ``OMP_NUM_THREADS=2`` | 0.87 核 | 6.8 帧/秒 |
-    | ``OMP_WAIT_POLICY=PASSIVE`` | **0.11 核** | 6.9 帧/秒 |
 
-    三行吞吐一模一样——那 7 个核**全部**是空转自旋，不是计算。所以主力是
-    ``OMP_WAIT_POLICY``，线程数上限只是顺带；这也是为什么限了之后单次推理延迟反而
-    从 469ms 降到 312ms：少了 18 个线程抢核。
+def _loaded_openblas() -> tuple[str, int] | None:
+    for path, base in _loaded_process_modules():
+        if "openblas" in os.path.basename(path).lower():
+            return path, base
+    return None
 
-    两个都只能靠环境变量：OpenMP 运行时初始化时读一次，之后改环境变量没人看。
-    所以必须在 numpy 被导入**之前**调用。本仓里 numpy 全是函数内惰性导入
-    （``import numpy as np`` 都在函数体内），所以从 ``BackendService.__init__``
-    开头调用仍然赶得上。
 
-    赶不上的场景是插件跑在宿主进程里、宿主已经先导入了 numpy。那时退到 ctypes 调
-    ``omp_set_num_threads``：能改线程数（→0.86 核），改不了等待策略。用
-    ``setdefault`` 是为了让显式设了这两个变量的运维配置说了算。
+def _loaded_openmp() -> tuple[str, str, int] | None:
+    for path, base in _loaded_process_modules():
+        base_name = os.path.basename(path).lower()
+        for name in _OPENMP_RUNTIME_DLLS:
+            if base_name == name or base_name == name + ".dll" or base_name.startswith(name + "."):
+                return name, path, base
+    return None
+
+
+def _openblas_count(path: str, base: int) -> int | None:
+    dll = _loaded_dll(path, base)
+    if dll is None:
+        return None
+    for symbol in _OPENBLAS_GETTER_SYMBOLS:
+        try:
+            getter = getattr(dll, symbol)
+        except AttributeError:
+            continue
+        try:
+            getter.argtypes = []
+            getter.restype = ctypes.c_longlong if "64_" in symbol else ctypes.c_int
+            return int(getter())
+        except Exception:
+            continue
+    return None
+
+
+def openblas_thread_count() -> int | None:
+    """已加载 OpenBLAS 的实时线程数；未加载或取不到返回 None（不加载新 DLL）。"""
+    loaded = _loaded_openblas()
+    if loaded is None:
+        return None
+    return _openblas_count(*loaded)
+
+
+def openmp_thread_count() -> int | None:
+    """已加载 OpenMP 运行时的实时线程上限；未加载返回 None。
+
+    只读已加载模块句柄。绝不能为了“报个数”去 CDLL 一个 vcomp140 再读它的默认线程数，
+    那既会加载新的 DLL，也会把空壳运行时的值冒充成 numpy/OpenCV 的收口结果。
     """
+    loaded = _loaded_openmp()
+    if loaded is None:
+        return None
+    _, path, base = loaded
+    dll = _loaded_dll(path, base)
+    if dll is None:
+        return None
+    try:
+        reader = getattr(dll, "omp_get_max_threads", None)
+        if reader is None:
+            return None
+        reader.argtypes = []
+        reader.restype = ctypes.c_int
+        return int(reader())
+    except Exception:
+        return None
+
+
+def opencv_thread_count() -> int | None:
+    """已加载 OpenCV 的实时线程数；cv2 尚未加载时返回 None。"""
+    cv2_mod = sys.modules.get("cv2")
+    if cv2_mod is None:
+        return None
+    getter = getattr(cv2_mod, "getNumThreads", None)
+    if not callable(getter):
+        return None
+    try:
+        return int(getter())
+    except Exception:
+        return None
+
+
+def configure_opencv_threads(threads: int) -> dict[str, Any]:
+    """显式配置进程级 OpenCV 线程池（SGBM/ORB/resize/DNN 共用）。0 表示不改默认值。"""
+    requested = int(threads)
+    result: dict[str, Any] = {"requested": requested, "applied": False, "threads": None, "error": None}
+    with _RUNTIME_LOCK:
+        try:
+            if requested > 0:
+                if threading.current_thread() is not threading.main_thread():
+                    result["error"] = "opencv thread config skipped outside main thread"
+                else:
+                    try:
+                        import cv2  # type: ignore[import-not-found]
+                    except Exception as exc:
+                        result["error"] = f"{type(exc).__name__}: {exc}"[:200]
+                    else:
+                        setter = getattr(cv2, "setNumThreads", None)
+                        if not callable(setter):
+                            result["error"] = "cv2.setNumThreads unavailable"
+                        else:
+                            setter(min(32, requested))
+                            result["applied"] = True
+        except Exception as exc:
+            result["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        result["threads"] = opencv_thread_count()
+        _OPENCV_STATE.clear()
+        _OPENCV_STATE.update(result)
+        return dict(result)
+
+def _cap_openmp_threads_once(threads: int, *, single_threaded: bool) -> dict[str, Any]:
     result: dict[str, Any] = {
         "requested": int(threads),
         "env_applied": False,
         "wait_policy": None,
         "runtime_dll": None,
+        "runtime_threads": None,
+        "openblas_dll": None,
+        "openblas_threads_before": None,
+        "openblas_threads_after": None,
         "too_late": False,
         "error": None,
     }
     if threads <= 0:
         return result
-    if _OPENMP_STATE.get("env_applied"):
-        # 已经在 numpy 之前收住过了。再走一遍只会得到 too_late=True，把已经成立
-        # 的事实记成失败，所以直接复述第一次的结果。
-        return dict(_OPENMP_STATE)
-    # numpy 在不在 sys.modules 里，是「OpenMP 是否已经初始化」的近似判据。宁可
-    # 近似也要记下来：环境变量设晚了是静默失效的，外面必须看得出差别。
+    target = int(threads)
+    # numpy 在不在 sys.modules 表示环境变量是否还赶得上；它不再决定是否 CDLL。
     result["too_late"] = "numpy" in sys.modules
     try:
-        os.environ.setdefault("OMP_NUM_THREADS", str(threads))
-        # ACTIVE（很多运行时的默认）让空闲线程自旋抢核；PASSIVE 让它们睡。
-        # 实测吞吐不变而占用降到 1.5%，所以这不是「省 CPU 换性能」的权衡。
+        os.environ.setdefault("OMP_NUM_THREADS", str(target))
         os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
         result["env_applied"] = not result["too_late"]
         result["wait_policy"] = os.environ.get("OMP_WAIT_POLICY")
-    except Exception as exc:  # pragma: no cover - environ 赋值几乎不会失败
+    except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"[:200]
-    if result["too_late"]:
-        for name in _OPENMP_RUNTIME_DLLS:
-            try:
-                dll = ctypes.CDLL(name)
-                dll.omp_set_num_threads(ctypes.c_int(int(threads)))
-                result["runtime_dll"] = name
-                break
-            except Exception:
-                # 探测式加载：这个名字不存在就试下一个。全都失败只意味着没有
-                # OpenMP 运行时可限，不该让感知因此失败。
-                continue
-    _OPENMP_STATE.update(result)
+
+    errors: list[str] = []
+    try:
+        loaded = _loaded_openblas()
+        if loaded is not None:
+            path, base = loaded
+            result["openblas_dll"] = os.path.basename(path)
+            before = _openblas_count(path, base)
+            result["openblas_threads_before"] = before
+            if before is not None and before > target and single_threaded:
+                dll = _loaded_dll(path, base)
+                if dll is not None:
+                    for symbol in _OPENBLAS_SETTER_SYMBOLS:
+                        try:
+                            setter = getattr(dll, symbol)
+                        except AttributeError:
+                            continue
+                        try:
+                            setter.argtypes = [ctypes.c_longlong if "64_" in symbol else ctypes.c_int]
+                            setter.restype = None
+                            setter(target)
+                            break
+                        except Exception as exc:
+                            errors.append(f"{symbol}: {type(exc).__name__}: {exc}"[:160])
+                after = _openblas_count(path, base)
+            else:
+                after = before
+                if before is not None and before > target:
+                    errors.append("openblas runtime busy; skipped live thread cap")
+            result["openblas_threads_after"] = after
+    except Exception as exc:
+        errors.append(f"openblas: {type(exc).__name__}: {exc}"[:160])
+
+    try:
+        loaded_omp = _loaded_openmp()
+        if loaded_omp is not None:
+            _, path, base = loaded_omp
+            dll = _loaded_dll(path, base)
+            if dll is not None:
+                setter = getattr(dll, "omp_set_num_threads", None)
+                if setter is not None:
+                    if single_threaded:
+                        setter.argtypes = [ctypes.c_int]
+                        setter.restype = None
+                        setter(target)
+                    else:
+                        errors.append("openmp runtime busy; skipped live thread cap")
+                    result["runtime_dll"] = os.path.basename(path)
+                    # 注意：omp_get_max_threads 读的是调用线程的 ICV 上限，不是进程全局统计。
+                    reader = getattr(dll, "omp_get_max_threads", None)
+                    if reader is not None:
+                        reader.argtypes = []
+                        reader.restype = ctypes.c_int
+                        result["runtime_threads"] = int(reader())
+    except Exception as exc:
+        errors.append(f"openmp: {type(exc).__name__}: {exc}"[:160])
+
+    if errors and result["error"] is None:
+        result["error"] = "; ".join(errors)[:300]
     return result
 
 
-@lru_cache(maxsize=4)
-def _openmp_thread_reader(name: str) -> Callable[[], int]:
-    """只复用成功加载的函数，线程上限仍在调用线程实时读取，加载失败可重试。"""
-    reader = ctypes.CDLL(name).omp_get_max_threads
-    reader.restype = ctypes.c_int
-    return reader
+def cap_openmp_threads(threads: int) -> dict[str, Any]:
+    """收住已加载的 OpenBLAS/OpenMP 线程池并设置 OpenMP 环境默认值。
 
-
-def openmp_thread_count() -> int | None:
-    """返回 OpenMP 当前的最大线程数，取不到就返回 ``None``。
-
-    这是给 ``status()`` 用的**实测值**而不是配置值：配置只说明意图，这个说明
-    结果。上限设晚了、或者运维显式覆盖了环境变量，只有这里看得出来。
+    重要边界（实测）：
+    - 本机 numpy 的 scipy-openblas 是 pthreads 构建，OMP_* 不影响它；
+      OPENBLAS_NUM_THREADS=1（backend/__init__.py 顶部，早于 numpy 导入）才是
+      保护它、避免 cblas_sgemv 并发卡死的手段。
+    - 加载后的运行时只能通过已加载模块句柄修改；绝不按名字 CDLL("vcomp140")
+      加载新 DLL。OpenBLAS 只允许从更高线程数下调到目标值，绝不调高。
+    - 运行时修改只在启动期主线程且无其他 Python 线程时执行；多线程/宿主内嵌场景
+      只读状态并跳过改线程（记录 runtime busy，可在恢复单线程后重试一次）。
     """
-    for name in _OPENMP_RUNTIME_DLLS:
-        try:
-            return int(_openmp_thread_reader(name)())
-        except Exception:
-            continue
-    return None
+    with _RUNTIME_LOCK:
+        single_threaded = (
+            threading.current_thread() is threading.main_thread()
+            and threading.active_count() == 1
+        )
+        if int(threads) <= 0:
+            return _cap_openmp_threads_once(0, single_threaded=single_threaded)
+        previous = dict(_OPENMP_STATE)
+        if previous:
+            retry_busy = ("runtime busy" in str(previous.get("error") or "")) and single_threaded
+            if not retry_busy:
+                return previous
+        result = _cap_openmp_threads_once(int(threads), single_threaded=single_threaded)
+        _OPENMP_STATE.clear()
+        _OPENMP_STATE.update(result)
+        return result
 
 
 # 帧内 NMS 的候选上限。裸 YOLO 输出可能有上千个框过阈值，而贪心抑制是
@@ -1064,15 +1256,8 @@ class OpenVinoLocalDetector:
         try:
             import cv2  # type: ignore[import-not-found]
 
-            if self._intra_op_threads > 0:
-                # cv2 的线程数是进程级全局状态，所以只在 cv2 真的成为推理引擎时
-                # 才动它——放在这里而不是构造函数里，就是为了把副作用限定在这一种
-                # 情况，不去影响仅用 cv2 做 resize 的那条预处理路径。
-                try:
-                    cv2.setNumThreads(self._intra_op_threads)
-                    self._thread_cap_applied = True
-                except Exception as exc:
-                    self._thread_cap_error = f"{type(exc).__name__}: {exc}"[:200]
+            # cv2 线程数是进程级全局状态，已由启动期 vision.opencv_threads 统一配置；
+            # 这里不再改成 detector_threads（默认 2），否则会连带拖慢 SGBM/ORB/resize。
             network = cv2.dnn.readNet(str(path))
             if network is None:
                 raise RuntimeError("OpenCV DNN returned no network")
@@ -1412,13 +1597,25 @@ class OpenVinoLocalDetector:
                 # 区分，否则排查吃满 CPU 时只能看见一个撒谎的 2。
                 "thread_cap_applied": self._thread_cap_applied,
                 "thread_cap_error": self._thread_cap_error,
-                # numpy/BLAS 那个池子单独报。``threads`` 是 ctypes 现读的实测值，
-                # 不是配置回显——设晚了或被运维覆盖，只有这里看得出来。实测这一项
-                # 才是吃满 CPU 的主因（7.23 核 → 0.11 核），排查时先看它。
+                # 三个池子分开报实测值，且查询绝不加载新 DLL：
+                # openblas = numpy/BLAS（pthreads 构建，预期 1 线程）；
+                # openmp = 当前进程真正加载的 OpenMP 运行时（未加载为 None，不再谎报 2）；
+                # opencv = 进程级 cv2 池（被 SGBM/ORB/resize 共用）。
                 "openmp": {
-                    "threads": openmp_thread_count(),
-                    "wait_policy": os.environ.get("OMP_WAIT_POLICY"),
                     **self._openmp,
+                    "threads": openmp_thread_count(),
+                    # 实时环境变量优先，避免 detector_threads=0 时谎报 None。
+                    "wait_policy": (
+                        os.environ.get("OMP_WAIT_POLICY") or self._openmp.get("wait_policy")
+                    ),
+                },
+                "openblas": {
+                    "threads": openblas_thread_count(),
+                    "env": os.environ.get("OPENBLAS_NUM_THREADS"),
+                },
+                "opencv": {
+                    **_OPENCV_STATE,
+                    "threads": opencv_thread_count(),
                 },
                 "frames": self._frames,
                 "last_inference_ms": self._last_inference_ms,

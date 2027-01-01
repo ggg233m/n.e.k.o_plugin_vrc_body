@@ -72,7 +72,7 @@ def _occupancy_background(g: np.ndarray) -> np.ndarray:
     return img
 
 
-def _prior_layer(ng: Any, g: np.ndarray, prior: Any) -> tuple[np.ndarray, dict[str, Any]]:
+def _prior_layer(ng: Any, g: np.ndarray, prior: Any, *, prior_view: Any = None) -> tuple[np.ndarray, dict[str, Any]]:
     """世界先验（P0.3b）在本场会话帧的投影。**只显示，不参与任何判定**。
 
     配色只说一件事："这些格是先验补的，还是 live 自己看的"——
@@ -85,7 +85,8 @@ def _prior_layer(ng: Any, g: np.ndarray, prior: Any) -> tuple[np.ndarray, dict[s
     if prior is None:
         info["reason"] = "disabled"
         return img, info
-    ovl, pst = prior.view()
+    # 调用方已取过快照时复用同一份 (ovl, pst)，避免 token 与渲染看到两次不同刷新。
+    ovl, pst = prior.view() if prior_view is None else prior_view
     if ovl is None:
         info["reason"] = str(pst.get("state") or "no_prior")
         return img, info
@@ -157,6 +158,7 @@ def _band_layer(g: np.ndarray, snap: dict[str, Any] | None) -> tuple[np.ndarray,
 
 def render_grid_layer(
     ng: Any, layer: str, *, prior: Any, layer_snap: dict[str, Any] | None,
+    prior_view: Any = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """用同一次发布的栅格和高度快照生成底图，不修改输入数组。"""
     g = ng.grid
@@ -165,7 +167,7 @@ def render_grid_layer(
         img[ng.center] = (255, 255, 255)
         ramp: dict[str, Any] = {}
     elif layer == "prior":
-        img, ramp = _prior_layer(ng, g, prior)
+        img, ramp = _prior_layer(ng, g, prior, prior_view=prior_view)
     elif layer == "surface":
         img, ramp = _surface_layer(g, layer_snap)
     elif layer == "bands":

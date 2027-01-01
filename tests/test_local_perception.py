@@ -25,16 +25,17 @@ from neko_anyadance_body.backend.config import BodyConfig
 
 
 class LocalPerceptionTests(unittest.TestCase):
-    def test_openmp_reader_retries_load_but_reads_live_thread_limit(self) -> None:
+    def test_openmp_reader_never_loads_dll_and_reads_live_thread_limit(self) -> None:
+        with patch.object(_lp, "_loaded_openmp", return_value=None), \
+                patch.object(_lp.ctypes, "CDLL", side_effect=AssertionError("must not load DLL")) as load:
+            self.assertIsNone(_lp.openmp_thread_count())
+            self.assertEqual(load.call_count, 0)
         reader = Mock(side_effect=[2, 4])
         dll = types.SimpleNamespace(omp_get_max_threads=reader)
-        self.addCleanup(_lp._openmp_thread_reader.cache_clear)
-        with patch.object(_lp, "_OPENMP_RUNTIME_DLLS", ("test-runtime",)), \
-                patch.object(_lp.ctypes, "CDLL", side_effect=[OSError, dll]) as load:
-            self.assertIsNone(_lp.openmp_thread_count())
+        with patch.object(_lp, "_loaded_openmp", return_value=("test-runtime", "test-runtime.dll", 12345)), \
+                patch.object(_lp, "_loaded_dll", return_value=dll):
             self.assertEqual(_lp.openmp_thread_count(), 2)
             self.assertEqual(_lp.openmp_thread_count(), 4)
-            self.assertEqual(load.call_count, 2)
 
     def test_openvino_resource_recovery(self):
         for mode, devices, expected in (("GPU", ["GPU"], "GPU"), ("AUTO", ["GPU", "CPU"], "CPU")):
@@ -576,6 +577,7 @@ class LocalPerceptionTests(unittest.TestCase):
 
         fake_cv2 = types.SimpleNamespace(
             dnn=types.SimpleNamespace(readNet=lambda _path: _Net()),
+            setNumThreads=Mock(),
         )
         previous = sys.modules.get("cv2")
         sys.modules["cv2"] = fake_cv2  # type: ignore[assignment]
@@ -586,6 +588,8 @@ class LocalPerceptionTests(unittest.TestCase):
                 detector = OpenVinoLocalDetector(model_path=str(model))
                 self.assertTrue(detector.status()["available"])
                 self.assertEqual(detector.status()["runtime"], "opencv_dnn")
+                # 全局 cv2 线程数由启动期 vision.opencv_threads 管；DNN 分支不得再改全局。
+                fake_cv2.setNumThreads.assert_not_called()
                 observation = detector.observe(np.zeros((8, 8, 3), dtype=np.uint8), now=6.0)
                 self.assertEqual(len(observation.entities), 1)
         finally:
@@ -1481,6 +1485,186 @@ class LabelLoadingTests(unittest.TestCase):
             detector = OpenVinoLocalDetector(labels_path=path)
             self.assertIsNone(detector.status()["label_load_error"])
 
+
+
+
+class ThreadGovernanceTests(unittest.TestCase):
+    """已加载模块句柄治理：不新加载 DLL、OpenBLAS 只下调、OpenCV 显式配置。"""
+
+    def setUp(self) -> None:
+        self._saved_env = {key: os.environ.get(key) for key in ("OMP_NUM_THREADS", "OMP_WAIT_POLICY", "OPENBLAS_NUM_THREADS")}
+        self._saved_state = dict(_lp._OPENMP_STATE)
+        self._saved_opencv_state = dict(_lp._OPENCV_STATE)
+        _lp._OPENMP_STATE.clear()
+        _lp._OPENCV_STATE.clear()
+
+    def tearDown(self) -> None:
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        _lp._OPENMP_STATE.clear()
+        _lp._OPENMP_STATE.update(self._saved_state)
+        _lp._OPENCV_STATE.clear()
+        _lp._OPENCV_STATE.update(self._saved_opencv_state)
+
+    def _fake_openblas_dll(self, initial: int = 20):
+        state = {"n": initial}
+        dll = types.SimpleNamespace()
+
+        def getter():
+            return state["n"]
+
+        def setter(value):
+            state["n"] = int(value)
+
+        dll.scipy_openblas_get_num_threads64_ = getter
+        dll.scipy_openblas_set_num_threads64_ = setter
+        return dll, state
+
+    def test_cap_uses_loaded_openblas_handle_and_only_lowers_threads(self) -> None:
+        dll, state = self._fake_openblas_dll(20)
+        with patch.object(_lp, "_OPENMP_STATE", {}), \
+                patch.object(_lp, "_loaded_openblas", return_value=("C:/x/libscipy_openblas64_test.dll", 1)), \
+                patch.object(_lp, "_loaded_openmp", return_value=None), \
+                patch.object(_lp, "_loaded_dll", return_value=dll), \
+                patch.object(_lp.threading, "active_count", return_value=1), \
+                patch.object(_lp.ctypes, "CDLL", side_effect=AssertionError("must not load DLL")) as load:
+            result = _lp.cap_openmp_threads(2)
+            self.assertEqual(load.call_count, 0)
+            self.assertEqual(state["n"], 2)
+            self.assertEqual(result["openblas_dll"], "libscipy_openblas64_test.dll")
+            self.assertEqual(result["openblas_threads_before"], 20)
+            self.assertEqual(result["openblas_threads_after"], 2)
+            self.assertIsNone(result["runtime_dll"])
+            self.assertIsNone(result["error"])
+            self.assertIsNone(_lp.openmp_thread_count())
+            _lp._OPENMP_STATE.clear()
+            dll2, state2 = self._fake_openblas_dll(1)
+            with patch.object(_lp, "_loaded_openblas", return_value=("C:/x/libscipy_openblas64_test.dll", 1)), \
+                    patch.object(_lp, "_loaded_openmp", return_value=None), \
+                    patch.object(_lp, "_loaded_dll", return_value=dll2), \
+                    patch.object(_lp.threading, "active_count", return_value=1):
+                second = _lp.cap_openmp_threads(4)
+            self.assertEqual(state2["n"], 1, "already low BLAS threads must never be raised")
+            self.assertEqual(second["openblas_threads_after"], 1)
+            self.assertIsNone(second["error"])
+
+    def test_cap_without_loaded_runtime_never_calls_cdll_and_reports_honestly(self) -> None:
+        with patch.object(_lp, "_OPENMP_STATE", {}), \
+                patch.object(_lp, "_loaded_process_modules", return_value=[]), \
+                patch.object(_lp.ctypes, "CDLL", side_effect=AssertionError("must not load DLL")) as load:
+            result = _lp.cap_openmp_threads(2)
+            self.assertIsNone(_lp.openmp_thread_count())
+            self.assertIsNone(_lp.openblas_thread_count())
+        self.assertEqual(load.call_count, 0)
+        self.assertIsNone(result["runtime_dll"])
+        self.assertIsNone(result["openblas_dll"])
+        self.assertIsNone(result["error"])
+        self.assertTrue(result["too_late"])  # 测试进程早已导入 numpy
+        self.assertEqual(result["wait_policy"], "PASSIVE")
+
+    def test_cap_sets_only_already_loaded_openmp_runtime(self) -> None:
+        state = {"n": 20}
+        dll = types.SimpleNamespace()
+        dll.omp_get_max_threads = lambda: state["n"]
+        dll.omp_set_num_threads = lambda value: state.__setitem__("n", int(value))
+        with patch.object(_lp, "_OPENMP_STATE", {}), \
+                patch.object(_lp, "_loaded_openblas", return_value=None), \
+                patch.object(_lp, "_loaded_openmp", return_value=("vcomp140", "C:/x/vcomp140.dll", 7)), \
+                patch.object(_lp, "_loaded_dll", return_value=dll), \
+                patch.object(_lp.threading, "active_count", return_value=1):
+            result = _lp.cap_openmp_threads(2)
+            self.assertEqual(_lp.openmp_thread_count(), 2)
+        self.assertEqual(result["runtime_dll"], "vcomp140.dll")
+        self.assertEqual(result["runtime_threads"], 2)
+        self.assertEqual(state["n"], 2)
+
+    def test_runtime_mutation_skipped_when_process_has_other_threads(self) -> None:
+        dll, state = self._fake_openblas_dll(20)
+        with patch.object(_lp, "_OPENMP_STATE", {}), \
+                patch.object(_lp, "_loaded_openblas", return_value=("C:/x/libscipy_openblas64_test.dll", 1)), \
+                patch.object(_lp, "_loaded_openmp", return_value=None), \
+                patch.object(_lp, "_loaded_dll", return_value=dll), \
+                patch.object(_lp.threading, "active_count", return_value=3) as active_count:
+            result = _lp.cap_openmp_threads(2)
+            self.assertEqual(state["n"], 20)
+            self.assertIn("runtime busy", result["error"])
+            # 仍非单线程：返回缓存结果且不重试修改
+            self.assertIn("runtime busy", _lp.cap_openmp_threads(2)["error"])
+            self.assertEqual(state["n"], 20)
+            # 恢复单线程后允许对上次 busy 跳过做一次重试，真正下调线程数
+            active_count.return_value = 1
+            retried = _lp.cap_openmp_threads(2)
+            self.assertEqual(state["n"], 2)
+            self.assertIsNone(retried["error"])
+
+    def test_configure_opencv_threads_and_zero_noop(self) -> None:
+        fake = types.SimpleNamespace(setNumThreads=Mock(), getNumThreads=Mock(return_value=8))
+        with patch.dict(sys.modules, {"cv2": fake}), patch.object(_lp, "_OPENMP_STATE", {}):
+            result = _lp.configure_opencv_threads(8)
+            self.assertTrue(result["applied"])
+            self.assertEqual(result["threads"], 8)
+            fake.setNumThreads.assert_called_once_with(8)
+            fake.setNumThreads.reset_mock()
+            zero = _lp.configure_opencv_threads(0)
+            self.assertFalse(zero["applied"])
+            fake.setNumThreads.assert_not_called()
+            fake.setNumThreads.side_effect = ValueError("boom")
+            failed = _lp.configure_opencv_threads(8)
+            self.assertFalse(failed["applied"])
+            self.assertIn("boom", failed["error"])
+
+    def test_status_reports_live_wait_policy_and_opencv_config(self) -> None:
+        fake = types.SimpleNamespace(setNumThreads=Mock(), getNumThreads=Mock(return_value=8))
+        with patch.dict(sys.modules, {"cv2": fake}), patch.object(_lp, "_OPENCV_STATE", {}), \
+                patch.dict(os.environ, {"OMP_WAIT_POLICY": "ACTIVE"}):
+            configured = _lp.configure_opencv_threads(8)
+            detector = OpenVinoLocalDetector(infer=lambda _: ())
+            status = detector.status()
+        self.assertTrue(configured["applied"])
+        self.assertEqual(status["openmp"]["wait_policy"], "ACTIVE")
+        self.assertEqual(status["opencv"]["requested"], 8)
+        self.assertTrue(status["opencv"]["applied"])
+        self.assertEqual(status["opencv"]["threads"], 8)
+        self.assertIsNone(status["opencv"]["error"])
+
+    def test_clean_subprocess_env_and_status_never_load_vcomp140(self) -> None:
+        import json
+        import subprocess
+        root = Path(__file__).resolve().parents[1]
+        env = {k: v for k, v in os.environ.items() if k not in ("OMP_NUM_THREADS", "OMP_WAIT_POLICY", "OPENBLAS_NUM_THREADS")}
+        env["PYTHONIOENCODING"] = "utf-8"
+        script = (
+            "import ctypes, json, os, sys\n"
+            "sys.path.insert(0, os.getcwd())\n"
+            "import backend\n"
+            "early = {k: os.environ.get(k) for k in ('OMP_NUM_THREADS', 'OMP_WAIT_POLICY', 'OPENBLAS_NUM_THREADS')}\n"
+            "early['numpy_loaded'] = 'numpy' in sys.modules\n"
+            "early['cv2_loaded'] = 'cv2' in sys.modules\n"
+            "import backend.service\n"
+            "from backend.local_perception import cap_openmp_threads, openmp_thread_count, openblas_thread_count\n"
+            "k32 = ctypes.WinDLL('kernel32'); k32.GetModuleHandleW.argtypes=[ctypes.c_wchar_p]; k32.GetModuleHandleW.restype=ctypes.c_void_p\n"
+            "before = bool(k32.GetModuleHandleW('vcomp140.dll'))\n"
+            "res = cap_openmp_threads(2)\n"
+            "out = {'early': early, 'before': before, 'after': bool(k32.GetModuleHandleW('vcomp140.dll')), 'res': res, 'omp': openmp_thread_count(), 'ob': openblas_thread_count()}\n"
+            "print(json.dumps(out))\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(data["early"]["OPENBLAS_NUM_THREADS"], "1")
+        self.assertEqual(data["early"]["OMP_WAIT_POLICY"], "PASSIVE")
+        self.assertIsNone(data["early"]["OMP_NUM_THREADS"])
+        self.assertFalse(data["early"]["numpy_loaded"])
+        self.assertFalse(data["early"]["cv2_loaded"])
+        self.assertEqual(data["before"], data["after"], "status/cap must not load vcomp140")
+        self.assertEqual(data["ob"], 1)
+        self.assertIsNone(data["res"]["runtime_dll"])
+        self.assertIsNone(data["res"]["error"])
+        if not data["before"]:
+            self.assertIsNone(data["omp"])
 
 if __name__ == "__main__":
     unittest.main()
