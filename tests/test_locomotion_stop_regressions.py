@@ -4131,6 +4131,185 @@ def test_ardy_tight_prefetch_stale_nxt_eviction_abort_retry_and_transient_resume
     assert walk_cur.drive_revoked is True
 
 
+def test_boxed_escape_no_center_snap_flip_and_exit_hold() -> None:
+    """回归实机面壁 ±45°/∓65° 左右摆动：
+    1) grid_escape_heading 支持 min_dist_m，过滤 1 格内（<=0.12 m）的离散吸附噪声；
+    2) 角色已在 center 上或 0.50 m 邻域内且 A* 路径给出明确大角度撤离方向时，
+       boxed_escape_pivot 优先服从路径方向，不因最近 center 像素横向偏移把转向符号拉反；
+    3) 真正远离 center（>=0.50 m）触发 boxed_escape_pivot 后，离开 near_eff 时若
+       PathFollower 试图立刻反方向 turning 甩回墙内，锁存窗口内保持同一转向（含 dc>=9.0 m），
+       并在对准（<=45°）、进入开阔区（max(dl,dr)>1.50 m）、位移 >=0.45 m 或 5.0 s 上限后释放；
+    4) step_info["turn_rate"] / step_info["forward"] 与实际下发 avoid_pivot 保持一致。
+    """
+    from unittest.mock import Mock
+    from neko_anyadance_body.backend import nav_avoidance, nav_online
+    from neko_anyadance_body.backend.nav_grid import FREE, OCC, GridMeta, NavGrid
+
+    # 1) 复现 VRChat Home 分辨率（cell_world_m=0.0755）：距最近 center 格仅 0.0665 m
+    res = 0.0755
+    g = np.full((60, 60), OCC, dtype=np.uint8)
+    g[10:45, 22:34] = FREE
+    ng = NavGrid(g, GridMeta(resolution_m=res, origin_xy_m=(0.0, 0.0), world_scale=1.0))
+    ng.build(radius_m=0.25)
+    # 找一个 center 格行上的最东端格，构造位于其东侧 0.0665 m（非 center 邻格）的位姿
+    # （类似实机 [9.239, 1.329] vs wp0 [9.173, 1.321]）
+    center_rcs = np.argwhere(ng.center)
+    c_row = int(center_rcs[len(center_rcs) // 2, 0])
+    east_c = max((int(rc[1]) for rc in center_rcs if int(rc[0]) == c_row))
+    c_rc = (c_row, east_c)
+    cx, cy = ng.to_world(c_rc)
+    pose_subcell = (cx + 0.066, cy + 0.008)
+    assert nav_avoidance.grid_escape_heading(ng, pose_subcell, 4.0) is not None
+    assert nav_avoidance.grid_escape_heading(ng, pose_subcell, 4.0, min_dist_m=max(0.12, 1.5 * res)) is None
+
+    def _make_nav(clk_box: list[float], turns_out: list[float]) -> nav_online.OnlineNavigator:
+        nav = nav_online.OnlineNavigator(
+            motion_history=lambda: [],
+            send_move=Mock(),
+            send_turn=lambda d: turns_out.append(float(d)),
+            stop_motion=Mock(),
+            drive_block_reason=lambda: None,
+            cfg=nav_online.OnlineNavConfig(world_scale=1.0, control_hz=10.0, stereo_prewarm=False, loop_closure=False),
+            clock=lambda: clk_box[0],
+        )
+        nav._has_alive_threads = lambda: True  # type: ignore[method-assign]
+        nav.session.ng = ng
+        nav.session.mode = "explore"
+        nav._floor_safe = (True, 100, 0, False)
+        return nav
+
+    # 2a) 子格偏移 + 路径向右 (-110°)：local_obstacle_turn (-65°/s) 不得被翻转成向左 (+45°/s)
+    clk = [10.0]
+    turns: list[float] = []
+    nav = _make_nav(clk, turns)
+    nav._est = lambda offset=None: {"state": "localized", "xy": pose_subcell, "theta": math.radians(48.3)}
+    nav.session._follower_goal_err = lambda xy, th: (math.radians(-110.0), math.radians(-61.7))  # type: ignore[method-assign]
+    nav.session.step = lambda est, local_stop=False: {
+        "state": "turning", "reason": "local_obstacle_turn", "forward": 0.0, "turn_rate": math.radians(-65.0),
+    }
+    nav._stereo_at = 10.0
+    nav._near = True
+    nav._clearance = (0.59, 0.78, 0.33)
+    nav._control_tick(10.0)
+    assert len(turns) == 1 and turns[0] == pytest.approx(-6.5)
+    assert nav._last_step.get("boxed_escape_pivot") is None
+
+    # 2b) 同一位置但 session 返回 stopped/local_obstacle (turn_rate=0)：沿路径向右 -45°/s，且 turn_rate 与 avoid_pivot 一致
+    turns.clear()
+    nav._reset_avoid()
+    nav.session.step = lambda est, local_stop=False: {
+        "state": "stopped", "reason": "local_obstacle", "forward": 0.0, "turn_rate": 0.0,
+    }
+    clk[0] = 10.2
+    nav._stereo_at = 10.2
+    nav._control_tick(10.2)
+    exp_pivot = round(math.radians(-45.0), 3)
+    assert len(turns) == 1 and turns[0] == pytest.approx(-4.5)
+    assert nav._last_step.get("boxed_escape_pivot") is True
+    assert nav._last_step.get("avoid_pivot") == exp_pivot
+    assert nav._last_step.get("turn_rate") == exp_pivot
+    assert nav._last_step.get("forward") == 0.0
+
+    # 2c) 东侧偏离 center 约 0.25 m（<0.50 m），最近 center 在西侧 (+132° 左)，路径在东南 (-110° 右)：仍优先服从路径向右
+    ecx, ecy = cx, cy
+    pose_near_east = (ecx + 0.25, ecy)
+    esc_near = nav_avoidance.grid_escape_heading(ng, pose_near_east, 4.0, min_dist_m=0.12)
+    assert esc_near is not None and esc_near[1] < 0.50
+    turns.clear()
+    nav._reset_avoid()
+    nav._est = lambda offset=None: {"state": "localized", "xy": pose_near_east, "theta": math.radians(48.3)}
+    nav.session.step = lambda est, local_stop=False: {
+        "state": "turning", "reason": "local_obstacle_turn", "forward": 0.0, "turn_rate": math.radians(-65.0),
+    }
+    clk[0] = 11.0
+    nav._stereo_at = 11.0
+    nav._control_tick(11.0)
+    assert len(turns) == 1 and turns[0] == pytest.approx(-6.5)
+
+    # 3) 真正远离 center（>=0.50 m）向西（左 +132°）脱困后，离开 near_eff 时不许立刻反甩回右 (-65°/s)
+    pose_far_east = (ecx + 0.58, ecy)
+    esc_far = nav_avoidance.grid_escape_heading(ng, pose_far_east, 4.0, min_dist_m=0.12)
+    assert esc_far is not None and esc_far[1] >= 0.50
+    clk_h = [20.0]
+    turns_h: list[float] = []
+    nav_h = _make_nav(clk_h, turns_h)
+    nav_h._est = lambda offset=None: {"state": "localized", "xy": pose_far_east, "theta": math.radians(48.3)}
+    nav_h.session._follower_goal_err = lambda xy, th: (math.radians(-110.0), math.radians(-61.7))  # type: ignore[method-assign]
+    nav_h.session.step = lambda est, local_stop=False: {
+        "state": "turning", "reason": "local_obstacle_turn", "forward": 0.0, "turn_rate": math.radians(-65.0),
+    }
+    nav_h._stereo_at = 20.0
+    nav_h._near = True
+    nav_h._clearance = (0.59, 0.78, 0.33)
+    nav_h._control_tick(20.0)
+    assert len(turns_h) == 1 and turns_h[0] == pytest.approx(4.5)
+    assert nav_h._last_step.get("boxed_escape_pivot") is True
+    assert nav_h._last_step.get("turn_rate") == round(math.radians(45.0), 3)
+
+    # 离开 near_eff（dc=1.00 m）且 PathFollower 试图 -65°/s 反甩 -> 锁存保持 +45°/s
+    turns_h.clear()
+    clk_h[0] = 20.6
+    nav_h._stereo_at = 20.6
+    nav_h._near = False
+    nav_h._clearance = (1.00, 0.50, 0.31)
+    nav_h.session.step = lambda est, local_stop=False: {
+        "state": "turning", "reason": "heading_error", "forward": 0.0, "turn_rate": math.radians(-65.0),
+    }
+    nav_h._control_tick(20.6)
+    assert len(turns_h) == 1 and turns_h[0] == pytest.approx(4.5)
+    assert nav_h._last_step.get("boxed_escape_pivot") is True
+    assert nav_h._last_step.get("turn_rate") == round(math.radians(45.0), 3)
+
+    # 即使正前方 dc>=9.0 m（开阔远景），仍保持不反甩
+    turns_h.clear()
+    clk_h[0] = 20.8
+    nav_h._stereo_at = 20.8
+    nav_h._clearance = (9.9, 0.50, 0.31)
+    nav_h._control_tick(20.8)
+    assert len(turns_h) == 1 and turns_h[0] == pytest.approx(4.5)
+
+    # 对准到 |goal_err_rad| <= 45° 后立即释放锁存
+    turns_h.clear()
+    clk_h[0] = 21.0
+    nav_h._stereo_at = 21.0
+    nav_h._clearance = (1.00, 0.50, 0.31)
+    nav_h.session._follower_goal_err = lambda xy, th: (math.radians(-40.0), math.radians(8.3))  # type: ignore[method-assign]
+    nav_h._control_tick(21.0)
+    assert len(turns_h) == 1 and turns_h[0] == pytest.approx(-6.5)
+    assert nav_h._boxed_pivot_hold_until == -math.inf
+
+    # 反复出入 near_eff 也不得无限续期，总时长严格受 5.0 s deadline 封顶
+    turns_h.clear()
+    nav_h._reset_avoid()
+    nav_h.session._follower_goal_err = lambda xy, th: (math.radians(-110.0), math.radians(-61.7))  # type: ignore[method-assign]
+    clk_h[0] = 30.0
+    nav_h._stereo_at = 30.0
+    nav_h._near = True
+    nav_h._clearance = (0.59, 0.78, 0.33)
+    nav_h.session.step = lambda est, local_stop=False: {
+        "state": "turning", "reason": "local_obstacle_turn", "forward": 0.0, "turn_rate": math.radians(-65.0),
+    }
+    nav_h._control_tick(30.0)
+    assert nav_h._boxed_pivot_deadline == pytest.approx(35.0)
+    # 模拟 34.5 s 仍处于 near_eff，hold_until 必须被 deadline=35.0 截断而非续到 36.5
+    clk_h[0] = 34.5
+    nav_h._stereo_at = 34.5
+    nav_h._control_tick(34.5)
+    assert nav_h._boxed_pivot_hold_until == pytest.approx(35.0)
+    # 超过 35.0 s 离开 near_eff 后立即释放
+    turns_h.clear()
+    clk_h[0] = 35.1
+    nav_h._stereo_at = 35.1
+    nav_h._near = False
+    nav_h._clearance = (1.00, 0.50, 0.31)
+    nav_h.session.step = lambda est, local_stop=False: {
+        "state": "turning", "reason": "heading_error", "forward": 0.0, "turn_rate": math.radians(-65.0),
+    }
+    nav_h._control_tick(35.1)
+    assert len(turns_h) == 1 and turns_h[0] == pytest.approx(-6.5)
+    assert nav_h._boxed_pivot_deadline == -math.inf
+
+
 
 
 

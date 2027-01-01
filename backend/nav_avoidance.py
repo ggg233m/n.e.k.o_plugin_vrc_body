@@ -113,8 +113,10 @@ def grid_escape_heading(
     ng: Any,
     cur_xy: tuple[float, float],
     max_search_m: float = 2.5,
+    *,
+    min_dist_m: float = 0.05,
 ) -> tuple[float, float] | None:
-    """返回从 ``cur_xy`` 指向最近可走 ``center`` 格的 ``(yaw_rad, dist_m)``；超出半径返回 ``None``。"""
+    """返回从 ``cur_xy`` 指向最近可走 ``center`` 格的 ``(yaw_rad, dist_m)``；过近或超出半径返回 ``None``。"""
     if ng is None or not hasattr(ng, "snap_to_center") or not hasattr(ng, "to_world"):
         return None
     sn = ng.snap_to_center(cur_xy, max_search_m)
@@ -123,7 +125,7 @@ def grid_escape_heading(
     wx, wy = ng.to_world(sn[0])
     dx, dy = float(wx) - float(cur_xy[0]), float(wy) - float(cur_xy[1])
     dist = math.hypot(dx, dy)
-    if dist <= 0.05:
+    if dist <= float(min_dist_m):
         return None
     return math.atan2(dy, dx), dist
 
