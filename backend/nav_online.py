@@ -889,6 +889,7 @@ class OnlineNavigator:
         self._started_at: float | None = None
         # 记忆位姿表：k → (T_dr, osc 路程, 相对启动秒)。T_map 在整表写时现取（回环会改）。
         self._mem_rows: dict[int, tuple[np.ndarray, float, float]] = {}
+        self._mem_cache: tuple[LoopCloser | None, int | None, list[int], dict[str, np.ndarray]] | None = None
         self._mem_flushed_at = -math.inf
         # 覆盖可视化快照（mapping 线程整 dict 原子替换，HTTP 线程只读引用）+ 惰性 PNG 编码缓存。
         self._cov: dict[str, Any] | None = None
@@ -1051,6 +1052,7 @@ class OnlineNavigator:
                 except (OSError, TypeError) as exc:
                     self._fail("recorder", exc)
         self._mem_rows = {}
+        self._mem_cache = None
         self._mem_flushed_at = -math.inf
         self._begin_memory()
         self._begin_xsession()
@@ -2280,14 +2282,38 @@ class OnlineNavigator:
             self._fail("memory", exc)
 
     def _mem_table(self) -> dict[str, np.ndarray] | None:
-        rows = dict(self._mem_rows)
+        # 仅建图线程（或其退出后的收尾路径）写表，队列中的旧快照不可被后续追加或回环修改。
+        rows = self._mem_rows
         if not rows:
             return None
         ids = sorted(rows)
         loops = self.loops
-        T_map = [loops.pose(k) if loops is not None and k in loops else rows[k][0] for k in ids]
-        return {"ids": np.array(ids), "T_map": np.array(T_map), "T_dr": np.array([rows[k][0] for k in ids]),
-                "dist_m": np.array([rows[k][1] for k in ids]), "t_s": np.array([rows[k][2] for k in ids])}
+        revision = getattr(loops, "pose_revision", None)
+        cached = self._mem_cache
+        table = None
+        if cached is not None:
+            old_loops, old_revision, old_ids, previous = cached
+            if old_loops is loops and old_revision == revision and ids[:len(old_ids)] == old_ids:
+                table = previous
+        start = len(table["ids"]) if table is not None else 0
+        if start < len(ids):
+            added = ids[start:]
+            dr = np.array([rows[k][0] for k in added])
+            cacheable = True
+            if loops is None:
+                mapped = dr.copy()
+            elif isinstance(loops, LoopCloser) and all(k in loops for k in added):
+                mapped = loops.pose_batch(added)
+            else:
+                # 未入回环图的帧本次回退到航位推算，不能缓存为已校正位姿。
+                cacheable = False
+                mapped = np.array([loops.pose(k) if k in loops else rows[k][0] for k in added])
+            tail = {"ids": np.array(added), "T_map": mapped, "T_dr": dr,
+                    "dist_m": np.array([rows[k][1] for k in added]), "t_s": np.array([rows[k][2] for k in added])}
+            table = {k: np.concatenate((table[k], v)) for k, v in tail.items()} if table is not None else tail
+            self._mem_cache = (loops, revision, ids, table) if cacheable else None
+        assert table is not None
+        return {k: v.copy() for k, v in table.items()}
 
     def _end_memory(self) -> None:
         mem, self._mem = self._mem, None
@@ -4056,6 +4082,8 @@ class OnlineNavigator:
         _tkf_mem0 = time.perf_counter()
         mem = self._mem
         if mem is not None:
+            if k in self._mem_rows:
+                self._mem_cache = None
             self._mem_rows[k] = (T.copy(), float(dist), t_kf - (self._started_at or t_kf))
             mem_feat = None if fast_turn else feat
             mem.keyframe(k, mem_feat, frame.thumb, refresh)

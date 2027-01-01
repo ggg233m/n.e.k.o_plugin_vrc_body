@@ -349,6 +349,8 @@ class LoopCloser:
         self._nodes: dict[int, _Node] = {}
         self._order: list[int] = []
         self._x: dict[int, np.ndarray] = {}
+        # 追加节点不移动旧帧。仅在优化结果成功写回后使历史位姿表失效。
+        self.pose_revision = 0
         self.loops: list[_Loop] = []
         self.rejects: dict[str, int] = {}
         # 段断裂标记：break_segment() 之后加入的下一个关键帧不与上一帧建里程计边，
@@ -439,6 +441,16 @@ class LoopCloser:
 
     def poses(self) -> dict[int, np.ndarray]:
         return {k: self.pose(k) for k in self._order}
+
+    def pose_batch(self, ids: list[int]) -> np.ndarray:
+        """按调用方顺序批量构造 pose，避免为每帧单独分配单位矩阵。"""
+        result = np.zeros((len(ids), 4, 4), dtype=float)
+        if ids:
+            result[:, 3, 3] = 1.
+            result[:, :3, :3] = [self._nodes[k].R for k in ids]
+            dims = 3 if self.cfg.enable_z else 2
+            result[:, :dims, 3] = np.asarray([self._x[k] for k in ids], dtype=float)[:, :dims]
+        return result
 
     def offset(self) -> np.ndarray:
         """最后一个关键帧的修正量（修正后 − 航位推算），追踪米。2 或 3 维。"""
@@ -1053,6 +1065,7 @@ class LoopCloser:
         }
         for k, i in idx.items():
             self._x[k] = x[i]
+        self.pose_revision += 1
         # ⚠️ 不能用 `np.hypot(*v)`：它只接受 2 个参数，三维时会 TypeError。
         # 用 `np.linalg.norm` 对任意维都对（D=2 时与 hypot 逐位同值）。
         return delta

@@ -211,8 +211,13 @@ class NavGrid:
         self._graph_cache: tuple[tuple[int, int], int, Any, np.ndarray, np.ndarray, np.ndarray] | None = None
         self._topo_cache: tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self._comp_graph_cache: tuple[int, tuple[int, int], int, Any, np.ndarray, np.ndarray, np.ndarray] | None = None
+        # 每张图仅保留最近一次总览几何查询，不跨地图发布复用。
+        self._overview_frontiers: tuple[tuple[int, int], tuple[Any, ...]] | None = None
+        self._overview_zones: tuple[tuple[Any, ...], tuple[Any, ...]] | None = None
 
     def _invalidate_cache(self) -> None:
+        self._overview_frontiers = None
+        self._overview_zones = None
         self._cost_cache = None
         self._passable_cache = None
         self._graph_cache = None

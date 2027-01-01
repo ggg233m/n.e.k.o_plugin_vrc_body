@@ -233,6 +233,10 @@ class SessionWriter:
         self._closed = False
         (self.dir / "kf").mkdir(parents=True, exist_ok=True)
         (self.dir / "thumb").mkdir(exist_ok=True)
+        # 写线程独占此目录。兼容已有会话，启动时只枚举一次。
+        self._thumb_ids.update(int(p.stem) for p in (self.dir / "thumb").glob("*.jpg")
+                               if p.stem.isdecimal())
+        self._meta["thumbs"] = len(self._thumb_ids)
         self._save_meta()
         self._thread = threading.Thread(target=self._run, name="navmesh-memory", daemon=True)
         self._thread.start()
@@ -329,10 +333,15 @@ class SessionWriter:
                     size = p.stat().st_size
                     p.unlink()
                     self._add_bytes(-size)
-                except OSError:
+                except FileNotFoundError:
                     pass
-            with self._lock:
-                self._thumb_ids.discard(k - 1)
+                except OSError:
+                    # 删除失败的照片仍在磁盘，保留其编号。
+                    continue
+                if p.suffix == ".jpg":
+                    with self._lock:
+                        self._thumb_ids.discard(k - 1)
+                        self._meta["thumbs"] = len(self._thumb_ids)
         if limited:
             return
         if has_new:
@@ -350,7 +359,7 @@ class SessionWriter:
                     self._thumb_ids.add(k)
         with self._lock:
             self._meta["features"] = len(self._feat_ids)
-            self._meta["thumbs"] = sum(1 for _ in (self.dir / "thumb").glob("*.jpg"))
+            self._meta["thumbs"] = len(self._thumb_ids)
 
     def _write_poses(self, table: dict[str, np.ndarray]) -> None:
         import io

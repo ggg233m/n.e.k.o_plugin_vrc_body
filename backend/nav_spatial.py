@@ -160,6 +160,42 @@ def estimate_bbox_world(
     }
 
 
+class _KeyframeLookup:
+    """每次总览请求只整理一次位姿，供所有前沿或区域共用。"""
+
+    def __init__(self, poses: Poses, thumbs: frozenset[int], authoritative: bool):
+        self.poses = poses
+        self.thumbs = thumbs
+        self.authoritative = authoritative
+        if len(poses) >= 128:
+            self.ids = list(poses)
+            self.x, self.y, yaw = np.asarray(list(poses.values()), dtype=float).T
+            self.cos, self.sin = np.cos(yaw), np.sin(yaw)
+            self.allowed = (np.fromiter((k in thumbs for k in self.ids), bool, len(poses))
+                            if authoritative or thumbs else np.ones(len(poses), bool))
+
+    def select(self, gx: float, gy: float, anchors: Poses):
+        poses = self.poses
+        if len(poses) >= 128:
+            dx, dy = gx - self.x, gy - self.y
+            dist = np.hypot(dx, dy)
+            # 仅收窄候选集。距离或分数接近边界时，仍由原标量规则按插入顺序决胜。
+            if anchors is poses:
+                nearest = np.flatnonzero(dist <= dist.min() + 1e-10)
+                anchors = {self.ids[i]: poses[self.ids[i]] for i in nearest}
+            ok = self.allowed & (dist <= 8.0 + 1e-10)
+            ca = (dx * self.cos + dy * self.sin) / np.maximum(dist, 0.5)
+            score = ca / (np.abs(dist - 2.5) + 1.)
+            sure = ok & (dist >= 0.6 + 1e-10) & (dist <= 8.0 - 1e-10) & (ca > 0.35 + 1e-10)
+            best = np.max(score, where=sure, initial=-1.)
+            near = np.min(dist, where=ok, initial=8.)
+            keep = ok & ((dist <= near + 1e-10) | ((dist >= 0.6 - 1e-10)
+                         & (ca >= 0.35 - 1e-10) & (score >= best - 1e-10)))
+            poses = {self.ids[i]: poses[self.ids[i]] for i in np.flatnonzero(keep)}
+        thumb = _pick_frontier_thumb_kf(gx, gy, poses, self.thumbs, authoritative=self.authoritative)
+        return thumb, _make_kf_anchor(gx, gy, anchors)
+
+
 def _pick_frontier_thumb_kf(gx: float, gy: float,
                             kf_poses: dict[int, tuple[float, float, float]],
                             thumb_kfs: frozenset[int],
@@ -296,6 +332,7 @@ def build_frontiers(
     ents = _landmarks(semantic)
     items: list[dict[str, Any]] = []
     choices: dict[str, dict[str, Any]] = {}
+    lookup = _KeyframeLookup(kf_poses, thumb_kfs, thumb_auth)
     for idx, (fr, lu, _le, cl, _sc) in enumerate(picked, 1):
         fid = f"F{idx}"
         gx, gy = float(fr.goal_xy_m[0]), float(fr.goal_xy_m[1])
@@ -315,8 +352,7 @@ def build_frontiers(
                 near_is_major = is_maj
                 near_lbl = f"{e.get('label', '?')} ({d:.1f}m)"
         d_lbl, b_deg = bearing_label(here, theta, (gx, gy))
-        tkf = _pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
-        anc_kf, anc_local = _make_kf_anchor(gx, gy, kf_poses)
+        tkf, (anc_kf, anc_local) = lookup.select(gx, gy, kf_poses)
         rec = {
             "id": fid,
             "goal_xy_m": [round(gx, 2), round(gy, 2)],
@@ -398,13 +434,14 @@ def build_zones(
     items: list[dict[str, Any]] = []
     choices: dict[str, dict[str, Any]] = {}
 
+    lookup = _KeyframeLookup(kf_poses, thumb_kfs, thumb_auth)
+
     def _add_zone(
         zid: str, kind: str, gx: float, gy: float, cl_v: float,
         anchors: dict[int, tuple[float, float, float]],
     ) -> None:
         d_lbl, b_deg = bearing_label(here, theta, (gx, gy))
-        tkf = _pick_frontier_thumb_kf(gx, gy, kf_poses, thumb_kfs, authoritative=thumb_auth)
-        anc_kf, anc_local = _make_kf_anchor(gx, gy, anchors)
+        tkf, (anc_kf, anc_local) = lookup.select(gx, gy, anchors)
         z_near, z_lms, z_sum, z_rz = _zone_semantics(gx, gy, tkf)
         rec = {
             "id": zid,

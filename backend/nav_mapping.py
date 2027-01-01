@@ -702,6 +702,11 @@ class KeyframeGridMapper:
         self._pts: dict[int, np.ndarray] = {}       # 体素中心（关键帧 base 系，追踪米）
         self._cnt: dict[int, np.ndarray] = {}       # 每个体素里的原始点数
         self._pose: dict[int, np.ndarray] = {}
+        # 与点云脏集分离：亚栅格回环和仅保留位姿的旧帧也要更新标注。
+        self._world_poses: dict[int, tuple[float, float, float]] = {}
+        self._world_dirty: dict[int, None] = {}
+        self._world_invalid: set[int] = set()
+        self._world_units: tuple[float, float] | None = None
         self._osc: dict[int, float] = {}
         self._trail: dict[int, list[tuple[np.ndarray, np.ndarray, float | None]]] = {}
         self._trail_arr: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -850,6 +855,7 @@ class KeyframeGridMapper:
         p = p[np.hypot(p[:, 0], p[:, 1]) <= self.cfg.range_m]
         self._pts[k], self._cnt[k] = _voxelize(p, self.cfg.vox_xy_m, self.cfg.vox_z_m)
         self._pose[k] = T
+        self._world_dirty[k] = None
         self._outlier_keys.discard(k)
         self._drop_cache(k)
         self._dirty.add(k)
@@ -1794,6 +1800,7 @@ class KeyframeGridMapper:
                 if math.isfinite(step):
                     moved = max(moved, step)
                 self._pose[k] = T
+                self._world_dirty[k] = None
                 was_outlier = k in self._outlier_keys
                 if was_outlier:
                     self._outlier_keys.discard(k)
@@ -1836,11 +1843,42 @@ class KeyframeGridMapper:
     def keyframe_poses_world(self) -> dict[int, tuple[float, float, float]]:
         """导出与锚点选择口径一致的有效位姿，平移用世界米，朝向用弧度。"""
         scale = float(self.cfg.world_scale)
-        poses = {}
-        for k in self._usable_pose_ids():
-            t = self._pose[k]
-            poses[int(k)] = (float(t[0, 3]) * scale, float(t[1, 3]) * scale,
-                             math.atan2(float(t[1, 0]), float(t[0, 0])))
+        units = (scale, float(self.cfg.res_m))
+        if self._world_units != units:
+            self._world_poses.clear()
+            self._world_invalid.clear()
+            self._world_dirty = dict.fromkeys(self._pose)
+            self._world_units = units
+        keys = self._world_dirty
+        # 回环可能一次修正数千帧。批量检查有限性，角度仍使用原来的 math.atan2。
+        if len(keys) >= 64:
+            batch = np.asarray([self._pose[k] for k in keys])
+            finite = np.isfinite(batch).all(axis=(1, 2))
+            xy = batch[:, :2, 3].tolist()
+            axes = batch[:, :2, 0].tolist()
+            rows = ((k, x, y, c, s, ok and _xy_coord_ok(x, y, units[1]))
+                    for k, (x, y), (c, s), ok in zip(keys, xy, axes, finite))
+        else:
+            rows = ((k, float(t[0, 3]), float(t[1, 3]), float(t[0, 0]), float(t[1, 0]), self._pose_usable(k))
+                    for k in keys for t in (self._pose[k],))
+        restored = False
+        for k, x, y, c, s, ok in rows:
+            if not ok:
+                self._world_poses.pop(k, None)
+                self._world_invalid.add(k)
+                continue
+            if k in self._world_invalid:
+                self._world_invalid.remove(k)
+                restored = True
+            self._world_poses[k] = (x * scale, y * scale, math.atan2(s, c))
+        if restored:
+            # 最近锚点等距时以原插入顺序决胜。
+            self._world_poses = {k: self._world_poses[k] for k in self._pose if k in self._world_poses}
+        self._world_dirty.clear()
+        # 离群集合随栅格化变化，与位姿修订无关。快照独享字典，只共享不可变元组。
+        poses = self._world_poses.copy()
+        for k in self._outlier_keys:
+            poses.pop(k, None)
         return poses
 
     def anchor(self, xy_track: tuple[float, float]) -> tuple[int, tuple[float, float]] | None:
@@ -4515,7 +4553,16 @@ def major_frontiers(
     lim = max(1, int(limit))
     anc = _overview_component_anchor(ng, start_xy)
     ref_xy = anc[1] if anc is not None else start_xy
-    fs = frontiers(ng, ref_xy, limit=500)
+    # 测地距离只依赖吸附后的起点格。黑名单、朝向、距离评分和编号仍按请求计算。
+    snapped = ng.snap_to_center(ref_xy, 0.5)
+    if snapped is None:
+        return [], 0, 0
+    cached = ng._overview_frontiers
+    if cached is not None and cached[0] == snapped[0]:
+        fs = [Frontier(*row) for row in cached[1]]
+    else:
+        fs = frontiers(ng, ref_xy, limit=500)
+        ng._overview_frontiers = snapped[0], tuple((f.goal_xy_m, f.path_dist_m, f.size_m) for f in fs)
     total_raw = len(fs)
     if not fs:
         return [], 0, 0
@@ -4575,6 +4622,12 @@ def open_zones(
     if anc is None:
         return []
     lbl_s = anc[0]
+    # 同一连通分量的净空峰值排序与观察者位置无关，排除点变化时重新选取。
+    excl = tuple((float(ex), float(ey)) for ex, ey in exclude_xy if math.isfinite(float(ex)) and math.isfinite(float(ey)))
+    key = (lbl_s, lim, float(min_sep_m), float(min_clearance_m), excl)
+    cached = ng._overview_zones
+    if cached is not None and cached[0] == key:
+        return list(cached[1])
     cw = max(float(ng.meta.cell_world_m), 1e-6)
     reach = ng.center & (ng.labels == lbl_s) & (ng.grid == FREE)
     if not bool(reach.any()):
@@ -4591,7 +4644,6 @@ def open_zones(
     pvals = cl[pr, pc]
     # 按净空降序、行列升序保证确定性
     order = np.lexsort((pc, pr, -np.round(pvals.astype(np.float64), 3)))
-    excl = [(float(ex), float(ey)) for ex, ey in exclude_xy if math.isfinite(float(ex)) and math.isfinite(float(ey))]
     excl_r = max(1.8, float(min_sep_m) * 0.55)
     sep = max(0.0, float(min_sep_m))
     picked: list[tuple[tuple[float, float], float]] = []
@@ -4606,6 +4658,7 @@ def open_zones(
         picked.append(((wx, wy), float(pvals[idx])))
         if len(picked) >= lim:
             break
+    ng._overview_zones = key, tuple(picked)
     return picked
 
 
