@@ -681,6 +681,7 @@ class OnlineNavigator:
         self._self_hand_culled_frames: int = 0
         self._self_hand_capsules_n: int = 0
         self._self_occlusion_filtered_frames: int = 0
+        self._last_clean_stereo_pts: np.ndarray | None = None
         self._front_whip = TurnOcclusionWindow()
         self._side_whip = TurnOcclusionWindow()
         self._floor_safe: tuple[bool, int, int, bool] = (False, 0, 0, False)
@@ -2573,16 +2574,19 @@ class OnlineNavigator:
             self_culled=self_culled, mirror_clearance=mirror_clr, _coords=coords, cam_h=cam_h,
             yaw_rate_dps=yaw_rate_dps,
         )
-        # 仅在非双目撕裂毛刺、非跌落/重生期间，把已剔除自身手柄与镜面的当帧点云写入局部滚动子图（纯 odom 系）。
+        # 仅在非双目撕裂毛刺、非跌落/重生期间，把已剥离自身手柄、镜面与自遮挡（发丝/躯干/飞点）后的干净点云
+        # 写入局部滚动子图（纯 odom 系），杜绝自身发丝/手臂在眼前 0.25–0.49 m 画出持续 4.5 s 的假墙。
+        pts_for_local = self._last_clean_stereo_pts if self._last_clean_stereo_pts is not None else effective
         if (
             cfg.local_ego_map
             and self._lr_mismatch_suppressed == 0
             and not self._fall_active
             and not self._respawn_reloc_pending
+            and len(pts_for_local) > 0
         ):
             self._local_map.ingest(
                 tick=tick,
-                points_base=effective,
+                points_base=pts_for_local,
                 T_odom=T,
                 r_ob=r_ob,
                 cam_h=cam_h,
@@ -5462,11 +5466,26 @@ class OnlineNavigator:
             self._push_stall_s = 0.0
             self._push_stall_prev_t = -math.inf
         # 使用本拍实际跟随的地图。仅限制普通前进，不改变停车、转向和独立的脱困动作。
+        # 当处于已建图静态区域的 goto 巡航，且局部滚动深度子图与实时双目均新鲜（<=0.45 s）且正前方开阔（>=1.40 m）时，
+        # 不因全局大图重栅格化 0.8–2.5 s 就把车速砸成 0.55 m/s（也避免 ARDY 预取前推与限速失配导致提前抢弯）；
+        # 全局图真正长时间停摆（>4.5 s）、探索未知区或前方近距时仍严格执行 map_cap。
         map_cap = None
         if (c.map_adaptive_refresh and map_obs is not None and mode in ("goto", "explore")
                 and st_out == "following" and escape is None and not near_eff and not steep_drop
                 and forward > 0.0):
-            map_cap = map_obs.forward_cap(tick, self.dr.dist_m, c.kf_dist_m)
+            local_fresh_goto = bool(
+                mode == "goto"
+                and c.local_ego_map
+                and self._local_map.is_fresh(tick, max_age_s=0.45)
+                and math.isfinite(dc) and dc >= 1.40
+                and (tick - float(map_obs.at_s)) <= 4.5
+                and (
+                    (local_ref is not None and local_ref.active)
+                    or (cur_xy is not None and th_cur is not None and self._ahead_known_free(ng_cur, cur_xy, th_cur))
+                )
+            )
+            if not local_fresh_goto:
+                map_cap = map_obs.forward_cap(tick, self.dr.dist_m, c.kf_dist_m)
         # 发布同一时刻一致的 10 Hz 导航运动快照（供 P0/P1 50 Hz 控制器与影子对比共用）
         nav_snap = self._build_locomotion_snapshot(
             tick=tick,
@@ -7442,6 +7461,7 @@ class OnlineNavigator:
         side_whip_used = False
         filtered_this_frame = False
         lr_checked: tuple[bool, float] | None = None
+        pts_clean = pts_eff
         if not raw_near and dc_raw >= 0.65:
             self._lr_mismatch_suppressed = 0
             self._lr_mismatch_since = None
@@ -7465,6 +7485,7 @@ class OnlineNavigator:
                 if self_occ_reason is not None:
                     keep = frame.front_keep(coords_full, hit_mask, self_occ_reason, points=pts_eff)
                     pts_cur = pts_eff[keep]
+                    pts_clean = pts_cur
                     coords_cur = tuple(axis[keep] for axis in coords_full)
                     # 先过滤再抽稀。保留急停的全量复核，净空仍按剩余点数决定是否抽稀。
                     raw_near, raw_pts = near_obstacle(
@@ -7526,6 +7547,7 @@ class OnlineNavigator:
                             raw_pts = 0
                             raw_clr = (float(prev_dc_pre), float(prev_dl_pre), float(prev_dr_pre))
                             dc_raw, dl_raw, dr_raw = raw_clr
+                            pts_clean = np.empty((0, 3), dtype=np.float32)
                             filtered_this_frame = True
             if coords_cur is not None and len(pts_cur) and min(dl_raw, dr_raw) < SIDE_OCCLUSION_M:
                 side_mask, side_occ_reasons, side_whip_used = frame.side_mask(
@@ -7534,6 +7556,7 @@ class OnlineNavigator:
                 )
                 if np.any(side_mask):
                     remaining = pts_cur[~side_mask]
+                    pts_clean = remaining
                     side_clr = local_clearance(
                         remaining, r_ob, cam_h=cam_h, scale=scale, center_half_w_m=stop_hw,
                         ground_tol_m=float(c.mapper.ground_tol_m), top_m=float(c.mapper.obst_top_m),
@@ -7541,6 +7564,7 @@ class OnlineNavigator:
                     raw_clr = (float(raw_clr[0]), float(side_clr[1]), float(side_clr[2]))
                     dl_raw, dr_raw = raw_clr[1], raw_clr[2]
                     filtered_this_frame = True
+        self._last_clean_stereo_pts = pts_clean
         # 中路窗口使用过滤前的输入，两侧窗口使用复核后的侧向净空。
         self._front_whip.update(
             tick, used=self_occ_reason == "self_turn_hair_whip",

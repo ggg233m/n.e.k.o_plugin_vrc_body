@@ -99,16 +99,25 @@ class OcclusionFrame:
         wall_above_broad = bool(n_above >= int(c.stop_min_pts) and wall_span_above >= 0.18)
         bottom_frac = self._bottom_fraction(points, near_idx)
         # 1) 自身头部附件：贴镜、围绕眼平、垂直/横向跨度有限的宽条也归为自遮挡。
-        #    旧规则要求 |across_p50|>=0.13 且 c_span<0.18，居中的刘海/帽檐/长鬓发全部漏掉。
+        #    旧规则要求 |across_p50|>=0.13 且 c_span<0.18，居中的刘海/帽檐/长鬓发全部漏掉；
+        #    对极贴镜（<0.22 m、>=80% 在 25 cm 内）且极薄极窄（高 <12 cm、宽 <22 cm）的眼平/眉上发丝也放行，
+        #    通高真实墙体/柱体竖向跨度远超 12 cm 仍保持 0 ms 急停。
+        thin_brow_hair = bool(
+            z_n50 < 0.22
+            and float(np.mean(za_n < 0.25)) >= 0.80
+            and h_n05 >= float(self.cam_h) - 0.02
+            and h_n_span < 0.12
+            and c_n_span < 0.22
+        )
         if (
             n_near >= int(c.stop_min_pts)
             and z_n50 < 0.30
             and h_n_span < 0.32
             and c_n_span < 0.42
             and h_n05 > float(self.cam_h) - 0.35
-            # 正中间 |across|<0.13m 只有在整簇高于眼平时才按帽檐/发丝剔除；
+            # 正中间 |across|<0.13m 只有在整簇高于眼平（或极贴镜薄缕眉发）时才按帽檐/发丝剔除；
             # 眼平正中的真实遮挡仍保留 0ms 急停。
-            and (abs(c_n50) >= 0.13 or h_n05 > float(self.cam_h) + 0.04)
+            and (abs(c_n50) >= 0.13 or h_n05 > float(self.cam_h) + 0.04 or thin_brow_hair)
         ):
             return "self_hair_cluster"
         # 2) 自己躯干/衣服/手臂残点：贴镜、低于眼平、竖向是人体局部高度而非通高墙，

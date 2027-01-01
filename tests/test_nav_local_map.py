@@ -239,3 +239,136 @@ def test_online_navigator_integrates_local_ego_detour_end_to_end() -> None:
     ardy_pt = nav.ardy_path_target(cruise_speed_mps=1.2)
     assert ardy_pt is not None and ardy_pt.get("local_ego_active") is True
     assert any(abs(r) >= 0.45 for f, r in ardy_pt["points_local"] if 1.2 <= f <= 2.4)
+
+
+def test_local_ego_rejects_self_hair_single_frame_noise_and_floor_bobbing(monkeypatch) -> None:
+    """静态地图抗伪障碍回归：
+    1) 自身发丝/躯干残点（0.22–0.46 m）被 min_range_m=0.48 m 与自遮挡清理双重挡在 LocalEgoMap 外；
+    2) 单帧视差飞点与走路 HMD 上下起伏（地板漂高 +0.14 m）绝不在空地画出假 OCC；
+    3) 缓存局部绕行超过 replan_min_interval_s 后仍走快路径，不重复触发重型 finalize_grid()；
+    4) 极贴镜薄缕居中眉发（z=0.18 m, h_span=0.06 m）识别为 self_hair_cluster，通高真墙仍 0 ms 急停；
+    5) 已建图静态 goto 走廊且 LocalEgoMap 新鲜、正前方开阔时豁免全局大图短时 clamp_map_lag。
+    """
+    from neko_anyadance_body.backend.nav_map_snapshot import MapObservation
+    from neko_anyadance_body.backend.nav_occlusion import OcclusionFrame, TurnOcclusionWindow
+    from neko_anyadance_body.backend.nav_stereo_safety import corridor_coords
+
+    lmap = LocalEgoMap(LocalEgoConfig(max_pts_per_frame=2400))
+    planner = LocalEgoPlanner(lmap)
+    T = np.eye(4, dtype=float)
+    R = np.eye(3, dtype=np.float32)
+
+    # 1) 静态地板 + 走路 HMD 起伏（z=-cam_h+0.14）+ 0.30 m 自身发丝 + 单帧 1.8 m 飞点 -> 必须零 OCC！
+    base_floor = _make_scene_points(cam_h=1.45)
+    bobbed_floor = base_floor.copy()
+    bobbed_floor[:, 2] += 0.14
+    hair_pts = np.column_stack((
+        np.full(120, 0.32, dtype=np.float32),
+        np.linspace(-0.18, 0.18, 120, dtype=np.float32),
+        np.full(120, 0.05, dtype=np.float32),
+    ))
+    one_frame_speck = np.column_stack((
+        np.full(24, 1.80, dtype=np.float32),
+        np.linspace(-0.08, 0.08, 24, dtype=np.float32),
+        np.full(24, -0.80, dtype=np.float32),
+    ))
+    for i in range(4):
+        pts_i = np.vstack([bobbed_floor, hair_pts, one_frame_speck]) if i == 0 else np.vstack([bobbed_floor, hair_pts])
+        assert lmap.ingest(tick=100.0 + 0.1 * i, points_base=pts_i, T_odom=T, r_ob=R, cam_h=1.45, scale=1.0)
+    g_follower = PathFollower([(0.0, 0.0), (5.0, 0.0)])
+    res_clean = planner.refine(
+        tick=100.35, odom_xy=(0.0, 0.0), odom_theta=0.0, goal_id=11,
+        global_chase_snap=g_follower.ardy_chase_snapshot((0.0, 0.0), 0.0, horizon_m=3.6),
+        radius_m=0.25,
+    )
+    assert res_clean.active is False and res_clean.reason == "global_clear"
+
+    # 2) 真实持续静态障碍触发绕行后，超过 replan_min_interval_s（+0.8 s）仍复用缓存且绝不再跑 finalize_grid()
+    pts_wall = _make_scene_points(cam_h=1.45, obst_box=(1.60, 2.05, -0.35, 0.35))
+    for i in range(3):
+        lmap.ingest(tick=110.0 + 0.1 * i, points_base=pts_wall, T_odom=T, r_ob=R, cam_h=1.45, scale=1.0)
+    res_detour = planner.refine(
+        tick=110.25, odom_xy=(0.0, 0.0), odom_theta=0.0, goal_id=12,
+        global_chase_snap=g_follower.ardy_chase_snapshot((0.0, 0.0), 0.0, horizon_m=3.6),
+        radius_m=0.25, open_curve_rad=math.radians(75.0),
+    )
+    assert res_detour.active is True and res_detour.reason == "local_replanned"
+
+    finalize_calls = [0]
+    orig_fin = lmap.finalize_grid
+    def _spy_fin(*a, **kw):
+        finalize_calls[0] += 1
+        return orig_fin(*a, **kw)
+    monkeypatch.setattr(lmap, "finalize_grid", _spy_fin)
+    T_adv = np.eye(4, dtype=float)
+    T_adv[0, 3] = 0.20
+    lmap.ingest(tick=111.05, points_base=pts_wall, T_odom=T_adv, r_ob=R, cam_h=1.45, scale=1.0)
+    res_cached = planner.refine(
+        tick=111.10, odom_xy=(0.20, 0.0), odom_theta=0.0, goal_id=12,
+        global_chase_snap=g_follower.ardy_chase_snapshot((0.20, 0.0), 0.0, horizon_m=3.6),
+        radius_m=0.25, open_curve_rad=math.radians(75.0),
+    )
+    assert res_cached.active is True and res_cached.reason == "local_cached"
+    assert finalize_calls[0] == 0
+
+    # 3) 实机 t_s=1510.469 极贴镜居中薄缕眉发（z=0.18 m, h=1.70..1.75 m, across=-0.106 m）识别为 self_hair_cluster；
+    #    同距离通高真墙（h=1.20..1.85 m）绝不被过滤
+    cfg_occ = nav_online.OnlineNavConfig(world_scale=0.755, stereo_prewarm=False, loop_closure=False)
+    occ_f = OcclusionFrame(
+        cfg=cfg_occ, cam_h=1.666, stop_hw=0.26, tick=1510.5, pitch_deg=7.2,
+        yaw_rate_dps=9.9, self_culled=0, img_h=606, img_size=606 * 1080, info={},
+    )
+    whip = TurnOcclusionWindow()
+    brow_pts = np.column_stack((
+        np.linspace(0.215, 0.255, 220, dtype=np.float32),
+        np.linspace(-0.16, -0.06, 220, dtype=np.float32),
+        np.linspace(0.034, 0.088, 220, dtype=np.float32),
+    ))
+    c_brow = corridor_coords(brow_pts, np.eye(3, dtype=np.float32), 1.666, 0.755)
+    h_brow = occ_f.front_hits(c_brow)
+    assert occ_f.front_reason(brow_pts, c_brow, h_brow, raw_pts=int(h_brow.sum()), dc_raw=0.17, whip=whip, was_clear=True) == "self_hair_cluster"
+
+    wall_pts = np.column_stack((
+        np.full(220, 0.24, dtype=np.float32),
+        np.linspace(-0.20, 0.20, 220, dtype=np.float32),
+        np.linspace(-0.45, 0.20, 220, dtype=np.float32),
+    ))
+    c_wall = corridor_coords(wall_pts, np.eye(3, dtype=np.float32), 1.666, 0.755)
+    h_wall = occ_f.front_hits(c_wall)
+    assert occ_f.front_reason(wall_pts, c_wall, h_wall, raw_pts=int(h_wall.sum()), dc_raw=0.18, whip=whip, was_clear=True) is None
+
+    # 4) 已建图静态 goto 走廊 + LocalEgoMap 新鲜 + 前方开阔（dc>=1.40 m）时，豁免 1.5 s 全局图刷新限速；
+    #    但若全局图真正停摆 >4.5 s 则仍严格启用 map_cap
+    nav = nav_online.OnlineNavigator(
+        motion_history=lambda: [], send_move=Mock(), send_turn=Mock(), stop_motion=Mock(),
+        drive_block_reason=lambda: None,
+        cfg=nav_online.OnlineNavConfig(world_scale=1.0, stereo_prewarm=False, loop_closure=False),
+    )
+    nav._has_alive_threads = lambda: True  # type: ignore[method-assign]
+    g_free = np.full((100, 100), FREE, dtype=np.uint8)
+    ng = NavGrid(g_free, GridMeta(resolution_m=0.10, origin_xy_m=(-2.0, -5.0), world_scale=1.0))
+    ng.build(radius_m=0.25)
+    nav.session.ng = ng
+    nav.session.mode = "goto"
+    nav._nav_goal_id = 88
+    nav._nav_goal_kind = "goto"
+    nav._pose = np.eye(4, dtype=float)
+    nav._pose_at = 200.2
+    nav._clock = lambda: 200.25  # type: ignore[method-assign]
+    nav.session.follower = PathFollower([(0.0, 0.0), (5.0, 0.0)])
+    nav._stereo_at = 200.2
+    nav._near = False
+    nav._clearance = (2.60, 2.60, 2.60)
+    nav._floor_safe = (True, 150, 0, False)
+    nav.dr.dist_m = 2.0
+    nav._map_observation = MapObservation(10, 198.7, 0.4, 0.0)  # age=1.55 s, moved=1.6 m
+    for i in range(3):
+        nav._local_map.ingest(tick=200.0 + 0.1 * i, points_base=base_floor, T_odom=nav._pose, r_ob=R, cam_h=1.45, scale=1.0)
+    nav._control_tick(200.25)
+    assert nav.locomotion_snapshot() is not None
+    assert nav.locomotion_snapshot().map_speed_cap_mps is None
+
+    nav._map_observation = MapObservation(10, 195.0, 0.4, 0.0)  # age=5.25 s > 4.5 s -> 必须限速
+    nav._control_tick(200.30)
+    assert nav.locomotion_snapshot().map_speed_cap_mps is not None
+

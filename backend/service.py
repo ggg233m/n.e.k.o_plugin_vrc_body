@@ -5139,7 +5139,31 @@ class BackendService:
                 # 临时停滞解除时立即恢复原步态，避免与 ARDY 刹停状态互相干等。
                 resume_fn = getattr(self.ardy, "notify_locomotion_resumed", None)
                 if callable(resume_fn):
-                    resume_fn()
+                    try:
+                        resume_fn(goal_id=int(live_snap.goal_id))
+                    except TypeError:
+                        resume_fn()
+            elif (
+                decision.phase == "hold_stop"
+                and "ardy_not_ready:idle" in decision.reasons
+                and live_snap.state == "following"
+                and live_snap.can_translate()
+                and not live_snap.near_obstacle
+                and not live_snap.steep_drop
+                and (
+                    live_snap.lookahead_err_rad is None
+                    or abs(float(live_snap.lookahead_err_rad)) <= math.radians(40.0)
+                )
+                and self.ardy is not None
+            ):
+                # 同目标瞬态避障/刷新接管（1-2 拍 recovery_turn）解除后立即尝试 0 ms 恢复原 walking 段，
+                # 杜绝原段被不可逆锁死在 ardy_not_ready:idle 罚站 1+ 秒。
+                resume_fn = getattr(self.ardy, "notify_locomotion_resumed", None)
+                if callable(resume_fn):
+                    try:
+                        resume_fn(goal_id=int(live_snap.goal_id))
+                    except TypeError:
+                        resume_fn()
             if decision.arrival_confirmed or decision.arrival_unconfirmed or decision.turn_no_progress:
                 self._unified_nav_snapshot = None
                 self._unified_in_hard_stop = False

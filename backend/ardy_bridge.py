@@ -396,7 +396,9 @@ class _MotionChunk:
     turn_sign: float = 0.0  # 原地转身段期望方向（+1 左转 / -1 右转 / 0 非转身），拦截反向骨盆回弹
     goal_id: int = 0
     path_id: int = 0
+    local_ego_active: bool = False
     drive_revoked: bool = False  # 已结束目标的片段仍可收脚，但不再提供新目标的根速度和转角。
+    revoked_resumable_goal_id: int = 0  # 同目标瞬态避障/转身接管打断时记录原 goal_id，短窗解除可 0 ms 续播
     inherited_heading: float | None = None
     is_rising: bool = False
     is_living_idle: bool = False
@@ -2331,6 +2333,7 @@ class ArdyMotionBridge:
             for chunk in (self._current_chunk, self._blend_from_chunk):
                 if chunk is not None and not chunk.explicit and chunk.regime in ("walking", "turning"):
                     chunk.drive_revoked = True
+                    chunk.revoked_resumable_goal_id = 0
         if clear_style or self._active_walk_style_goal_key is None:
             self._active_walk_style_prompt = None
             self._active_walk_style_goal_key = None
@@ -2354,6 +2357,10 @@ class ArdyMotionBridge:
             changed = False
             if cur is not None and not cur.explicit and cur.regime == "walking" and not cur.drive_revoked:
                 cur.drive_revoked = True
+                # 同目标瞬态遇障/刷新触发 1-2 拍转身接管时保留可恢复标记；真正取消或切目标会清空该标记。
+                cur.revoked_resumable_goal_id = (
+                    int(cur.goal_id) if (int(cur.goal_id) > 0 and not cur.goal_approach) else 0
+                )
                 changed = True
                 if cur.started_at is not None and (
                     self._hard_stop_brake is None or self._hard_stop_brake[2] != cur.seq
@@ -2466,9 +2473,16 @@ class ArdyMotionBridge:
                 if cur.regime == "turning" and not keep_turning:
                     # 取消/急停打断原地转身：撤销上段驱动，防止下一段 idle 激活时把残留 yaw_handoff 灌给 BodyScheduler 造成取消后猛甩。
                     cur.drive_revoked = True
+                    cur.revoked_resumable_goal_id = 0
                 elif cur.regime == "walking":
                     if keep_turning:
+                        if not cur.drive_revoked and not clear_style and int(cur.goal_id) > 0 and not cur.goal_approach:
+                            cur.revoked_resumable_goal_id = int(cur.goal_id)
+                        elif clear_style:
+                            cur.revoked_resumable_goal_id = 0
                         cur.drive_revoked = True
+                    elif clear_style:
+                        cur.revoked_resumable_goal_id = 0
                     cur_el = max(0.0, now - cur.started_at)
                     if self._hard_stop_brake is None or self._hard_stop_brake[2] != cur.seq:
                         # 硬急停上限 0.12 s，只收掉当前即将落地的半步，绝不推进 0.22 s 把下一只脚抬到半空悬停。
@@ -2632,8 +2646,8 @@ class ArdyMotionBridge:
         """Wake the producer immediately when locomotion/turn/stop state changes."""
         self._wakeup.set()
 
-    def _resume_walk_locked(self, now: float) -> bool:
-        """允许生成新步态。仅同目标的临时停车可以直接恢复原步态。"""
+    def _resume_walk_locked(self, now: float, *, goal_id: int = 0) -> bool:
+        """允许生成新步态。同目标瞬态停车或短窗（<=0.85 s）避障转身接管解除后可直接无缝续播原步态。"""
         brake = self._hard_stop_brake
         if brake is None:
             return False
@@ -2641,22 +2655,39 @@ class ArdyMotionBridge:
         self._soft_inplace_stop_until = 0.0
         cur = self._current_chunk
         if cur is not None and cur.seq == brake[2]:
+            elapsed = max(0.0, now - brake[0])
+            span = max(1e-4, float(cur.stop_span_s))
+            resumed_el = min(cur.duration_s, brake[1] + span * (1.0 - math.exp(-elapsed / span)))
             if cur.drive_revoked:
-                # 旧目标的根速度和姿态都已失效。保持收脚直到新段从当前画面淡入。
-                return False
-            if cur.started_at is not None:
-                elapsed = max(0.0, now - brake[0])
-                span = cur.stop_span_s
-                cur.started_at = now - min(cur.duration_s, brake[1] + span * (1.0 - math.exp(-elapsed / span)))
+                can_resume_revoked = bool(
+                    goal_id > 0
+                    and cur.revoked_resumable_goal_id == int(goal_id)
+                    and cur.goal_id == int(goal_id)
+                    and cur.regime == "walking"
+                    and not cur.goal_approach
+                    and cur.started_at is not None
+                    and elapsed <= 0.85
+                    and (cur.duration_s - resumed_el) >= 0.25
+                )
+                if not can_resume_revoked:
+                    # 旧目标或已超时失效的片段保持收脚直到新段从当前画面淡入。
+                    return False
+                cur.drive_revoked = False
+                cur.revoked_resumable_goal_id = 0
+                cur.started_at = now - resumed_el
+                if cur.path_chase and cur.frame_anchors:
+                    self._last_emitted_align_theta = _sample_anchor_yaw(cur.frame_anchors, resumed_el, cur.fps)
+            elif cur.started_at is not None:
+                cur.started_at = now - resumed_el
         self._hard_stop_brake = None
         self._hard_stop_footdown = None
         return cur is not None and cur.seq == brake[2] and cur.regime == "walking"
 
-    def notify_locomotion_resumed(self) -> None:
-        """同目标瞬态近障解除后立即恢复，不等待后台推理。"""
+    def notify_locomotion_resumed(self, *, goal_id: int = 0) -> None:
+        """同目标瞬态近障或短时避障接管解除后立即恢复，不等待后台推理。"""
         now = self._clock()
         with self._lock:
-            if self._resume_walk_locked(now) and self._explicit_prompt is None:
+            if self._resume_walk_locked(now, goal_id=goal_id) and self._explicit_prompt is None:
                 self._urgent_cutover = False
         self._wakeup.set()
 
@@ -3405,6 +3436,15 @@ class ArdyMotionBridge:
             turn_lead = max(0.45, min(0.62, step_s + 0.16))
             return min(turn_lead, chunk.duration_s * 0.45)
         lead = self._prefetch_s
+        if chunk.regime == "walking" and chunk.path_chase and chunk.travel_generation is None and not chunk.is_braking:
+            # path_chase 巡航按实测单步耗时自适应紧预取（~0.82–0.95 s，取代硬保底 1.25 s），
+            # 把总缓冲压回 ~1.2–1.8 s，显著降低前推超前量与弯道提前抢弯，同时保留 >2.3× 单步容错。
+            step_s = (self._step_ms / 1000.0) if (self._step_ms and self._step_ms > 0.0) else 0.36
+            lead = max(0.82, min(0.95, step_s + 0.32))
+            limit = self.settings.max_moving_chain
+            if self._reset_ms and limit > 0 and self._chain_len >= limit:
+                lead = max(lead, self._reset_ms / 1000 + .2)
+            return min(lead, chunk.duration_s * .55)
         if chunk.regime == "walking" or chunk.travel_generation is not None or chunk.is_braking:
             lead = max(lead, 1.25)
         limit = self.settings.max_idle_chain if chunk.regime == "idle" else self.settings.max_moving_chain
@@ -3672,6 +3712,65 @@ class ArdyMotionBridge:
                 or sign_flipped
                 or (st_dist is not None and st_dist <= 1.25 and abs(cur_plan_15) < 15.0)
             )
+        # 同步校验已预取的 _next_chunk 是否已被新路径或局部子图甩偏：
+        # 避免 cur 尚在阈值内但 _next_chunk 仍是 1–2 秒前旧弯道，播到接棒瞬间盲拐撞墙。
+        if (
+            nxt is not None
+            and nxt.regime == "walking"
+            and nxt.path_chase
+            and regime == "walking"
+            and explicit is None
+            and path_target is not None
+        ):
+            nxt_goal_mismatch = bool(req_goal_id > 0 and nxt.goal_id > 0 and nxt.goal_id != req_goal_id)
+            nxt_local_ego_toggled = bool(bool(path_target.get("local_ego_active")) != bool(nxt.local_ego_active))
+            nxt_ga_mismatch = bool(
+                (
+                    nxt.goal_approach
+                    and (not bool(path_target.get("reaches_goal")) or float(path_target.get("remaining_m") or 0.0) > 1.85)
+                )
+                or (
+                    not nxt.goal_approach
+                    and bool(path_target.get("reaches_goal"))
+                    and float(path_target.get("remaining_m") or 99.0) <= 2.10
+                )
+            )
+            nxt_path_diverged = nxt_goal_mismatch or nxt_local_ego_toggled or nxt_ga_mismatch
+            if (
+                not nxt_path_diverged
+                and req_path_id > 0
+                and nxt.path_id > 0
+                and nxt.path_id != req_path_id
+                and not nxt.goal_approach
+            ):
+                proj_pt = path_target
+                if cur is not None and cur.regime == "walking" and cur.started_at is not None:
+                    nxt_cut_el = (
+                        float(nxt.cutover_at_elapsed_s)
+                        if nxt.cutover_at_elapsed_s is not None
+                        else cur.duration_s
+                    )
+                    if nxt_cut_el > cur_elapsed_now + 0.04:
+                        proj_pt, _ = project_path_target_for_branch(
+                            path_target,
+                            cur,
+                            cur_elapsed_now,
+                            nxt_cut_el,
+                            approved_vel_scale=float(path_target.get("approved_vel_scale", 1.0)),
+                            approved_yaw_scale=float(path_target.get("approved_yaw_scale", 1.0)),
+                        )
+                nh08, nh15, _, _, _ = _path_target_local_metrics(proj_pt)
+                np08, np15 = _chunk_remaining_chord_angles_deg(nxt, max(0.0, float(nxt.start_offset_s)))
+                nxt_sign_flip = bool(abs(nh15) >= 18.0 and abs(np15) >= 10.0 and (nh15 * np15) < 0.0)
+                if abs(nh08 - np08) >= 16.0 or abs(nh15 - np15) >= 15.0 or nxt_sign_flip:
+                    nxt_path_diverged = True
+            if nxt_path_diverged:
+                with self._lock:
+                    if self._next_chunk is nxt:
+                        self._next_chunk = None
+                        self._queued_after_next = None
+                nxt = None
+
         path_replanned = bool(
             cur is not None
             and cur.path_chase
@@ -4875,6 +4974,45 @@ class ArdyMotionBridge:
                         yaw_overshoot = True
                         chase_runaway = True
             if turn_runaway or idle_runaway or brake_runaway or chase_runaway or posture_collapse:
+                # 触发同步二次重抽前先复核上下文与代次是否已切换：
+                # 若导航已离开当前状态（如瞬态近障已清或已切入转向），立刻放弃必丢的二次 /pcvr/step，
+                # 避免再浪费 350+ ms 把单次推理滚雪球放大成 730 ms 卡顿。
+                with self._lock:
+                    retry_gen_stale = bool(
+                        session_id != self._session_id
+                        or not self._enabled
+                        or (ordinary_walk and walk_gen != self._walk_generation)
+                        or (ordinary_turn and turn_gen != self._turn_generation)
+                        or (explicit is not None and explicit_gen != self._explicit_generation)
+                    )
+                if retry_gen_stale:
+                    self._wakeup.set()
+                    return True
+                stale_idle_for_retry = bool(
+                    regime == "idle"
+                    and explicit is None
+                    and not rising_to_stand
+                    and not settling
+                    and recenter_plan is None
+                )
+                if ordinary_walk or ordinary_turn or stale_idle_for_retry:
+                    live_ctx_r = self._current_context()
+                    live_reg_r = compile_motion_directive(live_ctx_r)[2]
+                    retry_ctx_stale = False
+                    if ordinary_walk and not (
+                        live_reg_r == "walking" or (speculative_turn_exit and live_reg_r == "turning")
+                    ):
+                        retry_ctx_stale = True
+                    elif ordinary_turn and not (
+                        live_reg_r == "turning"
+                        and (float(ctx.yaw_rate_rps) * float(live_ctx_r.yaw_rate_rps)) > 0.0
+                    ):
+                        retry_ctx_stale = True
+                    elif stale_idle_for_retry and live_reg_r in ("walking", "turning"):
+                        retry_ctx_stale = True
+                    if retry_ctx_stale:
+                        self._wakeup.set()
+                        return True
                 retry_tags = [
                     name
                     for name, cond in (
@@ -5358,6 +5496,7 @@ class ArdyMotionBridge:
             ),
             goal_id=req_goal_id if path_chase_used else 0,
             path_id=req_path_id if path_chase_used else 0,
+            local_ego_active=bool(path_target.get("local_ego_active")) if (path_chase_used and path_target is not None) else False,
             inherited_heading=inherited_heading,
             prompt_generation=explicit_gen if explicit else None,
             gesture_hit=track_continuation and hit,

@@ -28,29 +28,30 @@ from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
 
 @dataclass(frozen=True)
 class LocalEgoConfig:
-    """7.6×7.6 m 局部滚动深度子图配置（默认全部在世界米口径）。"""
+    """局部滚动深度子图配置（默认全部在世界米口径）。"""
 
     res_m: float = 0.10
-    half_extent_m: float = 3.80
-    window_s: float = 4.50
-    max_frames: int = 32
-    max_pts_per_frame: int = 1600
-    min_range_m: float = 0.22
-    max_range_m: float = 4.20
-    ground_tol_m: float = 0.25
+    half_extent_m: float = 3.40
+    window_s: float = 3.20
+    max_frames: int = 20
+    max_pts_per_frame: int = 1200
+    min_range_m: float = 0.48
+    max_range_m: float = 4.00
+    ground_tol_m: float = 0.30
     obst_top_m: float = 2.00
     cliff_drop_m: float = 0.55
-    min_obst_pts: int = 5
+    min_obst_pts: int = 8
+    min_obst_frames: int = 2
     min_ground_pts: int = 3
     min_cliff_pts: int = 6
-    obst_ground_ratio: float = 0.45
+    obst_ground_ratio: float = 0.55
     min_fresh_frames: int = 2
     max_stale_s: float = 0.80
     cliff_margin_m: float = 0.30
     carrot_max_m: float = 3.20
     carrot_min_m: float = 0.60
     carrot_snap_m: float = 0.90
-    replan_min_interval_s: float = 0.40
+    replan_min_interval_s: float = 0.55
     max_detour_angle_rad: float = math.radians(78.0)
 
 
@@ -175,6 +176,19 @@ class LocalEgoMap:
         with self._lock:
             return len(self._frames)
 
+    def is_fresh(self, now: float, *, max_age_s: float = 0.45) -> bool:
+        """当前窗口内是否具备足够且新鲜的实时深度帧。"""
+        c = self.cfg
+        cutoff = float(now) - float(c.window_s)
+        with self._lock:
+            if len(self._frames) < int(c.min_fresh_frames):
+                return False
+            newest = self._frames[-1].tick
+            if (float(now) - newest) > float(max_age_s) or (float(now) - newest) < -0.5:
+                return False
+            fresh_n = sum(1 for f in self._frames if f.tick >= cutoff)
+            return fresh_n >= int(c.min_fresh_frames)
+
     def ingest(
         self,
         *,
@@ -230,6 +244,14 @@ class LocalEgoMap:
         dx_w = dx_w[in_rng]
         dy_w = dy_w[in_rng]
         h = q[in_rng, 2] + np.float32(cam_h)
+        # 逐帧轻度地面高度补偿（对齐 KeyframeGridMapper）：
+        # 走路时 HMD 上下起伏或轻微俯仰误差会把整片静态地板推高 0.10–0.18 m；
+        # 若本帧地面带内有 >=25 个点，用其中位数（限幅 ±0.18 m）归零地面偏移，消除静态地面误报 OCC。
+        g_band = (h >= np.float32(-0.35)) & (h <= np.float32(0.35))
+        if int(np.count_nonzero(g_band)) >= 25:
+            h_med = float(np.median(h[g_band]))
+            if math.isfinite(h_med) and abs(h_med) > 0.02:
+                h = h - np.float32(max(-0.18, min(0.18, h_med)))
 
         rx_w = float(T_arr[0, 3]) * float(scale)
         ry_w = float(T_arr[1, 3]) * float(scale)
@@ -312,8 +334,38 @@ class LocalEgoMap:
         o_cnt = _accum([f.obst_xy for f in frames])
         cl_cnt = _accum([f.cliff_xy for f in frames])
 
-        raw_occ = (o_cnt >= int(c.min_obst_pts)) & (
-            o_cnt.astype(np.float32) >= float(c.obst_ground_ratio) * g_cnt.astype(np.float32)
+        # 多帧持续性校验：要求障碍在 >= min_obst_frames 个独立帧中命中（单帧发丝/视差飞点 0 误报）；
+        # 同时若最近 3 帧明确观测到地面且无障碍，主动清掉旧帧残留噪点。
+        req_obst_frames = min(len(frames), max(1, int(c.min_obst_frames)))
+        if req_obst_frames > 1:
+            o_frame_hits = np.zeros(side * side, dtype=np.int16)
+            for f in frames:
+                pts_o = f.obst_xy
+                if not len(pts_o):
+                    continue
+                ix = np.floor((pts_o[:, 0] - ox) / res).astype(np.int32)
+                iy = np.floor((pts_o[:, 1] - oy) / res).astype(np.int32)
+                in_b = (ix >= 0) & (ix < side) & (iy >= 0) & (iy < side)
+                if not np.any(in_b):
+                    continue
+                flat = ((side - 1) - iy[in_b]) * side + ix[in_b]
+                u_cells = np.unique(flat)
+                o_frame_hits[u_cells] += 1
+            o_frames_2d = o_frame_hits.reshape(side, side)
+            persistent_occ = o_frames_2d >= req_obst_frames
+        else:
+            persistent_occ = o_cnt >= int(c.min_obst_pts)
+
+        recent_frames = frames[-min(3, len(frames)):]
+        g_recent = _accum([f.ground_xy for f in recent_frames])
+        o_recent = _accum([f.obst_xy for f in recent_frames])
+        cleared_by_recent_ground = (g_recent >= max(3, int(c.min_ground_pts))) & (o_recent == 0)
+
+        raw_occ = (
+            (o_cnt >= int(c.min_obst_pts))
+            & persistent_occ
+            & (~cleared_by_recent_ground)
+            & (o_cnt.astype(np.float32) >= float(c.obst_ground_ratio) * g_cnt.astype(np.float32))
         )
         if bool(raw_occ.any()):
             nb_occ = cv2.boxFilter(raw_occ.astype(np.uint8), -1, (3, 3), normalize=False,
@@ -459,6 +511,7 @@ class LocalEgoPlanner:
         self._global_tail_m: float = 0.0
         self._last_plan_t: float = -math.inf
         self._clear_release_streak: int = 0
+        self._obstructed_streak: int = 0
         self._path_seq: int = 0
         self._replan_count: int = 0
         self._active_ticks: int = 0
@@ -480,6 +533,7 @@ class LocalEgoPlanner:
             self._global_tail_m = 0.0
             self._last_plan_t = -math.inf
             self._clear_release_streak = 0
+            self._obstructed_streak = 0
             self._last_diag = {
                 **self._last_diag,
                 "active": False,
@@ -647,19 +701,33 @@ class LocalEgoPlanner:
                 self._global_tail_m = 0.0
                 self._last_plan_t = -math.inf
                 self._clear_release_streak = 0
+                self._obstructed_streak = 0
+            if global_obstructed:
+                self._obstructed_streak += 1
+            else:
+                self._obstructed_streak = 0
+            obstructed_streak = self._obstructed_streak
             cached_f = self._follower
             cached_carrot = self._carrot_xy
             cached_final = self._carrot_is_final
             cached_tail = self._global_tail_m
             last_plan_t = self._last_plan_t
 
-        # 1) 快路径：若全局路径在实时深度上完全通畅且之前也没在绕障，直接 ~1.5 ms 零开销放行（不跑 NavGrid.build）。
-        if not global_obstructed and cached_f is None:
+        # 1) 快路径：全局路径通畅，或仅发生 1 拍边界轻擦（未直接命中 OCC/悬崖）时零开销放行，
+        #    防止边界单拍抖动诱发 le_act 闪切与多余 NavGrid.build()。
+        borderline_glint = bool(
+            cached_f is None
+            and global_obstructed
+            and not g_hit_occ
+            and not g_hit_cliff
+            and obstructed_streak < 2
+        )
+        if (not global_obstructed and cached_f is None) or borderline_glint:
             with self._lock:
                 self._clear_release_streak = 0
                 self._last_diag = {
                     "active": False,
-                    "reason": "global_clear",
+                    "reason": "global_clear" if not borderline_glint else "borderline_debounce",
                     "frames": fast_snap.frame_count,
                     "replans": self._replan_count,
                     "build_ms": round(fast_snap.build_ms, 2),
@@ -668,7 +736,7 @@ class LocalEgoPlanner:
                 }
             return LocalRefineResult(
                 active=False,
-                reason="global_clear",
+                reason="global_clear" if not borderline_glint else "borderline_debounce",
                 tick=tick,
                 goal_id=goal_id,
                 build_ms=fast_snap.build_ms,
@@ -723,7 +791,24 @@ class LocalEgoPlanner:
                     frame_count=fast_snap.frame_count,
                 )
 
-            if c_still_clear and c_rem >= 0.75 and (tick - last_plan_t) < float(c.replan_min_interval_s):
+            # 在调用重型 finalize_grid()/NavGrid.build() 前先用轻量几何检查全局引导终点是否大偏移：
+            # 只要缓存弧线仍安全无撞、余长充裕且全局引导方向未剧烈偏离缓存 carrot，直接复用（~2 ms），
+            # 彻底避免超过 replan_min_interval_s 后每拍 10 Hz 都跑 70 ms 的无效 finalize_grid()！
+            fast_carrot_shifted = False
+            if cached_carrot is not None and (tick - last_plan_t) >= float(c.replan_min_interval_s):
+                # 取 global_odom 在 carrot_max_m 处的宏观引导点粗测偏移（无需 NavGrid.center）
+                g_cum = 0.0
+                g_far = global_odom[-1]
+                for ga, gb in zip(global_odom, global_odom[1:]):
+                    seg_g = math.hypot(gb[0] - ga[0], gb[1] - ga[1])
+                    if g_cum + seg_g >= float(c.carrot_max_m) and seg_g > 1e-6:
+                        ug = (float(c.carrot_max_m) - g_cum) / seg_g
+                        g_far = (ga[0] + (gb[0] - ga[0]) * ug, ga[1] + (gb[1] - ga[1]) * ug)
+                        break
+                    g_cum += seg_g
+                fast_carrot_shifted = math.hypot(g_far[0] - cached_carrot[0], g_far[1] - cached_carrot[1]) > 1.15
+
+            if c_still_clear and c_rem >= 0.75 and not fast_carrot_shifted:
                 res_keep_fast = self._emit_from_follower(
                     follower=cached_f,
                     odom_xy=odom_xy,

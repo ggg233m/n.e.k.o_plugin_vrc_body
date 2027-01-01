@@ -3981,6 +3981,157 @@ def test_no_splitbrain_curve_brake_self_arm_occlusion_and_small_area_escape() ->
     assert snap_esc is not None and snap_esc.state == "turning" and snap_esc.recovery_turn_rate_rps() != 0.0
 
 
+def test_ardy_tight_prefetch_stale_nxt_eviction_abort_retry_and_transient_resume() -> None:
+    """实机延迟放大与盲播旧弯回归：
+    1) path_chase 巡航自适应预取窗收敛到 ~0.75 s（不再硬保底 1.25 s），同时 braking 段保留 >=1.25 s；
+    2) 新路径/local_ego 切换时同步驱逐偏离的已预取 _next_chunk，避免盲播旧弯道撞墙；
+    3) 首抽触发护栏（如 idle_runaway / turn_dir）但上下文已切换时立即放弃二次 /pcvr/step 重抽；
+    4) 同目标瞬态 notify_turn_takeover() 后 0.25 s 内解除，notify_locomotion_resumed(goal_id=...) 0 ms 无缝恢复，
+       而取消目标（clear_style=True）或异目标调用仍严格拒绝恢复。
+    """
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        MotionContext,
+        _MotionChunk,
+    )
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.model import neutral_frame
+    from tests.test_ardy_bridge import _FakeArdyClient
+
+    now = [100.0]
+    ctx_box: list[MotionContext] = [MotionContext(v_fwd_mps=1.0, nav_mode="walking", navigation=True)]
+
+    class _AbortSpyClient(_FakeArdyClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.step_count = 0
+            self.hook = None
+
+        def step(self, payload, **kwargs):
+            self.step_count += 1
+            if callable(self.hook):
+                return self.hook(self.step_count, payload, super().step)
+            return super().step(payload, **kwargs)
+
+    client = _AbortSpyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.90),
+        BodyProfile(),
+        SafetyConfig(),
+        client=client,
+        context_provider=lambda: ctx_box[0],
+        clock=lambda: now[0],
+    )
+
+    # 1) path_chase 巡航自适应紧预取（340 ms -> 0.82 s）vs braking 段（>=1.25 s）
+    bridge._step_ms = 340.0
+    frames_40 = [neutral_frame() for _ in range(40)]
+    chase_cur = _MotionChunk(
+        seq=1, prompt="walk", stabilize_mode="walking", fps=20.0,
+        frames=frames_40,
+        regime="walking", path_chase=True, navigation=True, goal_id=10, path_id=1,
+        frame_anchors=[(0.0, (0.0, i * 0.05)) for i in range(40)],
+        root_vels=[(1.0, 0.0) for _ in range(40)],
+        started_at=now[0],
+    )
+    assert 0.78 <= bridge._prefetch_lead(chase_cur) <= 0.90
+
+    brake_cur = _MotionChunk(
+        seq=2, prompt="brake", stabilize_mode="idle", fps=20.0,
+        frames=frames_40, regime="idle", is_braking=True,
+    )
+    assert bridge._prefetch_lead(brake_cur) >= 1.25
+
+    # 2) 已预取的 _next_chunk 弯向左侧，但最新路径已切向右侧 -> _produce_once 必须驱逐旧 _next_chunk 并重算
+    bridge._service_ready = True
+    bridge._path_waypoints_supported = True
+    bridge._current_chunk = chase_cur
+    stale_nxt = _MotionChunk(
+        seq=2, prompt="A person walks around a left bend upright and steadily, swinging their arms naturally.",
+        stabilize_mode="walking", fps=20.0, frames=frames_40,
+        regime="walking", path_chase=True, navigation=True, goal_id=10, path_id=1,
+        local_ego_active=False, chase_turn_deg=45.0,
+        frame_anchors=[(math.radians(45.0 * i / 39.0), (0.0, i * 0.05)) for i in range(40)],
+        root_vels=[(1.0, 0.0) for _ in range(40)],
+    )
+    bridge._next_chunk = stale_nxt
+    now[0] = chase_cur.started_at + 1.35  # rem=0.60 s <= 0.75 s 预取窗
+    right_pts = tuple((0.25 * k, 0.14 * k) for k in range(12))  # 明显右弯 (+right)
+    ctx_box[0] = MotionContext(
+        v_fwd_mps=1.0, nav_mode="walking", navigation=True,
+        path_target={
+            "goal_id": 10, "path_id": 2, "points_local": right_pts,
+            "remaining_m": 4.0, "reaches_goal": False, "cruise_speed_mps": 1.0,
+            "local_ego_active": True,
+        },
+    )
+    calls_before = client.step_count
+    assert bridge.step_once_for_test() is True
+    assert client.step_count >= calls_before + 1
+    assert bridge._next_chunk is not stale_nxt
+
+    # 3) 首抽触发 idle_runaway 但首次 HTTP 返回前上下文已切入 turning -> 立刻放弃二次重抽（仅 1 次调用！）
+    bridge._current_chunk = _MotionChunk(
+        seq=5, prompt="idle", stabilize_mode="idle", fps=20.0, frames=frames_40,
+        regime="idle", started_at=now[0] - 1.5,
+        frame_anchors=[(0.0, (0.0, 0.0)) for _ in range(40)],
+        root_vels=[(0.0, 0.0) for _ in range(40)],
+    )
+    bridge._next_chunk = None
+    ctx_box[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=False)
+
+    def _runaway_then_turn(call_idx, payload, orig_step):
+        resp = orig_step(payload)
+        # 制造 idle_runaway（span > 0.32 m）并在推理途中把实时上下文切为原地转向
+        for i, rp in enumerate(resp["pose"]["root_positions"]):
+            rp[2] = 0.03 * i
+        ctx_box[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.9, nav_mode="turning", navigation=True)
+        return resp
+
+    client.hook = _runaway_then_turn
+    calls_r0 = client.step_count
+    retries_r0 = bridge._retry_count
+    assert bridge.step_once_for_test() is True
+    assert client.step_count == calls_r0 + 1, "过期 idle_runaway 严禁发起第 2 次 /pcvr/step"
+    assert bridge._retry_count == retries_r0
+    client.hook = None
+
+    # 4) 同目标瞬态 notify_turn_takeover() 后短窗（0.25 s）解除可 0 ms 续播，取消/异目标/超时仍严禁恢复
+    walk_cur = _MotionChunk(
+        seq=9, prompt="walk", stabilize_mode="walking", fps=20.0, frames=frames_40,
+        regime="walking", path_chase=True, navigation=True, goal_id=55, path_id=7,
+        frame_anchors=[(0.05 * i / 39.0, (0.0, i * 0.05)) for i in range(40)],
+        root_vels=[(1.0, 0.0) for _ in range(40)],
+        started_at=now[0] - 0.50,
+    )
+    bridge._current_chunk = walk_cur
+    bridge._state = "active"
+    bridge.notify_turn_takeover()
+    assert walk_cur.drive_revoked is True
+    assert bridge.sample_root_velocity()[2] == "idle"
+    assert bridge.active_chunk_meta()["valid"] is False
+
+    # 异目标严禁恢复
+    now[0] += 0.25
+    bridge.notify_locomotion_resumed(goal_id=99)
+    assert walk_cur.drive_revoked is True
+
+    # 同目标 0.25 s 内解除 -> 0 ms 无缝恢复，无需等待新推理
+    bridge.notify_locomotion_resumed(goal_id=55)
+    assert walk_cur.drive_revoked is False
+    vf_res, _, reg_res, ok_res = bridge.sample_root_velocity()
+    assert ok_res is True and reg_res == "walking" and vf_res > 0.5
+    assert bridge.active_chunk_meta()["valid"] is True
+
+    # 目标取消（clear_style=True）后的 drive_revoked 永不可恢复
+    bridge.notify_turn_takeover()
+    bridge.notify_locomotion_stopped(clear_style=True, axes_zeroed=True)
+    bridge.notify_locomotion_resumed(goal_id=55)
+    assert walk_cur.drive_revoked is True
+
+
+
 
 
 
