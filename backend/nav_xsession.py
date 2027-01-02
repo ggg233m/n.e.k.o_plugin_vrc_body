@@ -41,7 +41,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -1051,8 +1051,52 @@ def _group_constraints(rows: list[dict[str, Any]]) -> dict[tuple[str, str], list
     return by_pair
 
 
+def _invert_constraint(c: dict[str, Any]) -> dict[str, Any] | None:
+    """将 ``new → old`` 约束刚体求逆为 ``old → new``（``R_ba = R_ab^T, t_ba = -R_ab^T t_ab``）。"""
+    ns, os_ = c.get("new_sid"), c.get("old_sid")
+    nk, ok = c.get("new_kf"), c.get("old_kf")
+    if ns is None or os_ is None or nk is None or ok is None:
+        return None
+    try:
+        R_ab = np.asarray(c["R_ab"], np.float64)
+        t_ab = np.asarray(c["t_ab"], np.float64)
+        inliers = float(c["inliers"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if R_ab.shape != (3, 3) or t_ab.shape != (3,) or not (np.all(np.isfinite(R_ab)) and np.all(np.isfinite(t_ab))):
+        return None
+    Rt = R_ab.T
+    ti = -(Rt @ t_ab)
+    if not np.all(np.isfinite(ti)):
+        return None
+    return {
+        "new_sid": str(os_), "new_kf": int(ok),
+        "old_sid": str(ns), "old_kf": int(nk),
+        "inliers": inliers,
+        "R_ab": Rt, "t_ab": ti,
+        "inverted": True,
+    }
+
+
+def _group_constraints_bidir(rows: list[dict[str, Any]]) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """双向约束分桶：同时收录正向 ``(new, old)`` 与刚体求逆后的反向 ``(old, new)`` 约束。"""
+    by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for c in rows:
+        ns, os_ = c.get("new_sid"), c.get("old_sid")
+        if ns is None or os_ is None:
+            continue
+        u, v = str(ns), str(os_)
+        if u == v:
+            continue
+        by_pair.setdefault((u, v), []).append(c)
+        inv = _invert_constraint(c)
+        if inv is not None:
+            by_pair.setdefault((v, u), []).append(inv)
+    return by_pair
+
+
 def _commit_align_payload(world_dir: Path, out: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    """将 ``_align_into_core`` 算好的结果原子落盘（先 align_*.json 再 merged_*.npz）。"""
+    """将 ``_align_into_core`` 算好的结果原子落盘（先 align_*.json 再 merged_*.npz），并清理同会话旧父残留。"""
     new_sid = str(payload["new_sid"])
     old_sid = str(payload["old_sid"])
     base_sid = str(payload["base_sid"])
@@ -1078,18 +1122,45 @@ def _commit_align_payload(world_dir: Path, out: dict[str, Any], payload: dict[st
     _write_npz_atomic(mp, ids=payload["ids"], T_map=payload["T_out"], dist_m=payload["dist"],
                       base_sid=base_sid, parent_sid=old_sid,
                       method="anchored_pose_graph_v1")
+    # 清理该会话此前指向其他旧父的过时 merged/align 文件（例如改根重对齐后防残留冲突）。
+    for pattern, keep in ((f"merged_{new_sid}_into_*.npz", mp), (f"align_{new_sid}_into_*.json", jp)):
+        try:
+            for stale in xdir.glob(pattern):
+                if stale != keep:
+                    stale.unlink(missing_ok=True)
+        except OSError:
+            pass
     out["written"] = True
     out["merged"] = str(mp)
     out["align"] = str(jp)
     return out
 
 
+def _raw_pose_table(world_dir: Path, sid: str) -> dict[str, Any] | None:
+    try:
+        with np.load(Path(world_dir) / "sessions" / sid / "poses.npz") as z:
+            ids = np.asarray(z["ids"], np.int64)
+            return {"ids": ids, "T_map": np.asarray(z["T_map"], np.float64),
+                    "dist_m": np.asarray(z["dist_m"], np.float64),
+                    "source": "raw", "base_sid": None, "parent_sid": None}
+    except _NPZ_LOAD_ERRORS:
+        return None
+
+
 def _align_into_core(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 100.0,
                      holdout_frac: float = 0.3, elastic: float = 0.15, seed: int = 7,
                      irls_rounds: int = 4, min_constraints: int = 8,
-                     _cons_by_pair: dict[tuple[str, str], list[dict[str, Any]]] | None = None
+                     extra_old_sids: Sequence[str] | None = None,
+                     min_extra_constraints: int = 4,
+                     bidirectional: bool = False,
+                     _cons_by_pair: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
+                     _raw_refs: set[str] | None = None,
                      ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """执行一次对齐计算但不写盘，返回 ``(out, payload)`` 供门控通过后直接复用落盘。"""
+    """执行一次对齐计算但不写盘，返回 ``(out, payload)`` 供门控通过后直接复用落盘。
+
+    支持多父联合锚定（``extra_old_sids``）：仅纳入与主父 ``old_sid`` 处于**同一 ``base_sid`` 系**
+    且约束数 ≥ ``min_extra_constraints`` 的已落位参考会话，把跨分支闭环约束一并喂入带状 LM。
+    """
     world_dir = Path(world_dir)
     # 新会话**必须**读原表：它可能已被对齐过，拿 merged 当输入会把同一修正叠第二次。
     try:
@@ -1101,62 +1172,98 @@ def _align_into_core(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: flo
         return {"ok": False, "written": False, "reason": f"poses_unreadable:{type(exc).__name__}"}, None
     if not (np.all(np.isfinite(T)) and np.all(np.isfinite(dist))):
         return {"ok": False, "written": False, "reason": "non_finite_poses"}, None
-    # 旧会话（基准）：优先已采纳的 merged 表 ⇒ 链式采纳（C→B、B→A）时 C 落在最终基准系，
+
+    def _load_ref(sid: str) -> dict[str, Any] | None:
+        if _raw_refs is not None and sid in _raw_refs:
+            return _raw_pose_table(world_dir, sid)
+        return session_pose_table(world_dir, sid)
+
+    # 旧会话（主父基准）：优先已采纳的 merged 表 ⇒ 链式采纳（C→B、B→A）时 C 落在最终基准系，
     # base_sid 随之往上传（同时持久化直接父 parent_sid=old_sid 供 _chain_sids 逐跳查新）。
-    old_tab = session_pose_table(world_dir, old_sid)
+    old_tab = _load_ref(old_sid)
     if old_tab is None:
         return {"ok": False, "written": False, "reason": "poses_unreadable:OSError"}, None
-    T_old = {int(k): Tm for k, Tm in zip(old_tab["ids"], old_tab["T_map"])}
-    base_sid = old_tab.get("base_sid") or old_sid
-    if _cons_by_pair is not None:
-        cons = _cons_by_pair.get((str(new_sid), str(old_sid)), [])
-    else:
+    base_sid = str(old_tab.get("base_sid") or old_sid)
+
+    if _cons_by_pair is None:
         try:
             all_cons = _read_constraints(world_dir)
         except OSError as exc:
             return {"ok": False, "written": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}, None
         if all_cons is None:
             return {"ok": False, "written": False, "reason": "no_constraints"}, None
-        cons = [c for c in all_cons if c.get("new_sid") == new_sid and c.get("old_sid") == old_sid]
-    if len(cons) < int(min_constraints):
-        return {"ok": False, "written": False, "reason": "too_few_constraints", "n": len(cons),
+        by_pair_local = _group_constraints_bidir(all_cons) if bidirectional else _group_constraints(all_cons)
+    else:
+        by_pair_local = _cons_by_pair
+
+    ref_specs: list[tuple[str, dict[int, np.ndarray], list[dict[str, Any]]]] = [
+        (str(old_sid),
+         {int(k): Tm for k, Tm in zip(old_tab["ids"], old_tab["T_map"])},
+         list(by_pair_local.get((str(new_sid), str(old_sid)), []))),
+    ]
+    seen_refs = {str(new_sid), str(old_sid)}
+    min_extra = max(1, int(min_extra_constraints))
+    for esid in (extra_old_sids or ()):
+        es = str(esid)
+        if es in seen_refs:
+            continue
+        seen_refs.add(es)
+        econs = by_pair_local.get((str(new_sid), es), [])
+        if len(econs) < min_extra:
+            continue
+        etab = _load_ref(es)
+        if etab is None:
+            continue
+        # 绝不混 gauge：额外参考会话必须与主父同根（同在 base_sid 坐标系下）。
+        if str(etab.get("base_sid") or es) != base_sid:
+            continue
+        ref_specs.append((es, {int(k): Tm for k, Tm in zip(etab["ids"], etab["T_map"])}, list(econs)))
+
+    total_cons = sum(len(cs) for _, _, cs in ref_specs)
+    if total_cons < int(min_constraints):
+        return {"ok": False, "written": False, "reason": "too_few_constraints", "n": total_cons,
                 "threshold": int(min_constraints)}, None
 
-    # 锚：约束 → 旧 map 系绝对观测（p_pred/yaw_pred）
+    # 锚：汇总主父与同根参考会话的约束 → base_sid 世界系绝对观测（p_pred/yaw_pred）
     row_of = {int(k): r for r, k in enumerate(ids)}
     anchors = []
-    sel = []
-    for c in cons:
-        try:
-            Tj = T_old.get(int(c["old_kf"]))
-            r = row_of.get(int(c["new_kf"]))
-            if Tj is None or r is None:
+    sel: list[tuple[dict[str, Any], np.ndarray]] = []
+    used_ref_sids: list[str] = []
+    for ref_sid, T_ref, cs in ref_specs:
+        n_before = len(anchors)
+        for c in cs:
+            try:
+                Tj = T_ref.get(int(c["old_kf"]))
+                r = row_of.get(int(c["new_kf"]))
+                if Tj is None or r is None:
+                    continue
+                R_ab = np.asarray(c["R_ab"], np.float64)
+                t_ab = np.asarray(c["t_ab"], np.float64)
+                w_val = float(c["inliers"])
+            except (KeyError, TypeError, ValueError):
                 continue
-            R_ab = np.asarray(c["R_ab"], np.float64)
-            t_ab = np.asarray(c["t_ab"], np.float64)
-            w_val = float(c["inliers"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if R_ab.shape != (3, 3) or t_ab.shape != (3,):
-            continue
-        R_pred = Tj[:3, :3] @ R_ab
-        p_pred = Tj[:3, :3] @ t_ab + Tj[:3, 3]
-        anchors.append({"row": r, "ax": p_pred[0], "ay": p_pred[1],
-                        "ayaw": math.atan2(R_pred[1, 0], R_pred[0, 0]),
-                        "w": w_val, "dist": float(dist[r])})
-        sel.append(c)
+            if R_ab.shape != (3, 3) or t_ab.shape != (3,):
+                continue
+            R_pred = Tj[:3, :3] @ R_ab
+            p_pred = Tj[:3, :3] @ t_ab + Tj[:3, 3]
+            anchors.append({"row": r, "ax": p_pred[0], "ay": p_pred[1],
+                            "ayaw": math.atan2(R_pred[1, 0], R_pred[0, 0]),
+                            "w": w_val, "dist": float(dist[r])})
+            sel.append((c, Tj))
+        if len(anchors) > n_before:
+            used_ref_sids.append(ref_sid)
     if len(anchors) < int(min_constraints):
         return {"ok": False, "written": False, "reason": "too_few_valid_anchors", "n": len(anchors),
                 "threshold": int(min_constraints)}, None
 
     # P0.1 gauge 初值
-    R_old = np.array([T_old[c["old_kf"]][:3, :3] for c in sel])
-    p_old = np.array([T_old[c["old_kf"]][:3, 3] for c in sel])
-    R_ab = np.array([np.asarray(c["R_ab"], np.float64) for c in sel])
-    t_ab = np.array([np.asarray(c["t_ab"], np.float64) for c in sel])
-    R_new = np.array([T[row_of[c["new_kf"]]][:3, :3] for c in sel])
-    p_new = np.array([T[row_of[c["new_kf"]]][:3, 3] for c in sel])
-    wts = np.array([float(c["inliers"]) for c in sel])
+    R_old = np.array([Tj[:3, :3] for _, Tj in sel])
+    p_old = np.array([Tj[:3, 3] for _, Tj in sel])
+    R_ab = np.array([np.asarray(c["R_ab"], np.float64) for c, _ in sel])
+    t_ab = np.array([np.asarray(c["t_ab"], np.float64) for c, _ in sel])
+    R_new = np.array([T[row_of[int(c["new_kf"])]][:3, :3] for c, _ in sel])
+    p_new = np.array([T[row_of[int(c["new_kf"])]][:3, 3] for c, _ in sel])
+    wts = np.array([float(c["inliers"]) for c, _ in sel])
     g = estimate_gauge(R_old, p_old, R_ab, t_ab, R_new, p_new, wts)
     if g is None:
         return {"ok": False, "written": False, "reason": "gauge_degenerate"}, None
@@ -1194,7 +1301,8 @@ def _align_into_core(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: flo
     out: dict[str, Any] = {
         "ok": finite, "written": False,
         "new_sid": new_sid, "old_sid": old_sid,
-        "n_constraints": len(cons), "n_anchors": len(anchors),
+        "ref_sids": used_ref_sids,
+        "n_constraints": total_cons, "n_anchors": len(anchors),
         "sol_success": sol_success, "finite": finite,
         "x_finite": x_finite, "T_out_finite": T_out_finite,
         "gauge": {"R_dev_deg": _rfin(g["R_dev_deg"], 2),
@@ -1225,6 +1333,8 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
                holdout_frac: float = 0.3, elastic: float = 0.15, seed: int = 7,
                irls_rounds: int = 4, write: bool = True,
                min_constraints: int = 8,
+               extra_old_sids: Sequence[str] | None = None,
+               bidirectional: bool = False,
                _cons_by_pair: dict[tuple[str, str], list[dict[str, Any]]] | None = None) -> dict[str, Any]:
     """把新会话对齐进旧会话世界系（P0.1 gauge 初值 + P0.2 弹性位姿图），产物与原表并存。
 
@@ -1238,14 +1348,15 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
     out, payload = _align_into_core(
         world_dir, new_sid, old_sid, tail_m=tail_m, holdout_frac=holdout_frac,
         elastic=elastic, seed=seed, irls_rounds=irls_rounds,
-        min_constraints=min_constraints, _cons_by_pair=_cons_by_pair)
+        min_constraints=min_constraints, extra_old_sids=extra_old_sids,
+        bidirectional=bidirectional, _cons_by_pair=_cons_by_pair)
     if write and payload is not None:
         _commit_align_payload(Path(world_dir), out, payload)
     return out
 
 
 def align_into_auto(world_dir: Path, new_sid: str, cfg: XSessionConfig) -> dict[str, Any]:
-    """会话末自动采纳入口：按约束数降序挑选旧会话，单次求解过严格质量闸后直接落盘。不抛异常。"""
+    """会话末自动采纳入口：按约束数降序挑选旧会话（并联合同根已对齐邻会话锚），单次求解过严格质量闸后落盘。"""
     try:
         cons = _read_constraints(Path(world_dir))
     except OSError as exc:
@@ -1266,20 +1377,33 @@ def align_into_auto(world_dir: Path, new_sid: str, cfg: XSessionConfig) -> dict[
     attempts: list[dict[str, Any]] = []
     first_prev: dict[str, Any] | None = None
     first_why: str | None = None
+    all_peers = [os_ for os_, _ in ranked]
     for old_sid, n in ranked:
         if n < min_c:
             break
+        extra = [s for s in all_peers if s != old_sid]
         prev, payload = _align_into_core(
             world_dir, new_sid, old_sid,
             tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
             elastic=cfg.align_elastic,
-            min_constraints=min_c, _cons_by_pair=by_pair)
+            min_constraints=min_c, extra_old_sids=extra, _cons_by_pair=by_pair)
         if not prev.get("ok") or payload is None:
             attempts.append({"old_sid": old_sid, "n": n, "reason": prev.get("reason")})
             if first_prev is None:
                 first_prev = prev
             continue
         gate_ok, gate_why = _align_gate(prev)
+        if not gate_ok and len(prev.get("ref_sids") or ()) > 1:
+            # 多父联合未过闸时退回纯主父复核一次，确保绝不劣于单父基线
+            prev_sp, payload_sp = _align_into_core(
+                world_dir, new_sid, old_sid,
+                tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
+                elastic=cfg.align_elastic,
+                min_constraints=min_c, _cons_by_pair=by_pair)
+            if prev_sp.get("ok") and payload_sp is not None:
+                ok_sp, why_sp = _align_gate(prev_sp)
+                if ok_sp:
+                    prev, payload, gate_ok, gate_why = prev_sp, payload_sp, ok_sp, why_sp
         if not gate_ok:
             attempts.append({"old_sid": old_sid, "n": n, "reason": "gate_rejected",
                              "gate_reason": gate_why})
@@ -1633,25 +1757,47 @@ def _verify_existing_align(world_dir: Path, sid: str) -> tuple[bool, str, str | 
 
 def _brief_align(o: dict[str, Any]) -> dict[str, Any]:
     """align_into 结果的精简证据（报告里每条操作留这些）。"""
+    refs = o.get("ref_sids")
     return {"ok": bool(o.get("ok")), "reason": o.get("reason"),
             "sol_success": o.get("sol_success"), "finite": o.get("finite"),
             "n_constraints": o.get("n_constraints"), "n_anchors": o.get("n_anchors"),
+            "n_refs": len(refs) if isinstance(refs, list) else 1,
             "gauge": o.get("gauge"), "train": o.get("train"),
             "holdout": o.get("holdout"), "moved_m": o.get("moved_m")}
+
+
+def _directed_reach_count(root: str, members: list[str], dir_edges: dict[str, list[tuple[str, int]]]) -> int:
+    """只沿原始有向边 ``new → old`` 反向 BFS 可达节点数（供等规模候选根确定性决胜）。"""
+    mem = set(members)
+    rev: dict[str, list[str]] = {}
+    for u, lst in dir_edges.items():
+        if u not in mem:
+            continue
+        for v, _ in lst:
+            if v in mem:
+                rev.setdefault(v, []).append(u)
+    seen = {root}
+    dq = deque([root])
+    while dq:
+        v = dq.popleft()
+        for u in rev.get(v, ()):
+            if u not in seen:
+                seen.add(u)
+                dq.append(u)
+    return len(seen)
 
 
 def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                      bridge_min: int | None = None, root: str | None = None,
                      write: bool = True, force: bool = False,
                      world_scale: float | None = None) -> dict[str, Any]:
-    """世界树 pass：把约束图里够格的桥**链式采纳**成"一个分量一个坐标系"（P0 §洞4）。
+    """世界树 pass：双向选根 + 多父联合锚定，把约束图里够格的桥采纳成"一个分量一个坐标系"。
 
-    步骤：1) 建有向约束图（``new → old`` 可采纳方向，边权 = 确认条数）；
-    2) 弱连通分量（只认 ≥ ``bridge_min`` 的边；孤立会话自成分量）→ 逐候选根模拟，
-       取（覆盖率, 树瓶颈, 树总权, 会话规模，平手取 sid 最早）最大者为根 → 长出指向根的树；
-    3) 按树的次序逐个 ``align_into(子, 父)``：链新鲜且已在该系 ⇒ ``already`` 跳过；
-       父这轮没落位 ⇒ ``blocked_parent``；否则先**预演**（算不落盘）过质量闸，够格才真落盘
-       （``force=True`` 关闸；``write=False`` 只出计划+预演，不写任何 merged）。
+    步骤：1) 双向约束图（``new → old`` 正向 + 刚体求逆后的 ``old → new`` 反向，边权 = 总条数）；
+    2) 弱连通分量（只认 ≥ ``bridge_min`` 的边）→ 逐候选根规划，按（覆盖率、既有稳态根、
+       特征规模、有向可达数、树瓶颈、树总权，平手取 sid 最早）择优选根（避免被迫用小旧会话当根）；
+    3) 按树次序逐个对齐，主父之外自动纳入**所有已落位同根邻会话**做多父联合锚定（压平跨分支漂移），
+       单次求解过质量闸后直接原子落盘；多父未过闸时自动退回纯主父复核。
 
     报告落 ``<world>/xsession/world_tree.json``（分量/缺口/树边/逐操作证据）。不抛异常。
     """
@@ -1664,15 +1810,21 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
         all_rows = _read_constraints(world_dir) or []
     except OSError:
         all_rows = []
-    by_pair = _group_constraints(all_rows)
-    edges_all = {k: len(v) for k, v in by_pair.items()}
+    by_pair_dir = _group_constraints(all_rows)
+    by_pair_bi = _group_constraints_bidir(all_rows)
+    edges_all = {k: len(v) for k, v in by_pair_dir.items()}
+    edges_bi = {k: len(v) for k, v in by_pair_bi.items()}
     feats = {s["sid"]: int(s["features"]) for s in _scan_sessions(world_dir, cfg.min_session_kf, world_scale)}
     if root is not None and root not in feats:
         return {"ok": False, "reason": f"root_not_found:{root}"}
     nodes = sorted(feats)
     excluded = sorted({s for pair in edges_all for s in pair} - set(nodes))
-    out_edges: dict[str, list[tuple[str, int]]] = {}
+    out_edges_dir: dict[str, list[tuple[str, int]]] = {}
     for (u, v), c in edges_all.items():
+        if u in feats and v in feats and c >= bmin:
+            out_edges_dir.setdefault(u, []).append((v, c))
+    out_edges: dict[str, list[tuple[str, int]]] = {}
+    for (u, v), c in edges_bi.items():
         if u in feats and v in feats and c >= bmin:
             out_edges.setdefault(u, []).append((v, c))
     adj: dict[str, set[str]] = {s: set() for s in nodes}
@@ -1711,23 +1863,53 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
         "edges": {f"{u}->{v}": c for (u, v), c in sorted(edges_all.items())},
         "components": []}
     for comp in comps:
+        comp_set = set(comp)
+        max_f = max((feats.get(s, 0) for s in comp), default=0)
+        # 既有稳态根防抖：某节点若已被分量内 ≥1 个会话有效采纳为根，且规模不弱于最大会话的 1/1.5，
+        # 保持该根不无谓翻根；若旧根是过小历史会话（如 321 帧 vs 2316 帧），则允许自然升级到大会话根。
+        existing_support: dict[str, int] = {}
+        for s in comp:
+            chs = chains.get(s)
+            if chs and len(chs) >= 2 and chs[-1] in comp_set and chs[-1] != s:
+                existing_support[chs[-1]] = existing_support.get(chs[-1], 0) + 1
         cands = [root] if (root is not None and root in comp) else comp
         best_sc: tuple | None = None
         best_plan: dict[str, Any] | None = None
         for r in cands:                              # cands 有序 ⇒ 平手时 sid 最早的赢
-            plan = _plan_tree(r, comp, out_edges, feats, chains)
-            sc = (len(plan["order"]), plan["min_edge"] or 0, plan["total"], feats.get(r, 0))
+            r_ch = chains.get(r)
+            r_target = r_ch[-1] if (r_ch and r_ch[-1] not in comp_set) else r
+            chains_r = {s: (chs if (chs and chs[-1] == r_target) else None)
+                        for s, chs in chains.items()}
+            plan = _plan_tree(r, comp, out_edges, feats, chains_r)
+            stable = 1 if (existing_support.get(r, 0) >= 1 and feats.get(r, 0) * 1.5 >= max_f) else 0
+            dir_cov = _directed_reach_count(r, comp, out_edges_dir)
+            sc = (len(plan["order"]), stable, feats.get(r, 0), dir_cov,
+                  plan["min_edge"] or 0, plan["total"])
             if best_sc is None or sc > best_sc:
                 best_sc, best_plan = sc, plan
         assert best_plan is not None
         root_sid = str(best_plan["root"])
         ch = chains.get(root_sid)
-        root_gauge = ch[-1] if ch else root_sid        # 根的"坐标系终点"
-        comp_set = set(comp)
+        # 若新选的根此前被采纳到同一分量内的旧根下，需解除旧 merged 使其成为干净原表根（避免环依赖）。
+        rerooted = bool(ch and len(ch) >= 2 and ch[-1] in comp_set and ch[-1] != root_sid)
+        root_gauge = root_sid if rerooted else (ch[-1] if ch else root_sid)
+        raw_refs: set[str] = set()
         ops: list[dict[str, Any]] = []
         ok_sids = {root_sid}                       # 执行后（干跑=计划里）应在根系的会话
         previewable = {root_sid}                   # **此刻**真在根系的会话（预演只对它们成立）
         realigned: set[str] = set()                # 本轮刚重算落盘的会话（下游不得直接 already）
+        if rerooted:
+            realigned.add(root_sid)
+            if write:
+                xdir_r = world_dir / "xsession"
+                for pat in (f"merged_{root_sid}_into_*.npz", f"align_{root_sid}_into_*.json"):
+                    try:
+                        for old_f in xdir_r.glob(pat):
+                            old_f.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            else:
+                raw_refs.add(root_sid)
         for u in best_plan["order"][1:]:
             p, cnt = best_plan["parent"][u]
             op: dict[str, Any] = {"sid": u, "parent": p, "count": cnt}
@@ -1757,7 +1939,7 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
             if p not in ok_sids:
                 # 计划父未落位（例如短会话留出不足被拒）：若无已锁定旧链，尝试回退到已落位的备选强父。
                 ch_u_valid = chains.get(u) or []
-                locked_to_p = (len(ch_u_valid) >= 2 and ch_u_valid[1] == p)
+                locked_to_p = (len(ch_u_valid) >= 2 and ch_u_valid[1] == p and ch_u_valid[-1] == root_gauge)
                 alt_cands = ([] if locked_to_p else sorted(
                     ((v, c) for v, c in out_edges.get(u, [])
                      if v in (previewable if write else ok_sids) and v != p),
@@ -1783,10 +1965,27 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                     ok_sids.add(u)
                     chosen = True
                     break
+                # 多父联合锚定：除主父 cand_p 外，一并纳入所有已落位同根邻会话的约束，压平跨分支误差。
+                extra_refs = sorted(
+                    (v for v in previewable if v not in (u, cand_p) and len(by_pair_bi.get((u, v), [])) >= 4),
+                    key=lambda v: (-len(by_pair_bi.get((u, v), [])), v),
+                )
                 prev, payload = _align_into_core(
                     world_dir, u, cand_p, tail_m=cfg.align_tail_m,
                     holdout_frac=cfg.align_holdout_frac, elastic=cfg.align_elastic,
-                    min_constraints=bmin, _cons_by_pair=by_pair)
+                    min_constraints=bmin, extra_old_sids=extra_refs,
+                    _cons_by_pair=by_pair_bi, _raw_refs=raw_refs or None)
+                gate_ok, why = (_align_gate(prev) if (prev.get("ok") and payload is not None) else (False, "align_failed"))
+                if extra_refs and not gate_ok and len(prev.get("ref_sids") or ()) > 1:
+                    # 多父联合未过闸时退回纯主父复核一次，保证绝不劣于单父基线。
+                    prev_sp, payload_sp = _align_into_core(
+                        world_dir, u, cand_p, tail_m=cfg.align_tail_m,
+                        holdout_frac=cfg.align_holdout_frac, elastic=cfg.align_elastic,
+                        min_constraints=bmin, _cons_by_pair=by_pair_bi, _raw_refs=raw_refs or None)
+                    if prev_sp.get("ok") and payload_sp is not None:
+                        ok_sp, why_sp = _align_gate(prev_sp)
+                        if ok_sp:
+                            prev, payload, gate_ok, why = prev_sp, payload_sp, ok_sp, why_sp
                 cand_op: dict[str, Any] = {**op, "parent": cand_p, "count": cand_cnt,
                                            "preview": _brief_align(prev)}
                 if not prev.get("ok") or payload is None:
@@ -1794,7 +1993,6 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                     if first_fail_op is None:
                         first_fail_op = cand_op
                     continue
-                gate_ok, why = _align_gate(prev)
                 if not write:
                     cand_op["gate"] = why
                     if gate_ok or force:

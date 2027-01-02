@@ -2132,6 +2132,93 @@ class TestBandedLmAndWorldTreeRecovery(unittest.TestCase):
             ops2 = {o["sid"]: o for o in out2["components"][0]["ops"]}
             self.assertEqual(ops2["C"]["status"], "already")
 
+    def test_bidirectional_root_reroot_stability_and_multiparent_anchoring(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wdir = Path(td) / "wrld_bi"
+            # S_SMALL(20帧，老小会话) ← S_HUB(40帧，大会话) ← S_LEAF(30帧) 且 S_LEAF→S_SMALL 也有约束
+            R_hs, t_hs = _rz(5.0), np.array([0.8, -0.4, 0.01])
+            R_lh, t_lh = _rz(-4.0), np.array([-0.5, 0.6, 0.02])
+            p_hub = np.column_stack([0.5 * np.arange(40), np.zeros(40), np.zeros(40)])
+            # S_SMALL 坐标 = p_hub[:20] 变到 small 系；S_LEAF 坐标 = p_hub[:30] 变到 leaf 系
+            p_small = (p_hub[:20] - t_hs) @ R_hs
+            p_leaf = (p_hub[:30] - t_lh) @ R_lh
+            rng = np.random.default_rng(29)
+            for sid, p, R in (
+                ("S_SMALL", p_small, R_hs.T),
+                ("S_HUB", p_hub, np.eye(3)),
+                ("S_LEAF", p_leaf, R_lh.T),
+            ):
+                m_n = len(p)
+                des = rng.integers(1, 255, (m_n, 4, 32), dtype=np.uint8)
+                kfs = [(r, np.zeros((1, 3), np.float32), np.zeros((1, 2), np.float32), des[r])
+                       for r in range(m_n)]
+                write_session(wdir, sid, kfs, [_t4(R, p[r]) for r in range(m_n)],
+                              [0.5 * r for r in range(m_n)])
+            # 全部约束按时间单向（只有 S_HUB→S_SMALL、S_LEAF→S_HUB、S_LEAF→S_SMALL，无反向边）
+            cons = (
+                [{"new_sid": "S_HUB", "new_kf": r, "old_sid": "S_SMALL", "old_kf": r, "inliers": 100,
+                  "R_ab": np.eye(3).tolist(), "t_ab": [0.0, 0.0, 0.0]} for r in range(20)]
+                + [{"new_sid": "S_LEAF", "new_kf": r, "old_sid": "S_HUB", "old_kf": r, "inliers": 100,
+                    "R_ab": np.eye(3).tolist(), "t_ab": [0.0, 0.0, 0.0]} for r in range(30)]
+                + [{"new_sid": "S_LEAF", "new_kf": r, "old_sid": "S_SMALL", "old_kf": r, "inliers": 100,
+                    "R_ab": np.eye(3).tolist(), "t_ab": [0.0, 0.0, 0.0]} for r in range(20)]
+            )
+            (wdir / "xsession").mkdir(parents=True, exist_ok=True)
+            (wdir / "xsession" / "constraints.jsonl").write_text(
+                "\n".join(json.dumps(c) for c in cons) + "\n", encoding="utf-8",
+            )
+            cfg = XSessionConfig(min_session_kf=2, align_tail_m=5.0, align_holdout_frac=0.4)
+
+            # 1) 先强制把旧小会话 S_SMALL 设为根（模拟历史遗留状态）
+            old_tree = align_world_tree(wdir, cfg, root="S_SMALL", write=True)
+            self.assertEqual(old_tree["components"][0]["root"], "S_SMALL")
+            self.assertTrue((wdir / "xsession" / "merged_S_HUB_into_S_SMALL.npz").is_file())
+
+            # 2) 不指定 root：S_HUB(40帧) >= 1.5*S_SMALL(20帧) ⇒ 自动双向升级选 S_HUB 为新根，
+            #    清理 S_HUB 旧 merged 文件，并把 S_SMALL（反向约束求逆）与 S_LEAF（多父联合 S_HUB+S_SMALL）对齐到 S_HUB 系
+            tree = align_world_tree(wdir, cfg, write=True)
+            self.assertTrue(tree["ok"], tree)
+            comp = tree["components"][0]
+            self.assertEqual(comp["root"], "S_HUB")
+            self.assertEqual(comp["coverage"], "3/3")
+            self.assertFalse((wdir / "xsession" / "merged_S_HUB_into_S_SMALL.npz").exists())
+            ops = {o["sid"]: o for o in comp["ops"]}
+            self.assertEqual(ops["S_SMALL"]["status"], "aligned")
+            self.assertEqual(ops["S_LEAF"]["status"], "aligned")
+            # S_SMALL 通过反向求逆精准收回 S_HUB 系
+            tab_s = session_pose_table(wdir, "S_SMALL")
+            assert tab_s is not None
+            self.assertEqual(tab_s["base_sid"], "S_HUB")
+            self.assertLess(float(np.median(np.linalg.norm(tab_s["T_map"][:, :2, 3] - p_hub[:20, :2], axis=1))), 0.05)
+            # 强子 S_LEAF 先入树，随后 S_SMALL 对齐时自动合并主父与已落位同根邻会话（多父联合锚定）
+            small_parent = ops["S_SMALL"]["parent"]
+            aj_s = json.loads((wdir / "xsession" / f"align_S_SMALL_into_{small_parent}.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(aj_s.get("ref_sids") or []), {"S_HUB", "S_LEAF"})
+            self.assertEqual(aj_s["n_constraints"], 40)
+            # 幂等：二次调用均 already
+            tree2 = align_world_tree(wdir, cfg, write=True)
+            self.assertEqual(tree2["components"][0]["root"], "S_HUB")
+            self.assertEqual({o["sid"]: o["status"] for o in tree2["components"][0]["ops"]},
+                             {"S_SMALL": "already", "S_LEAF": "already"})
+
+            # 3) 稳态防抖：新加入略大一点的 S_NEW(50帧 < 1.5*40=60) 不应无谓翻根
+            p_new = np.column_stack([0.5 * np.arange(50), np.zeros(50), np.zeros(50)])
+            des_n = rng.integers(1, 255, (50, 4, 32), dtype=np.uint8)
+            kfs_n = [(r, np.zeros((1, 3), np.float32), np.zeros((1, 2), np.float32), des_n[r]) for r in range(50)]
+            write_session(wdir, "S_NEW", kfs_n, [_t4(np.eye(3), p_new[r]) for r in range(50)],
+                          [0.5 * r for r in range(50)])
+            cons_more = [{"new_sid": "S_NEW", "new_kf": r, "old_sid": "S_HUB", "old_kf": r, "inliers": 100,
+                          "R_ab": np.eye(3).tolist(), "t_ab": [0.0, 0.0, 0.0]} for r in range(30)]
+            with open(wdir / "xsession" / "constraints.jsonl", "a", encoding="utf-8") as f:
+                for c in cons_more:
+                    f.write(json.dumps(c) + "\n")
+            tree3 = align_world_tree(wdir, cfg, write=True)
+            self.assertEqual(tree3["components"][0]["root"], "S_HUB")
+            ops3 = {o["sid"]: o for o in tree3["components"][0]["ops"]}
+            self.assertEqual(ops3["S_SMALL"]["status"], "already")
+            self.assertEqual(ops3["S_LEAF"]["status"], "already")
+            self.assertEqual(ops3["S_NEW"]["status"], "aligned")
+
 
 if __name__ == "__main__":
     unittest.main()
