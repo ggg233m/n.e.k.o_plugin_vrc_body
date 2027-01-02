@@ -56,7 +56,27 @@ load_settings_file = webui_module.load_settings_file
 # （2026-10-05 实况：/worldmodel/navmesh 空回复 ⇒ navmesh 页面全空）。这里沿用文件顶部
 # 既有的 importlib + BACKEND_PACKAGE 模式，两种启动方式都成立。
 nav_online_module = importlib.import_module(f"{BACKEND_PACKAGE}.nav_online")  # noqa: E402
+nav_native_module = importlib.import_module(f"{BACKEND_PACKAGE}.nav_native")  # noqa: E402
 _GRID_LAYERS = nav_online_module._GRID_LAYERS
+
+
+def _warn_missing_nav_native(stream: Any = None) -> bool:
+    """若必选导航原生库未就绪，在后端启动时打印明确修复指引（不阻塞纯视觉/动作服务启动）。"""
+    if nav_native_module.STATUS == "ready" and nav_native_module._lib is not None:
+        return False
+    out = sys.stderr if stream is None else stream
+    try:
+        print(
+            f"[WARNING] 导航原生内核 {nav_native_module._LIB_NAME} 未就绪"
+            f"（status={nav_native_module.STATUS}），启动 NavMesh 建图/导航将被拦截。\n"
+            "  无 Rust 环境请运行：.\\.venv\\Scripts\\python.exe tools/native_artifacts.py pull\n"
+            "  有 Rust 环境请运行：.\\.venv\\Scripts\\python.exe tools/native_artifacts.py build",
+            file=out,
+            flush=True,
+        )
+    except (OSError, ValueError):
+        pass
+    return True
 
 # 空闲 keep-alive 连接的读超时。控制面板会留下几条不再发请求的长连接，没有这个
 # 上界，请求线程就一直阻塞在 rfile.readline() 上——见 BackendHttpServer 里
@@ -1199,6 +1219,7 @@ def main(*, standalone: bool = False) -> int:
                         "offline": offline,
                         "config_source": config_source,
                         "mode": "standalone" if args.standalone else "managed",
+                        "nav_native": nav_native_module.STATUS,
                         "ui": ui_url,
                     },
                     ensure_ascii=False,
@@ -1206,6 +1227,7 @@ def main(*, standalone: bool = False) -> int:
                 file=sys.stderr,
                 flush=True,
             )
+            _warn_missing_nav_native()
             if args.open_ui:
                 import webbrowser
                 threading.Thread(target=webbrowser.open, args=(ui_url,), daemon=True).start()

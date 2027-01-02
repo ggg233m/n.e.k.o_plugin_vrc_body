@@ -1011,6 +1011,12 @@ class OnlineNavigator:
                         "reason": "previous_session_threads_alive", "still_alive": names}
             return {**self.status(), "ok": False, "started": False,
                     "reason": "already_running", "still_alive": names}
+        try:
+            nav_native.require_lib()
+        except RuntimeError as exc:
+            self._fail("start", exc)
+            return {**self.status(), "ok": False, "started": False,
+                    "reason": "native_nav_unavailable", "error": str(exc)}
         if self._finalize_pending:
             # 上次 stop() 因建图线程未退出跳过了收尾；此刻所有旧线程均已退出，先补齐收尾再开新会话。
             self._finalize_stopped_session()

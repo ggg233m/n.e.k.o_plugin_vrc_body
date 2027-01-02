@@ -38,6 +38,9 @@ def _path_cost(path: list[tuple[int, int]], cost_2d: np.ndarray) -> float:
 
 
 def test_missing_native_kernel_raises_clear_error(monkeypatch):
+    import io
+    from neko_anyadance_body.backend import nav_online, process as backend_process
+
     monkeypatch.setattr(nav_native, "_lib", None)
     monkeypatch.setattr(nav_native, "STATUS", "not_built")
     with pytest.raises(RuntimeError, match="native_artifacts.py"):
@@ -48,6 +51,27 @@ def test_missing_native_kernel_raises_clear_error(monkeypatch):
     vocab.levels = [np.zeros((1, 4, 256), dtype=np.uint8)]
     with pytest.raises(RuntimeError, match="native_artifacts.py"):
         vocab.transform(np.zeros((3, 32), dtype=np.uint8))
+
+    # 后端启动即提示（不阻塞非导航服务）
+    buf = io.StringIO()
+    assert backend_process._warn_missing_nav_native(buf) is True
+    assert "native_artifacts.py pull" in buf.getvalue()
+    assert "native_artifacts.py build" in buf.getvalue()
+
+    # NavMesh start() 入口前置拒绝，不拉起任何采集/建图线程
+    nav = nav_online.OnlineNavigator(
+        motion_history=lambda: [],
+        send_move=lambda _f, _ms: None,
+        send_turn=lambda _r: None,
+        stop_motion=lambda: None,
+        drive_block_reason=lambda: "test",
+    )
+    res = nav.start()
+    assert res["ok"] is False and res["started"] is False
+    assert res["reason"] == "native_nav_unavailable"
+    assert "native_artifacts.py" in res["error"]
+    assert nav._threads == []
+    assert any("native_artifacts.py" in err for err in res["errors"])
 
 
 @requires_rust
@@ -404,3 +428,30 @@ def test_native_artifacts_orphan_branch_and_packaging(tmp_path: Path, monkeypatc
     staged = na.ensure_packaged_native(repo, stage_dir)
     assert nav_name in staged["copied"] and na.MANIFEST_NAME in staged["copied"]
     assert (stage_dir / nav_name).read_bytes() == b"FAKE-DLL-V2" * 128
+
+    # pre-push 提醒检查与本地钩子安装
+    # 1) 尚未推送到远端跟踪引用 -> 产生提醒
+    chk_missing = na.check_push(repo)
+    assert chk_missing["ok"] is False and chk_missing["warnings"]
+    # 2) 本次推送本身包含 native-bin -> 跳过提醒
+    chk_self = na.check_push(repo, pushed_refs=[f"refs/heads/{na.DEFAULT_BRANCH}"])
+    assert chk_self["ok"] is True and chk_self["skipped"] is True
+    # 3) 模拟远端跟踪引用与当前源码一致 -> 静默无提醒
+    subprocess.run(["git", "update-ref", f"refs/remotes/origin/{na.DEFAULT_BRANCH}", r2["commit"]], cwd=repo, check=True)
+    chk_synced = na.check_push(repo)
+    assert chk_synced["ok"] is True and chk_synced["warnings"] == []
+    # 4) 修改 Rust 源码后未重编推送 -> 检测到 nav 源码变更提醒
+    (nav_src / "lib.rs").write_text("pub fn v() -> i32 { 2 }\n", encoding="utf-8")
+    chk_stale = na.check_push(repo)
+    assert chk_stale["ok"] is False and any("nav" in w for w in chk_stale["warnings"])
+    # 5) 安装钩子（LF 换行、幂等重装、保护自定义钩子）
+    installed = na.install_hook(repo)
+    hook_path = Path(installed["hook_path"])
+    assert hook_path.is_file()
+    raw_hook = hook_path.read_bytes()
+    assert b"\r\n" not in raw_hook and na.PRE_PUSH_HOOK_MARKER.encode("utf-8") in raw_hook
+    assert na.install_hook(repo)["installed"] is True  # 幂等重装
+    hook_path.write_text("#!/bin/sh\necho custom\n", encoding="utf-8", newline="\n")
+    with pytest.raises(FileExistsError):
+        na.install_hook(repo)
+    assert na.install_hook(repo, force=True)["installed"] is True

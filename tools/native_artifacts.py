@@ -291,6 +291,7 @@ def publish_orphan(
     pushed = False
     if push:
         _git(root, ["push", "--force", remote, f"{ref}:{ref}"])
+        _git(root, ["update-ref", f"refs/remotes/{remote}/{branch}", commit])
         pushed = True
     return {
         "branch": branch,
@@ -430,6 +431,142 @@ def status_native(root: Path) -> dict[str, Any]:
     return report
 
 
+PRE_PUSH_HOOK_MARKER = "# native-artifacts-pre-push"
+
+
+def _git_rev_parse(root: Path, ref: str) -> str | None:
+    try:
+        return _git(root, ["rev-parse", "--verify", "--quiet", ref]).decode("ascii").strip() or None
+    except RuntimeError:
+        return None
+
+
+def check_push(
+    root: Path,
+    *,
+    branch: str = DEFAULT_BRANCH,
+    remote: str = DEFAULT_REMOTE,
+    pushed_refs: Sequence[str] = (),
+) -> dict[str, Any]:
+    """本地零联网检查远端 ``<remote>/<branch>`` 是否落后于当前 ``native/`` 源码或本地分支（只告警不拦截）。"""
+    root = root.resolve()
+    target_ref = f"refs/heads/{branch}"
+    if any(r == target_ref for r in pushed_refs):
+        return {"ok": True, "skipped": True, "warnings": []}
+
+    plat = platform_tag()
+    remote_ref = f"refs/remotes/{remote}/{branch}"
+    remote_oid = _git_rev_parse(root, remote_ref)
+    local_oid = _git_rev_parse(root, target_ref)
+    warnings: list[str] = []
+
+    if remote_oid is None:
+        if local_oid is not None:
+            warnings.append(f"远端 {remote}/{branch} 尚未推送（本地 {branch} 为 {local_oid[:7]}）")
+        else:
+            warnings.append(f"远端 {remote}/{branch} 尚未同步（本地无跟踪引用）")
+    else:
+        stale_crates: list[str] = []
+        manifest: dict[str, Any] | None = None
+        try:
+            raw = _git(root, ["show", f"{remote_oid}:{plat}/{MANIFEST_NAME}"])
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                manifest = parsed
+        except (RuntimeError, UnicodeDecodeError, json.JSONDecodeError):
+            manifest = None
+        if manifest is None:
+            warnings.append(f"远端 {remote}/{branch} 缺少当前平台 {plat} 的 {MANIFEST_NAME}")
+        else:
+            artifacts = manifest.get("artifacts") if isinstance(manifest.get("artifacts"), dict) else {}
+            for key, spec in CRATES.items():
+                crate_dir = root / spec.crate_rel
+                if not (crate_dir / "Cargo.toml").is_file():
+                    continue
+                local_src = crate_source_sha256(crate_dir)
+                entry = artifacts.get(key) if isinstance(artifacts.get(key), dict) else None
+                if entry is None:
+                    if spec.required:
+                        stale_crates.append(f"{key}(缺失)")
+                elif entry.get("source_sha256") != local_src:
+                    stale_crates.append(key)
+            if stale_crates:
+                warnings.append(
+                    f"远端 {remote}/{branch} 产物落后于当前 native/ 源码（{', '.join(stale_crates)} 已变更）"
+                )
+        if local_oid is not None and local_oid != remote_oid:
+            warnings.append(
+                f"本地 {branch}（{local_oid[:7]}）已刷新但尚未推送到 {remote}/{branch}（{remote_oid[:7]}）"
+            )
+
+    return {
+        "ok": not warnings,
+        "skipped": False,
+        "platform": plat,
+        "remote": remote,
+        "branch": branch,
+        "warnings": warnings,
+    }
+
+
+def _hook_script(branch: str) -> str:
+    return "\n".join([
+        "#!/bin/sh",
+        f"{PRE_PUSH_HOOK_MARKER} (managed by tools/native_artifacts.py install-hook)",
+        "# 仅在远端 native-bin 落后于当前 native/ 源码或本地分支时打印提醒，恒返回 0，不拦截 git push。",
+        'REMOTE="${1:-origin}"',
+        'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"',
+        'PY="$ROOT/.venv/Scripts/python.exe"',
+        'if [ ! -x "$PY" ]; then',
+        '  PY="$ROOT/.venv/bin/python"',
+        "fi",
+        'if [ ! -x "$PY" ]; then',
+        '  PY="$(command -v python3 || command -v python || true)"',
+        "fi",
+        'if [ -n "$PY" ] && [ -f "$ROOT/tools/native_artifacts.py" ]; then',
+        f'  "$PY" "$ROOT/tools/native_artifacts.py" check-push --branch "{branch}" --remote "$REMOTE" --stdin-refs || true',
+        "fi",
+        "exit 0",
+        "",
+    ])
+
+
+def install_hook(root: Path, *, branch: str = DEFAULT_BRANCH, force: bool = False) -> dict[str, Any]:
+    """安装只告警不拦截的本地 ``pre-push`` Git 钩子（自动兼容 worktree 与 core.hooksPath）。"""
+    root = root.resolve()
+    hooks_raw = _git(root, ["rev-parse", "--git-path", "hooks"]).decode("utf-8").strip()
+    hooks_dir = Path(hooks_raw)
+    if not hooks_dir.is_absolute():
+        hooks_dir = (root / hooks_dir).resolve()
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook_path = hooks_dir / "pre-push"
+    if hook_path.exists():
+        existing = hook_path.read_text(encoding="utf-8", errors="replace")
+        if PRE_PUSH_HOOK_MARKER not in existing and not force:
+            raise FileExistsError(
+                f"已存在自定义钩子 {hook_path}（不含 {PRE_PUSH_HOOK_MARKER} 标记）；"
+                "如需覆盖请显式传入 --force"
+            )
+    hook_path.write_text(_hook_script(branch), encoding="utf-8", newline="\n")
+    try:
+        os.chmod(hook_path, 0o755)
+    except OSError:
+        pass
+    return {"hook_path": str(hook_path), "branch": branch, "installed": True}
+
+
+def _parse_stdin_pushed_refs() -> list[str]:
+    refs: list[str] = []
+    if sys.stdin is None or sys.stdin.isatty():
+        return refs
+    for line in sys.stdin:
+        parts = line.strip().split()
+        if len(parts) >= 3:
+            refs.append(parts[0])
+            refs.append(parts[2])
+    return refs
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="管理 Rust 原生动态库编译与单提交 orphan 产物分支")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -451,6 +588,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     sub.add_parser("status", help="检查本地动态库与 Rust 源码是否同步")
 
+    p_chk = sub.add_parser("check-push", help="检查远端 native-bin 是否落后并仅打印提醒（恒返回 0）")
+    p_chk.add_argument("--branch", default=DEFAULT_BRANCH)
+    p_chk.add_argument("--remote", default=DEFAULT_REMOTE)
+    p_chk.add_argument("--stdin-refs", action="store_true", help="从 git pre-push 标准输入读取本次推送引用")
+
+    p_hook = sub.add_parser("install-hook", help="安装只打印警告不拦截的本地 .git/hooks/pre-push 钩子")
+    p_hook.add_argument("--branch", default=DEFAULT_BRANCH)
+    p_hook.add_argument("--force", action="store_true", help="覆盖已有的非托管 pre-push 钩子")
+
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     if args.cmd == "build":
@@ -462,6 +608,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     elif args.cmd == "pull":
         res = pull_orphan(root, branch=args.branch, remote=args.remote, fetch=not args.no_fetch)
+    elif args.cmd == "check-push":
+        pushed_refs = _parse_stdin_pushed_refs() if args.stdin_refs else []
+        res = check_push(root, branch=args.branch, remote=args.remote, pushed_refs=pushed_refs)
+        if res["warnings"]:
+            sys.stderr.write(
+                f"[native-bin 提醒] {'；'.join(res['warnings'])}。\n"
+                "  如需同步最新预编译产物，请执行：\n"
+                f"    .\\.venv\\Scripts\\python.exe tools/native_artifacts.py publish --push"
+                f"{'' if args.branch == DEFAULT_BRANCH else f' --branch {args.branch}'}"
+                f"{'' if args.remote == DEFAULT_REMOTE else f' --remote {args.remote}'}\n"
+            )
+        return 0
+    elif args.cmd == "install-hook":
+        res = install_hook(root, branch=args.branch, force=args.force)
     else:
         res = status_native(root)
     print(json.dumps(res, ensure_ascii=False, indent=2))

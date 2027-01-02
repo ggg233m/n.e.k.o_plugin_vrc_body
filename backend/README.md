@@ -575,6 +575,8 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 .\.venv\Scripts\python.exe tools/native_artifacts.py publish --push
 # 无 Rust 的开发机：检出 master 后浅拉取（--depth=1）并校验 SHA-256 到 backend/_native/
 .\.venv\Scripts\python.exe tools/native_artifacts.py pull
+# 可选：安装本地 pre-push 提醒钩子（远端 native-bin 落后时仅打印提醒，不拦截推送、不自动强推）
+.\.venv\Scripts\python.exe tools/native_artifacts.py install-hook
 ```
 
 `packaging/build_neko.py` 打包 `.neko-plugin` 时会自动把 `backend/_native/` 下的编译产物与
