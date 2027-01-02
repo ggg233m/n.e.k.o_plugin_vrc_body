@@ -52,6 +52,10 @@ def test_unavailable_or_old_library(monkeypatch):
     monkeypatch.setattr(native.Path, "is_file", lambda self: False)
     assert native._load() == (None, "not_built")
     monkeypatch.setattr(native.Path, "is_file", lambda self: True)
+    monkeypatch.setattr(
+        native.Path, "stat",
+        lambda self, *a, **kw: (_ for _ in ()).throw(FileNotFoundError(str(self))),
+    )
     monkeypatch.setattr(native.ct, "CDLL", lambda _: object())
     assert native._load() == (None, "incompatible")
 

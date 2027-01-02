@@ -23,7 +23,7 @@ python packaging/sync_shell.py --dest build/neko_anyadance_body_shell --url http
 
 `build.bat` 调用 `build_neko.py`。脚本在临时目录合并插件、后端、原生动态库（`backend/_native/vrc_nav.dll` 及可选 `vrc_ardy.dll`）、模型和依赖，生成兼容清单及 `DEPENDENCIES.json`。临时清单保留旧托管模式的 VMC 输出和语义回传默认值，独立服务的 `body.toml` 保持不变。
 
-打包前需确保原生动态库就位：若本机安装了 Rust 工具链，`build_neko.py` 会自动调用 `tools/native_artifacts.py` 按源码哈希增量编译并写入 `backend/_native/`；无 Rust 工具链的打包机请先执行 `python tools/native_artifacts.py pull` 从单提交孤儿分支 `native-bin` 拉取预编译产物。
+打包前需确保原生动态库就位：若本机安装了 Rust 工具链，`build_neko.py` 会自动调用 `packaging/native_artifacts.py` 按源码哈希增量编译并写入 `backend/_native/`；无 Rust 工具链的打包机请先执行 `python packaging/native_artifacts.py pull` 从单提交孤儿分支 `native-bin` 拉取预编译产物。
 
 使用 Windows x64、Python 3.11 和可导入 N.E.K.O SDK 的宿主开发环境。
 先将 `uv.lock` 中的依赖同步到本项目 `vendor/`（不要安装到共享宿主环境）：

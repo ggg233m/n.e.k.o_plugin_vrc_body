@@ -1,6 +1,6 @@
 """导航热路径的必选 Rust 原生内核（通过 ctypes CDLL 调用自动释放 GIL）。
 
-查找顺序：优先在 ``backend/_native/<lib>``（发行包内置 / ``tools/native_artifacts.py pull``
+查找顺序：优先在 ``backend/_native/<lib>``（发行包内置 / ``packaging/native_artifacts.py pull``
 同步产物）与 ``native/nav/target/release/<lib>``（本地开发编译产物）之间选取较新的文件。
 缺失或版本不兼容时调用即抛出明确异常，不再在生产代码维护第二份 Python 热路径实现。
 """
@@ -70,13 +70,20 @@ def _candidate_paths() -> list[Path]:
     ]
 
 
+def _safe_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
 def _resolve_lib_path() -> Path | None:
     existing = [p for p in _candidate_paths() if p.is_file()]
     if not existing:
         return None
     if len(existing) == 1:
         return existing[0]
-    return max(existing, key=lambda p: p.stat().st_mtime_ns)
+    return max(existing, key=_safe_mtime_ns)
 
 
 def _load() -> tuple[ct.CDLL | None, str, Path | None]:
@@ -102,8 +109,8 @@ def require_lib() -> ct.CDLL:
     if _lib is None:
         raise RuntimeError(
             f"导航原生内核 {_LIB_NAME} 未就绪（status={STATUS}）。"
-            "请运行 `python tools/native_artifacts.py pull` 拉取预编译产物，"
-            "或运行 `python tools/native_artifacts.py build` 从 native/nav 本地编译。"
+            "请运行 `python packaging/native_artifacts.py pull` 拉取预编译产物，"
+            "或运行 `python packaging/native_artifacts.py build` 从 native/nav 本地编译。"
         )
     return _lib
 

@@ -378,8 +378,8 @@ def ensure_packaged_native(root: Path, stage_native_dir: Path) -> dict[str, Any]
             safe_replace_file(rel_fallback, nav_src)
         else:
             raise FileNotFoundError(
-                f"打包缺少必需动态库 {nav_src}；请先运行 `python tools/native_artifacts.py build` "
-                "或 `python tools/native_artifacts.py pull`"
+                f"打包缺少必需动态库 {nav_src}；请先运行 `python packaging/native_artifacts.py build` "
+                "或 `python packaging/native_artifacts.py pull`"
             )
     stage_native_dir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
@@ -512,7 +512,7 @@ def check_push(
 def _hook_script(branch: str) -> str:
     return "\n".join([
         "#!/bin/sh",
-        f"{PRE_PUSH_HOOK_MARKER} (managed by tools/native_artifacts.py install-hook)",
+        f"{PRE_PUSH_HOOK_MARKER} (managed by packaging/native_artifacts.py install-hook)",
         "# 仅在远端 native-bin 落后于当前 native/ 源码或本地分支时打印提醒，恒返回 0，不拦截 git push。",
         'REMOTE="${1:-origin}"',
         'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"',
@@ -523,8 +523,8 @@ def _hook_script(branch: str) -> str:
         'if [ ! -x "$PY" ]; then',
         '  PY="$(command -v python3 || command -v python || true)"',
         "fi",
-        'if [ -n "$PY" ] && [ -f "$ROOT/tools/native_artifacts.py" ]; then',
-        f'  "$PY" "$ROOT/tools/native_artifacts.py" check-push --branch "{branch}" --remote "$REMOTE" --stdin-refs || true',
+        'if [ -n "$PY" ] && [ -f "$ROOT/packaging/native_artifacts.py" ]; then',
+        f'  "$PY" "$ROOT/packaging/native_artifacts.py" check-push --branch "{branch}" --remote "$REMOTE" --stdin-refs || true',
         "fi",
         "exit 0",
         "",
@@ -615,7 +615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(
                 f"[native-bin 提醒] {'；'.join(res['warnings'])}。\n"
                 "  如需同步最新预编译产物，请执行：\n"
-                f"    .\\.venv\\Scripts\\python.exe tools/native_artifacts.py publish --push"
+                f"    .\\.venv\\Scripts\\python.exe packaging/native_artifacts.py publish --push"
                 f"{'' if args.branch == DEFAULT_BRANCH else f' --branch {args.branch}'}"
                 f"{'' if args.remote == DEFAULT_REMOTE else f' --remote {args.remote}'}\n"
             )

@@ -62,7 +62,7 @@ flowchart TB
 uv sync --frozen --no-install-project --no-dev --python 3.12
 # 准备必选的导航原生动态库（backend/_native/vrc_nav.dll，不进入 master 历史）：
 # 无 Rust 工具链时直接从单提交产物分支 native-bin 浅拉取并校验 SHA-256；有 Rust 时也可改为 build 本地编译
-.\.venv\Scripts\python.exe tools/native_artifacts.py pull
+.\.venv\Scripts\python.exe packaging/native_artifacts.py pull
 ```
 
 > 导航建图与路径规划热路径依赖 Rust 原生库 `vrc_nav.dll`（`master` 只保存源码，编译产物放在独立单提交孤儿分支 `native-bin` 上动态覆写，不累计二进制历史；详见 [原生内核与产物分发][backend]）。

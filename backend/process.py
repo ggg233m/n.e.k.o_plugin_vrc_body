@@ -69,8 +69,8 @@ def _warn_missing_nav_native(stream: Any = None) -> bool:
         print(
             f"[WARNING] 导航原生内核 {nav_native_module._LIB_NAME} 未就绪"
             f"（status={nav_native_module.STATUS}），启动 NavMesh 建图/导航将被拦截。\n"
-            "  无 Rust 环境请运行：.\\.venv\\Scripts\\python.exe tools/native_artifacts.py pull\n"
-            "  有 Rust 环境请运行：.\\.venv\\Scripts\\python.exe tools/native_artifacts.py build",
+            "  无 Rust 环境请运行：.\\.venv\\Scripts\\python.exe packaging/native_artifacts.py pull\n"
+            "  有 Rust 环境请运行：.\\.venv\\Scripts\\python.exe packaging/native_artifacts.py build",
             file=out,
             flush=True,
         )

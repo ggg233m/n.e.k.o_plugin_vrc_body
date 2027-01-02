@@ -10,6 +10,13 @@ from typing import Any, Callable
 import numpy as np
 
 
+def _safe_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
 def _load() -> tuple[ct.CDLL | None, str]:
     if os.getenv("VRC_ARDY_RUST", "1").strip().lower() in {"0", "false", "off"}:
         return None, "disabled"
@@ -22,7 +29,7 @@ def _load() -> tuple[ct.CDLL | None, str]:
     existing = [p for p in candidates if p.is_file()]
     if not existing:
         return None, "not_built"
-    path = existing[0] if len(existing) == 1 else max(existing, key=lambda p: p.stat().st_mtime_ns)
+    path = existing[0] if len(existing) == 1 else max(existing, key=_safe_mtime_ns)
     try:
         # CDLL 调用期间释放 GIL。符号名与缓冲区布局一起版本化，旧构建不可混用。
         lib = ct.CDLL(str(path))

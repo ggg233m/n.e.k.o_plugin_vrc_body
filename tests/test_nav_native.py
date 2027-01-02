@@ -73,6 +73,16 @@ def test_missing_native_kernel_raises_clear_error(monkeypatch):
     assert nav._threads == []
     assert any("native_artifacts.py" in err for err in res["errors"])
 
+    # 双候选路径仅 mock is_file=True 但实际无文件（stat 抛 FileNotFoundError）时不得崩
+    monkeypatch.setattr(nav_native.Path, "is_file", lambda self: True)
+    monkeypatch.setattr(
+        nav_native.Path, "stat",
+        lambda self, *a, **kw: (_ for _ in ()).throw(FileNotFoundError(str(self))),
+    )
+    monkeypatch.setattr(nav_native.ct, "CDLL", lambda _: object())
+    lib_inc, st_inc, _ = nav_native._load()
+    assert lib_inc is None and st_inc == "incompatible"
+
 
 @requires_rust
 def test_invalid_graph_and_unsupported_buffer_return_none():
@@ -359,7 +369,15 @@ def test_rust_ray_voxels_veto_scatter_and_bow_match_ref():
 
 
 def test_native_artifacts_orphan_branch_and_packaging(tmp_path: Path, monkeypatch):
-    from tools import native_artifacts as na
+    import importlib.util
+    import sys
+
+    na_path = Path(__file__).resolve().parents[1] / "packaging" / "native_artifacts.py"
+    spec = importlib.util.spec_from_file_location("_vrc_native_artifacts", na_path)
+    assert spec is not None and spec.loader is not None
+    na = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = na
+    spec.loader.exec_module(na)
 
     repo = tmp_path / "repo"
     repo.mkdir()

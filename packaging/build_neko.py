@@ -58,7 +58,6 @@ def stage_full_plugin(root: Path, stage: Path) -> None:
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_native", "*.old*"),
         )
     # 打包阶段直接刷新并打入最新 Rust 原生动态库（vrc_nav.dll / vrc_ardy.dll）。
-    sys.path.insert(0, str(root / "tools"))
     from native_artifacts import ensure_packaged_native
     ensure_packaged_native(root, stage / "backend" / "_native")
     for name in ("body.toml", "THIRD_PARTY_NOTICES.md", "INSTALL.md", "README.md"):

@@ -181,7 +181,7 @@ Bool、Int 和 Float 发送；`chatbox` 默认立即显示，使用 `--deferred`
 原有 VMC 待机行为。
 
 可选的 Rust 加速模块在 VRC Body 后端进程内处理动作响应和六点映射。可用
-`.\.venv\Scripts\python.exe tools/native_artifacts.py build`（或无 Rust 环境下 `pull`）统一构建/拉取到
+`.\.venv\Scripts\python.exe packaging/native_artifacts.py build`（或无 Rust 环境下 `pull`）统一构建/拉取到
 `backend/_native/vrc_ardy.dll`，也可单独运行 `cargo build --locked --release --manifest-path native/ardy/Cargo.toml`，
 下次启动后端时自动择新加载。已创建动作桥时可在 `GET /ardy/status` 查看 `rust_kernel`。没有构建产物时自动使用 Python，
 也可在启动前设置 `VRC_ARDY_RUST=0` 强制使用 Python。外部 ARDY 推理服务无需改动。
@@ -564,26 +564,26 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 - 每次 `publish` 都会用 Git 底层对象命令生成一个 0 父提交的新根提交并覆盖 `native-bin` 指针，
   历史深度恒为 `1`（旧 DLL 随 GC 回收，不占仓库历史空间），且 `publish` / `pull` 全程不切换当前工作区分支。
 
-产物构建、校验与无历史膨胀分发统一由 `tools/native_artifacts.py` 管理：
+产物构建、校验与无历史膨胀分发统一由 `packaging/native_artifacts.py` 管理：
 
 ```powershell
 # 有 Rust 工具链的机器：本地编译并写入 backend/_native/（同时打包可选 vrc_ardy.dll）
-.\.venv\Scripts\python.exe tools/native_artifacts.py build
+.\.venv\Scripts\python.exe packaging/native_artifacts.py build
 # 检查本地产物、manifest 与源码哈希是否一致
-.\.venv\Scripts\python.exe tools/native_artifacts.py status
+.\.venv\Scripts\python.exe packaging/native_artifacts.py status
 # 仅在修改 native/nav 或 native/ardy 后：刷新单提交孤儿分支 native-bin 并强推覆盖远端
-.\.venv\Scripts\python.exe tools/native_artifacts.py publish --push
+.\.venv\Scripts\python.exe packaging/native_artifacts.py publish --push
 # 无 Rust 的开发机：检出 master 后浅拉取（--depth=1）并校验 SHA-256 到 backend/_native/
-.\.venv\Scripts\python.exe tools/native_artifacts.py pull
+.\.venv\Scripts\python.exe packaging/native_artifacts.py pull
 # 可选：安装本地 pre-push 提醒钩子（远端 native-bin 落后时仅打印提醒，不拦截推送、不自动强推）
-.\.venv\Scripts\python.exe tools/native_artifacts.py install-hook
+.\.venv\Scripts\python.exe packaging/native_artifacts.py install-hook
 ```
 
 `packaging/build_neko.py` 打包 `.neko-plugin` 时会自动把 `backend/_native/` 下的编译产物与
 `manifest.json` 打进包内（最终用户安装插件后无需 Rust，也不需要拉取 `native-bin`），
 `packaging/verify_runtime.py` 会验收 `nav_native.STATUS == "ready"` 且原生内核可执行。
 在 `GET /worldmodel/navmesh` 中 `rust_dijkstra` 为 `ready` 表示库已就绪。
-`tools/native_artifacts.py` 在 Windows 下替换已被运行中进程锁定的 DLL 时会自动改名让位。
+`packaging/native_artifacts.py` 在 Windows 下替换已被运行中进程锁定的 DLL 时会自动改名让位。
 
 #### Agent 工具面与新增接口
 
