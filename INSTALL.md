@@ -13,7 +13,7 @@
 以下说明适用于 `*-windows-x64-py311-profile-safe.neko-plugin`。默认仍连接外部服务，沿用旧版托管方式时将插件的 `backend.mode` 设为 `managed`。
 
 在目标电脑的 N.E.K.O 插件管理面板选择「导入」，选择发行的 `.neko-plugin` 文件，确认安装，然后启动插件。
-不需要手动解压或运行 pip。包内带人物检测模型和第三方 Python 依赖，不包含 API 密钥、本机设置或世界记忆。
+不需要手动解压、运行 pip 或安装 Rust 工具链。包内带人物检测模型、原生导航动态库（`backend/_native/vrc_nav.dll`）和第三方 Python 依赖，不包含 API 密钥、本机设置或世界记忆。
 
 本次二进制依赖针对 **Windows 10/11 x64、CPython 3.11** 构建；目标 N.E.K.O 宿主须使用 Python 3.11 和兼容 SDK（见 plugin.toml）。其他 Python 版本需要重新构建 vendor，不能直接复用本包中的 .pyd。
 

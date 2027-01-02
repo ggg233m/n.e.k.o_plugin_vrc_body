@@ -60,8 +60,13 @@ flowchart TB
 
 ```powershell
 uv sync --frozen --no-install-project --no-dev --python 3.12
+# 准备必选的导航原生动态库（backend/_native/vrc_nav.dll，不进入 master 历史）：
+# 无 Rust 工具链时直接从单提交产物分支 native-bin 浅拉取并校验 SHA-256；有 Rust 时也可改为 build 本地编译
+.\.venv\Scripts\python.exe tools/native_artifacts.py pull
 ```
 
+> 导航建图与路径规划热路径依赖 Rust 原生库 `vrc_nav.dll`（`master` 只保存源码，编译产物放在独立单提交孤儿分支 `native-bin` 上动态覆写，不累计二进制历史；详见 [原生内核与产物分发][backend]）。
+>
 > `pyproject.toml` 不声明 `onnxruntime` 和 `openvino`，仅执行 `uv sync` 可启动服务与采集画面，但本地人物检测模型需要另配推理运行时（如 `onnxruntime` 或 OpenVINO）。双目深度默认优先使用 LAS2，缺少 `.venv_las`、GPU 或权重时自动回退 CPU SGBM。NVIDIA 显卡环境可直接运行 [setup_nvidia.ps1][nvidia-setup]，详见 [NVIDIA CUDA 移植][nvidia]。
 
 启动 SteamVR，确认头显跟踪正常。以 **VR 模式**启动 VRChat 并进入世界。需要全身动作时，先确认 SteamVR 已加载 AnyaDance 驱动。需要 OSC 控制时，在 VRChat 的操作菜单中启用 OSC。

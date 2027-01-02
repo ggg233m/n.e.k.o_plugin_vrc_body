@@ -119,7 +119,7 @@ cargo build --locked --release --manifest-path native/ardy/Cargo.toml
 .\.venv\Scripts\python.exe -m pytest -q tests/test_ardy_native.py
 ```
 
-模块由 VRC Body 后端在导入时加载。Windows 构建产物位于 `native/ardy/target/release/vrc_ardy.dll`，二进制不入库。更新时先退出已加载 DLL 的 VRC Body 进程，再构建并启动后端。保持外部 `motion-service` 运行即可。启动前设置 `$env:VRC_ARDY_RUST="0"` 可关闭加速，删除该环境变量后恢复自动检测。
+模块由 VRC Body 后端在导入时在 `backend/_native/vrc_ardy.dll`（可通过 `python tools/native_artifacts.py build|pull` 统一同步，来自单提交产物分支 `native-bin`）与 `native/ardy/target/release/vrc_ardy.dll` 之间自动择新加载，二进制不入 `master` 库。更新时使用 `tools/native_artifacts.py` 可自动改名让位；手动执行 `cargo build` 前需先退出已加载 DLL 的 VRC Body 进程。保持外部 `motion-service` 运行即可。启动前设置 `$env:VRC_ARDY_RUST="0"` 可关闭加速，删除该环境变量后恢复自动检测。
 
 - 桥内的 `/pcvr/step` 将 1 到 128 帧的 Core27 旋转矩阵直接解到连续的双精度数组。其他字段沿用原 JSON 解析器。旧格式、超长段和错误响应沿用完整 JSON 解析。独立 `ArdyHttpClient` 默认仍返回可序列化的列表。
 - 低头和抬脚检查使用骨骼链的垂直分量。完整骨架 FK 仍使用 NumPy。Rust 批量计算六点位置、设备旋转和头部矩阵。原生调用期间释放 GIL，数值异常或布局不兼容时回退到 Python 公式。

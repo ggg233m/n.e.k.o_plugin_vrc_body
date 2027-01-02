@@ -21,7 +21,9 @@ python packaging/sync_shell.py --dest build/neko_anyadance_body_shell --url http
 
 ## 兼容全量包
 
-`build.bat` 调用 `build_neko.py`。脚本在临时目录合并插件、后端、模型和依赖，生成兼容清单及 `DEPENDENCIES.json`。临时清单保留旧托管模式的 VMC 输出和语义回传默认值，独立服务的 `body.toml` 保持不变。
+`build.bat` 调用 `build_neko.py`。脚本在临时目录合并插件、后端、原生动态库（`backend/_native/vrc_nav.dll` 及可选 `vrc_ardy.dll`）、模型和依赖，生成兼容清单及 `DEPENDENCIES.json`。临时清单保留旧托管模式的 VMC 输出和语义回传默认值，独立服务的 `body.toml` 保持不变。
+
+打包前需确保原生动态库就位：若本机安装了 Rust 工具链，`build_neko.py` 会自动调用 `tools/native_artifacts.py` 按源码哈希增量编译并写入 `backend/_native/`；无 Rust 工具链的打包机请先执行 `python tools/native_artifacts.py pull` 从单提交孤儿分支 `native-bin` 拉取预编译产物。
 
 使用 Windows x64、Python 3.11 和可导入 N.E.K.O SDK 的宿主开发环境。
 先将 `uv.lock` 中的依赖同步到本项目 `vendor/`（不要安装到共享宿主环境）：
@@ -51,5 +53,5 @@ uv pip install --python <Python3.11路径> --target vendor --require-hashes --on
 > **`verify_runtime.py` 必须在本次构建之后、下次构建之前运行**，
 > 否则 `installed_plugin` 指向的路径已经不存在。
 
-`-I -S` 禁用用户目录和系统 site-packages；脚本随后只追加 `--host-site-packages` 指定的宿主目录。验证要求 numpy/PIL/cv2/dxcam/websocket/winrt 来自包内 `vendor/`，而 `onnxruntime` 必须来自宿主且不能出现在 vendor 中（两份 DLL 同时加载会冲突）。
+`-I -S` 禁用用户目录和系统 site-packages；脚本随后只追加 `--host-site-packages` 指定的宿主目录。验证要求 numpy/PIL/cv2/dxcam/websocket/winrt 来自包内 `vendor/`、`backend.nav_native` 从包内 `backend/_native/` 正常加载并可执行，而 `onnxruntime` 必须来自宿主且不能出现在 vendor 中（两份 DLL 同时加载会冲突）。
 该验证不启动屏幕捕获，不输出设备控制指令；完成后停止测试后端。

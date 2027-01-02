@@ -180,9 +180,10 @@ Bool、Int 和 Float 发送；`chatbox` 默认立即显示，使用 `--deferred`
 没有新帧、超时或未启用时回退 VMC**；切换按 `crossfade_ms` 做融合。默认 `enabled=false`，不改变
 原有 VMC 待机行为。
 
-可选的 Rust 加速模块在 VRC Body 后端进程内处理动作响应和六点映射。在仓库根目录运行
-`cargo build --locked --release --manifest-path native/ardy/Cargo.toml`，下次启动后端时自动加载。
-已创建动作桥时可在 `GET /ardy/status` 查看 `rust_kernel`。没有构建产物时自动使用 Python，
+可选的 Rust 加速模块在 VRC Body 后端进程内处理动作响应和六点映射。可用
+`.\.venv\Scripts\python.exe tools/native_artifacts.py build`（或无 Rust 环境下 `pull`）统一构建/拉取到
+`backend/_native/vrc_ardy.dll`，也可单独运行 `cargo build --locked --release --manifest-path native/ardy/Cargo.toml`，
+下次启动后端时自动择新加载。已创建动作桥时可在 `GET /ardy/status` 查看 `rust_kernel`。没有构建产物时自动使用 Python，
 也可在启动前设置 `VRC_ARDY_RUST=0` 强制使用 Python。外部 ARDY 推理服务无需改动。
 
 ```toml
@@ -556,6 +557,13 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 `backend/_native/`（发行包内置 / 预编译同步目录，已被 `.gitignore` 忽略，不进入主分支历史）与
 `native/nav/target/release/` 之间自动加载较新的库文件；缺失或 ABI 不兼容时调用即抛出明确指引异常。
 
+**`master` 与 `native-bin` 分支关系**：
+- `master` 只保存源码，永远不含 `.dll`；
+- `native-bin` 是与 `master` 无共同祖先的**单提交孤儿分支（orphan branch）**，只放按平台分目录的最新编译产物
+  （如 `windows-x64/vrc_nav.dll`、`vrc_ardy.dll`、`manifest.json`，其中 `manifest.json` 记录产物 `sha256` 与对应源码哈希 `source_sha256`）；
+- 每次 `publish` 都会用 Git 底层对象命令生成一个 0 父提交的新根提交并覆盖 `native-bin` 指针，
+  历史深度恒为 `1`（旧 DLL 随 GC 回收，不占仓库历史空间），且 `publish` / `pull` 全程不切换当前工作区分支。
+
 产物构建、校验与无历史膨胀分发统一由 `tools/native_artifacts.py` 管理：
 
 ```powershell
@@ -563,15 +571,16 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 .\.venv\Scripts\python.exe tools/native_artifacts.py build
 # 检查本地产物、manifest 与源码哈希是否一致
 .\.venv\Scripts\python.exe tools/native_artifacts.py status
-# 刷新单提交孤儿分支 native-bin（0 父提交，动态覆写不累计二进制历史）并可选推送
+# 仅在修改 native/nav 或 native/ardy 后：刷新单提交孤儿分支 native-bin 并强推覆盖远端
 .\.venv\Scripts\python.exe tools/native_artifacts.py publish --push
-# 无 Rust 的开发机：从 native-bin 拉取并校验 SHA-256 到 backend/_native/
+# 无 Rust 的开发机：检出 master 后浅拉取（--depth=1）并校验 SHA-256 到 backend/_native/
 .\.venv\Scripts\python.exe tools/native_artifacts.py pull
 ```
 
 `packaging/build_neko.py` 打包 `.neko-plugin` 时会自动把 `backend/_native/` 下的编译产物与
-`manifest.json` 打进包内，`packaging/verify_runtime.py` 会验收 `nav_native.STATUS == "ready"`
-且原生内核可执行。在 `GET /worldmodel/navmesh` 中 `rust_dijkstra` 为 `ready` 表示库已就绪。
+`manifest.json` 打进包内（最终用户安装插件后无需 Rust，也不需要拉取 `native-bin`），
+`packaging/verify_runtime.py` 会验收 `nav_native.STATUS == "ready"` 且原生内核可执行。
+在 `GET /worldmodel/navmesh` 中 `rust_dijkstra` 为 `ready` 表示库已就绪。
 `tools/native_artifacts.py` 在 Windows 下替换已被运行中进程锁定的 DLL 时会自动改名让位。
 
 #### Agent 工具面与新增接口
