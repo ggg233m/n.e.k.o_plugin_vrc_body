@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "platform": "windows-x64",
+  "artifacts": {
+    "nav": {
+      "crate": "nav",
+      "file": "vrc_nav.dll",
+      "platform": "windows-x64",
+      "bytes": 194560,
+      "sha256": "162b9d186c8d576864ad71d43863c9bb565c90e1898aece62419211428e2c37b",
+      "source_sha256": "337f8d4e7e0f4e2e33ec54e351a182eb1a46bb2b62149c908338b07a6cc91ea9",
+      "required": true
+    },
+    "ardy": {
+      "crate": "ardy",
+      "file": "vrc_ardy.dll",
+      "platform": "windows-x64",
+      "bytes": 266752,
+      "sha256": "d4c7e8b8b51ae1a0883fc9c9106ad736ce38d7ee862e696c25754d5a97fb67fe",
+      "source_sha256": "1f14b7e8315f5a3e2bf664230f297640c9a86f76a093443c81171dfbab5394e4",
+      "required": false
+    }
+  }
+}
