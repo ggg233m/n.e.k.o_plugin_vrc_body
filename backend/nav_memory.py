@@ -276,13 +276,13 @@ class SessionWriter:
         self._put(("poses", table))
 
     def close(self, table: dict[str, np.ndarray] | None, status: str = "complete",
-              timeout_s: float = 5.0) -> dict[str, Any]:
+              timeout_s: float = 5.0, *, grid: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             do_close = not self._closed
             if do_close:
                 self._closed = True
         if do_close:
-            self._q.put(("close", table, status))     # 阻塞放入：收尾那一条不能丢
+            self._q.put(("close", table, status, grid))     # 阻塞放入：收尾那一条不能丢
         self._thread.join(timeout=timeout_s)
         return self.status()
 
@@ -305,9 +305,14 @@ class SessionWriter:
                 elif item[0] == "poses":
                     self._write_poses(item[1])
                 else:
-                    _, table, status = item
+                    _, table, status, grid = item
                     if table is not None:
                         self._write_poses(table)
+                    if grid is not None:
+                        with self._lock:
+                            enough_kf = self._meta["keyframes"] >= self.cfg.min_session_keyframes
+                        if enough_kf:
+                            self._write_grid(grid)
                     self._finish(status)
                     return
             except Exception as exc:  # noqa: BLE001 - 记忆坏了不能拖垮导航
@@ -389,6 +394,39 @@ class SessionWriter:
             self._meta["keyframes"] = int(len(ids))
             self._meta["poses_written_wall"] = time.time()
         self._save_meta()
+
+    def _write_grid(self, grid: dict[str, Any]) -> None:
+        """会话末原子落盘纯 live 2D 三态栅格（``grid.npz``，Y-up 0/1/2，约 5–20 KB）供跨会话先验自动融合。"""
+        import io
+        try:
+            lab = np.asarray(grid["labels"], np.uint8)
+            origin = np.asarray(grid["origin_xy"], np.float64).reshape(2)
+            res = float(grid["res_m"])
+            ws = float(grid["world_scale"])
+        except (KeyError, TypeError, ValueError):
+            return
+        if lab.ndim != 2 or lab.size == 0 or not np.isfinite(origin).all() or not (res > 0.0) or not (ws > 0.0):
+            return
+        if int((lab != 0).sum()) == 0:
+            return
+        buf = io.BytesIO()
+        np.savez_compressed(
+            buf,
+            labels=lab,
+            origin_xy=origin,
+            res_m=np.float64(res),
+            world_scale=np.float64(ws),
+            schema=np.int32(1),
+        )
+        path = self.dir / "grid.npz"
+        old = path.stat().st_size if path.exists() else 0
+        _write_atomic(path, buf.getvalue())
+        self._add_bytes(buf.tell() - old)
+        with self._lock:
+            self._meta["grid_cells"] = {
+                "free": int((lab == 1).sum()),
+                "occ": int((lab == 2).sum()),
+            }
 
     def _finish(self, status: str) -> None:
         with self._lock:
@@ -476,7 +514,8 @@ class NavMemoryStore:
             self._active, self._active_world = writer, wdir
             return writer, None
 
-    def end(self, table: dict[str, np.ndarray] | None, status: str = "complete") -> dict[str, Any] | None:
+    def end(self, table: dict[str, np.ndarray] | None, status: str = "complete",
+            *, grid: dict[str, Any] | None = None) -> dict[str, Any] | None:
         with self._lock:
             writer = self._active
             if writer is None or self._ending:
@@ -485,7 +524,13 @@ class NavMemoryStore:
             # 防止 HTTP 线程或并发 begin/prune 在收尾期间删改正在落盘的会话。
             self._ending = True
         try:
-            result = writer.close(table, status)
+            if grid is None:
+                result = writer.close(table, status)
+            else:
+                try:
+                    result = writer.close(table, status, grid=grid)
+                except TypeError:
+                    result = writer.close(table, status)
         finally:
             with self._lock:
                 if self._active is writer:

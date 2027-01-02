@@ -964,5 +964,218 @@ class TestPriorTiles(unittest.TestCase):
         self.assertEqual(st["tiles"], {})
 
 
+class TestAutoSessionGridAndTreePrior(unittest.TestCase):
+    """会话末纯 live grid.npz 落盘与世界树自动滚动先验融合。"""
+
+    def test_extract_session_grid_roundtrip_orientation_and_crop(self) -> None:
+        from neko_anyadance_body.backend.nav_prior import extract_session_grid
+
+        ng = make_grid(shape=(20, 30), origin=(-2.0, -1.0), res=0.1)
+        # 在 Y-down 的 NavGrid 放两处非对称观测：(r=3, c=5)=FREE, (r=16, c=24)=OCC
+        ng.grid[3, 5] = FREE
+        ng.grid[16, 24] = OCC
+        snap = extract_session_grid(ng)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        # 裁掉外圈 UNK 后的尺寸应精确覆盖 [3..16]×[5..24]
+        self.assertEqual(snap["labels"].shape, (14, 20))
+        # 用 PriorMap 投影回原 NavGrid 必须逐格落回 (3, 5)=FREE 与 (16, 24)=OCC
+        pm = PriorMap(labels=snap["labels"], origin_xy=snap["origin_xy"], res_m=snap["res_m"],
+                      world_scale=snap["world_scale"], base_sid="S0", meta={}, path=Path("mem://rt"))
+        ovl = project_prior(pm, np.eye(2), np.zeros(2))
+        ng2 = make_grid(shape=(20, 30), origin=(-2.0, -1.0), res=0.1)
+        info = ovl.apply_into(ng2)
+        self.assertEqual((info["applied_free"], info["applied_occ"]), (1, 1))
+        self.assertEqual(int(ng2.grid[3, 5]), FREE)
+        self.assertEqual(int(ng2.grid[16, 24]), OCC)
+        self.assertEqual(int((ng2.grid != UNK).sum()), 2)
+
+    def test_memory_store_persists_grid_npz_and_skips_short_session(self) -> None:
+        from neko_anyadance_body.backend.nav_memory import MemoryConfig, NavMemoryStore
+        from neko_anyadance_body.backend.nav_prior import extract_session_grid
+
+        with tempfile.TemporaryDirectory() as td:
+            store = NavMemoryStore(Path(td), MemoryConfig(min_session_keyframes=2))
+            ng = make_grid(shape=(10, 10), origin=(0.0, 0.0), res=0.1)
+            ng.grid[2:5, 2:5] = FREE
+            ng.grid[6, 6] = OCC
+            snap = extract_session_grid(ng)
+
+            w, err = store.begin({"world_key": "wrld_g"}, {"world_scale": 0.755})
+            self.assertIsNone(err)
+            assert w is not None
+            sdir = w.dir
+            tab = {
+                "ids": np.array([0, 1, 2], np.int32),
+                "T_map": np.stack([np.eye(4, dtype=np.float32)] * 3),
+                "T_dr": np.stack([np.eye(4, dtype=np.float32)] * 3),
+                "dist_m": np.array([0.0, 1.0, 2.0], np.float32),
+                "t_s": np.array([0.0, 1.0, 2.0], np.float32),
+            }
+            st = store.end(tab, "complete", grid=snap)
+            self.assertIsNotNone(st)
+            gp = sdir / "grid.npz"
+            self.assertTrue(gp.is_file())
+            meta_j = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta_j["grid_cells"], {"free": 9, "occ": 1})
+            with np.load(gp) as z:
+                np.testing.assert_array_equal(z["labels"], snap["labels"])
+                np.testing.assert_allclose(z["origin_xy"], snap["origin_xy"])
+
+            # 过短会话被丢弃，不残留 grid.npz
+            w2, _ = store.begin({"world_key": "wrld_g"}, {"world_scale": 0.755})
+            assert w2 is not None
+            sdir2 = w2.dir
+            tab1 = {k: v[:1] for k, v in tab.items()}
+            st2 = store.end(tab1, "complete", grid=snap)
+            self.assertEqual(st2["status"], "discarded")
+            self.assertFalse(sdir2.exists())
+
+    def test_rebuild_prior_from_tree_fuses_rotated_aligned_sessions_and_votes(self) -> None:
+        from neko_anyadance_body.backend.nav_memory import _write_json, _write_npz_atomic
+        from neko_anyadance_body.backend.nav_prior import rebuild_prior_from_tree
+        from neko_anyadance_body.backend.nav_xsession import XSessionConfig, align_world_tree
+
+        with tempfile.TemporaryDirectory() as td:
+            wdir = Path(td) / "wrld_auto"
+            n = 30
+            res = 0.1
+            ws = 0.755
+            # 3 个会话：A（根）、B（相对 A 旋转 37°+平移）、C（相对 B 旋转 -18°+平移，2 跳入 A）
+            R_ba, t_ba = yaw(37.0), np.array([1.2, -0.8, 0.0])
+            R_cb, t_cb = yaw(-18.0), np.array([-0.6, 0.9, 0.0])
+            p_a = np.column_stack([0.5 * np.arange(n), np.zeros(n), np.zeros(n)])
+            p_b = (p_a - t_ba) @ R_ba
+            p_c = (p_b - t_cb) @ R_cb
+            R_a = np.eye(3)
+            R_b = R_ba.T
+            R_c = R_cb.T @ R_ba.T
+
+            def _t4(R, p):
+                T = np.eye(4, dtype=np.float64)
+                T[:3, :3] = R
+                T[:3, 3] = p
+                return T
+
+            def _write_sess(sid: str, p: np.ndarray, R: np.ndarray) -> None:
+                sdir = wdir / "sessions" / sid
+                (sdir / "kf").mkdir(parents=True, exist_ok=True)
+                for r in range(n):
+                    _write_npz_atomic(
+                        sdir / "kf" / f"{r:06d}.npz",
+                        xyz=np.zeros((4, 3), np.float16),
+                        des3d=np.ones((4, 32), np.uint8),
+                    )
+                _write_npz_atomic(
+                    sdir / "poses.npz",
+                    ids=np.arange(n, dtype=np.int32),
+                    T_map=np.stack([_t4(R, p[r]) for r in range(n)]).astype(np.float32),
+                    T_dr=np.stack([_t4(R, p[r]) for r in range(n)]).astype(np.float32),
+                    dist_m=(0.5 * np.arange(n)).astype(np.float32),
+                    t_s=np.arange(n, dtype=np.float32),
+                    has_feat=np.ones(n, dtype=bool),
+                )
+                _write_json(sdir / "session.json", {
+                    "schema": 1, "status": "complete", "session_id": sid,
+                    "keyframes": n, "features": n, "world_scale": ws,
+                })
+
+            for sid, p, R in (("A", p_a, R_a), ("B", p_b, R_b), ("C", p_c, R_c)):
+                _write_sess(sid, p, R)
+
+            cons = (
+                [{"new_sid": "B", "new_kf": r, "old_sid": "A", "old_kf": r, "inliers": 100,
+                  "R_ab": np.eye(3).tolist(), "t_ab": [0.0, 0.0, 0.0]} for r in range(n)]
+                + [{"new_sid": "C", "new_kf": r, "old_sid": "B", "old_kf": r, "inliers": 100,
+                    "R_ab": np.eye(3).tolist(), "t_ab": [0.0, 0.0, 0.0]} for r in range(n)]
+            )
+            (wdir / "xsession").mkdir(parents=True, exist_ok=True)
+            (wdir / "xsession" / "constraints.jsonl").write_text(
+                "\n".join(json.dumps(c) for c in cons) + "\n", encoding="utf-8",
+            )
+            cfg = XSessionConfig(min_session_kf=2, align_tail_m=8.0, align_holdout_frac=0.5)
+            tree = align_world_tree(wdir, cfg, root="A", write=True, world_scale=ws)
+            self.assertTrue(tree["ok"] and tree["aligned"] == 2, tree)
+
+            # 1) 尚无任何 session grid.npz：安全返回 no_session_grids，不写 prior
+            r0 = rebuild_prior_from_tree(wdir, tree, world_scale=ws)
+            self.assertTrue(r0["ok"] and not r0["updated"])
+            self.assertEqual(r0["reason"], "no_session_grids")
+            self.assertFalse((wdir / "prior" / "prior.npz").exists())
+
+            # 2) 为 A/B/C 生成各自坐标系下的 grid.npz：
+            #    世界系 A 中：走廊 x∈[1, 10], y∈[-1, 1] 全 FREE；
+            #    真实墙体 x∈[1, 10], y∈[1.2, 1.6] 三场均 OCC；
+            #    单次噪点 x∈[4.0, 4.5], y∈[-0.3, 0.3] 仅 C 报 OCC，A/B 均报 FREE ⇒ 应被投票清洗为 FREE；
+            #    1v1 冲突 x∈[11.0, 11.4], y∈[-0.2, 0.2] 仅 A=FREE, B=OCC, C=UNK ⇒ 诚实标 UNK。
+            def _make_grid_for(sid: str, R_w2s: np.ndarray, t_s_from_w: Callable[[np.ndarray], np.ndarray],
+                               *, ghost: bool = False, conflict: int = L_UNK) -> None:
+                # 覆盖足够大的采样网格
+                ox_s, oy_s = -18.0, -18.0
+                H_s, W_s = 360, 360
+                xs_c = ox_s + (np.arange(W_s) + 0.5) * res
+                ys_r = oy_s + (np.arange(H_s) + 0.5) * res
+                gx, gy = np.meshgrid(xs_c, ys_r)
+                pts_s = np.column_stack([gx.ravel(), gy.ravel()])
+                # 会话系 → 世界系 A
+                pts_w = t_s_from_w(pts_s)
+                wx, wy = pts_w[:, 0], pts_w[:, 1]
+                lab = np.zeros(pts_w.shape[0], dtype=np.uint8)
+                free_box = (wx >= 1.0) & (wx <= 10.0) & (wy >= -1.0) & (wy <= 1.0)
+                wall_box = (wx >= 1.0) & (wx <= 10.0) & (wy >= 1.2) & (wy <= 1.6)
+                ghost_box = (wx >= 4.0) & (wx <= 4.5) & (wy >= -0.3) & (wy <= 0.3)
+                conf_box = (wx >= 11.0) & (wx <= 11.4) & (wy >= -0.2) & (wy <= 0.2)
+                lab[free_box] = L_FREE
+                lab[wall_box] = L_OCC
+                if ghost:
+                    lab[ghost_box] = L_OCC
+                if conflict != L_UNK:
+                    lab[conf_box] = conflict
+                lab2 = lab.reshape(H_s, W_s)
+                nz_r, nz_c = np.nonzero(lab2 != L_UNK)
+                r0_, r1_ = int(nz_r.min()), int(nz_r.max()) + 1
+                c0_, c1_ = int(nz_c.min()), int(nz_c.max()) + 1
+                _write_npz_atomic(
+                    wdir / "sessions" / sid / "grid.npz",
+                    labels=np.ascontiguousarray(lab2[r0_:r1_, c0_:c1_]),
+                    origin_xy=np.array([ox_s + c0_ * res, oy_s + r0_ * res], np.float64),
+                    res_m=np.float64(res), world_scale=np.float64(ws), schema=np.int32(1),
+                )
+
+            R_ca = R_ba @ R_cb
+            t_ca = R_ba @ t_cb + t_ba
+            _make_grid_for("A", np.eye(2), lambda ps: ps, ghost=False, conflict=L_FREE)
+            _make_grid_for("B", R_ba[:2, :2].T, lambda ps: ps @ R_ba[:2, :2].T + t_ba[:2],
+                           ghost=False, conflict=L_OCC)
+            _make_grid_for("C", R_ca[:2, :2].T, lambda ps: ps @ R_ca[:2, :2].T + t_ca[:2],
+                           ghost=True, conflict=L_UNK)
+
+            r1 = rebuild_prior_from_tree(wdir, tree, world_scale=ws)
+            self.assertTrue(r1["ok"] and r1["updated"], r1)
+            self.assertEqual(r1["base_sid"], "A")
+            self.assertEqual(r1["sessions"], 3)
+
+            pm, err = load_prior(wdir)
+            self.assertIsNotNone(pm, err)
+            assert pm is not None
+            self.assertEqual(pm.base_sid, "A")
+
+            def _at(wx: float, wy: float) -> int:
+                col = int(math.floor((wx - pm.origin_xy[0]) / pm.res_m))
+                row = int(math.floor((wy - pm.origin_xy[1]) / pm.res_m))
+                return int(pm.labels[row, col])
+
+            # 走廊核心为 FREE、真实墙为 OCC、单次噪点被清洗为 FREE、1v1 冲突为 UNK
+            self.assertEqual(_at(2.5, 0.0), L_FREE)
+            self.assertEqual(_at(5.0, 1.4), L_OCC)
+            self.assertEqual(_at(4.25, 0.0), L_FREE)
+            self.assertEqual(_at(11.2, 0.0), L_UNK)
+
+            # 3) 二次调用幂等跳过（source_sig 未变）
+            r2 = rebuild_prior_from_tree(wdir, tree, world_scale=ws)
+            self.assertTrue(r2["ok"] and not r2["updated"])
+            self.assertEqual(r2["reason"], "up_to_date")
+
+
 if __name__ == "__main__":
     unittest.main()

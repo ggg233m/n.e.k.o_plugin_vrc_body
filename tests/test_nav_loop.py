@@ -1176,5 +1176,49 @@ class Lx12CoverageAndStatusTest(unittest.TestCase):
         self.assertEqual(lc_drop.status()["path_since_last_loop_m"], 0.0)
 
 
+    def test_break_segment_preserve_offset_avoids_stationary_ghost_jump(self) -> None:
+        """原地 yaw_jump 断段（preserve_offset=True）沿用已累积回环偏移，防止凭空跳回旧 DR 坐标；
+        但与重生/传送断段（preserve_offset=False）叠加时以 False 优先。"""
+        from neko_anyadance_body.backend.nav_loop import _Loop
+
+        lc = LoopCloser(LoopConfig(world_scale=S, bow_candidates=0))
+        lc.add_keyframe(0, pose(0.0, 0.0), 0.0, None)
+        lc.add_keyframe(1, pose(1.0, 0.0), 1.0 * S, None)
+        # 模拟段 0 经回环后累积了 [+1.5, -0.8] 偏移（真位置 [2.5, -0.8]，原始 DR [1.0, 0.0]）
+        lc._x[1] = np.array([2.5, -0.8])
+
+        # 1) 纯原地 yaw_jump：断段但 preserve_offset=True ⇒ 新段锚定在 [2.5, -0.8] 而非原始 [1.0, 0.0]
+        lc.break_segment(preserve_offset=True)
+        lc.add_keyframe(2, pose(1.0, 0.0), 1.0 * S, None)
+        lc.add_keyframe(3, pose(1.5, 0.2), 1.5 * S, None)
+        self.assertEqual(lc.status()["segments"], 2)
+        np.testing.assert_allclose(lc._x[2], [2.5, -0.8], atol=1e-12)
+        np.testing.assert_allclose(lc._x[3], [3.0, -0.6], atol=1e-12)
+
+        # 多分量 optimize() 保持段 1 在继承锚点，不跳回原始 DR [1.0, 0.0]
+        self.assertIsNot(lc.optimize(), False)
+        np.testing.assert_allclose(lc._x[2], [2.5, -0.8], atol=1e-12)
+        np.testing.assert_allclose(lc._x[3], [3.0, -0.6], atol=1e-12)
+
+        # 新回环桥接段 0 与段 1 后，段 1 仍可自由吸附到回环观测，不扯动段 0
+        lc.loops.append(_Loop(0, 2, np.array([2.2, -0.5]), 0.05, {"inliers": 80}))
+        self.assertIsNot(lc.optimize(), False)
+        np.testing.assert_allclose(lc._x[0], [0.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(lc._x[2], [2.2, -0.5], atol=1e-9)
+        np.testing.assert_allclose(lc._x[3], [2.7, -0.3], atol=1e-9)
+
+        # 2) 先 preserve_offset=True 再 False（如快转后紧跟重生）⇒ 必须以 False 重置到新 DR 坐标
+        lc.break_segment(preserve_offset=True)
+        lc.break_segment(preserve_offset=False)
+        lc.add_keyframe(4, pose(50.0, 20.0), 2.0 * S, None)
+        np.testing.assert_allclose(lc._x[4], [50.0, 20.0], atol=1e-12)
+
+        # 3) 先 False 再 True ⇒ 同样不得被 True 覆盖
+        lc.break_segment(preserve_offset=False)
+        lc.break_segment(preserve_offset=True)
+        lc.add_keyframe(5, pose(80.0, -10.0), 2.5 * S, None)
+        np.testing.assert_allclose(lc._x[5], [80.0, -10.0], atol=1e-12)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -89,7 +89,7 @@ from .nav_stereo_safety import (
     StereoFingerprint as _StereoFingerprint, gray_pair as _gray_pair,
     stereo_frame_fingerprint, stereo_lr_consistent,
 )
-from .nav_prior import PriorConfig, PriorConsumer
+from .nav_prior import PriorConfig, PriorConsumer, extract_session_grid, rebuild_prior_from_tree
 # 保留原有图层和图例导入入口，供 UI 契约测试和离线工具使用。
 from .nav_visualization import (
     GridAnnotations, encode_grid_view, render_grid_layer,
@@ -883,7 +883,9 @@ class OnlineNavigator:
         self._yaw_jumps: list[dict[str, Any]] = []
         # 每会话单调递增的 HMD yaw_jump 因果序号：随关键帧在采集拍捕获，供建图线程在
         # loops.add_keyframe 前幂等/抗 StereoBusy 地调用 break_segment()（仅建图线程写 _last_applied_jump_seq）。
+        # _respawn_break_seq 记录最近一次由重生/传送引发的序号，用于区分"重生重置"与"原地快转保偏移"。
         self._yaw_jump_seq = 0
+        self._respawn_break_seq = 0
         self._last_applied_jump_seq = 0
         self._moving = False
         self._last_sent_forward = False
@@ -2278,10 +2280,20 @@ class OnlineNavigator:
             self._fail_align("xsession_tree", exc, gen)
             return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:200]}
         comps = out.get("components") or []
+        prior_out: dict[str, Any] | None = None
+        if out.get("ok"):
+            try:
+                prior_out = rebuild_prior_from_tree(
+                    world_dir, out, world_scale=float(cfg_xs.loop.world_scale),
+                )
+            except Exception as exc:                  # noqa: BLE001 - 先验滚动融合失败不影响并树结果
+                self._fail_align("xsession_prior", exc, gen)
+                prior_out = {"ok": False, "updated": False,
+                             "reason": f"{type(exc).__name__}: {exc}"[:200]}
         return {"ok": bool(out.get("ok")), "reason": out.get("reason"),
                 "aligned": out.get("aligned"), "skipped": out.get("skipped"),
                 "refused": out.get("refused"), "components": len(comps),
-                "report": out.get("report")}
+                "report": out.get("report"), "prior": prior_out}
 
     # ---- 持久记忆 ----
     def _begin_memory(self) -> None:
@@ -2342,9 +2354,20 @@ class OnlineNavigator:
         if self._loop_status is not None:
             extra["loops"] = self._loop_status.get("loops")
         mem.annotate(**extra)
+        grid_snap: dict[str, Any] | None = None
+        try:
+            if self.mapper is not None and len(self.mapper) > 0:
+                grid_snap = extract_session_grid(self.mapper.rasterize(None))
+        except Exception as exc:  # noqa: BLE001 - 栅格快照失败不阻断位姿落盘
+            self._fail("memory_grid", exc)
         try:
             # 线程都已 join，loops 不会再变。
-            self.memory.end(self._mem_table(), "complete_with_errors" if self._errors else "complete")
+            table = self._mem_table()
+            st = "complete_with_errors" if self._errors else "complete"
+            try:
+                self.memory.end(table, st, grid=grid_snap)
+            except TypeError:
+                self.memory.end(table, st)
             self._mem_reason = "ended"
         except Exception as exc:  # noqa: BLE001
             self._fail("memory_end", exc)
@@ -3489,6 +3512,7 @@ class OnlineNavigator:
                     self._fall_hazards_count = hz_cnt
                     self._respawn_count += 1
                     self._yaw_jump_seq += 1
+                    self._respawn_break_seq = self._yaw_jump_seq
                     can_reloc = bool(self.loops is not None and has_map)
                     self._respawn_reloc_pending = can_reloc
                     self._respawn_reloc_failed = not can_reloc
@@ -4105,7 +4129,13 @@ class OnlineNavigator:
             if jumped:
                 break_fn = getattr(self.loops, "break_segment", None)
                 if callable(break_fn):
-                    break_fn()
+                    # 纯 HMD 原地 yaw_jump 未夹带重生时沿用已累积回环偏移，避免原地快转后瞬移回旧 DR 坐标。
+                    respawn_seq = int(getattr(self, "_respawn_break_seq", 0))
+                    preserve = not (self._last_applied_jump_seq < respawn_seq <= kf_jump_seq)
+                    try:
+                        break_fn(preserve_offset=preserve)
+                    except TypeError:
+                        break_fn()
                 self._last_applied_jump_seq = kf_jump_seq
             found = self.loops.add_keyframe(k, T, dist, loop_feat)
             _tkf_l1 = time.perf_counter()

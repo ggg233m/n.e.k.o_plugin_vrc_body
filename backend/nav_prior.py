@@ -50,7 +50,8 @@ except ImportError:                                          # pragma: no cover 
     from nav_xsession import _same_scale, estimate_gauge     # type: ignore[no-redef]
 
 __all__ = ["PriorConfig", "PriorMap", "PriorOverlay", "PriorConsumer",
-           "write_prior", "load_prior", "prior_meta", "project_prior", "PRIOR_DIR"]
+           "write_prior", "load_prior", "prior_meta", "project_prior",
+           "extract_session_grid", "rebuild_prior_from_tree", "PRIOR_DIR"]
 
 PRIOR_DIR = "prior"
 PRIOR_NPZ = "prior.npz"
@@ -835,3 +836,344 @@ class PriorConsumer:
         看到半个对象。视图只用于画图，**不许**拿它去改栅格（那是建图线程的 apply_into）。
         """
         return self._overlay, self.status()
+
+
+def extract_session_grid(ng: NavGrid | None) -> dict[str, Any] | None:
+    """将纯 live ``NavGrid``（Y-down，``FREE/OCC/UNK``）转为紧凑的 Y-up ``0/1/2`` 字典（供 ``grid.npz`` 落盘）。
+
+    仅在未叠加 ``PriorOverlay`` 与临时块/危险区的纯 live 栅格上调用，避免历史先验被反复自举回写。
+    """
+    if ng is None:
+        return None
+    raw = np.asarray(ng.grid, np.uint8)
+    if raw.ndim != 2 or raw.size == 0:
+        return None
+    res = float(ng.meta.resolution_m)
+    ws = float(ng.meta.world_scale)
+    ox0, oy0 = float(ng.meta.origin_xy_m[0]), float(ng.meta.origin_xy_m[1])
+    if not (math.isfinite(res) and res > 0.0 and math.isfinite(ws) and ws > 0.0
+            and math.isfinite(ox0) and math.isfinite(oy0)):
+        return None
+    # NavGrid 第 0 行在顶（y 最大），PriorMap 第 0 行在底（y 最小）⇒ flipud 严格对齐格心公式。
+    raw_up = np.flipud(raw)
+    labels = np.zeros(raw_up.shape, dtype=np.uint8)
+    labels[raw_up == FREE] = L_FREE
+    labels[raw_up == OCC] = L_OCC
+    nz_r, nz_c = np.nonzero(labels != L_UNK)
+    if nz_r.size == 0:
+        return None
+    r0, r1 = int(nz_r.min()), int(nz_r.max()) + 1
+    c0, c1 = int(nz_c.min()), int(nz_c.max()) + 1
+    cropped = np.ascontiguousarray(labels[r0:r1, c0:c1])
+    origin = np.array([ox0 + c0 * res, oy0 + r0 * res], dtype=np.float64)
+    return {"labels": cropped, "origin_xy": origin, "res_m": res, "world_scale": ws}
+
+
+def _load_session_grid(session_dir: Path) -> dict[str, Any] | None:
+    p = session_dir / "grid.npz"
+    if not p.is_file():
+        return None
+    try:
+        st = p.stat()
+        with np.load(p) as z:
+            labels = np.asarray(z["labels"], np.uint8)
+            origin = np.asarray(z["origin_xy"], np.float64).reshape(2)
+            res = float(z["res_m"])
+            ws = float(z["world_scale"])
+    except (*_NPZ_LOAD_ERRORS, KeyError, TypeError, ValueError):
+        return None
+    if labels.ndim != 2 or labels.size == 0:
+        return None
+    if not (math.isfinite(res) and res > 0.0 and math.isfinite(ws) and ws > 0.0 and np.isfinite(origin).all()):
+        return None
+    if sorted(set(np.unique(labels).tolist()) - {L_UNK, L_FREE, L_OCC}):
+        return None
+    if not np.any(labels != L_UNK):
+        return None
+    return {"labels": labels, "origin_xy": origin, "res_m": res, "world_scale": ws,
+            "mtime_ns": int(st.st_mtime_ns), "size": int(st.st_size)}
+
+
+def _session_local_se2(world_dir: Path, sid: str, expected_base: str) -> dict[str, Any] | None:
+    """提取 ``sid`` 从原表 ``T_raw`` 到已采纳 ``T_merged``（``expected_base`` 系）的逐关键帧 2D SE(2) 映射。"""
+    try:
+        from .nav_xsession import _merged_table_path, session_pose_table
+    except ImportError:  # pragma: no cover
+        from nav_xsession import _merged_table_path, session_pose_table  # type: ignore[no-redef]
+
+    raw_p = world_dir / "sessions" / sid / "poses.npz"
+    if not raw_p.is_file():
+        return None
+    tab_m = session_pose_table(world_dir, sid)
+    if tab_m is None or tab_m.get("source") != "merged" or str(tab_m.get("base_sid") or "") != expected_base:
+        return None
+    mp = _merged_table_path(world_dir, sid)
+    merged_mtime = int(mp.stat().st_mtime_ns) if (mp is not None and mp.is_file()) else 0
+    try:
+        with np.load(raw_p) as z:
+            ids_r = np.asarray(z["ids"], np.int64)
+            T_r = np.asarray(z["T_map"], np.float64)
+    except (*_NPZ_LOAD_ERRORS, KeyError, TypeError, ValueError):
+        return None
+    ids_m = np.asarray(tab_m["ids"], np.int64)
+    T_m = np.asarray(tab_m["T_map"], np.float64)
+    idx_r = {int(k): i for i, k in enumerate(ids_r)}
+    pairs = [(idx_r[int(k)], j) for j, k in enumerate(ids_m) if int(k) in idx_r]
+    if not pairs:
+        return None
+    ri = np.array([a for a, _ in pairs], dtype=np.intp)
+    mi = np.array([b for _, b in pairs], dtype=np.intp)
+    Tr = T_r[ri]
+    Tm = T_m[mi]
+    fin = np.all(np.isfinite(Tr), axis=(1, 2)) & np.all(np.isfinite(Tm), axis=(1, 2))
+    if not np.any(fin):
+        return None
+    Tr, Tm = Tr[fin], Tm[fin]
+    tr_xy = Tr[:, :2, 3]
+    tm_xy = Tm[:, :2, 3]
+    dyaw = np.arctan2(Tm[:, 1, 0], Tm[:, 0, 0]) - np.arctan2(Tr[:, 1, 0], Tr[:, 0, 0])
+    return {
+        "tr_xy": tr_xy,
+        "tm_xy": tm_xy,
+        "cos": np.cos(dyaw),
+        "sin": np.sin(dyaw),
+        "merged_mtime_ns": merged_mtime,
+    }
+
+
+def rebuild_prior_from_tree(
+    world_dir: str | Path,
+    tree_report: dict[str, Any] | None = None,
+    *,
+    world_scale: float | None = None,
+    max_sessions: int = 16,
+) -> dict[str, Any]:
+    """根据世界树已对齐分量自动滚动融合 ``sessions/*/grid.npz`` → ``<world>/prior/prior.npz``。
+
+    * 只采纳同根且通过 ``_chain_sids`` 与 ``_verify_existing_align`` 核验的会话（绝不混 gauge）；
+    * 逐关键帧局部 SE(2) 逆向重采样（无旋转空洞且完整保留弹性漂移修正）；
+    * 多会话投票压制单次动态障碍/双目噪点，保留真实墙体与已探通行区；
+    * 若没有任何会话含 ``grid.npz`` 则不碰现有 ``prior.npz``；输入签名未变时幂等跳过。
+    """
+    from scipy.spatial import cKDTree
+    try:
+        from .nav_xsession import _chain_sids, _verify_existing_align
+    except ImportError:  # pragma: no cover
+        from nav_xsession import _chain_sids, _verify_existing_align  # type: ignore[no-redef]
+
+    wdir = Path(world_dir)
+    if tree_report is None:
+        wt_p = wdir / "xsession" / "world_tree.json"
+        if not wt_p.is_file():
+            return {"ok": True, "updated": False, "reason": "no_world_tree"}
+        try:
+            tree_report = json.loads(wt_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"ok": False, "updated": False, "reason": "world_tree_unreadable"}
+    comps = tree_report.get("components") if isinstance(tree_report, dict) else None
+    if not isinstance(comps, list) or not comps:
+        return {"ok": True, "updated": False, "reason": "no_components"}
+
+    best_pick: tuple[tuple[int, int, str], str, list[dict[str, Any]]] | None = None
+    for comp in comps:
+        if not isinstance(comp, dict) or not comp.get("root"):
+            continue
+        root_sid = str(comp["root"])
+        ch_r = _chain_sids(wdir, root_sid)
+        root_gauge = ch_r[-1] if (ch_r and len(ch_r) >= 1) else root_sid
+        nodes = [str(s) for s in (comp.get("nodes") or [root_sid])]
+        entries: list[dict[str, Any]] = []
+        for sid in nodes:
+            g = _load_session_grid(wdir / "sessions" / sid)
+            if g is None:
+                continue
+            if world_scale is not None and not _same_scale({"world_scale": g["world_scale"]}, float(world_scale)):
+                continue
+            if sid == root_gauge:
+                entries.append({"sid": sid, "mode": "root", "grid": g, "warp": None, "merged_mtime_ns": 0})
+                continue
+            chu = _chain_sids(wdir, sid)
+            if chu is None or chu[-1] != root_gauge:
+                continue
+            ex_ok, _ex_why, _tgt = _verify_existing_align(wdir, sid)
+            if not ex_ok:
+                continue
+            warp = _session_local_se2(wdir, sid, root_gauge)
+            if warp is None:
+                continue
+            entries.append({
+                "sid": sid, "mode": "merged", "grid": g, "warp": warp,
+                "merged_mtime_ns": int(warp["merged_mtime_ns"]),
+            })
+        if not entries:
+            continue
+        # 优先选择含可用栅格最多的分量（平手按分量规模、根 sid 确定性决胜）
+        score = (len(entries), len(nodes), root_sid)
+        if best_pick is None or score > best_pick[0]:
+            best_pick = (score, root_gauge, entries)
+
+    if best_pick is None:
+        return {"ok": True, "updated": False, "reason": "no_session_grids"}
+
+    _, root_gauge, entries = best_pick
+    # 统一基准分辨率与尺度（优先根会话，否则取最新会话）
+    root_ent = next((e for e in entries if e["sid"] == root_gauge), None)
+    ref_ent = root_ent if root_ent is not None else max(entries, key=lambda e: e["sid"])
+    res = float(ref_ent["grid"]["res_m"])
+    ws = float(ref_ent["grid"]["world_scale"])
+    compat = [
+        e for e in entries
+        if abs(float(e["grid"]["res_m"]) - res) <= 1e-6
+        and _same_scale({"world_scale": float(e["grid"]["world_scale"])}, ws)
+    ]
+    if not compat:
+        return {"ok": True, "updated": False, "reason": "no_compatible_grids"}
+
+    cap = max(1, int(max_sessions))
+    if len(compat) > cap:
+        others = sorted((e for e in compat if e["sid"] != root_gauge),
+                        key=lambda e: e["sid"], reverse=True)
+        selected = ([root_ent] + others[:cap - 1]) if (root_ent is not None and root_ent in compat) else others[:cap]
+    else:
+        selected = compat
+    selected = sorted(selected, key=lambda e: e["sid"])
+
+    source_sig = [
+        [e["sid"], e["mode"], int(e["grid"]["mtime_ns"]), int(e["grid"]["size"]), int(e["merged_mtime_ns"])]
+        for e in selected
+    ]
+    # 幂等检查：若盘上 prior 合法、同根且源签名完全一致，直接跳过重写
+    cur_prior, cur_err = load_prior(wdir)
+    if (cur_prior is not None and not cur_err
+            and cur_prior.base_sid == root_gauge
+            and cur_prior.meta.get("source_sig") == source_sig):
+        return {"ok": True, "updated": False, "reason": "up_to_date",
+                "base_sid": root_gauge, "sessions": len(selected)}
+
+    # 第一遍：计算每个会话在 root_gauge 系中的紧包围盒
+    bboxes: list[tuple[float, float, float, float]] = []
+    for e in selected:
+        g = e["grid"]
+        lab = g["labels"]
+        ox, oy = float(g["origin_xy"][0]), float(g["origin_xy"][1])
+        h_s, w_s = lab.shape
+        if e["mode"] == "root":
+            bboxes.append((ox, oy, ox + w_s * res, oy + h_s * res))
+        else:
+            nz_r, nz_c = np.nonzero(lab != L_UNK)
+            px = ox + (nz_c + 0.5) * res
+            py = oy + (nz_r + 0.5) * res
+            pts_s = np.column_stack([px, py])
+            w = e["warp"]
+            _, nn = cKDTree(w["tr_xy"]).query(pts_s, workers=1)
+            dx = px - w["tr_xy"][nn, 0]
+            dy = py - w["tr_xy"][nn, 1]
+            c_, s_ = w["cos"][nn], w["sin"][nn]
+            wx = c_ * dx - s_ * dy + w["tm_xy"][nn, 0]
+            wy = s_ * dx + c_ * dy + w["tm_xy"][nn, 1]
+            pad = 2.0 * res
+            bboxes.append((float(wx.min() - pad), float(wy.min() - pad),
+                           float(wx.max() + pad), float(wy.max() + pad)))
+
+    min_x = min(b[0] for b in bboxes)
+    min_y = min(b[1] for b in bboxes)
+    max_x = max(b[2] for b in bboxes)
+    max_y = max(b[3] for b in bboxes)
+    out_ox = math.floor(min_x / res) * res
+    out_oy = math.floor(min_y / res) * res
+    out_W = int(math.ceil((max_x - out_ox) / res))
+    out_H = int(math.ceil((max_y - out_oy) / res))
+    if out_H <= 0 or out_W <= 0 or out_H * out_W > 4_000_000:
+        return {"ok": False, "updated": False, "reason": "grid_too_large",
+                "shape": [out_H, out_W]}
+
+    # 第二遍：逆向无空洞重采样并累计每格 FREE / OCC 投票数
+    n_free = np.zeros((out_H, out_W), dtype=np.uint16)
+    n_occ = np.zeros((out_H, out_W), dtype=np.uint16)
+    used_meta: list[dict[str, Any]] = []
+    for e, (bx0, by0, bx1, by1) in zip(selected, bboxes):
+        g = e["grid"]
+        lab = g["labels"]
+        ox, oy = float(g["origin_xy"][0]), float(g["origin_xy"][1])
+        h_s, w_s = lab.shape
+        c0 = max(0, int(math.floor((bx0 - out_ox) / res)))
+        c1 = min(out_W, int(math.ceil((bx1 - out_ox) / res)))
+        r0 = max(0, int(math.floor((by0 - out_oy) / res)))
+        r1 = min(out_H, int(math.ceil((by1 - out_oy) / res)))
+        if c0 >= c1 or r0 >= r1:
+            continue
+        xs_c = out_ox + (np.arange(c0, c1, dtype=np.float64) + 0.5) * res
+        ys_r = out_oy + (np.arange(r0, r1, dtype=np.float64) + 0.5) * res
+        if e["mode"] == "root":
+            sc = np.floor((xs_c - ox) / res).astype(np.int64)
+            sr = np.floor((ys_r - oy) / res).astype(np.int64)
+            vc = (sc >= 0) & (sc < w_s)
+            vr = (sr >= 0) & (sr < h_s)
+            if not (np.any(vc) and np.any(vr)):
+                continue
+            sub = lab[np.ix_(sr[vr], sc[vc])]
+            rr = np.arange(r0, r1)[vr]
+            cc = np.arange(c0, c1)[vc]
+            n_free[np.ix_(rr, cc)] += (sub == L_FREE)
+            n_occ[np.ix_(rr, cc)] += (sub == L_OCC)
+        else:
+            gx, gy = np.meshgrid(xs_c, ys_r)
+            pts_w = np.column_stack([gx.ravel(), gy.ravel()])
+            w = e["warp"]
+            _, nn = cKDTree(w["tm_xy"]).query(pts_w, workers=1)
+            dx = pts_w[:, 0] - w["tm_xy"][nn, 0]
+            dy = pts_w[:, 1] - w["tm_xy"][nn, 1]
+            # 逆旋转 R(-dyaw)：[cos, sin; -sin, cos]
+            c_, s_ = w["cos"][nn], w["sin"][nn]
+            sx = c_ * dx + s_ * dy + w["tr_xy"][nn, 0]
+            sy = -s_ * dx + c_ * dy + w["tr_xy"][nn, 1]
+            sc = np.floor((sx - ox) / res).astype(np.int64)
+            sr = np.floor((sy - oy) / res).astype(np.int64)
+            valid = (sc >= 0) & (sc < w_s) & (sr >= 0) & (sr < h_s)
+            if not np.any(valid):
+                continue
+            sampled = np.zeros(pts_w.shape[0], dtype=np.uint8)
+            sampled[valid] = lab[sr[valid], sc[valid]]
+            sub = sampled.reshape(r1 - r0, c1 - c0)
+            n_free[r0:r1, c0:c1] += (sub == L_FREE)
+            n_occ[r0:r1, c0:c1] += (sub == L_OCC)
+        used_meta.append({"sid": e["sid"], "pose_src": e["mode"]})
+
+    if not used_meta:
+        return {"ok": True, "updated": False, "reason": "empty_fused_grid"}
+
+    out_lab = np.zeros((out_H, out_W), dtype=np.uint8)
+    if len(used_meta) == 1:
+        out_lab[n_free >= 1] = L_FREE
+        out_lab[n_occ >= 1] = L_OCC
+    else:
+        tot = n_free.astype(np.int32) + n_occ.astype(np.int32)
+        # 多会话投票：2+ 会话支持或独占观测才判 OCC（单次假障被 ≥2 次 FREE 覆盖后自动清洗）；
+        # 1 vs 1 冲突诚实标回 UNK 交给 live 双目裁决。
+        occ_mask = ((n_occ >= 2) & (n_occ.astype(np.int32) * 100 >= 35 * tot)) | ((n_occ == 1) & (n_free == 0))
+        free_mask = (~occ_mask) & ((n_free >= 2) | ((n_free == 1) & (n_occ == 0)))
+        out_lab[free_mask] = L_FREE
+        out_lab[occ_mask] = L_OCC
+
+    nz_r, nz_c = np.nonzero(out_lab != L_UNK)
+    if nz_r.size == 0:
+        return {"ok": True, "updated": False, "reason": "empty_fused_grid"}
+    tr0, tr1 = int(nz_r.min()), int(nz_r.max()) + 1
+    tc0, tc1 = int(nz_c.min()), int(nz_c.max()) + 1
+    out_lab = np.ascontiguousarray(out_lab[tr0:tr1, tc0:tc1])
+    out_ox += tc0 * res
+    out_oy += tr0 * res
+
+    npz_p = write_prior(
+        wdir, out_lab, (out_ox, out_oy), res,
+        world_scale=ws, base_sid=root_gauge,
+        meta={"tool": "auto_tree_prior_v1", "pose_mode": "elastic_local_se2",
+              "source_sig": source_sig, "sessions": used_meta},
+    )
+    return {
+        "ok": True, "updated": True, "base_sid": root_gauge,
+        "sessions": len(used_meta),
+        "free": int((out_lab == L_FREE).sum()),
+        "occ": int((out_lab == L_OCC).sum()),
+        "path": str(npz_p),
+    }

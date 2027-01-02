@@ -357,7 +357,11 @@ class LoopCloser:
         # 段断裂标记：break_segment() 之后加入的下一个关键帧不与上一帧建里程计边，
         # 避免传送/重生或 HMD yaw_jump 把两段轨迹用 σ≈0.06 m 强粘在一起。
         self._break_next = False
+        self._break_preserve_offset = False
         self._segment_starts: set[int] = set()
+        # 原地 yaw_jump 断段（preserve_offset=True）时记录新段锚点：继承断开前已累积的回环修正量，
+        # 避免断段后在尚未建立新回环前凭空甩回未修正的原始 dr_xy 坐标产生重影岛。
+        self._segment_anchors: dict[int, np.ndarray] = {}
         # 回环健康度：距上次**接受**回环过去了多少关键帧 / 多少 OSC 路程。
         # 「尾部长期 0 回环」此前没有任何外显，只能事后翻录制才发现（见
         # Docs/archive/停顿后地图错位-根因诊断（2026-10-01）.md §七.3），这里让它自己报警。
@@ -485,13 +489,21 @@ class LoopCloser:
         return T
 
     # ---- 建图 ----
-    def break_segment(self) -> None:
+    def break_segment(self, *, preserve_offset: bool = False) -> None:
         """断开当前关键帧与下一个加入关键帧之间的里程计边（供传送/重生/yaw_jump 调用）。
 
+        * ``preserve_offset=False``（默认，传送/重生）：新段起点重置回 ``dr_xy``，不继承旧段偏移；
+        * ``preserve_offset=True``（原地 HMD ``yaw_jump``）：仍断开里程边，但新段锚点继承
+          断开前已累积的回环偏移 ``x_prev - dr_prev``，避免原地快转后凭空跳回旧 DR 坐标。
+        若同一帧前先后收到 ``preserve_offset=True`` 与 ``False``（如先快转后重生），以 ``False`` 优先。
         对空图调用为空操作；在下一关键帧加入前重复调用幂等。
         """
         if self._order:
-            self._break_next = True
+            if not self._break_next:
+                self._break_next = True
+                self._break_preserve_offset = bool(preserve_offset)
+            else:
+                self._break_preserve_offset = bool(self._break_preserve_offset and preserve_offset)
 
     def relocalize(
         self,
@@ -704,12 +716,14 @@ class LoopCloser:
         anchored_prev = self._loop_anchored.copy()
         seg_prev = self._segment_starts.copy()
         break_prev = self._break_next
+        break_preserve_prev = self._break_preserve_offset
         last_kf_prev = self._last_loop_kf
         last_idx_prev = self._last_loop_idx
         last_dist_prev = self._last_loop_dist_m
 
         self._segment_starts.add(k)
         self._break_next = False
+        self._break_preserve_offset = False
         self._x[k] = snapped_x
         self._nodes[k] = node
         self._order.append(k)
@@ -729,6 +743,7 @@ class LoopCloser:
             self._loop_anchored = anchored_prev
             self._segment_starts = seg_prev
             self._break_next = break_prev
+            self._break_preserve_offset = break_preserve_prev
             self._last_loop_kf = last_kf_prev
             self._last_loop_idx = last_idx_prev
             self._last_loop_dist_m = last_dist_prev
@@ -761,10 +776,20 @@ class LoopCloser:
             p = self._order[-1]
             self._x[k] = self._extend(self._x[p] + self._delta(node, self._nodes[p]))
         else:
+            preserve = bool(self._break_preserve_offset)
             if self._order and self._break_next:
+                p = self._order[-1]
                 self._segment_starts.add(k)
+                if preserve:
+                    anc = self._extend(self._x[p] + self._delta(node, self._nodes[p]))
+                    self._segment_anchors[k] = anc.copy()
+                    self._x[k] = anc
+                else:
+                    self._x[k] = self._extend(node.dr_xy.copy())
+            else:
+                self._x[k] = self._extend(node.dr_xy.copy())
             self._break_next = False
-            self._x[k] = self._extend(node.dr_xy.copy())
+            self._break_preserve_offset = False
         self._nodes[k] = node
         self._order.append(k)
         n_loops_prev = len(self.loops)
@@ -1058,7 +1083,10 @@ class LoopCloser:
                     x = np.asarray(_solve_laplacian(n, I, J, Z, W, x0), dtype=float)
                 else:
                     x_anc = np.array(
-                        [self._extend(self._nodes[self._order[int(a)]].dr_xy) for a in anchors],
+                        [self._segment_anchors.get(
+                            self._order[int(a)],
+                            self._extend(self._nodes[self._order[int(a)]].dr_xy),
+                        ) for a in anchors],
                         dtype=float,
                     )
                     if not np.isfinite(x_anc).all():

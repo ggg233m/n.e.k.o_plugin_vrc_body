@@ -6523,12 +6523,73 @@ class StereoWorkerFallbackAndRelaunchTest(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertGreaterEqual(las2_good_calls[0], 1, "新 LAS2 就绪后未自动热切回")
                 sb_ok = nav.stereo_backend_status()
-                self.assertEqual(sb_ok["active"], "las2")
+                self.assertTrue(sb_ok["active"] == "las2")
                 self.assertFalse(sb_ok["degraded"])
                 self.assertFalse(sb_ok["relaunching"])
             finally:
                 stop_ev.set()
                 th.join(timeout=3.0)
+
+    def test_yaw_jump_vs_respawn_preserve_offset_and_auto_prior_wiring(self) -> None:
+        """纯原地 yaw_jump 调用 break_segment(preserve_offset=True)，夹带重生时为 False；
+        会话末 _end_memory 落盘纯 live grid.npz，_world_tree_pass 自动触发先验滚动融合。"""
+        from neko_anyadance_body.backend.nav_memory import MemoryConfig, NavMemoryStore
+
+        nav = Batch0OnlineFixesTest._make_nav(
+            cfg=OnlineNavConfig(decoupled=True, loop_closure=True, stereo_backend="sgbm"),
+        )
+        seen_preserve: list[bool] = []
+        real_lc = nav.loops
+        assert real_lc is not None
+        orig_break = real_lc.break_segment
+
+        def _spy_break(*, preserve_offset: bool = False):
+            seen_preserve.append(bool(preserve_offset))
+            orig_break(preserve_offset=preserve_offset)
+
+        pts = np.array([[1.0, 0.0, 0.0], [1.2, 0.1, 0.0], [1.4, -0.1, 0.0]], dtype=np.float32)
+        z = np.zeros((16, 16), np.uint8)
+        with mock.patch.object(real_lc, "break_segment", side_effect=_spy_break):
+            prog = nav_online.MappingProgress()
+            # kf 0 正常入图
+            nav._commit_keyframe(0, pts, np.eye(4), None, 1.0, "new", None, None, None, (z, z), yaw_jump_seq=0)
+            nav._map_keyframe(nav._pending.pop(0)[1], prog, nav.cfg, None, nav._gen, nav._stop)
+            # kf 1：纯 HMD yaw_jump（jump_seq=1，未重生）⇒ preserve_offset=True
+            nav._yaw_jump_seq = 1
+            nav._commit_keyframe(1, pts, np.eye(4), None, 2.0, "new", None, None, None, (z, z), yaw_jump_seq=1)
+            nav._map_keyframe(nav._pending.pop(0)[1], prog, nav.cfg, None, nav._gen, nav._stop)
+            # kf 2：夹带重生断段（_respawn_break_seq=2）⇒ preserve_offset=False
+            nav._yaw_jump_seq = 2
+            nav._respawn_break_seq = 2
+            nav._commit_keyframe(2, pts, np.eye(4), None, 3.0, "new", None, None, None, (z, z), yaw_jump_seq=2)
+            nav._map_keyframe(nav._pending.pop(0)[1], prog, nav.cfg, None, nav._gen, nav._stop)
+        self.assertEqual(seen_preserve, [True, False])
+
+        # _end_memory 落盘 grid.npz，_world_tree_pass 调用 rebuild_prior_from_tree
+        with tempfile.TemporaryDirectory() as td:
+            store = NavMemoryStore(Path(td), MemoryConfig(min_session_keyframes=1))
+            nav.memory = store
+            w, err = store.begin({"world_key": "wrld_t"}, {"world_scale": nav.cfg.world_scale})
+            self.assertIsNone(err)
+            assert w is not None
+            sdir = w.dir
+            nav._mem = w
+            nav._mem_rows = {0: (np.eye(4), 0.0, 0.0), 1: (np.eye(4), 0.5, 1.0)}
+            # 确认 mapper 有足够密集地面点并能产出非空栅格
+            gx, gy = np.meshgrid(np.linspace(0.8, 1.8, 25), np.linspace(-0.5, 0.5, 25))
+            floor_pts = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, -1.2)]).astype(np.float32)
+            nav.mapper.add_keyframe(3, floor_pts, np.eye(4), osc_dist_m=1.5, t_s=4.0)
+            nav._end_memory()
+            self.assertTrue((sdir / "grid.npz").is_file())
+
+            fake_tree = {"ok": True, "aligned": 1, "skipped": 0, "refused": 0,
+                         "components": [{"root": "A", "nodes": ["A", "B"]}], "report": None}
+            fake_prior = {"ok": True, "updated": True, "base_sid": "A", "sessions": 2}
+            with mock.patch.object(nav_online, "align_world_tree", return_value=fake_tree), \
+                    mock.patch.object(nav_online, "rebuild_prior_from_tree", return_value=fake_prior) as m_pr:
+                res = nav._world_tree_pass(sdir.parents[1], nav.cfg.xsession)
+            self.assertEqual(m_pr.call_count, 1)
+            self.assertEqual(res.get("prior"), fake_prior)
 
 
 if __name__ == "__main__":
