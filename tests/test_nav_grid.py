@@ -364,15 +364,15 @@ class TerrainChannelTests(unittest.TestCase):
 
         with mock.patch.object(ng, "_cost", wraps=ng._cost) as m_cost, \
              mock.patch.object(ng, "_passable", wraps=ng._passable) as m_pass, \
-             mock.patch.object(ng, "terrain_cost_map", wraps=ng.terrain_cost_map) as m_tcm, \
-             mock.patch.object(ng, "_line_ok", wraps=ng._line_ok) as m_line:
+             mock.patch.object(ng, "terrain_cost_map", wraps=ng.terrain_cost_map) as m_tcm:
             c1 = ng.plan(a, b)
             self.assertTrue(c1.accepted, c1.reason)
-            self.assertGreater(m_line.call_count, 5)
             self.assertEqual(m_cost.call_count, 1)
             self.assertEqual(m_pass.call_count, 1)
             self.assertEqual(m_tcm.call_count, 1)
 
+            # segment_clear / _line_ok 走复用缓存，不应触发重复计算 _cost / terrain_cost_map
+            self.assertIsInstance(ng.segment_clear(a, b), bool)
             p1 = ng._passable()
             p2 = ng._passable()
             self.assertIs(p1, p2)

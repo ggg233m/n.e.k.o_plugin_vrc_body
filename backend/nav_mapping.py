@@ -2575,6 +2575,58 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     return out[:limit]
 
 
+def _frontier_unk_heading(
+    ng: NavGrid,
+    here_xy: tuple[float, float],
+    *,
+    max_range_m: float = 4.5,
+    n_rays: int = 36,
+    min_vis_m2: float = 0.08,
+) -> float | None:
+    """从当前位置做一次 2D 视线射线扫描（遇 OCC 截断），返回可见 UNK 扇区的世界系朝向（rad）。
+
+    仅在到达探索前沿时对单个位置调用（< 0.3 ms）；注意 NavGrid 行序 ``row0 = max_y``，
+    因此世界角 ``theta``（+x 逆时针）对应 ``dc = +cos(theta), dr = -sin(theta)``。
+    周边无可见未知区（如全 FREE 合成图或被实墙围死）返回 ``None``。
+    """
+    rc = ng.to_cell(here_xy)
+    if not ng.inside(rc):
+        return None
+    g = ng.grid
+    if not bool((g == UNK).any()):
+        return None
+    h, w = g.shape
+    cw = max(float(ng.meta.cell_world_m), 1e-6)
+    max_cells = max(2, min(120, int(round(float(max_range_m) / cw))))
+    angles = np.linspace(0.0, 2.0 * math.pi, int(n_rays), endpoint=False)
+    cos_a = np.cos(angles)
+    sin_a = np.sin(angles)
+    steps = np.arange(1, max_cells + 1, dtype=np.float32)
+    r0, c0 = int(rc[0]), int(rc[1])
+    rr = np.rint(r0 - sin_a[:, None] * steps[None, :]).astype(np.int32)
+    cc = np.rint(c0 + cos_a[:, None] * steps[None, :]).astype(np.int32)
+    oob = (rr < 0) | (rr >= h) | (cc < 0) | (cc >= w)
+    rr_c = np.clip(rr, 0, h - 1)
+    cc_c = np.clip(cc, 0, w - 1)
+    vals = np.where(oob, OCC, g[rr_c, cc_c])
+    blocked = np.cumsum(vals == OCC, axis=1) > 0
+    vis_unk = (vals == UNK) & (~blocked)
+    if not bool(vis_unk.any()):
+        return None
+    vr = rr_c[vis_unk]
+    vc = cc_c[vis_unk]
+    uniq_cells = int(np.unique(vr.astype(np.int64) * w + vc.astype(np.int64)).size)
+    if uniq_cells * cw * cw < float(min_vis_m2):
+        return None
+    ray_w = vis_unk.sum(axis=1).astype(np.float64)
+    sx = float(np.dot(ray_w, cos_a))
+    sy = float(np.dot(ray_w, sin_a))
+    if sx * sx + sy * sy <= 1e-9:
+        best_i = int(np.argmax(ray_w))
+        return float(NavSession._wrap_rad(float(angles[best_i])))
+    return float(math.atan2(sy, sx))
+
+
 def _point_to_polyline_dist_m(pt: np.ndarray, poly: np.ndarray) -> float:
     """点到 2D 折线的最短欧氏距离（米）。"""
     if len(poly) == 0:
@@ -2739,6 +2791,13 @@ class NavSession:
     CLIFF_MIN_PTS = 8                           # 单格深落差点封口门槛（叠 3×3 多数滤波，避免零星噪点误封）
     VOID_BLACKLIST_R_M = 2.4                    # 实测陡降/虚空崖边的前沿排斥半径（世界米）
     VOID_BLACKLIST_TTL_S = 180.0                # 虚空崖边前沿排斥时长（秒）
+    # 到达前沿后若当前面朝方向偏离可见 UNK 扇区 > 25°，先原地温和转向未知区看一眼（上限 2 s）
+    # 再判定增图与黑名单，避免侧身掠过门洞时未看清房间就直接拉黑（实机回放探索覆盖 +5.7 pt）。
+    FRONTIER_PEEK_MIN_ERR_RAD = math.radians(25.0)
+    FRONTIER_PEEK_DONE_ERR_RAD = math.radians(18.0)
+    FRONTIER_PEEK_MAX_S = 2.0
+    FRONTIER_PEEK_MAX_RATE_RAD = math.radians(70.0)
+    FRONTIER_PEEK_DRIFT_M = 0.65
 
     def __init__(self, mapper: KeyframeGridMapper, *, radius_m: float = 0.25,
                  keep_m: float = 1.8, follow_cfg: Any = None,
@@ -2807,6 +2866,13 @@ class NavSession:
         self._exp_sat_step_xy: tuple[float, float] | None = None
         self._exp_sat_step_t: float | None = None
         self._pause_until: float = -math.inf
+        self._peek_target_th: float | None = None
+        self._peek_until: float = -math.inf
+        self._peek_origin_xy: tuple[float, float] | None = None
+        self._peek_goal_xy: tuple[float, float] | None = None
+        self._peek_goal_anc: Any = None
+        self._peek_start_free_m2: float | None = None
+        self._peek_turn_sign: float = 0.0
         # 给了就异步：跟随器要重规划 / 到达 frontier 时只发请求，由建图线程去算；
         # 不给（离线回放、测试）就当场 on_map_update。
         self.request_update = request_update
@@ -2882,6 +2948,16 @@ class NavSession:
         self._exp_target_free_m2 = None
         self._exp_target_dist_m = None
         self._pause_until = -math.inf
+        self._clear_frontier_peek()
+
+    def _clear_frontier_peek(self) -> None:
+        self._peek_target_th = None
+        self._peek_until = -math.inf
+        self._peek_origin_xy = None
+        self._peek_goal_xy = None
+        self._peek_goal_anc = None
+        self._peek_start_free_m2 = None
+        self._peek_turn_sign = 0.0
 
     def _reset_explore_sat(self) -> None:
         self._exp_sat_free_m2 = None
@@ -3842,6 +3918,8 @@ class NavSession:
         elif res["mode"] not in ("goto", "explore"):
             self._turning_in_place = False
         self.mode, self._anchor, self.follower = res["mode"], res["anchor"], new_follower
+        if self.mode != "explore":
+            self._clear_frontier_peek()
         if "observed_free_m2" in res:
             self._last_observed_free_m2 = float(res["observed_free_m2"] or 0.0)
         if res["mode"] == "explore" and res["anchor"] is not None:
@@ -4425,6 +4503,32 @@ class NavSession:
                 self._exp_sat_step_t = None
                 return {"state": "wait_map", "reason": "frontier_pause",
                         "pause_left_s": round(self._pause_until - now_p, 2), **idle}
+            if self._peek_target_th is not None:
+                loc_pk = (est.get("state") == "localized" and self._last_xy is not None and est.get("theta") is not None)
+                drifted = (
+                    self._peek_origin_xy is not None and self._last_xy is not None
+                    and math.hypot(self._last_xy[0] - self._peek_origin_xy[0],
+                                   self._last_xy[1] - self._peek_origin_xy[1]) > self.FRONTIER_PEEK_DRIFT_M
+                )
+                err_pk = self._wrap_rad(self._peek_target_th - float(est["theta"])) if loc_pk else 0.0
+                if (not loc_pk) or now_p >= self._peek_until or drifted or abs(err_pk) <= self.FRONTIER_PEEK_DONE_ERR_RAD:
+                    return self._finish_explore_frontier(
+                        est, now_p,
+                        self._peek_goal_xy, self._peek_goal_anc, self._peek_start_free_m2,
+                        {"forward": 0.0, "turn_rate": 0.0, "reason": "frontier_peek_done"},
+                    )
+                if abs(err_pk) > math.radians(165.0) and self._peek_turn_sign != 0.0:
+                    sign = self._peek_turn_sign
+                else:
+                    sign = 1.0 if err_pk >= 0.0 else -1.0
+                    self._peek_turn_sign = sign
+                max_tr = min(
+                    float(self.FRONTIER_PEEK_MAX_RATE_RAD),
+                    float(getattr(getattr(self.follower, "cfg", None), "max_turn_rate", self.FRONTIER_PEEK_MAX_RATE_RAD)),
+                )
+                rate = min(max_tr, max(math.radians(22.0), 1.8 * abs(err_pk)))
+                return {"state": "turning", "forward": 0.0,
+                        "turn_rate": sign * rate, "reason": "frontier_peek"}
         if self.follower is None:
             self._exp_sat_step_xy = None
             self._exp_sat_step_t = None
@@ -4562,27 +4666,29 @@ class NavSession:
             if self.mode == "explore":
                 reached_xy = self.goal_xy()
                 reached_anc = self._anchor
-                gained_free_m2 = (
-                    (self._last_observed_free_m2 - float(self._exp_target_free_m2))
-                    if self._exp_target_free_m2 is not None
-                    else math.inf
-                )
-                self._intent("explore")     # 到了就当看过，下一次更新选新的 frontier
-                if reached_xy is not None:
-                    self._blacklist_frontier(reached_xy, now, anchor=reached_anc)
-                    if gained_free_m2 < 0.35:
-                        # 走到前沿后周边平地面积几乎未增长（常见于悬崖/栏杆/玻璃外虚空边），
-                        # 扩大排斥半径防止探索器沿同一悬崖边缘横向一步步贴边走（与常规前沿黑名单同 TTL 到期恢复）。
-                        self.blacklist_void_edge(
-                            reached_xy,
-                            radius_m=self.VOID_BLACKLIST_R_M,
-                            ttl_s=self.FRONTIER_BLACKLIST_TTL_S,
-                            now=now,
-                        )
-                if self.explore_pause_s > 0.0:
-                    self._pause_until = now + float(self.explore_pause_s)
-                self._need_update(est)
-                return {**out, "state": "frontier_reached"}
+                start_free_m2 = self._exp_target_free_m2
+                if loc_ok and self.ng is not None and self._last_xy is not None:
+                    unk_th = _frontier_unk_heading(self.ng, self._last_xy)
+                    if unk_th is not None:
+                        err_pk = self._wrap_rad(unk_th - cur_th)
+                        if abs(err_pk) > self.FRONTIER_PEEK_MIN_ERR_RAD:
+                            self._peek_target_th = float(unk_th)
+                            self._peek_until = float(now) + float(self.FRONTIER_PEEK_MAX_S)
+                            self._peek_origin_xy = self._last_xy
+                            self._peek_goal_xy = reached_xy
+                            self._peek_goal_anc = reached_anc
+                            self._peek_start_free_m2 = start_free_m2
+                            self._peek_turn_sign = 1.0 if err_pk >= 0.0 else -1.0
+                            max_tr = min(
+                                float(self.FRONTIER_PEEK_MAX_RATE_RAD),
+                                float(getattr(getattr(self.follower, "cfg", None), "max_turn_rate",
+                                              self.FRONTIER_PEEK_MAX_RATE_RAD)),
+                            )
+                            rate = min(max_tr, max(math.radians(22.0), 1.8 * abs(err_pk)))
+                            return {"state": "turning", "forward": 0.0,
+                                    "turn_rate": self._peek_turn_sign * rate,
+                                    "reason": "frontier_peek"}
+                return self._finish_explore_frontier(est, now, reached_xy, reached_anc, start_free_m2, out)
             if (defer_arrival or self.defer_goto_arrival) and self.mode == "goto":
                 # P0 两阶段到达：先保留目标并进入收步，等待停稳确认后再清目标并发 arrived。
                 self._arriving = True
@@ -4605,6 +4711,37 @@ class NavSession:
                 "turn_rate": 0.0,
             }
         return out
+
+    def _finish_explore_frontier(
+        self,
+        est: dict[str, Any],
+        now: float,
+        reached_xy: tuple[float, float] | None,
+        reached_anc: Any,
+        start_free_m2: float | None,
+        base_out: dict[str, Any],
+    ) -> dict[str, Any]:
+        gained_free_m2 = (
+            (self._last_observed_free_m2 - float(start_free_m2))
+            if start_free_m2 is not None
+            else math.inf
+        )
+        self._intent("explore")     # 到了就当看过，下一次更新选新的 frontier
+        if reached_xy is not None:
+            self._blacklist_frontier(reached_xy, now, anchor=reached_anc)
+            if gained_free_m2 < 0.35:
+                # 走到前沿后周边平地面积几乎未增长（常见于悬崖/栏杆/玻璃外虚空边），
+                # 扩大排斥半径防止探索器沿同一悬崖边缘横向一步步贴边走（与常规前沿黑名单同 TTL 到期恢复）。
+                self.blacklist_void_edge(
+                    reached_xy,
+                    radius_m=self.VOID_BLACKLIST_R_M,
+                    ttl_s=self.FRONTIER_BLACKLIST_TTL_S,
+                    now=now,
+                )
+        if self.explore_pause_s > 0.0:
+            self._pause_until = now + float(self.explore_pause_s)
+        self._need_update(est)
+        return {**base_out, "state": "frontier_reached"}
 
 
 def _is_isolated_pocket(ng: NavGrid, lbl: int) -> bool:

@@ -517,3 +517,186 @@ def test_native_artifacts_orphan_branch_and_packaging(tmp_path: Path, monkeypatc
     with pytest.raises(FileExistsError):
         na.install_hook(repo)
     assert na.install_hook(repo, force=True)["installed"] is True
+
+
+@requires_rust
+def test_rust_string_pull_matches_python_ref_and_p2p_gravity_recovers_planar_yaw_offset():
+    """验证 Rust nav_string_pull_v1 与 Python 逐点等价，及重力 2 点 PnP 在共面墙 + 137° 偏航偏置下精确收敛。"""
+    rng = np.random.default_rng(20270103)
+    g = np.full((90, 110), FREE, np.uint8)
+    g[15:75, 40] = 0
+    g[45:49, 40] = FREE  # 窄门
+    g[30:60, 75] = 0
+    g[70:85, 75] = 0
+    ng = NavGrid(g, GridMeta(0.1, (0.0, 0.0), 0.755))
+    ng.build(0.32)
+    cost = ng._cost()
+    path = ng._astar((20, 15), (65, 95), cost)
+    assert path is not None and len(path) > 20
+
+    # 与原 Python 逻辑逐点对照
+    passable = ng._passable()
+    clr = ng.clearance
+    wide_src = max(0.48, float(ng.radius_m) + 0.24)
+    wide_pull = max(0.45, float(ng.radius_m) + 0.20)
+    n_pts = len(path)
+    first_narrow = [n_pts] * n_pts
+    nxt = n_pts
+    for idx in range(n_pts - 1, -1, -1):
+        if float(clr[path[idx]]) < wide_src:
+            nxt = idx
+        first_narrow[idx] = nxt
+    wide_mask = passable & (clr >= wide_pull)
+    ref_out, i = [path[0]], 0
+    while i < n_pts - 1:
+        j = n_pts - 1
+        na_i = first_narrow[i]
+        while j > i + 1:
+            if ng._line_ok(path[i], path[j], passable=(wide_mask if j < na_i else passable)):
+                break
+            j -= 1
+        ref_out.append(path[j])
+        i = j
+
+    got_out = ng._string_pull(path)
+    assert got_out == ref_out
+
+    # 重力 2 点 4-DoF PnP：严格共面墙（x=3.5m）+ 30% 外点 + 137° 会话间世界偏航偏置（同时含真实俯仰/滚转）
+    from backend.nav_loop import M_OPT, KeyframeFeatures, LoopConfig, relative_pose, rotation_angle_deg
+
+    def _rx(a):
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[1, 0, 0], [0, c, -s], [0, s, c]], dtype=float)
+
+    def _ry(a):
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=float)
+
+    def _rz(a):
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], dtype=float)
+
+    R_a = _rz(0.35) @ _ry(0.11) @ _rx(-0.07)
+    R_b_true = _rz(0.75) @ _ry(-0.08) @ _rx(0.09)
+    # 模拟跨会话或重生后世界系 yaw 整体旋转了 137°（重力方向不变）
+    R_b_measured = _rz(math.radians(137.0)) @ R_b_true
+    R_ab_true = R_a.T @ R_b_true
+    t_ab_true = np.array([0.85, -0.55, 0.12], dtype=float)
+    eye_y = 0.032
+    e = np.array([0.0, eye_y, 0.0])
+    R_ba_true = R_ab_true.T
+    t_ba_true = -R_ba_true @ t_ab_true
+    R_opt = M_OPT.T @ R_ba_true
+    t_opt = M_OPT.T @ (t_ba_true - e)
+
+    K = np.array([[520.0, 0.0, 320.0], [0.0, 520.0, 240.0], [0.0, 0.0, 1.0]], dtype=float)
+    n_in, n_out = 70, 30
+    n_tot = n_in + n_out
+    ys = rng.uniform(-1.8, 1.8, size=n_tot)
+    zs = rng.uniform(-0.9, 0.9, size=n_tot)
+    xs = np.full(n_tot, 3.6, dtype=float)  # 严格共面墙！
+    P_a = np.column_stack([xs, ys, zs])
+    X_opt = P_a @ R_opt.T + t_opt
+    uvw = X_opt @ K.T
+    uv = uvw[:, :2] / uvw[:, 2:3]
+    # 注入 30% 强外点
+    uv[n_in:, 0] = rng.uniform(20.0, 620.0, size=n_out)
+    uv[n_in:, 1] = rng.uniform(20.0, 460.0, size=n_out)
+    # 生成一对一可区分描述子
+    des = rng.integers(0, 256, size=(n_tot, 32), dtype=np.uint8)
+    kf_a = KeyframeFeatures(np.zeros((0, 2), np.float32), np.zeros((0, 32), np.uint8),
+                            P_a.astype(np.float32), des, K, (640, 480), eye_y)
+    kf_b = KeyframeFeatures(uv.astype(np.float32), des, np.zeros((0, 3), np.float32),
+                            np.zeros((0, 32), np.uint8), K, (640, 480), eye_y)
+    cfg = LoopConfig(min_inliers=50, reproj_px=2.5, min_coverage=0.12)
+
+    # 1) 重力 2 点求解：即便 R_b_measured 偏了 137° 偏航，仍须精确解出真实 (R_ab_true, t_ab_true)
+    rel, why = relative_pose(kf_a, kf_b, cfg, R_map=R_a, R_query=R_b_measured)
+    assert why == "ok" and rel is not None
+    assert rel["inliers"] == n_in
+    assert float(np.linalg.norm(rel["t_ab"] - t_ab_true)) < 1e-4
+    assert rotation_angle_deg(rel["R_ab"].T @ R_ab_true) < 1e-3
+
+    # 2) 三参调用（无 R_map/R_query）走 SOLVEPNP_SQPNP 兼容路径同样可用
+    rel_sq, why_sq = relative_pose(kf_a, kf_b, cfg)
+    assert why_sq == "ok" and rel_sq is not None
+    assert float(np.linalg.norm(rel_sq["t_ab"] - t_ab_true)) < 1e-3
+
+
+def test_frontier_unk_heading_axes_occlusion_and_explore_peek_lifecycle(monkeypatch):
+    """验证 _frontier_unk_heading 四象限坐标符号（row0=max_y）与实墙遮挡，以及到点 peek 转向生命周期。"""
+    from backend.nav_grid import OCC, UNK
+    from backend.nav_mapping import (
+        Frontier, KeyframeGridMapper, MapperConfig, NavSession, _frontier_unk_heading,
+    )
+
+    meta = GridMeta(resolution_m=0.1, origin_xy_m=(-5.0, -5.0), world_scale=1.0)
+    # 1) 四象限校验：分别在 +x / +y / -x / -y 放 UNK 块，其余为 FREE
+    for label, target_xy, exp_th in [
+        ("+x", (2.0, 0.0), 0.0),
+        ("+y", (0.0, 2.0), math.pi / 2.0),
+        ("-x", (-2.0, 0.0), math.pi),
+        ("-y", (0.0, -2.0), -math.pi / 2.0),
+    ]:
+        g = np.full((100, 100), FREE, dtype=np.uint8)
+        ng = NavGrid(g, meta)
+        rc = ng.to_cell(target_xy)
+        ng.grid[rc[0] - 8:rc[0] + 9, rc[1] - 8:rc[1] + 9] = UNK
+        th = _frontier_unk_heading(ng, (0.0, 0.0))
+        assert th is not None, label
+        err = abs(NavSession._wrap_rad(th - exp_th))
+        assert err < math.radians(15.0), f"{label}: got {math.degrees(th):.1f} deg, exp {math.degrees(exp_th):.1f}"
+
+    # 2) UNK 被实墙 OCC 完全遮挡 -> 返回 None，不误导转向墙面
+    g_wall = np.full((100, 100), FREE, dtype=np.uint8)
+    ng_w = NavGrid(g_wall, meta)
+    rc_u = ng_w.to_cell((0.0, 2.5))
+    ng_w.grid[rc_u[0] - 10:rc_u[0] + 10, rc_u[1] - 15:rc_u[1] + 15] = UNK
+    rc_w = ng_w.to_cell((0.0, 1.0))
+    ng_w.grid[rc_w[0] - 1:rc_w[0] + 2, :] = OCC  # 横贯整行的实墙遮挡上方全部 UNK
+    assert _frontier_unk_heading(ng_w, (0.0, 0.0)) is None
+
+    # 3) NavSession 到达前沿时侧身背对可见 UNK (+y) -> 先返回 frontier_peek 原地转向，对正后结束进入 frontier_reached
+    g_exp = np.full((200, 200), FREE, dtype=np.uint8)
+    meta2 = GridMeta(resolution_m=0.1, origin_xy_m=(-10.0, -10.0), world_scale=1.0)
+    ng_exp = NavGrid(g_exp, meta2)
+    rc_door = ng_exp.to_cell((2.0, 2.0))  # 到达 (2.0, 0.0) 后可见 UNK 在正北 (+y, +90°)
+    ng_exp.grid[rc_door[0] - 12:rc_door[0] + 12, rc_door[1] - 12:rc_door[1] + 12] = UNK
+
+    mapper = KeyframeGridMapper(MapperConfig(world_scale=1.0))
+    mapper.add_keyframe(0, np.zeros((1, 3), np.float32), np.eye(4, dtype=float))
+    mapper.rasterize = lambda extra=None: NavGrid(ng_exp.grid.copy(), meta2)  # type: ignore[method-assign]
+
+    import backend.nav_mapping as _nm
+    now = [50.0]
+    sess = NavSession(mapper, radius_m=0.25, clock=lambda: now[0], explore_pause_s=0.0)
+    monkeypatch.setattr(_nm, "frontiers", lambda *_a, **_kw: [Frontier((2.0, 0.0), 2.0, 1.0)])
+    sess.explore()
+    sess.on_map_update({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
+
+    # 到达 (1.95, 0.0) 时面朝 +x (0°)，但可见 UNK 在 +y (+90°) -> 触发向左转（turn_rate > 0）的 frontier_peek
+    out1 = sess.step({"state": "localized", "xy": (1.95, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert out1["state"] == "turning" and out1["reason"] == "frontier_peek"
+    assert out1["forward"] == 0.0 and out1["turn_rate"] > 0.0
+
+    # 转向中途模拟增图刷新（看到房间 -> observed_free_m2 增长），应保持 peek 不丢
+    sess._last_observed_free_m2 += 3.0
+    now[0] += 0.5
+    out2 = sess.step({"state": "localized", "xy": (1.95, 0.0), "theta": math.radians(45.0), "sigma_m": 0.1})
+    assert out2["state"] == "turning" and out2["reason"] == "frontier_peek"
+
+    # 对正至 +85°（距目标 < 18°）-> 结束 peek，转入 frontier_reached 且因已增图不进 void_bl
+    now[0] += 0.5
+    out3 = sess.step({"state": "localized", "xy": (1.95, 0.0), "theta": math.radians(85.0), "sigma_m": 0.1})
+    assert out3["state"] == "frontier_reached"
+    assert len(sess._void_bl) == 0
+
+    # 4) 超时保护：若朝向冻结不转，超过 FRONTIER_PEEK_MAX_S (2.0s) 必须自动退出进入 frontier_reached
+    sess.clear_frontier_blacklist()
+    sess.explore()
+    sess.on_map_update({"state": "localized", "xy": (0.0, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    out_t1 = sess.step({"state": "localized", "xy": (1.95, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert out_t1["reason"] == "frontier_peek"
+    now[0] += sess.FRONTIER_PEEK_MAX_S + 0.1
+    out_t2 = sess.step({"state": "localized", "xy": (1.95, 0.0), "theta": 0.0, "sigma_m": 0.1})
+    assert out_t2["state"] == "frontier_reached"

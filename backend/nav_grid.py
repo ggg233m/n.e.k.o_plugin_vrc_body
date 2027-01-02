@@ -568,34 +568,9 @@ class NavGrid:
         if len(path) <= 2:
             return list(path)
         passable = self._passable()
-        clr = self.clearance
         # 若原 A* 路径段整体位于宽阔安全区（随角色半径缩放，如 radius=0.32 -> >=0.56 m），
         # 禁止拉直切入贴崖/贴墙窄边带（>=0.52 m），防止贴墙走时频繁触发双目侧向纠偏与近障中断；
         # 窄门/窄道（原本净空更小）照常按 passable 拉直，不阻断合法通行。
         wide_src = max(0.48, float(self.radius_m) + 0.24)
         wide_pull = max(0.45, float(self.radius_m) + 0.20)
-        n_pts = len(path)
-        first_narrow = [n_pts] * n_pts
-        nxt_narrow = n_pts
-        for idx in range(n_pts - 1, -1, -1):
-            if float(clr[path[idx]]) < wide_src:
-                nxt_narrow = idx
-            first_narrow[idx] = nxt_narrow
-        wide_passable: np.ndarray | None = None
-        out, i = [path[0]], 0
-        while i < n_pts - 1:
-            j = n_pts - 1
-            narrow_at = first_narrow[i]
-            while j > i + 1:
-                if j < narrow_at:
-                    if wide_passable is None:
-                        wide_passable = passable & (clr >= wide_pull)
-                    mask = wide_passable
-                else:
-                    mask = passable
-                if self._line_ok(path[i], path[j], passable=mask):
-                    break
-                j -= 1
-            out.append(path[j])
-            i = j
-        return out
+        return nav_native.string_pull(passable, self.clearance, path, wide_src, wide_pull)

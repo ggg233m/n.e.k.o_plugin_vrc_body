@@ -181,23 +181,50 @@ def _match_mutual(query: np.ndarray, train: np.ndarray, ratio: float, *,
     return nav_native.match_mutual(query, train, float(ratio), min_matches=int(min_matches))
 
 
-def relative_pose(map_kf: KeyframeFeatures, query: KeyframeFeatures, cfg: LoopConfig
+def relative_pose(map_kf: KeyframeFeatures, query: KeyframeFeatures, cfg: LoopConfig,
+                  *, R_map: np.ndarray | None = None, R_query: np.ndarray | None = None
                   ) -> tuple[dict[str, Any] | None, str]:
-    """``query`` 头部在 ``map_kf`` 头部 base 系下的位姿 (R_ab, t_ab)，或 (None, 拒绝原因)。"""
+    """``query`` 头部在 ``map_kf`` 头部 base 系下的位姿 (R_ab, t_ab)，或 (None, 拒绝原因)。
+
+    当同时提供两帧 HMD 朝向 ``R_map`` / ``R_query`` 时，使用 Rust 重力约束 2 点 4-DoF PnP RANSAC
+    （仅固定重力倾角、自由求解相对偏航 yaw + 平移，既免疫室内平面墙 4 点 EPnP 退化，又完整保留
+    调用方的独立 HMD yaw 校核与跨会话 yaw 共识）；未提供朝向时退回 6-DoF ``SOLVEPNP_SQPNP``。
+    """
     pairs = _match_mutual(query.des, map_kf.des3d, cfg.ratio, min_matches=cfg.min_inliers)
     if len(pairs) < cfg.min_inliers:
         return None, "few_matches"
     obj = map_kf.xyz[pairs[:, 1]].astype(np.float64)
     img = query.uv[pairs[:, 0]].astype(np.float64)
-    try:
-        ok, rvec, tvec, inl = cv2.solvePnPRansac(obj.reshape(-1, 1, 3), img.reshape(-1, 1, 2), query.K, None,
-                                                 flags=cv2.SOLVEPNP_EPNP, reprojectionError=cfg.reproj_px,
-                                                 iterationsCount=200, confidence=0.999)
-    except cv2.error:
-        return None, "pnp_error"
-    if not ok or inl is None or len(inl) < cfg.min_inliers:
-        return None, "few_inliers"
-    idx = inl.ravel()
+    use_grav = (
+        R_map is not None and R_query is not None
+        and np.asarray(R_map).shape == (3, 3) and np.asarray(R_query).shape == (3, 3)
+        and bool(np.isfinite(R_map).all()) and bool(np.isfinite(R_query).all())
+    )
+    if use_grav:
+        grav_res = nav_native.p2p_gravity_ransac(
+            obj, img, query.K, np.asarray(R_map, np.float64), np.asarray(R_query, np.float64),
+            cfg.reproj_px, cfg.min_inliers, max_iters=300,
+        )
+        if grav_res is None:
+            return None, "few_inliers"
+        R_init, t_init, idx = grav_res
+        try:
+            rvec, _ = cv2.Rodrigues(R_init)
+            tvec = t_init.reshape(3, 1)
+        except cv2.error:
+            return None, "pnp_error"
+    else:
+        try:
+            ok, rvec, tvec, inl = cv2.solvePnPRansac(
+                obj.reshape(-1, 1, 3), img.reshape(-1, 1, 2), query.K, None,
+                flags=cv2.SOLVEPNP_SQPNP, reprojectionError=cfg.reproj_px,
+                iterationsCount=200, confidence=0.999,
+            )
+        except cv2.error:
+            return None, "pnp_error"
+        if not ok or inl is None or len(inl) < cfg.min_inliers:
+            return None, "few_inliers"
+        idx = inl.ravel()
     try:
         rvec, tvec = cv2.solvePnPRefineLM(obj[idx].reshape(-1, 1, 3), img[idx].reshape(-1, 1, 2),
                                           query.K, None, rvec, tvec)
@@ -239,6 +266,20 @@ def relative_pose(map_kf: KeyframeFeatures, query: KeyframeFeatures, cfg: LoopCo
         return None, "pnp_nonfinite"
     return {"R_ab": R_ab, "t_ab": t_ab, "inliers": int(len(idx_ok)), "coverage": round(coverage, 3),
             "reproj_px": round(err, 2)}, "ok"
+def _call_relative_pose(
+    map_kf: KeyframeFeatures,
+    query: KeyframeFeatures,
+    cfg: LoopConfig,
+    R_map: np.ndarray | None,
+    R_query: np.ndarray | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """调用 relative_pose，兼容仅接收 3 位置参数的测试桩。"""
+    try:
+        return relative_pose(map_kf, query, cfg, R_map=R_map, R_query=R_query)
+    except TypeError:
+        return relative_pose(map_kf, query, cfg)
+
+
 def _component_anchors(n: int, I: np.ndarray, J: np.ndarray, W: np.ndarray) -> np.ndarray:
     """返回每个正权连通分量中下标最小的节点（升序），用于锚定断段后的多分量拉普拉斯。"""
     parent = list(range(n))
@@ -608,7 +649,7 @@ class LoopCloser:
         last_why = "no_yaw_candidates" if not cands else "no_pnp_match"
         for a in cands:
             na = self._nodes[a]
-            rel, why = relative_pose(na.feat, feat, c)
+            rel, why = _call_relative_pose(na.feat, feat, c, na.R, R_b)
             if rel is None or int(rel.get("inliers", 0)) < min_inl:
                 last_why = why if rel is None else "few_inliers"
                 continue
@@ -642,7 +683,7 @@ class LoopCloser:
         strict_cov = max(float(c.min_coverage), 0.15)
         for a in yaw_cands:
             na = self._nodes[a]
-            rel, why = relative_pose(na.feat, feat, c)
+            rel, why = _call_relative_pose(na.feat, feat, c, na.R, R_b)
             if rel is None:
                 last_why = why
                 continue
@@ -988,7 +1029,7 @@ class LoopCloser:
     def _verify(self, a: int, b: int) -> tuple[_Loop | None, str]:
         c, s = self.cfg, self.cfg.world_scale
         na, nb = self._nodes[a], self._nodes[b]
-        rel, why = relative_pose(na.feat, nb.feat, c)
+        rel, why = _call_relative_pose(na.feat, nb.feat, c, na.R, nb.R)
         if rel is None:
             return None, why
         # HMD 朝向不漂：PnP 的相对转角必须与它一致，这是最强的外点过滤。

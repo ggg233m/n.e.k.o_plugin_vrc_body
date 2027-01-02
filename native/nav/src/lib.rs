@@ -182,6 +182,14 @@ pub unsafe extern "C" fn nav_grid_geodesic_v1(
     .unwrap_or(false)
 }
 
+#[inline]
+fn octile_h(r: usize, c: usize, tr: usize, tc: usize, h_scale: f64) -> f64 {
+    let dr = r.abs_diff(tr);
+    let dc = c.abs_diff(tc);
+    let (hi, lo) = if dr >= dc { (dr, dc) } else { (dc, dr) };
+    h_scale * ((hi as f64) + (SQRT_2 - 1.0) * (lo as f64))
+}
+
 fn grid_dijkstra_target(
     cost: &[f64],
     h: usize,
@@ -210,17 +218,19 @@ fn grid_dijkstra_target(
     if !cost[target].is_finite() {
         return Some(0);
     }
-    // 校验所有有限代价严格为正（与 _astar_scipy 行为一致：存在 <=0 时回退 Python heapq）。
-    let mut any_finite = false;
+    // 校验所有有限代价严格为正，并记录全局最小有限格权以构造严格可采纳、一致的 Octile A* 启发函数。
+    let mut min_cost = f64::INFINITY;
     for &c in cost {
         if c.is_finite() {
             if c <= 0.0 {
                 return None;
             }
-            any_finite = true;
+            if c < min_cost {
+                min_cost = c;
+            }
         }
     }
-    if !any_finite {
+    if !min_cost.is_finite() {
         return None;
     }
     if start == target {
@@ -231,21 +241,23 @@ fn grid_dijkstra_target(
         path_c[0] = sc as i32;
         return Some(1);
     }
+    // 留 1e-12 浮点保守余量，保证 IEEE-754 舍入下仍严格满足 h(u) <= step*cost[v] + h(v)，
+    // 目标首次出队即确保全局精确最优代价。
+    let h_scale = min_cost * (1.0 - 1e-12);
     let start_forced = !cost[start].is_finite();
     let mut dist = vec![f64::INFINITY; hw];
     let mut pred = vec![-1_i32; hw];
     dist[start] = 0.0;
-    let mut queue = BinaryHeap::new();
-    queue.push((Reverse(0_u64), start));
+    let mut queue: BinaryHeap<(Reverse<u64>, u64, usize)> = BinaryHeap::new();
+    let f0 = octile_h(sr, sc, tr, tc, h_scale);
+    queue.push((Reverse(f0.to_bits()), 0_u64, start));
     let hi = h as isize;
     let wi = w as isize;
-    while let Some((Reverse(bits), u)) = queue.pop() {
-        let du = f64::from_bits(bits);
+    while let Some((Reverse(_f_bits), g_bits, u)) = queue.pop() {
+        let du = f64::from_bits(g_bits);
         if du > dist[u] {
             continue;
         }
-        // 目标出队时其最短路已严格收敛（全部边权 > 0），且平面下标与行主序 CSR 编号同序，
-        // 决胜次序与 SciPy / nav_dijkstra_v1 逐位一致。
         if u == target {
             break;
         }
@@ -257,7 +269,9 @@ fn grid_dijkstra_target(
             if nr < 0 || nr >= hi || nc < 0 || nc >= wi {
                 continue;
             }
-            let v = (nr as usize) * w + (nc as usize);
+            let nr_u = nr as usize;
+            let nc_u = nc as usize;
+            let v = nr_u * w + nc_u;
             if start_forced && v == start {
                 continue;
             }
@@ -269,7 +283,8 @@ fn grid_dijkstra_target(
             if next < dist[v] {
                 dist[v] = next;
                 pred[v] = u as i32;
-                queue.push((Reverse(next.to_bits()), v));
+                let f = next + octile_h(nr_u, nc_u, tr, tc, h_scale);
+                queue.push((Reverse(f.to_bits()), next.to_bits(), v));
             }
         }
     }
@@ -1550,6 +1565,582 @@ pub unsafe extern "C" fn nav_match_mutual_v1(
     .unwrap_or(false)
 }
 
+#[inline]
+fn cell_line_passable(
+    ar: i32,
+    ac: i32,
+    br: i32,
+    bc: i32,
+    passable: &[u8],
+    clearance: &[f32],
+    h: usize,
+    w: usize,
+    min_clr: Option<f32>,
+) -> bool {
+    let hi = h as i64;
+    let wi = w as i64;
+    let ar64 = ar as i64;
+    let ac64 = ac as i64;
+    let br64 = br as i64;
+    let bc64 = bc as i64;
+    if ar64 < 0 || ar64 >= hi || ac64 < 0 || ac64 >= wi || br64 < 0 || br64 >= hi || bc64 < 0 || bc64 >= wi {
+        return false;
+    }
+    let check_idx = |r: i64, c: i64| -> bool {
+        if r < 0 || r >= hi || c < 0 || c >= wi {
+            return false;
+        }
+        let idx = (r as usize) * w + (c as usize);
+        if passable[idx] == 0 {
+            return false;
+        }
+        if let Some(wp) = min_clr {
+            let cv = clearance[idx];
+            if !cv.is_finite() || cv < wp {
+                return false;
+            }
+        }
+        true
+    };
+    if !check_idx(ar64, ac64) || !check_idx(br64, bc64) {
+        return false;
+    }
+    let n = ((br64 - ar64).abs() + (bc64 - ac64).abs()) as usize + 1;
+    if n <= 2 {
+        return true;
+    }
+    let denom = (n - 1) as f64;
+    let arf = ar64 as f64;
+    let acf = ac64 as f64;
+    let step_r = ((br64 - ar64) as f64) / denom;
+    let step_c = ((bc64 - ac64) as f64) / denom;
+    let check_k = |k: usize| -> bool {
+        let kf = k as f64;
+        let r = (arf + kf * step_r + 1e-9).floor() as i64;
+        let c = (acf + kf * step_c + 1e-9).floor() as i64;
+        check_idx(r, c)
+    };
+    // 逻辑与顺序无关：先探中点与四分位点，跨墙长线段在 1~3 次访存内早退。
+    if !check_k(n / 2) {
+        return false;
+    }
+    if n >= 8 && (!check_k(n / 4) || !check_k((3 * n) / 4)) {
+        return false;
+    }
+    for k in 1..(n - 1) {
+        if !check_k(k) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 保持宽走廊净空保护的贪心视线拉直（与 `NavGrid._string_pull` 逐点一致，免 Python O(L^2) 分配）。
+fn string_pull(
+    passable: &[u8],
+    clearance: &[f32],
+    h: usize,
+    w: usize,
+    path_r: &[i32],
+    path_c: &[i32],
+    wide_src: f32,
+    wide_pull: f32,
+    out_idx: &mut [i32],
+) -> Option<usize> {
+    let hw = h.checked_mul(w)?;
+    let n_pts = path_r.len();
+    if hw == 0
+        || passable.len() != hw
+        || clearance.len() != hw
+        || path_c.len() != n_pts
+        || out_idx.len() < n_pts
+        || !wide_src.is_finite()
+        || !wide_pull.is_finite()
+    {
+        return None;
+    }
+    if n_pts <= 2 {
+        for i in 0..n_pts {
+            out_idx[i] = i as i32;
+        }
+        return Some(n_pts);
+    }
+    let hi = h as i64;
+    let wi = w as i64;
+    let mut first_narrow = vec![n_pts; n_pts];
+    let mut nxt_narrow = n_pts;
+    for idx in (0..n_pts).rev() {
+        let r = path_r[idx] as i64;
+        let c = path_c[idx] as i64;
+        if r < 0 || r >= hi || c < 0 || c >= wi {
+            return None;
+        }
+        let cv = clearance[(r as usize) * w + (c as usize)];
+        if !cv.is_finite() || cv < wide_src {
+            nxt_narrow = idx;
+        }
+        first_narrow[idx] = nxt_narrow;
+    }
+    let mut out_n = 0usize;
+    out_idx[out_n] = 0;
+    out_n += 1;
+    let mut i = 0usize;
+    while i < n_pts - 1 {
+        let mut j = n_pts - 1;
+        let narrow_at = first_narrow[i];
+        while j > i + 1 {
+            let min_clr = if j < narrow_at { Some(wide_pull) } else { None };
+            if cell_line_passable(
+                path_r[i],
+                path_c[i],
+                path_r[j],
+                path_c[j],
+                passable,
+                clearance,
+                h,
+                w,
+                min_clr,
+            ) {
+                break;
+            }
+            j -= 1;
+        }
+        if out_n >= out_idx.len() {
+            return None;
+        }
+        out_idx[out_n] = j as i32;
+        out_n += 1;
+        i = j;
+    }
+    Some(out_n)
+}
+
+/// 路径视线拉直 C 接口。
+///
+/// # Safety
+/// 调用方保证 `passable`/`clearance` 长度 `h * w`，`path_r`/`path_c` 长度 `n_pts`，
+/// `out_idx` 长度 `out_cap >= n_pts`，`out_len` 有效。
+#[no_mangle]
+pub unsafe extern "C" fn nav_string_pull_v1(
+    passable: *const u8,
+    clearance: *const f32,
+    h: usize,
+    w: usize,
+    path_r: *const i32,
+    path_c: *const i32,
+    n_pts: usize,
+    wide_src: f32,
+    wide_pull: f32,
+    out_idx: *mut i32,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> bool {
+    let Some(hw) = h.checked_mul(w) else {
+        return false;
+    };
+    if hw == 0
+        || passable.is_null()
+        || clearance.is_null()
+        || out_len.is_null()
+        || out_cap < n_pts
+    {
+        return false;
+    }
+    if n_pts == 0 {
+        *out_len = 0;
+        return true;
+    }
+    if path_r.is_null() || path_c.is_null() || out_idx.is_null() {
+        return false;
+    }
+    std::panic::catch_unwind(|| {
+        let Some(cnt) = string_pull(
+            slice::from_raw_parts(passable, hw),
+            slice::from_raw_parts(clearance, hw),
+            h,
+            w,
+            slice::from_raw_parts(path_r, n_pts),
+            slice::from_raw_parts(path_c, n_pts),
+            wide_src,
+            wide_pull,
+            slice::from_raw_parts_mut(out_idx, out_cap),
+        ) else {
+            return false;
+        };
+        *out_len = cnt;
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// 2 点重力约束 4-DoF PnP 极小解（无堆分配 4x6 Householder QR + 三角回代）。
+/// 返回至多 2 组 `(cos_alpha, sin_alpha, t_lvl)`。
+#[inline]
+fn solve_p2p_gravity_minimal(
+    p1: [f64; 3],
+    p2: [f64; 3],
+    u1: [f64; 3],
+    v1: [f64; 3],
+    u2: [f64; 3],
+    v2: [f64; 3],
+) -> ([(f64, f64, [f64; 3]); 2], usize) {
+    let normals = [u1, v1, u2, v2];
+    let pts = [p1, p1, p2, p2];
+    // 增广矩阵 [N(4x3) | C(4x1) | S(4x1) | Z(4x1)]
+    let mut m = [[0.0f64; 6]; 4];
+    for i in 0..4 {
+        let [nx, ny, nz] = normals[i];
+        let [px, py, pz] = pts[i];
+        m[i][0] = nx;
+        m[i][1] = ny;
+        m[i][2] = nz;
+        m[i][3] = nx * px + ny * py;
+        m[i][4] = ny * px - nx * py;
+        m[i][5] = nz * pz;
+    }
+    // 3 步 Householder 反射将前 3 列化为上三角；第 4 行右侧即左零空间投影 [a, b, d]。
+    for k in 0..3 {
+        let mut norm2 = 0.0f64;
+        for r in k..4 {
+            norm2 += m[r][k] * m[r][k];
+        }
+        let norm = norm2.sqrt();
+        if !norm.is_finite() || norm < 1e-10 {
+            return ([(0.0, 0.0, [0.0; 3]); 2], 0);
+        }
+        let sign = if m[k][k] >= 0.0 { 1.0 } else { -1.0 };
+        let v0 = m[k][k] + sign * norm;
+        let mut v = [0.0f64; 4];
+        v[k] = v0;
+        let mut v_norm2 = v0 * v0;
+        for r in (k + 1)..4 {
+            v[r] = m[r][k];
+            v_norm2 += v[r] * v[r];
+        }
+        if v_norm2 < 1e-24 {
+            return ([(0.0, 0.0, [0.0; 3]); 2], 0);
+        }
+        let beta = 2.0 / v_norm2;
+        for col in k..6 {
+            let mut dot = 0.0f64;
+            for r in k..4 {
+                dot += v[r] * m[r][col];
+            }
+            let scale = beta * dot;
+            for r in k..4 {
+                m[r][col] -= scale * v[r];
+            }
+        }
+    }
+    if m[0][0].abs() < 1e-9 || m[1][1].abs() < 1e-9 || m[2][2].abs() < 1e-9 {
+        return ([(0.0, 0.0, [0.0; 3]); 2], 0);
+    }
+    let a = m[3][3];
+    let b = m[3][4];
+    let d = m[3][5];
+    let r2 = a * a + b * b;
+    if !r2.is_finite() || r2 < 1e-12 {
+        return ([(0.0, 0.0, [0.0; 3]); 2], 0);
+    }
+    let disc = r2 - d * d;
+    if disc < -1e-9 {
+        return ([(0.0, 0.0, [0.0; 3]); 2], 0);
+    }
+    let sd = disc.max(0.0).sqrt();
+    let inv_r2 = 1.0 / r2;
+    let mut sols = [(0.0, 0.0, [0.0; 3]); 2];
+    let mut n_sols = 0usize;
+    for &sgn in &[1.0f64, -1.0f64] {
+        let c = (-d * a + sgn * sd * (-b)) * inv_r2;
+        let s = (-d * b + sgn * sd * a) * inv_r2;
+        let rhs0 = -(m[0][3] * c + m[0][4] * s + m[0][5]);
+        let rhs1 = -(m[1][3] * c + m[1][4] * s + m[1][5]);
+        let rhs2 = -(m[2][3] * c + m[2][4] * s + m[2][5]);
+        let t2 = rhs2 / m[2][2];
+        let t1 = (rhs1 - m[1][2] * t2) / m[1][1];
+        let t0 = (rhs0 - m[0][1] * t1 - m[0][2] * t2) / m[0][0];
+        if c.is_finite() && s.is_finite() && t0.is_finite() && t1.is_finite() && t2.is_finite() {
+            sols[n_sols] = (c, s, [t0, t1, t2]);
+            n_sols += 1;
+        }
+    }
+    (sols, n_sols)
+}
+
+#[inline]
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+/// 重力约束 2 点 4-DoF PnP RANSAC：自由求解 (yaw, tx, ty, tz) 以保留独立 HMD yaw 校核，
+/// 免疫室内平面墙 4 点 EPnP 退化，释放 GIL 运行。
+#[allow(clippy::too_many_arguments)]
+fn p2p_gravity_ransac(
+    obj: &[f64],
+    img: &[f64],
+    n: usize,
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    r_rp_a: &[f64],
+    a_opt: &[f64],
+    reproj_px: f64,
+    min_inliers: usize,
+    max_iters: usize,
+    r_out: &mut [f64],
+    t_out: &mut [f64],
+    inlier_mask_out: &mut [u8],
+) -> Option<usize> {
+    if n < 2
+        || obj.len() != n.checked_mul(3)?
+        || img.len() != n.checked_mul(2)?
+        || r_rp_a.len() != 9
+        || a_opt.len() != 9
+        || r_out.len() != 9
+        || t_out.len() != 3
+        || inlier_mask_out.len() != n
+        || !(fx.is_finite() && fx > 0.0 && fy.is_finite() && fy > 0.0)
+        || !(cx.is_finite() && cy.is_finite() && reproj_px.is_finite() && reproj_px > 0.0)
+        || max_iters == 0
+    {
+        return None;
+    }
+    if !r_rp_a.iter().all(|v| v.is_finite()) || !a_opt.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if n < min_inliers {
+        inlier_mask_out.fill(0);
+        return Some(0);
+    }
+
+    let mut px = Vec::with_capacity(n);
+    let mut py = Vec::with_capacity(n);
+    let mut pz = Vec::with_capacity(n);
+    let mut u_lvl = Vec::with_capacity(n);
+    let mut v_lvl = Vec::with_capacity(n);
+    let mut img_u = Vec::with_capacity(n);
+    let mut img_v = Vec::with_capacity(n);
+
+    let a0 = [a_opt[0], a_opt[1], a_opt[2]];
+    let a1 = [a_opt[3], a_opt[4], a_opt[5]];
+    let a2 = [a_opt[6], a_opt[7], a_opt[8]];
+
+    for i in 0..n {
+        let ox = obj[3 * i];
+        let oy = obj[3 * i + 1];
+        let oz = obj[3 * i + 2];
+        let iu = img[2 * i];
+        let iv = img[2 * i + 1];
+        if !(ox.is_finite() && oy.is_finite() && oz.is_finite() && iu.is_finite() && iv.is_finite()) {
+            return None;
+        }
+        px.push(r_rp_a[0] * ox + r_rp_a[1] * oy + r_rp_a[2] * oz);
+        py.push(r_rp_a[3] * ox + r_rp_a[4] * oy + r_rp_a[5] * oz);
+        pz.push(r_rp_a[6] * ox + r_rp_a[7] * oy + r_rp_a[8] * oz);
+        let un = (iu - cx) / fx;
+        let vn = (iv - cy) / fy;
+        // [1, 0, -un] @ A_opt = a0 - un * a2 ; [0, 1, -vn] @ A_opt = a1 - vn * a2
+        u_lvl.push([a0[0] - un * a2[0], a0[1] - un * a2[1], a0[2] - un * a2[2]]);
+        v_lvl.push([a1[0] - vn * a2[0], a1[1] - vn * a2[1], a1[2] - vn * a2[2]]);
+        img_u.push(iu);
+        img_v.push(iv);
+    }
+
+    let reproj2 = reproj_px * reproj_px;
+    let mut rng_state: u64 =
+        0x9E37_79B9_7F4A_7C15_u64 ^ (n as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    if rng_state == 0 {
+        rng_state = 1;
+    }
+
+    let mut best_cnt = 0usize;
+    let mut best_sol: Option<(f64, f64, [f64; 3])> = None;
+    let mut req_iters = max_iters;
+
+    for it in 0..max_iters {
+        if it >= req_iters {
+            break;
+        }
+        let i1 = (xorshift64(&mut rng_state) as usize) % n;
+        let step = 1 + ((xorshift64(&mut rng_state) as usize) % (n - 1));
+        let i2 = (i1 + step) % n;
+        let (sols, n_sols) = solve_p2p_gravity_minimal(
+            [px[i1], py[i1], pz[i1]],
+            [px[i2], py[i2], pz[i2]],
+            u_lvl[i1],
+            v_lvl[i1],
+            u_lvl[i2],
+            v_lvl[i2],
+        );
+        for &(c, s, t) in &sols[..n_sols] {
+            let mut cnt = 0usize;
+            for k in 0..n {
+                let xl = c * px[k] - s * py[k] + t[0];
+                let yl = s * px[k] + c * py[k] + t[1];
+                let zl = pz[k] + t[2];
+                let zo = a2[0] * xl + a2[1] * yl + a2[2] * zl;
+                if zo <= 0.05 {
+                    continue;
+                }
+                let xo = a0[0] * xl + a0[1] * yl + a0[2] * zl;
+                let yo = a1[0] * xl + a1[1] * yl + a1[2] * zl;
+                let inv_z = 1.0 / zo;
+                let du = fx * (xo * inv_z) + cx - img_u[k];
+                let dv = fy * (yo * inv_z) + cy - img_v[k];
+                if du * du + dv * dv <= reproj2 {
+                    cnt += 1;
+                }
+            }
+            if cnt > best_cnt {
+                best_cnt = cnt;
+                best_sol = Some((c, s, t));
+                // 仅在已达到最低内点门槛后才允许自适应早停，防止被未过线的局部次优簇提前截断搜索。
+                if best_cnt >= min_inliers {
+                    let p_in = (cnt as f64) / (n as f64);
+                    if p_in > 0.18 {
+                        let denom = (1.0 - p_in * p_in).max(1e-12).ln();
+                        if denom < 0.0 {
+                            let req = ((1e-3_f64).ln() / denom).ceil() as usize;
+                            req_iters = req_iters.min(req.max(30));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((c, s, t_lvl)) = best_sol else {
+        inlier_mask_out.fill(0);
+        return Some(0);
+    };
+    if best_cnt < min_inliers {
+        inlier_mask_out.fill(0);
+        return Some(best_cnt);
+    }
+
+    // 重建内点掩码与光学系初值 R_init = A_opt @ R_z(c, s) @ R_rp_a, t_init = A_opt @ t_lvl
+    let mut verified_cnt = 0usize;
+    for k in 0..n {
+        let xl = c * px[k] - s * py[k] + t_lvl[0];
+        let yl = s * px[k] + c * py[k] + t_lvl[1];
+        let zl = pz[k] + t_lvl[2];
+        let zo = a2[0] * xl + a2[1] * yl + a2[2] * zl;
+        let ok = if zo > 0.05 {
+            let xo = a0[0] * xl + a0[1] * yl + a0[2] * zl;
+            let yo = a1[0] * xl + a1[1] * yl + a1[2] * zl;
+            let inv_z = 1.0 / zo;
+            let du = fx * (xo * inv_z) + cx - img_u[k];
+            let dv = fy * (yo * inv_z) + cy - img_v[k];
+            du * du + dv * dv <= reproj2
+        } else {
+            false
+        };
+        inlier_mask_out[k] = if ok {
+            verified_cnt += 1;
+            1
+        } else {
+            0
+        };
+    }
+
+    let rz = [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0];
+    // tmp = R_z @ R_rp_a
+    let mut tmp = [0.0f64; 9];
+    for r in 0..3 {
+        for col in 0..3 {
+            tmp[3 * r + col] = rz[3 * r] * r_rp_a[col]
+                + rz[3 * r + 1] * r_rp_a[3 + col]
+                + rz[3 * r + 2] * r_rp_a[6 + col];
+        }
+    }
+    // r_out = A_opt @ tmp
+    for r in 0..3 {
+        for col in 0..3 {
+            r_out[3 * r + col] = a_opt[3 * r] * tmp[col]
+                + a_opt[3 * r + 1] * tmp[3 + col]
+                + a_opt[3 * r + 2] * tmp[6 + col];
+        }
+    }
+    // t_out = A_opt @ t_lvl
+    for r in 0..3 {
+        t_out[r] = a_opt[3 * r] * t_lvl[0]
+            + a_opt[3 * r + 1] * t_lvl[1]
+            + a_opt[3 * r + 2] * t_lvl[2];
+    }
+    Some(verified_cnt)
+}
+
+/// 重力约束 2 点 4-DoF PnP RANSAC C 接口。
+///
+/// # Safety
+/// 调用方保证所有指针缓冲区长度与 `n` 匹配且输出指针有效。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nav_p2p_gravity_ransac_v1(
+    obj: *const f64,
+    img: *const f64,
+    n: usize,
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    r_rp_a: *const f64,
+    a_opt: *const f64,
+    reproj_px: f64,
+    min_inliers: usize,
+    max_iters: usize,
+    r_out: *mut f64,
+    t_out: *mut f64,
+    inlier_mask_out: *mut u8,
+    inlier_count_out: *mut usize,
+) -> bool {
+    if n < 2
+        || obj.is_null()
+        || img.is_null()
+        || r_rp_a.is_null()
+        || a_opt.is_null()
+        || r_out.is_null()
+        || t_out.is_null()
+        || inlier_mask_out.is_null()
+        || inlier_count_out.is_null()
+    {
+        return false;
+    }
+    let (Some(n3), Some(n2)) = (n.checked_mul(3), n.checked_mul(2)) else {
+        return false;
+    };
+    std::panic::catch_unwind(|| {
+        let Some(cnt) = p2p_gravity_ransac(
+            slice::from_raw_parts(obj, n3),
+            slice::from_raw_parts(img, n2),
+            n,
+            fx,
+            fy,
+            cx,
+            cy,
+            slice::from_raw_parts(r_rp_a, 9),
+            slice::from_raw_parts(a_opt, 9),
+            reproj_px,
+            min_inliers,
+            max_iters,
+            slice::from_raw_parts_mut(r_out, 9),
+            slice::from_raw_parts_mut(t_out, 3),
+            slice::from_raw_parts_mut(inlier_mask_out, n),
+        ) else {
+            return false;
+        };
+        *inlier_count_out = cnt;
+        true
+    })
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1711,5 +2302,75 @@ mod tests {
         assert_eq!(n2, 2);
         assert_eq!((oq2[0], ot2[0]), (0, 1));
         assert_eq!((oq2[1], ot2[1]), (1, 0));
+    }
+
+    #[test]
+    fn string_pull_preserves_wide_clearance_and_matches_line_cells() {
+        // 10x10 全通图，仅 (5,5) 净空低于 wide_pull(0.5)，测试宽走廊绕开该窄点。
+        let h = 10usize;
+        let w = 10usize;
+        let passable = vec![1u8; h * w];
+        let mut clearance = vec![0.8f32; h * w];
+        clearance[5 * w + 5] = 0.35;
+        // 原路径从 (5,1) 绕上方 (3,5) 到 (5,9)，整段路径净空均 >= 0.8 >= wide_src(0.55)
+        let pr = [5, 4, 3, 3, 3, 4, 5];
+        let pc = [1, 2, 3, 5, 7, 8, 9];
+        let mut out_idx = [0i32; 7];
+        let cnt = string_pull(&passable, &clearance, h, w, &pr, &pc, 0.55, 0.50, &mut out_idx).unwrap();
+        // 绝不能直连 (5,1)->(5,9) 压过 (5,5)
+        assert!(cnt >= 3);
+        assert_eq!(out_idx[0], 0);
+        assert_eq!(out_idx[cnt - 1], 6);
+    }
+
+    #[test]
+    fn p2p_gravity_ransac_recovers_planar_scene_with_yaw_and_outliers() {
+        // 共面墙体（x = 3.0m）+ 35% 强外点，验证 2 点重力 RANSAC 在未知 yaw + 重力倾角下精确收敛。
+        let fx = 500.0;
+        let fy = 500.0;
+        let cx = 320.0;
+        let cy = 240.0;
+        let alpha = 0.42f64; // ~24 deg 相对偏航
+        let c = alpha.cos();
+        let s = alpha.sin();
+        let t_lvl = [-0.65, 0.40, 0.15];
+        // M_OPT = [[0,0,1],[-1,0,0],[0,-1,0]], A_opt = M_OPT^T = [[0,-1,0],[0,0,-1],[1,0,0]]
+        let r_rp_a = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let a_opt = [0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0];
+        let n = 60usize;
+        let mut obj = Vec::with_capacity(n * 3);
+        let mut img = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let oy = -1.8 + 3.6 * ((i % 10) as f64) / 9.0;
+            let oz = -0.8 + 1.6 * ((i / 10) as f64) / 5.0;
+            let ox = 3.2; // 严格共面墙！
+            obj.extend_from_slice(&[ox, oy, oz]);
+            if i < 40 {
+                let xl = c * ox - s * oy + t_lvl[0];
+                let yl = s * ox + c * oy + t_lvl[1];
+                let zl = oz + t_lvl[2];
+                let xo = -yl;
+                let yo = -zl;
+                let zo = xl;
+                img.push(fx * (xo / zo) + cx);
+                img.push(fy * (yo / zo) + cy);
+            } else {
+                // 20 个随机外点
+                img.push(40.0 + ((i * 73) % 560) as f64);
+                img.push(30.0 + ((i * 41) % 420) as f64);
+            }
+        }
+        let mut r_out = [0.0f64; 9];
+        let mut t_out = [0.0f64; 3];
+        let mut mask = vec![0u8; n];
+        let cnt = p2p_gravity_ransac(
+            &obj, &img, n, fx, fy, cx, cy, &r_rp_a, &a_opt, 2.0, 30, 200,
+            &mut r_out, &mut t_out, &mut mask,
+        ).unwrap();
+        assert_eq!(cnt, 40);
+        // A_opt @ t_lvl = [-t_lvl[1], -t_lvl[2], t_lvl[0]]
+        assert!((t_out[0] - (-t_lvl[1])).abs() < 1e-6);
+        assert!((t_out[1] - (-t_lvl[2])).abs() < 1e-6);
+        assert!((t_out[2] - t_lvl[0]).abs() < 1e-6);
     }
 }

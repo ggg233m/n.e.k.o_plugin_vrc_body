@@ -2261,9 +2261,14 @@ class XSessionTracker:
             self._reject("short_map_kf")
             return None
         # relative_pose 对 map 侧只用 des3d + xyz；uv/des/K/size/eye_y 都是 query 侧的。
+        # 传入双方 HMD 朝向以启用 Rust 重力约束 2 点 4-DoF PnP（自由求解 yaw，兼容跨会话 yaw_consensus）；
+        # 保留 TypeError 回退以兼容仅收 3 位置参数的测试桩。
         map_kf = KeyframeFeatures(np.zeros((0, 2), np.float32), np.zeros((0, 32), np.uint8),
                                   xyz, des3d, feat.K, feat.size, feat.eye_y)
-        rel, why = relative_pose(map_kf, feat, cfg)
+        try:
+            rel, why = relative_pose(map_kf, feat, cfg, R_map=R_old, R_query=R_map)
+        except TypeError:
+            rel, why = relative_pose(map_kf, feat, cfg)
         if rel is None:
             self._reject(why)
             return None

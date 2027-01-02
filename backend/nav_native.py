@@ -64,6 +64,19 @@ _REQUIRED_SPECS: tuple[tuple[str, list[object]], ...] = (
         ct.c_double, ct.c_size_t, ct.c_void_p, ct.c_void_p, ct.c_size_t,
         ct.POINTER(ct.c_size_t),
     ]),
+    ("nav_string_pull_v1", [
+        ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_size_t,
+        ct.c_void_p, ct.c_void_p, ct.c_size_t,
+        ct.c_float, ct.c_float,
+        ct.c_void_p, ct.c_size_t, ct.POINTER(ct.c_size_t),
+    ]),
+    ("nav_p2p_gravity_ransac_v1", [
+        ct.c_void_p, ct.c_void_p, ct.c_size_t,
+        ct.c_double, ct.c_double, ct.c_double, ct.c_double,
+        ct.c_void_p, ct.c_void_p,
+        ct.c_double, ct.c_size_t, ct.c_size_t,
+        ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.POINTER(ct.c_size_t),
+    ]),
 )
 
 
@@ -462,3 +475,84 @@ def match_mutual(
     pairs[:, 0] = out_q[:cnt]
     pairs[:, 1] = out_t[:cnt]
     return pairs
+
+
+def string_pull(
+    passable: np.ndarray,
+    clearance: np.ndarray,
+    path: Sequence[tuple[int, int]],
+    wide_src: float,
+    wide_pull: float,
+) -> list[tuple[int, int]]:
+    """保持宽走廊净空保护的贪心视线拉直（释放 GIL，免 Python O(L^2) 临时数组分配）。"""
+    n_pts = len(path)
+    if n_pts <= 2:
+        return list(path)
+    lib = require_lib()
+    if passable.ndim != 2 or clearance.shape != passable.shape:
+        raise ValueError(f"passable={passable.shape} 与 clearance={clearance.shape} 形状不匹配")
+    h, w = int(passable.shape[0]), int(passable.shape[1])
+    p_u8 = np.ascontiguousarray(passable, dtype=np.uint8)
+    c_f32 = np.ascontiguousarray(clearance, dtype=np.float32)
+    pr = np.fromiter((int(rc[0]) for rc in path), dtype=np.int32, count=n_pts)
+    pc = np.fromiter((int(rc[1]) for rc in path), dtype=np.int32, count=n_pts)
+    out_idx = np.empty(n_pts, dtype=np.int32)
+    out_len = ct.c_size_t(0)
+    if not lib.nav_string_pull_v1(
+        p_u8.ctypes.data, c_f32.ctypes.data, h, w,
+        pr.ctypes.data, pc.ctypes.data, n_pts,
+        float(wide_src), float(wide_pull),
+        out_idx.ctypes.data, n_pts, ct.byref(out_len),
+    ):
+        raise RuntimeError("nav_string_pull_v1 执行失败")
+    cnt = int(out_len.value)
+    return [path[int(i)] for i in out_idx[:cnt].tolist()]
+
+
+_M_OPT_T = np.array([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+
+
+def p2p_gravity_ransac(
+    obj: np.ndarray,
+    img: np.ndarray,
+    K: np.ndarray,
+    R_map: np.ndarray,
+    R_query: np.ndarray,
+    reproj_px: float,
+    min_inliers: int,
+    *,
+    max_iters: int = 200,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """重力约束 2 点 4-DoF PnP RANSAC（自由求解 yaw + xyz，释放 GIL）。
+
+    返回 ``(R_opt_init, t_opt_init, inlier_indices)``；内点数不足 ``min_inliers`` 时返回 ``None``。
+    """
+    lib = require_lib()
+    n = int(len(obj))
+    if n < 2 or n < int(min_inliers):
+        return None
+    obj_c = np.ascontiguousarray(obj, dtype=np.float64).reshape(n, 3)
+    img_c = np.ascontiguousarray(img, dtype=np.float64).reshape(n, 2)
+    K_c = np.asarray(K, dtype=np.float64).reshape(3, 3)
+    Ra = np.ascontiguousarray(R_map, dtype=np.float64).reshape(3, 3)
+    Rb = np.ascontiguousarray(R_query, dtype=np.float64).reshape(3, 3)
+    # Ra 与 Rb 已将各自头部系对齐至世界重力轴 +Z，A_opt = M_OPT^T @ Rb^T 直接映射至 query 光学系，
+    # 自由求解绕世界 Z 轴的相对偏航角，兼容任意会话间 yaw 偏移且无仰视万向锁奇异。
+    A_opt = np.ascontiguousarray(_M_OPT_T @ Rb.T, dtype=np.float64)
+    r_out = np.empty((3, 3), dtype=np.float64)
+    t_out = np.empty(3, dtype=np.float64)
+    mask_out = np.empty(n, dtype=np.uint8)
+    inl_cnt = ct.c_size_t(0)
+    ok = lib.nav_p2p_gravity_ransac_v1(
+        obj_c.ctypes.data, img_c.ctypes.data, n,
+        float(K_c[0, 0]), float(K_c[1, 1]), float(K_c[0, 2]), float(K_c[1, 2]),
+        Ra.ctypes.data, A_opt.ctypes.data,
+        float(reproj_px), int(min_inliers), int(max_iters),
+        r_out.ctypes.data, t_out.ctypes.data, mask_out.ctypes.data, ct.byref(inl_cnt),
+    )
+    if not ok or int(inl_cnt.value) < int(min_inliers):
+        return None
+    idx = np.flatnonzero(mask_out)
+    if len(idx) < int(min_inliers):
+        return None
+    return r_out, t_out, idx
