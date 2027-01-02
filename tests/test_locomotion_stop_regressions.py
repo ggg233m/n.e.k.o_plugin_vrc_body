@@ -4310,6 +4310,225 @@ def test_boxed_escape_no_center_snap_flip_and_exit_hold() -> None:
     assert nav_h._boxed_pivot_deadline == -math.inf
 
 
+def test_obstacle_turn_defer_idle_turn_retries_non_starving_nxt_and_local_turn_remaining() -> None:
+    """实机遇障转弯与突然刹停卡顿回归：
+    1) 50 Hz 近障 veto_stop 抢跑调用 notify_hard_stop(defer_idle_s=0.14) 时，0 ms 刹停腿部，
+       但在 140 ms 确认窗内暂不浪费 GPU 算废 idle；一旦 10 Hz 切入 turning 立刻 0 ms 起转，
+       或收到 notify_context_changed(clear_defer_idle=True) 时立刻解除延后生成停步段；
+    2) 走切转首抽使用 cfg_text=2.0（不再拉 2.3 诱发甩头），turn_flat 按 retarget_scale 度量
+       不因 world_scale=0.755 误杀小步换脚，>=50° 干净转身的 25° 末段收脚回正不误触 turn_recoil；
+    3) 硬急停 prompt_hard_stop 的 0.62 m 减速行程（尾速 <=0.15 m/s）不误触 idle_runaway 双抽；
+    4) cur 剩余 <0.75 s 且同目标仅 local_ego 切换时保留旧 _next_chunk 作不断粮兜底并后台替换；
+    5) local_obstacle_turn 同向时透传 turn_remaining_deg，反向或 avoid_pivot 保持 None。"""
+    import math
+    from types import SimpleNamespace
+    from neko_anyadance_body.backend.ardy_bridge import (
+        ArdyMotionBridge,
+        ArdyRuntimeSettings,
+        MotionContext,
+        _MotionChunk,
+    )
+    from neko_anyadance_body.backend.config import BodyProfile, SafetyConfig
+    from neko_anyadance_body.backend.locomotion import NavLocomotionSnapshot
+    from neko_anyadance_body.backend.model import neutral_frame
+    from neko_anyadance_body.backend.service import BackendService
+    from tests.test_ardy_bridge import _FakeArdyClient
+
+    now = [500.0]
+    ctx_box: list[MotionContext] = [MotionContext(v_fwd_mps=1.0, nav_mode="walking", navigation=True)]
+    frames_40 = [neutral_frame() for _ in range(40)]
+
+    class _SpyClient(_FakeArdyClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pose_override = None
+            self.on_step = None
+
+        def step(self, payload, **kwargs):
+            if callable(self.on_step):
+                self.on_step(payload)
+            resp = super().step(payload, **kwargs)
+            if self.pose_override is not None:
+                resp = dict(resp)
+                resp["pose"] = self.pose_override
+            return resp
+
+    cli = _SpyClient()
+    bridge = ArdyMotionBridge(
+        ArdyRuntimeSettings(enabled=True, living_idle=False, prefetch_lead_s=0.90),
+        BodyProfile(height_m=1.50),
+        SafetyConfig(),
+        client=cli,
+        context_provider=lambda: ctx_box[0],
+        clock=lambda: now[0],
+        world_scale_provider=lambda: 0.755,
+    )
+    assert bridge.step_once_for_test() is True
+    assert bridge.latest_frame() is not None
+    assert bridge._current_chunk is not None and bridge._current_chunk.regime == "walking"
+
+    # 1) 50 Hz 近障抢跑：defer_idle_s=0.14 立即刹停腿部与根速度，但窗口内跳过投机 idle；切入 turning 秒启
+    now[0] += 0.30
+    bridge.latest_frame()
+    bridge.notify_hard_stop(clear_style=False, keep_turning=False, defer_idle_s=0.14)
+    assert bridge._hard_stop_brake is not None
+    assert bridge.sample_root_velocity()[2] == "idle"
+    ctx_box[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=True)
+    calls_0 = len(cli.calls)
+    now[0] += 0.05  # 仍在 140 ms 确认窗内
+    assert bridge.step_once_for_test() is False
+    assert len(cli.calls) == calls_0
+
+    # 10 Hz 导航给出 local_obstacle_turn（turning）：即使仍在 140 ms 内也立刻 0 ms 生成 turning，且 cfg_text=2.0
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    def _rx(deg: float):
+        r = math.radians(deg)
+        return [[1.0, 0.0, 0.0], [0.0, math.cos(r), -math.sin(r)], [0.0, math.sin(r), math.cos(r)]]
+
+    # 构造 60° 干净左转 + 28° 屈膝小步抬脚（源抬脚 ~2.86 cm -> retarget_scale 0.8314 约 2.38 cm > 1.8 cm，
+    # 但若错乘 world_scale=0.755 会压成 1.79 cm 误判 turn_flat）+ 末段 25° 收脚回正（>=50° 干净转身不应误判 turn_recoil）
+    small_step_turn_rots = []
+    small_step_turn_hdgs = []
+    for t in range(40):
+        mats = [eye for _ in range(27)]
+        bend = 28.0 * math.sin(math.pi * (t - 10) / 14.0) if 10 <= t <= 24 else 0.0
+        mats[19] = _rx(-bend * 0.7)
+        mats[20] = _rx(bend)
+        small_step_turn_rots.append(mats)
+        if t <= 26:
+            deg = 85.0 * (t / 26.0)
+        else:
+            deg = 85.0 - 25.0 * ((t - 26) / 13.0)
+        small_step_turn_hdgs.append(math.radians(deg))
+    cli.pose_override = {
+        "local_rot_mats": small_step_turn_rots,
+        "root_positions": [[0.0, 0.95, 0.0] for _ in range(40)],
+        "root_heading": small_step_turn_hdgs,
+        "foot_contacts": [[1.0, 1.0, 0.0, 0.0] if 12 <= t <= 22 else [1.0, 1.0, 1.0, 1.0] for t in range(40)],
+    }
+    ctx_box[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=1.1, nav_mode="turning", navigation=True)
+    retries_before_turn = bridge._retry_count
+    assert bridge.step_once_for_test() is True
+    assert len(cli.calls) == calls_0 + 1, "应一次命中 turning，不产生废 idle 也不误触发 turn_flat/turn_recoil 重试"
+    assert cli.calls[-1]["cfg_text"] == pytest.approx(2.0)
+    assert bridge._retry_count == retries_before_turn
+    cli.pose_override = None
+
+    # 2) notify_context_changed(clear_defer_idle=True) 立即解除延后；硬急停 0.62 m 减速且尾速稳停不误触 idle_runaway
+    now[0] += 0.20
+    ctx_box[0] = MotionContext(v_fwd_mps=1.1, nav_mode="walking", navigation=True)
+    assert bridge.step_once_for_test() is True
+    bridge.latest_frame()
+    now[0] += 0.30
+    bridge.latest_frame()
+    bridge.notify_hard_stop(clear_style=False, keep_turning=False, defer_idle_s=0.14)
+    ctx_box[0] = MotionContext(v_fwd_mps=0.0, yaw_rate_rps=0.0, nav_mode="idle", navigation=True)
+    bridge.notify_context_changed(clear_defer_idle=True)
+    # 0.62 m 源米减速行程（老阈值 0.52 m 会误触发 idle_runaway 双抽，新阈值 0.72 m 放行已稳停段），后 20 帧完全静止
+    decel_roots = [[0.0, 0.95, 0.62 * min(1.0, t / 18.0)] for t in range(40)]
+    cli.pose_override = {
+        "local_rot_mats": [[eye for _ in range(27)] for _ in range(40)],
+        "root_positions": decel_roots,
+        "root_heading": [0.0] * 40,
+        "foot_contacts": [[1.0, 1.0, 1.0, 1.0] for _ in range(40)],
+    }
+    calls_1 = len(cli.calls)
+    retries_1 = bridge._retry_count
+    assert bridge.step_once_for_test() is True
+    assert len(cli.calls) == calls_1 + 1, "硬急停已稳停（0.62 m, tail=0）不得触发 idle_runaway 双抽"
+    assert bridge._retry_count == retries_1
+    cli.pose_override = None
+
+    # 3) cur 剩余 <0.75 s 且同目标仅 local_ego 切换时，推理途中 _next_chunk 保持兜底不断粮，算完后覆盖替换
+    bridge._path_waypoints_supported = True
+    cur_walk = _MotionChunk(
+        seq=50, prompt="walk", stabilize_mode="walking", fps=20.0, frames=frames_40,
+        regime="walking", path_chase=True, navigation=True, goal_id=88, path_id=3,
+        local_ego_active=False,
+        frame_anchors=[(0.0, (0.0, i * 0.05)) for i in range(40)],
+        root_vels=[(1.0, 0.0) for _ in range(40)],
+        started_at=now[0] - 1.55,  # rem = 0.40 s < 0.75 s
+    )
+    fallback_nxt = _MotionChunk(
+        seq=51, prompt="walk", stabilize_mode="walking", fps=20.0, frames=frames_40,
+        regime="walking", path_chase=True, navigation=True, goal_id=88, path_id=3,
+        local_ego_active=False,
+        frame_anchors=[(0.0, (0.0, i * 0.05)) for i in range(40)],
+        root_vels=[(1.0, 0.0) for _ in range(40)],
+    )
+    bridge._current_chunk = cur_walk
+    bridge._next_chunk = fallback_nxt
+    seen_nxt_during_step: list[bool] = []
+    cli.on_step = lambda _p: seen_nxt_during_step.append(bridge._next_chunk is fallback_nxt)
+    ctx_box[0] = MotionContext(
+        v_fwd_mps=1.0, nav_mode="walking", navigation=True,
+        path_target={
+            "goal_id": 88, "path_id": 4,
+            "points_local": tuple((0.25 * k, 0.01 * k) for k in range(12)),
+            "remaining_m": 3.5, "reaches_goal": False, "cruise_speed_mps": 1.0,
+            "local_ego_active": True,
+        },
+    )
+    assert bridge.step_once_for_test() is True
+    assert seen_nxt_during_step and seen_nxt_during_step[0] is True, "剩余 <0.75 s 推理期间不得提前清空兜底 _next_chunk"
+    assert bridge._next_chunk is not fallback_nxt and bridge._next_chunk is not None
+    cli.on_step = None
+
+    # 4) BackendService._build_ardy_motion_context 为同向 local_obstacle_turn 透传 turn_remaining_deg
+    svc = BackendService.__new__(BackendService)
+    svc._vel_drive_lock = __import__("threading").RLock()
+    svc._locomotion_intent = None
+    svc._locomotion_decel_tail = None
+    svc._expression_generation = None
+    svc._vel_drive_last_axes = (0.0, 0.0)
+    svc._vel_drive_nonzero_since = 0.0
+    svc._locomotion_prewarm = None
+    svc._turn_prewarm = None
+    svc._last_locomotion_stop_mono = 0.0
+    svc._ardy_walk_pre_stop_lead_ms = 320.0
+    svc._ardy_turn_pre_stop_lead_s = 0.24
+    svc._ardy_standing_turn_speed_dps = 95.0
+    svc._vrc_fwd_max_mps = 3.9
+    svc._vrc_right_max_mps = 3.0
+    svc.osc = None
+    svc.scheduler = None
+    svc.executive = None
+    svc.navmesh = None
+    svc._locomotion_controller = SimpleNamespace(
+        mode="unified",
+        turn_monitor=SimpleNamespace(active=False),
+        translation_clamped_zero=False,
+        _last_decision=None,
+    )
+    now_p = __import__("time").perf_counter()
+    # 同向 local_obstacle_turn（左转 +1.13 rad/s，目标角 +35°）-> 透传 turn_remaining_deg=35.0
+    svc._unified_nav_snapshot = NavLocomotionSnapshot(
+        snapshot_at_s=now_p, valid_until_s=now_p + 1.0, running=True,
+        goal_id=12, goal_kind="explore", mode="explore",
+        state="turning", reason="local_obstacle_turn",
+        desired_forward_axis=0.0, avoid_turn_rate_rps=1.13,
+        lookahead_err_rad=math.radians(35.0), turning_in_place=True,
+        near_obstacle=False,
+    )
+    ctx_loc = svc._ardy_motion_context()
+    assert ctx_loc.nav_mode == "turning"
+    assert ctx_loc.turn_remaining_deg == pytest.approx(35.0, abs=0.2)
+
+    # avoid_pivot 不按 lookahead_err 退出 -> 保持 None
+    svc._unified_nav_snapshot = NavLocomotionSnapshot(
+        snapshot_at_s=now_p, valid_until_s=now_p + 1.0, running=True,
+        goal_id=12, goal_kind="explore", mode="explore",
+        state="turning", reason="avoid_pivot",
+        desired_forward_axis=0.0, avoid_turn_rate_rps=0.78,
+        lookahead_err_rad=math.radians(35.0), turning_in_place=True,
+        near_obstacle=True,
+    )
+    ctx_piv = svc._ardy_motion_context()
+    assert ctx_piv.nav_mode == "turning"
+    assert ctx_piv.turn_remaining_deg is None
+
+
+
 
 
 

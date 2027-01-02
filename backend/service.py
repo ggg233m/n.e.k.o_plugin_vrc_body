@@ -5045,6 +5045,7 @@ class BackendService:
             regime_changed = (regime_key != self._unified_last_regime_key)
             self._unified_last_regime_key = regime_key
             self._unified_nav_snapshot = nav_snap
+            in_hard_stop_snap = bool(self._unified_in_hard_stop)
         if self._started and (self._vel_drive_thread is None or not self._vel_drive_thread.is_alive()):
             self._start_ardy_vel_drive_thread()
         if self.ardy is not None:
@@ -5057,9 +5058,14 @@ class BackendService:
                     resume_fn()
                 else:
                     self.ardy.notify_context_changed()
-            elif regime_changed:
-                # 同一目标内状态切换（wait_map <-> turning <-> following <-> arriving / short_step）立即唤醒 ARDY
-                self.ardy.notify_context_changed()
+            elif regime_changed or (in_hard_stop_snap and nav_snap.state != "following"):
+                # 同一目标内状态切换（wait_map <-> turning <-> following <-> arriving / short_step），
+                # 或 10 Hz 新快照确认非 following（turning / stopped）时立即解除 50 Hz 近障延后并唤醒 ARDY。
+                clear_defer = nav_snap.state != "following"
+                try:
+                    self.ardy.notify_context_changed(clear_defer_idle=clear_defer)
+                except TypeError:
+                    self.ardy.notify_context_changed()
         # 若 50 Hz 后台线程未启动（如离线回放/单元测试），当场同步推进一拍保证确定性。
         if self._vel_drive_thread is None or not self._vel_drive_thread.is_alive():
             self._step_unified_locomotion(now_perf=nav_snap.snapshot_at_s)
@@ -5231,13 +5237,36 @@ class BackendService:
                 hard_fn = getattr(self.ardy, "notify_hard_stop", None)
                 if callable(hard_fn):
                     keep_turning = decision.phase in ("recovery_turn", "turning_in_place")
+                    # 50 Hz 近障叠加抢跑在 10 Hz 导航转向快照前时，摇杆和腿部制动仍 0 ms 立即生效，
+                    # 仅将 ARDY 投机生成 prompt_hard_stop idle 延后 140 ms（等 1 个 10 Hz 导航拍确认是否进转向）。
+                    defer_idle_s = (
+                        0.14
+                        if (
+                            not keep_turning
+                            and decision.phase == "veto_stop"
+                            and live_snap.is_unified_nav()
+                            and live_snap.near_obstacle
+                            and live_snap.state == "following"
+                            and not live_snap.steep_drop
+                            and not live_snap.falling
+                            and not live_snap.pose_stale
+                            and not live_snap.stereo_stale
+                        )
+                        else 0.0
+                    )
                     try:
-                        hard_fn(clear_style=False, keep_turning=keep_turning)
+                        if defer_idle_s > 0.0:
+                            hard_fn(clear_style=False, keep_turning=keep_turning, defer_idle_s=defer_idle_s)
+                        else:
+                            hard_fn(clear_style=False, keep_turning=keep_turning)
                     except TypeError:
                         try:
-                            hard_fn(clear_style=False)
+                            hard_fn(clear_style=False, keep_turning=keep_turning)
                         except TypeError:
-                            hard_fn()
+                            try:
+                                hard_fn(clear_style=False)
+                            except TypeError:
+                                hard_fn()
             elif (
                 decision.phase == "arriving"
                 and (prev_dec is None or prev_dec.phase != "arriving")
@@ -6551,9 +6580,15 @@ class BackendService:
                         cmd_right = 0.0
                         unified_turning = True
                         if (
-                            not recovery_yaw
-                            and unified_snap.lookahead_err_rad is not None
+                            unified_snap.lookahead_err_rad is not None
                             and math.isfinite(unified_snap.lookahead_err_rad)
+                            and (
+                                not recovery_yaw
+                                or (
+                                    unified_snap.reason == "local_obstacle_turn"
+                                    and (float(unified_snap.lookahead_err_rad) * float(recovery_yaw)) > 0.0
+                                )
+                            )
                         ):
                             turn_remaining_deg = abs(math.degrees(float(unified_snap.lookahead_err_rad)))
                         if recovery_yaw:

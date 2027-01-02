@@ -2088,6 +2088,7 @@ class ArdyMotionBridge:
         self._last_footdown_degrade_reason: str | None = None
         self._hard_stop_until: float = 0.0
         self._soft_inplace_stop_until: float = 0.0
+        self._defer_idle_until: float = 0.0
         self._recenter_pending: dict[str, Any] | None = None
         self._recenter_attempts = 0
         self._recenter_cooldown_until = 0.0
@@ -2291,6 +2292,7 @@ class ArdyMotionBridge:
         同时立即唤醒生成原地转身段（不清除本目标行走风格，不递增 _turn_generation）。"""
         now = self._clock()
         with self._lock:
+            self._defer_idle_until = 0.0
             cur = self._current_chunk
             changed = False
             if cur is not None and not cur.explicit and cur.regime == "walking" and not cur.drive_revoked:
@@ -2324,6 +2326,7 @@ class ArdyMotionBridge:
     def notify_locomotion_stopped(self, *, clear_style: bool = False, axes_zeroed: bool = False) -> None:
         now = self._clock()
         with self._lock:
+            self._defer_idle_until = 0.0
             cur_before = self._current_chunk
             was_drive_revoked = bool(cur_before is not None and cur_before.drive_revoked)
             self._invalidate_walk_locked(clear_style=clear_style)
@@ -2362,17 +2365,29 @@ class ArdyMotionBridge:
                         self._brake_walk_locked(cur, now, cur_el, .08, gather=True)
         self._wakeup.set()
 
-    def notify_hard_stop(self, *, clear_style: bool = False, keep_turning: bool = False) -> None:
+    def notify_hard_stop(
+        self,
+        *,
+        clear_style: bool = False,
+        keep_turning: bool = False,
+        defer_idle_s: float = 0.0,
+    ) -> None:
         """硬急停（撞墙/用户停步）：短窗内跳过 2 步前冲刹车段，并立即对在播行走段施加短时制动与原地落脚过渡。
         若当前及队列中均无行走/转身/刹车/移步表演（已平静原地站立），仅作废在途行走生成，
         不置位急停抢占窗，避免把已落稳的 navigation_settle 站姿无故切段回中拖滑双脚。
         当 ``keep_turning=True``（如 ``recovery_turn`` / ``turning_in_place`` 遇近障）时，保留在途
-        ``turning`` 推理不被误杀，也不置位 0.85 s 原地硬停窗，确保转身段算完立刻无缝接管。"""
+        ``turning`` 推理不被误杀，也不置位 0.85 s 原地硬停窗，确保转身段算完立刻无缝接管。
+        当 ``defer_idle_s > 0``（50 Hz 近障先于 10 Hz 导航转向快照触发）时，仍 0 ms 刹停腿部，
+        仅将投机生成 ``prompt_hard_stop`` idle 延后至多 1 个导航拍，避免先抢占 GPU 白算废 idle。"""
         now = self._clock()
         with self._lock:
             self._invalidate_walk_locked(clear_style=clear_style)
             if not keep_turning:
                 self._turn_generation += 1
+            if defer_idle_s > 0.0 and not keep_turning and not clear_style:
+                self._defer_idle_until = max(self._defer_idle_until, now + min(0.25, float(defer_idle_s)))
+            else:
+                self._defer_idle_until = 0.0
             cur = self._current_chunk
             nxt = self._next_chunk
             queued = self._queued_after_next
@@ -2479,6 +2494,7 @@ class ArdyMotionBridge:
                 self._invalidate_prompt_locked()
                 self._hard_stop_brake = None
                 self._hard_stop_footdown = None
+                self._defer_idle_until = 0.0
                 self._last_sampled_frame = None
                 self._current_chunk = None
                 self._next_chunk = None
@@ -2540,6 +2556,7 @@ class ArdyMotionBridge:
         clean = prompt.strip()
         with self._lock:
             self._invalidate_prompt_locked()
+            self._defer_idle_until = 0.0
             self._recenter_pending = None
             self._recenter_attempts = 0
             self._explicit_prompt = clean
@@ -2561,12 +2578,16 @@ class ArdyMotionBridge:
             "ardy": self.snapshot(),
         }
 
-    def notify_context_changed(self) -> None:
+    def notify_context_changed(self, *, clear_defer_idle: bool = False) -> None:
         """Wake the producer immediately when locomotion/turn/stop state changes."""
+        if clear_defer_idle:
+            with self._lock:
+                self._defer_idle_until = 0.0
         self._wakeup.set()
 
     def _resume_walk_locked(self, now: float, *, goal_id: int = 0) -> bool:
         """允许生成新步态。同目标瞬态停车或短窗（<=0.85 s）避障转身接管解除后可直接无缝续播原步态。"""
+        self._defer_idle_until = 0.0
         brake = self._hard_stop_brake
         if brake is None:
             return False
@@ -2852,6 +2873,7 @@ class ArdyMotionBridge:
             self._invalidate_prompt_locked()
             self._hard_stop_brake = None
             self._hard_stop_footdown = None
+            self._defer_idle_until = 0.0
             self._active_walk_style_prompt = None
             self._active_walk_style_goal_key = None
             self._active_walk_style_mood = ""
@@ -3494,6 +3516,16 @@ class ArdyMotionBridge:
             explicit_prompt=explicit,
             default_prompt=self.settings.default_prompt,
         )
+        # 50 Hz 近障急停抢跑在 10 Hz 避障转向快照前时，仅对投机 idle 留 <=1 个导航拍的确认窗；
+        # 若期间已切入 turning/walking 或显式指令，立刻清空延后窗并 0 ms 启动生成。
+        if regime == "idle" and explicit is None and not pending_reset and cur is not None:
+            with self._lock:
+                defer_until = self._defer_idle_until
+            if now < defer_until:
+                return False
+        else:
+            with self._lock:
+                self._defer_idle_until = 0.0
         # 离开待机进入新一轮行走/转向或显式动作时，重置到达后回中的尝试预算。
         if (ctx.nav_mode != "idle" or ctx.navigation or explicit is not None
                 or abs(float(ctx.v_fwd_mps)) > 0.05 or abs(float(ctx.v_right_mps)) > 0.05):
@@ -3575,6 +3607,7 @@ class ArdyMotionBridge:
             )
         # 同步校验已预取的 _next_chunk 是否已被新路径或局部子图甩偏：
         # 避免 cur 尚在阈值内但 _next_chunk 仍是 1–2 秒前旧弯道，播到接棒瞬间盲拐撞墙。
+        stale_fallback_nxt: _MotionChunk | None = None
         if (
             nxt is not None
             and nxt.regime == "walking"
@@ -3597,6 +3630,7 @@ class ArdyMotionBridge:
                 )
             )
             nxt_path_diverged = nxt_goal_mismatch or nxt_local_ego_toggled or nxt_ga_mismatch
+            nxt_sign_flip = False
             if (
                 not nxt_path_diverged
                 and req_path_id > 0
@@ -3626,10 +3660,15 @@ class ArdyMotionBridge:
                 if abs(nh08 - np08) >= 16.0 or abs(nh15 - np15) >= 15.0 or nxt_sign_flip:
                     nxt_path_diverged = True
             if nxt_path_diverged:
-                with self._lock:
-                    if self._next_chunk is nxt:
-                        self._next_chunk = None
-                        self._queued_after_next = None
+                # 仅在切目标、弯向反转、或当前段剩余缓冲足够完成一次新推理（>=0.75 s）时立即驱逐；
+                # 否则保留旧 _next_chunk 作不断粮兜底，并在本次循环立即后台重算新段覆盖，杜绝 buf=0.0 突停。
+                if nxt_goal_mismatch or nxt_sign_flip or cur_rem_now >= 0.75:
+                    with self._lock:
+                        if self._next_chunk is nxt:
+                            self._next_chunk = None
+                            self._queued_after_next = None
+                else:
+                    stale_fallback_nxt = nxt
                 nxt = None
 
         path_replanned = bool(
@@ -4580,12 +4619,8 @@ class ArdyMotionBridge:
             brake_spd = float(cur.target_speed_mps) if cur is not None else 1.2
             payload["ramp_s"] = round(max(0.60, min(1.15, 0.50 + 0.35 * brake_spd)), 2)
         if explicit is not None or calm_idle_free or braking_from_walk or settling or soft_inplace_guided or regime == "turning":
-            # 行走中紧急切入原地转向时用 cfg_text=2.3 强化首抽摆脱 4 帧前进惯性，减少二次重抽浪费 320 ms。
-            payload["cfg_text"] = (
-                2.3
-                if (regime == "turning" and cur is not None and cur.regime == "walking")
-                else 2.0
-            )
+            # 原地转身统一使用 cfg_text=2.0（实机证实 2.3 会诱发 turn_whip/turn_recoil，导致 35% 双抽卡顿）。
+            payload["cfg_text"] = 2.0
         if branch_frame is not None:
             payload["branch_frame"] = branch_frame
             if branch_seq is not None:
@@ -4702,14 +4737,18 @@ class ArdyMotionBridge:
             turn_whip = False
             turn_recoil_bad = False
             if regime == "turning" and want_turn_sign != 0.0 and has_turn_signal:
+                # 抬脚高度按 retarget_scale（追踪空间身高比例）而非含 world_scale 的 stride_scale 度量，
+                # 避免小尺寸 VRChat 头像（world_scale=0.755）把正常小步换脚误判为 turn_flat 反复重抽。
                 turn_peak_dps, turn_recoil_deg, turn_foot_lift_m = _pose_turn_quality_metrics(
                     pose_dict,
-                    stride_scale=stride_scale,
+                    stride_scale=retarget_scale,
                     fps=fps,
                     want_turn_sign=want_turn_sign,
                 )
                 turn_whip = bool(turn_peak_dps > 165.0 or abs(hdg_delta_deg) > 155.0)
-                turn_recoil_bad = bool(turn_recoil_deg > 22.0)
+                # 整段已干净转够 >=50° 时，末段收脚微回正放宽至 30°（采样端已屏蔽反拧），减少好段被误杀重抽。
+                recoil_limit_deg = 30.0 if signed_turn_deg >= 50.0 else 22.0
+                turn_recoil_bad = bool(turn_recoil_deg > recoil_limit_deg)
                 if turn_foot_lift_m is not None and turn_foot_lift_m < 0.018:
                     turn_flat_shuffle = True
                 elif signed_turn_deg < 24.0:
@@ -4729,7 +4768,9 @@ class ArdyMotionBridge:
                 and (signed_turn_deg < 12.0 or turn_flat_shuffle or turn_whip or turn_recoil_bad)
             )
             turn_runaway = turn_drift_bad or turn_dir_bad
-            idle_span_limit = 0.52 if prompt_hard_stop else 0.32
+            # 硬急停在 _activate_chunk_locked 中会通过 _settled_idle_start_offset_s + plan_stance_alignment
+            # 裁掉首步制动帧并刚性对齐落脚点；只要尾速已收稳（<=0.25 m/s）且未甩头，允许 <=0.72 m 减速行程避免 616 ms 双抽。
+            idle_span_limit = 0.72 if prompt_hard_stop else 0.32
             idle_runaway = bool(
                 calm_idle_free
                 and (span_m > idle_span_limit or tail_speed_mps > 0.25 or abs(hdg_delta_deg) > 25.0)
@@ -5022,7 +5063,7 @@ class ArdyMotionBridge:
                     elif turn_runaway:
                         peak2, recoil2, lift2 = _pose_turn_quality_metrics(
                             pose2,
-                            stride_scale=stride_scale,
+                            stride_scale=retarget_scale,
                             fps=fps2,
                             want_turn_sign=want_turn_sign,
                         )
@@ -5640,7 +5681,15 @@ class ArdyMotionBridge:
                     if trim_s > (2.0 / max(1.0, chunk.fps) + 1e-6):
                         chunk.start_offset_s = trim_s
                 chunk.seamless_seam = (not do_reset and not branch_missed)
-                self._next_chunk = chunk
+                if stale_fallback_nxt is not None and self._current_chunk is stale_fallback_nxt:
+                    # 推理期间 cur 已滚入兜底旧预取段：立即温和切上新路径段，避免继续播旧弯道且全程 0 ms 断粮。
+                    chunk.seamless_seam = False
+                    chunk.fast_cutover = True
+                    self._next_chunk = None
+                    self._queued_after_next = None
+                    self._activate_chunk_locked(chunk, now_done)
+                else:
+                    self._next_chunk = chunk
         return True
 
     def _run(self) -> None:
@@ -5657,6 +5706,7 @@ class ArdyMotionBridge:
                 enabled = self._enabled
                 ready = self._service_ready
                 retry_at = self._step_retry_at
+                defer_idle_until = self._defer_idle_until
             if not enabled:
                 wait_s = 0.5
             elif not ready:
@@ -5666,6 +5716,10 @@ class ArdyMotionBridge:
                 wait_s = 0.05
             else:
                 wait_s = 0.10
+                if defer_idle_until > 0.0:
+                    rem_defer = defer_idle_until - self._clock()
+                    if 0.0 < rem_defer < wait_s:
+                        wait_s = max(0.01, rem_defer)
             self._wakeup.wait(timeout=wait_s)
             self._wakeup.clear()
 
