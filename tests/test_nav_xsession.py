@@ -1926,6 +1926,212 @@ class TestLx15CacheWriteBackAndElastic(XSessionTestBase):
         self.assertEqual(wb_old.get("reason"), "evicted_by_max_docs")
         self.assertEqual(tr_old._index.sessions(), prev_sids)
 
+    def test_load_kf_uses_true_lru_and_float16_storage(self) -> None:
+        """load_kf 满容量时按 LRU 淘汰最久未用单帧而非全清，并保持 float16 紧凑存储。"""
+        idx, info = load_index(self.cfg, self.wdir, exclude_sid=None)
+        self.assertIsNotNone(idx, info)
+        assert idx is not None
+        self.assertGreaterEqual(idx.n_docs, 3)
+        idx._kf_cache_max = 2
+        idx._kf_cache.clear()
+        reads: list[Path] = []
+        real_load = np.load
+
+        def spy_load(p, *a, **kw):
+            reads.append(Path(p))
+            return real_load(p, *a, **kw)
+
+        with mock.patch("neko_anyadance_body.backend.nav_xsession.np.load", side_effect=spy_load):
+            xyz0, _ = idx.load_kf(0)
+            self.assertEqual(xyz0.dtype, np.float32)
+            self.assertEqual(idx._kf_cache[0][0].dtype, np.float16)
+            idx.load_kf(1)
+            # 访问 0 使其变为最近使用，随后加载 2 应只淘汰 1 而保留 0
+            idx.load_kf(0)
+            self.assertEqual(len(reads), 2)
+            idx.load_kf(2)
+            self.assertEqual(len(reads), 3)
+            self.assertEqual(list(idx._kf_cache.keys()), [0, 2])
+            # 再次访问 0 与 2 均命中 LRU 缓存，不回盘读取
+            idx.load_kf(0)
+            idx.load_kf(2)
+            self.assertEqual(len(reads), 3)
+
+
+class TestBandedLmAndWorldTreeRecovery(unittest.TestCase):
+    """回归：带状 Cholesky LM 精度/长会话收敛、单次约束解析+单次求解、世界树备选父回退。"""
+
+    def test_banded_lm_matches_scipy_and_converges_on_long_chain(self) -> None:
+        import time
+        import scipy.optimize
+
+        rng = np.random.default_rng(42)
+        orig_lsq = scipy.optimize.least_squares
+        for N in (1, 25):
+            xy = np.cumsum(rng.normal(0.0, 0.5, size=(N, 2)), axis=0)
+            yaw = np.cumsum(rng.normal(0.0, 0.15, size=N))
+            T = np.zeros((N, 4, 4), dtype=np.float64)
+            T[:, 3, 3] = 1.0
+            T[:, :2, 3] = xy
+            T[:, 2, 3] = 1.5
+            T[:, 0, 0] = np.cos(yaw)
+            T[:, 0, 1] = -np.sin(yaw)
+            T[:, 1, 0] = np.sin(yaw)
+            T[:, 1, 1] = np.cos(yaw)
+            T[:, 2, 2] = 1.0
+            dist = (np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))])
+                    if N > 1 else np.array([0.0]))
+            pick = [0] if N == 1 else [0, 5, 10, 15, 20, 24]
+            anchors = [
+                {"row": i, "ax": float(xy[i, 0] + 0.3 + rng.normal(0, 0.05)),
+                 "ay": float(xy[i, 1] - 0.2 + rng.normal(0, 0.05)),
+                 "ayaw": float(yaw[i] + 0.1 + rng.normal(0, 0.02)),
+                 "w": 25.0, "dist": float(dist[i])}
+                for i in pick
+            ]
+            m_lm = XS._elastic_merge(
+                T, dist, [dict(a) for a in anchors], np.eye(3), np.zeros(3),
+                elastic=0.15, tail_m=100.0, holdout_frac=0.0, seed=7, irls_rounds=4,
+            )
+            with mock.patch("scipy.optimize.least_squares", side_effect=lambda *a, **kw: orig_lsq(*a, **kw)):
+                m_trf = XS._elastic_merge(
+                    T, dist, [dict(a) for a in anchors], np.eye(3), np.zeros(3),
+                    elastic=0.15, tail_m=100.0, holdout_frac=0.0, seed=7, irls_rounds=4,
+                )
+            self.assertTrue(m_lm["sol_success"] and m_trf["sol_success"])
+            np.testing.assert_allclose(m_lm["xy"], m_trf["xy"], atol=1e-4)
+            np.testing.assert_allclose(m_lm["yaw"], m_trf["yaw"], atol=1e-5)
+
+        # 千帧级长链（旧版 jac_sparsity+lsmr 在此规模下 max_nfev=200 假失败且耗时 ~60 s）
+        N_big = 1600
+        step_x = 0.25
+        x_true = np.arange(N_big, dtype=np.float64) * step_x
+        y_true = 2.0 * np.sin(x_true / 25.0)
+        yaw_true = np.arctan2(np.gradient(y_true), np.gradient(x_true))
+        drift_x = np.linspace(0.0, 2.5, N_big)
+        drift_y = np.linspace(0.0, -1.2, N_big)
+        T_big = np.zeros((N_big, 4, 4), dtype=np.float64)
+        T_big[:, 3, 3] = 1.0
+        T_big[:, 0, 3] = x_true + drift_x
+        T_big[:, 1, 3] = y_true + drift_y
+        T_big[:, 0, 0] = np.cos(yaw_true)
+        T_big[:, 0, 1] = -np.sin(yaw_true)
+        T_big[:, 1, 0] = np.sin(yaw_true)
+        T_big[:, 1, 1] = np.cos(yaw_true)
+        T_big[:, 2, 2] = 1.0
+        dist_big = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(T_big[:, :2, 3], axis=0), axis=1))])
+        anchors_big = [
+            {"row": i, "ax": float(x_true[i]), "ay": float(y_true[i]),
+             "ayaw": float(yaw_true[i]), "w": 60.0, "dist": float(dist_big[i])}
+            for i in range(0, N_big, 15)
+        ]
+        t0 = time.perf_counter()
+        m_big = XS._elastic_merge(
+            T_big, dist_big, anchors_big, np.eye(3), np.zeros(3),
+            elastic=0.15, tail_m=100.0, holdout_frac=0.3, seed=7, irls_rounds=4,
+        )
+        dt = time.perf_counter() - t0
+        self.assertTrue(m_big["sol_success"] and m_big["x_finite"])
+        self.assertIsNotNone(m_big["train_med"])
+        self.assertIsNotNone(m_big["holdout_med"])
+        self.assertLess(float(m_big["train_med"]), 0.05)
+        self.assertLess(float(m_big["holdout_med"]), 0.15)
+        self.assertLess(dt, 2.0, f"N={N_big} 带状 LM 耗时异常偏慢: {dt:.2f}s")
+
+    def test_single_pass_constraints_and_solve_in_auto_and_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wdir = Path(td) / "wrld_single"
+            _chain_fixture(wdir)
+            cfg = XSessionConfig(min_session_kf=2, align_tail_m=8.0, align_holdout_frac=0.5)
+            real_read = XS._read_constraints
+            real_merge = XS._elastic_merge
+            reads = {"n": 0}
+            solves = {"n": 0}
+
+            def spy_read(*a, **kw):
+                reads["n"] += 1
+                return real_read(*a, **kw)
+
+            def spy_merge(*a, **kw):
+                solves["n"] += 1
+                return real_merge(*a, **kw)
+
+            with mock.patch.object(XS, "_read_constraints", side_effect=spy_read), \
+                    mock.patch.object(XS, "_elastic_merge", side_effect=spy_merge):
+                out_auto = align_into_auto(wdir, "B", cfg)
+            self.assertTrue(out_auto["ok"] and out_auto["written"], out_auto)
+            self.assertEqual(reads["n"], 1)
+            self.assertEqual(solves["n"], 1)
+
+            # 新目录测 align_world_tree(write=True)：两条边 (B->A, C->B) 仅读盘 1 次、求解 2 次（不预览+落盘重复算）
+            wdir2 = Path(td) / "wrld_tree_once"
+            _chain_fixture(wdir2)
+            reads["n"] = 0
+            solves["n"] = 0
+            with mock.patch.object(XS, "_read_constraints", side_effect=spy_read), \
+                    mock.patch.object(XS, "_elastic_merge", side_effect=spy_merge):
+                out_tree = align_world_tree(wdir2, cfg, write=True)
+            self.assertTrue(out_tree["ok"] and out_tree["aligned"] == 2, out_tree)
+            self.assertEqual(reads["n"], 1)
+            self.assertEqual(solves["n"], 2)
+
+    def test_world_tree_fallback_parent_when_planned_parent_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wdir = Path(td) / "wrld_fb"
+            n = 30
+            R_ba, t_ba = _rz(3.0), np.array([0.4, 0.2, 0.01])
+            R_ca, t_ca = _rz(-2.0), np.array([-0.5, 0.3, 0.02])
+            R_da, t_da = _rz(1.5), np.array([0.2, -0.4, 0.01])
+            p_a = np.column_stack([0.5 * np.arange(n), np.zeros(n), np.zeros(n)])
+            p_b = (p_a - t_ba) @ R_ba
+            p_c = (p_a - t_ca) @ R_ca
+            p_d = (p_a - t_da) @ R_da
+            rng = np.random.default_rng(19)
+            for sid, p, R, d_scale in (
+                ("A", p_a, np.eye(3), 0.5),
+                ("B", p_b, R_ba.T, 0.1),   # dist_max = 2.9m < tail_m=8.0 ⇒ B->A 留出 0 必被拒
+                ("C", p_c, R_ca.T, 0.5),
+                ("D", p_d, R_da.T, 0.5),
+            ):
+                des = rng.integers(1, 255, (n, 4, 32), dtype=np.uint8)
+                kfs = [(r, np.zeros((1, 3), np.float32), np.zeros((1, 2), np.float32), des[r])
+                       for r in range(n)]
+                write_session(wdir, sid, kfs, [_t4(R, p[r]) for r in range(n)],
+                              [d_scale * r for r in range(n)])
+            # 边：B->A(25)、C->B(28, 计划优先父)、C->A(16, 备选直连根)、D->B(16, 无备选)
+            cons = (
+                [{"new_sid": "B", "new_kf": r, "old_sid": "A", "old_kf": r, "inliers": 100,
+                  "R_ab": np.eye(3).tolist(), "t_ab": [0, 0, 0]} for r in range(25)]
+                + [{"new_sid": "C", "new_kf": r, "old_sid": "B", "old_kf": r, "inliers": 100,
+                    "R_ab": np.eye(3).tolist(), "t_ab": [0, 0, 0]} for r in range(28)]
+                + [{"new_sid": "C", "new_kf": r, "old_sid": "A", "old_kf": r, "inliers": 100,
+                    "R_ab": np.eye(3).tolist(), "t_ab": [0, 0, 0]} for r in range(0, n, 2)]
+                + [{"new_sid": "D", "new_kf": r, "old_sid": "B", "old_kf": r, "inliers": 100,
+                    "R_ab": np.eye(3).tolist(), "t_ab": [0, 0, 0]} for r in range(0, n, 2)]
+            )
+            (wdir / "xsession").mkdir(parents=True, exist_ok=True)
+            (wdir / "xsession" / "constraints.jsonl").write_text(
+                "\n".join(json.dumps(c) for c in cons) + "\n", encoding="utf-8"
+            )
+            cfg = XSessionConfig(min_session_kf=2, align_tail_m=8.0, align_holdout_frac=0.5)
+            out = align_world_tree(wdir, cfg, root="A", write=True)
+            self.assertTrue(out["ok"], out)
+            ops = {o["sid"]: o for o in out["components"][0]["ops"]}
+            self.assertEqual(ops["B"]["status"], "refused_gate")
+            self.assertEqual(ops["C"]["status"], "aligned")
+            self.assertEqual(ops["C"]["parent"], "A")
+            self.assertEqual(ops["C"].get("planned_parent"), "B")
+            self.assertEqual(ops["D"]["status"], "blocked_parent")
+            tab_c = session_pose_table(wdir, "C")
+            self.assertIsNotNone(tab_c)
+            assert tab_c is not None
+            self.assertEqual(tab_c["base_sid"], "A")
+            self.assertLess(float(np.median(np.linalg.norm(tab_c["T_map"][:, :2, 3] - p_a[:, :2], axis=1))), 0.05)
+            # 二次调用幂等：C 直接 already，不重算
+            out2 = align_world_tree(wdir, cfg, root="A", write=True)
+            ops2 = {o["sid"]: o for o in out2["components"][0]["ops"]}
+            self.assertEqual(ops2["C"]["status"], "already")
+
 
 if __name__ == "__main__":
     unittest.main()

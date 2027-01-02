@@ -892,8 +892,12 @@ class OnlineNavigator:
         self._started_at: float | None = None
         # 记忆位姿表：k → (T_dr, osc 路程, 相对启动秒)。T_map 在整表写时现取（回环会改）。
         self._mem_rows: dict[int, tuple[np.ndarray, float, float]] = {}
+        self._mem_rows_ver = 0
         self._mem_cache: tuple[LoopCloser | None, int | None, list[int], dict[str, np.ndarray]] | None = None
         self._mem_flushed_at = -math.inf
+        self._mem_flushed_sig: tuple[int, int, int | None] | None = None
+        self._last_thumb_pose: np.ndarray | None = None
+        self._last_thumb_kf: int | None = None
         # 覆盖可视化快照（mapping 线程整 dict 原子替换，HTTP 线程只读引用）+ 惰性 PNG 编码缓存。
         self._cov: dict[str, Any] | None = None
         self._cov_at = -math.inf
@@ -1063,8 +1067,12 @@ class OnlineNavigator:
                 except (OSError, TypeError) as exc:
                     self._fail("recorder", exc)
         self._mem_rows = {}
+        self._mem_rows_ver = 0
         self._mem_cache = None
         self._mem_flushed_at = -math.inf
+        self._mem_flushed_sig = None
+        self._last_thumb_pose = None
+        self._last_thumb_kf = None
         self._begin_memory()
         self._begin_xsession()
         self._begin_semantic(semantic)
@@ -3265,6 +3273,28 @@ class OnlineNavigator:
             self._fail("record_devices", exc)
             return None
 
+    def _should_save_thumb(self, T: np.ndarray, kf_id: int, is_refresh: bool, mem_cfg: Any) -> bool:
+        """按位移/转角对缩略图抽稀（首帧与原地补帧替换必存），兼顾高分辨率清晰度与低机械盘小文件 I/O。"""
+        min_d = float(getattr(mem_cfg, "thumb_min_dist_m", 0.0) or 0.0)
+        min_yaw = float(getattr(mem_cfg, "thumb_min_yaw_deg", 0.0) or 0.0)
+        if min_d <= 0.0 and min_yaw <= 0.0:
+            return True
+        if is_refresh and self._last_thumb_kf is not None and self._last_thumb_kf == int(kf_id) - 1:
+            return True
+        prev = self._last_thumb_pose
+        if prev is None:
+            return True
+        d_world = math.hypot(float(T[0, 3] - prev[0, 3]), float(T[1, 3] - prev[1, 3])) * float(self.cfg.world_scale)
+        if min_d > 0.0 and math.isfinite(d_world) and d_world >= min_d:
+            return True
+        if min_yaw > 0.0:
+            yaw_cur = math.atan2(float(T[1, 0]), float(T[0, 0]))
+            yaw_prev = math.atan2(float(prev[1, 0]), float(prev[0, 0]))
+            dyaw = abs(math.degrees(((yaw_cur - yaw_prev + math.pi) % (2.0 * math.pi)) - math.pi))
+            if math.isfinite(dyaw) and dyaw >= min_yaw:
+                return True
+        return False
+
     def _commit_keyframe(self, kf_id: int | None, pts: Any, T: np.ndarray, feat: Any, tick: float,
                          kf_kind: str, mem: Any, left_rgb: Any, rgb: Any, pair: Any,
                          *, intr: tuple[float, float, float, int, int] | None = None,
@@ -3282,10 +3312,15 @@ class OnlineNavigator:
         with self._state_lock:
             if gen is not None and stop_ev is not None and self._is_stale(gen, stop_ev):
                 return
+            # 在线帧在入队时统一编号，拒帧和特征失败均不消耗编号。
+            if kf_id is None:
+                kf_id = self._kf_next_id
             thumb = None
-            if mem is not None:
+            if mem is not None and self._should_save_thumb(T, kf_id, kf_kind == "refresh", mem.cfg):
                 src = left_rgb if left_rgb is not None else pair[0]
                 thumb = make_thumbnail(src, mem.cfg.thumb_width)
+                self._last_thumb_pose = T.copy()
+                self._last_thumb_kf = int(kf_id)
             imgs = None
             if self.recorder is not None and self.recorder.images:
                 imgs = ((rgb[0].copy(), rgb[1].copy()) if rgb is not None
@@ -3305,9 +3340,6 @@ class OnlineNavigator:
                 self._pose_trust(tick) if pose_trust is None
                 else (None if pose_trust[0] is None else float(pose_trust[0]), bool(pose_trust[1]))
             )
-            # 在线帧在入队时统一编号，拒帧和特征失败均不消耗编号。
-            if kf_id is None:
-                kf_id = self._kf_next_id
             frame = PendingKeyframe(
                 kf_id, pts, T.copy(), dist_val, feat, tick, kf_kind == "refresh", thumb, imgs,
                 semantic=sem_payload, fast_turn=fast_turn, rot_src=str(rot_src), pose_trust=trust_val,
@@ -4099,6 +4131,7 @@ class OnlineNavigator:
             if k in self._mem_rows:
                 self._mem_cache = None
             self._mem_rows[k] = (T.copy(), float(dist), t_kf - (self._started_at or t_kf))
+            self._mem_rows_ver = getattr(self, "_mem_rows_ver", 0) + 1
             mem_feat = None if fast_turn else feat
             mem.keyframe(k, mem_feat, frame.thumb, refresh)
             # 仅作未提供 thumb_ids() 的测试桩回退；真 SessionWriter 以磁盘实际落盘集合为准。
@@ -4328,10 +4361,19 @@ class OnlineNavigator:
                     if rec is not None and _same_dir(rec, mem):
                         self._mem_flushed_at = self._clock()
                     else:
-                        # 位姿整表写：回环会改之前所有帧的位姿，逐帧写的会过期。
-                        table = self._mem_table()
-                        if table is not None and not self._is_stale(gen, stop_ev):
-                            mem.poses(table)
+                        # 位姿整表写：回环会改之前所有帧的位姿，逐帧写的会过期；无新增帧且无回环变化时直接跳过。
+                        mem_sig = (
+                            getattr(self, "_mem_rows_ver", len(self._mem_rows)),
+                            id(self.loops),
+                            getattr(self.loops, "pose_revision", None),
+                        )
+                        if self._mem_rows and mem_sig != getattr(self, "_mem_flushed_sig", None):
+                            table = self._mem_table()
+                            if table is not None and not self._is_stale(gen, stop_ev):
+                                mem.poses(table)
+                                self._mem_flushed_at = self._clock()
+                                self._mem_flushed_sig = mem_sig
+                        else:
                             self._mem_flushed_at = self._clock()
                 if self._prior is not None:
                     xs_batch: list[dict[str, Any]] = []

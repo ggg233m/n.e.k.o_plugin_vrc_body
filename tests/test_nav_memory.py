@@ -340,6 +340,151 @@ class NavMemoryStoreTest(unittest.TestCase):
         store.prune()
         self.assertEqual(sorted(p.name for p in (wdir / "sessions").iterdir()), [s_a.name, s_b.name])
 
+    def test_hdd_io_kf_skips_fsync_and_prune_avoids_rglob(self) -> None:
+        """HDD I/O 优化：kf/thumb 不逐帧 fsync，poses/meta 保留 fsync；已结束会话 list_sessions/prune 免 rglob。"""
+        with mock.patch("neko_anyadance_body.backend.nav_memory.os.fsync") as m_fsync:
+            w, reason = self.store.begin(WORLD, {"world_scale": 0.755})
+            self.assertIsNone(reason)
+            assert w is not None
+            fsync_after_begin = m_fsync.call_count
+            self.assertGreaterEqual(fsync_after_begin, 2)  # world.json + session.json
+            thumb = np.zeros((180, 320, 3), np.uint8)
+            for k in range(5):
+                w.keyframe(k, feat(), thumb, refresh=False)
+            # 等待 5 帧全部落盘后再验 fsync 次数：kf/*.npz 与 thumb/*.jpg 均不得触发 os.fsync
+            deadline = time.perf_counter() + 5.0
+            while time.perf_counter() < deadline and w.status()["thumbs"] < 5:
+                time.sleep(0.01)
+            self.assertEqual(w.status()["features"], 5)
+            self.assertEqual(w.status()["thumbs"], 5)
+            self.assertEqual(m_fsync.call_count, fsync_after_begin)
+            # end() 写 poses.npz + session.json 必须仍走 fsync
+            self.store.end(table(5))
+            self.assertGreater(m_fsync.call_count, fsync_after_begin)
+
+        wid = world_dir_name(WORLD["world_key"])
+        with mock.patch("neko_anyadance_body.backend.nav_memory._dir_bytes",
+                        side_effect=AssertionError("completed session should use session.json bytes")):
+            sessions = self.store.list_sessions(wid)
+            self.assertEqual(len(sessions), 1)
+            self.assertGreater(sessions[0]["mb"], 0.0)
+            self.assertEqual(self.store.prune()["deleted"], [])
+
+    def test_pose_flush_skips_when_unchanged(self) -> None:
+        """无新增关键帧且无回环更新时，跨过 pose_flush_s 不重复压缩重刷 poses.npz。"""
+        from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+        now = [10.0]
+        nav = OnlineNavigator(
+            motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+            stop_motion=lambda: None, drive_block_reason=lambda: "test",
+            cfg=OnlineNavConfig(loop_closure=False, map_min_interval_s=99.0, stereo_backend="sgbm"),
+            clock=lambda: now[0],
+        )
+        pose_calls: list[dict] = []
+
+        class _Mem:
+            cfg = SimpleNamespace(thumb_width=16, pose_flush_s=1.0)
+            dir = self.root / "mem_only"
+
+            def keyframe(self, k, feat_obj, thumb, refresh):
+                pass
+
+            def poses(self, tbl):
+                pose_calls.append(tbl)
+
+        nav._mem = _Mem()  # type: ignore[assignment]
+        nav._mem_flushed_at = 0.0
+        pts = np.array([[2.0, 0.0, -1.5], [2.1, 0.1, -1.5], [2.2, -0.1, -1.5]], np.float32)
+        g = np.full((64, 64), 120, np.uint8)
+        nav._commit_keyframe(0, pts, np.eye(4), None, 10.0, "new", nav._mem, None, None, (g, g))
+
+        step = [0]
+
+        class _TwoTickEvent(threading.Event):
+            def wait(self, timeout: float | None = None) -> bool:
+                step[0] += 1
+                if step[0] == 1:
+                    return True
+                if step[0] == 2:
+                    # 推进时间远超 pose_flush_s 但未加新帧、未回环 -> 不得重复写 poses.npz
+                    now[0] = 50.0
+                    nav._pending.append(("kick", None))
+                    return True
+                nav._stop.set()
+                return True
+
+        nav._mapping_loop(gen=nav._gen, stop_ev=nav._stop, map_ev=_TwoTickEvent())
+        self.assertEqual(len(pose_calls), 1)
+        self.assertAlmostEqual(nav._mem_flushed_at, 50.0)
+
+    def test_thumb_thinning_640p_and_executive_passthrough(self) -> None:
+        """缩略图默认 640 宽按位移/转角抽稀（首帧与 refresh 替换必存），640×360 JPEG 在 VLM 侧免二次重编。"""
+        import base64
+        import math
+        import cv2
+        from neko_anyadance_body.backend import executive
+        from neko_anyadance_body.backend.nav_online import OnlineNavConfig, OnlineNavigator
+
+        cfg_p = config.BodyConfig.from_mapping({}).navmesh.memory
+        mem_cfg = config_from_plugin(cfg_p)
+        self.assertEqual(mem_cfg.thumb_width, 640)
+        self.assertEqual(mem_cfg.thumb_quality, 75)
+        self.assertAlmostEqual(mem_cfg.thumb_min_dist_m, 0.8)
+        self.assertAlmostEqual(mem_cfg.thumb_min_yaw_deg, 25.0)
+        self.assertEqual(executive.ExecutiveSettings().recall_max_width, 640)
+        self.assertEqual(executive.ExecutiveSettings().frame_max_width, 640)
+
+        nav = OnlineNavigator(
+            motion_history=lambda: [], send_move=lambda _f, _ms: None, send_turn=lambda _r: None,
+            stop_motion=lambda: None, drive_block_reason=lambda: "test",
+            cfg=OnlineNavConfig(loop_closure=False, world_scale=1.0, stereo_backend="sgbm"),
+        )
+        stub_mem = SimpleNamespace(cfg=mem_cfg)
+        rgb = np.zeros((720, 1280, 3), np.uint8)
+        pts = np.zeros((4, 3), np.float32)
+
+        def _pose(x: float = 0.0, yaw_deg: float = 0.0) -> np.ndarray:
+            T = np.eye(4)
+            rad = math.radians(yaw_deg)
+            T[0, 0] = T[1, 1] = math.cos(rad)
+            T[0, 1] = -math.sin(rad)
+            T[1, 0] = math.sin(rad)
+            T[0, 3] = x
+            return T
+
+        # 0: 首帧必存，缩放到 640x360
+        nav._commit_keyframe(0, pts, _pose(0.0, 0.0), None, 1.0, "new", stub_mem, rgb, None, (rgb, rgb))
+        # 1: refresh 替换有图帧 0 -> 必存
+        nav._commit_keyframe(1, pts, _pose(0.05, 0.0), None, 1.5, "refresh", stub_mem, rgb, None, (rgb, rgb))
+        # 2: 位移 0.25m、转角 5°（均未达阈值）-> 跳过缩略图
+        nav._commit_keyframe(2, pts, _pose(0.30, 5.0), None, 2.0, "new", stub_mem, rgb, None, (rgb, rgb))
+        # 3: 移动 >= 0.8m -> 存图
+        nav._commit_keyframe(3, pts, _pose(0.90, 5.0), None, 3.0, "new", stub_mem, rgb, None, (rgb, rgb))
+        # 4: 原地转角 >= 25° -> 存图
+        nav._commit_keyframe(4, pts, _pose(0.90, 35.0), None, 4.0, "new", stub_mem, rgb, None, (rgb, rgb))
+        frames = [it for kd, it in nav._pending if kd == "kf"]
+        self.assertEqual([f.thumb is not None for f in frames], [True, True, False, True, True])
+        self.assertEqual(frames[0].thumb.shape[:2], (360, 640))
+
+        # 640x360 且 >20KB <=120KB 的高细节 JPEG 必须原样透传（不二次重编）；960x540 仍缩到 640 宽
+        rng = np.random.default_rng(123)
+        img640 = rng.integers(0, 256, size=(360, 640, 3), dtype=np.uint8)
+        ok, buf640 = cv2.imencode(".jpg", img640, [int(cv2.IMWRITE_JPEG_QUALITY), 30])
+        self.assertTrue(ok)
+        raw640 = buf640.tobytes()
+        self.assertGreater(len(raw640), 20_000)
+        self.assertLessEqual(len(raw640), 120_000)
+        b64_640 = base64.b64encode(raw640).decode("ascii")
+        self.assertEqual(executive._downscale_jpeg_b64(b64_640, max_width=640, quality=75), b64_640)
+
+        img960 = rng.integers(0, 256, size=(540, 960, 3), dtype=np.uint8)
+        ok2, buf960 = cv2.imencode(".jpg", img960, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        self.assertTrue(ok2)
+        out_b64 = executive._downscale_jpeg_b64(base64.b64encode(buf960.tobytes()).decode("ascii"), max_width=640, quality=75)
+        dec = cv2.imdecode(np.frombuffer(base64.b64decode(out_b64), np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(dec.shape[:2], (360, 640))
+
 
 if __name__ == "__main__":
     unittest.main()

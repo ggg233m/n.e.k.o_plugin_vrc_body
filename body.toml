@@ -158,7 +158,11 @@ max_world_mb = 1024
 max_sessions_per_world = 30
 max_session_mb = 512
 min_session_keyframes = 20
-pose_flush_s = 10
+pose_flush_s = 30
+thumb_width = 640
+thumb_quality = 75
+thumb_min_dist_m = 0.8
+thumb_min_yaw_deg = 25.0
 
 # 订阅 AnyaDance 驱动的遥测多播，用于确认驱动是否真的收到了命令。
 # 需要驱动支持该通道（steamvr.vrsettings 的 driver_anyadance.command_log_enabled）；

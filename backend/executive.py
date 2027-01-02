@@ -307,8 +307,8 @@ def _clip_express_prompt(raw: Any, *, max_chars: int = 240) -> str:
     return (clipped + ".") if clipped else text[:max_chars]
 
 
-def _downscale_jpeg_b64(b64_data: str, *, max_width: int = 512, quality: int = 65) -> str:
-    """将截帧压缩到紧凑尺寸（~15–30 KB），降低云端上传与视觉编码延迟。"""
+def _downscale_jpeg_b64(b64_data: str, *, max_width: int = 640, quality: int = 72) -> str:
+    """将超宽截帧压缩到紧凑尺寸；已在宽度阈值内的紧凑 JPEG 直接透传，避免二次有损重编码。"""
     if not b64_data:
         return ""
     try:
@@ -323,6 +323,8 @@ def _downscale_jpeg_b64(b64_data: str, *, max_width: int = 512, quality: int = 6
         if img is None:
             return b64_data
         h, w = img.shape[:2]
+        if (max_width <= 0 or w <= max_width) and raw[:2] == b"\xff\xd8" and len(raw) <= 120_000:
+            return b64_data
         if w > max_width and max_width > 0:
             nh = max(64, int(round(h * (max_width / float(w)))))
             img = cv2.resize(img, (int(max_width), nh), interpolation=cv2.INTER_AREA)
@@ -457,14 +459,14 @@ class ExecutiveSettings:
     stuck_steps_threshold: int = 2
     stuck_min_displacement_m: float = 0.35
     vision_enabled: bool = True
-    frame_max_width: int = 512
-    jpeg_quality: int = 65
+    frame_max_width: int = 640
+    jpeg_quality: int = 72
     map_image_enabled: bool = True
     map_image_max_width: int = 576
     auto_recall_enabled: bool = True
     recall_max_images: int = 2
-    recall_max_width: int = 384
-    recall_jpeg_quality: int = 60
+    recall_max_width: int = 640
+    recall_jpeg_quality: int = 75
     speech_cooldown_s: float = 55.0
     speech_min_novelty: float = 0.48
     # 适配 1M 长上下文模型的持久化追加会话窗口：历史仅保留纯文字以吃满云端 KV Prefix Cache，

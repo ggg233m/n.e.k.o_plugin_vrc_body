@@ -422,6 +422,7 @@ def _navmesh_memory(data: Mapping[str, Any]) -> "NavmeshMemoryConfig":
         "max_world_mb": (float, 5.0, 1_000_000.0), "max_sessions_per_world": (int, 1, 10000),
         "max_session_mb": (float, 1.0, 100_000.0), "min_session_keyframes": (int, 0, 100000),
         "pose_flush_s": (float, 1.0, 3600.0), "thumb_width": (int, 64, 1280), "thumb_quality": (int, 20, 95),
+        "thumb_min_dist_m": (float, 0.0, 50.0), "thumb_min_yaw_deg": (float, 0.0, 180.0),
     }
     return NavmeshMemoryConfig(**dict(_navmesh_overrides(data, spec, prefix="navmesh.memory")))
 
@@ -438,9 +439,11 @@ class NavmeshMemoryConfig:
     max_sessions_per_world: int = 30
     max_session_mb: float = 512.0
     min_session_keyframes: int = 20
-    pose_flush_s: float = 10.0
-    thumb_width: int = 320
-    thumb_quality: int = 70
+    pose_flush_s: float = 30.0
+    thumb_width: int = 640
+    thumb_quality: int = 75
+    thumb_min_dist_m: float = 0.8
+    thumb_min_yaw_deg: float = 25.0
 
 
 @dataclass(frozen=True)

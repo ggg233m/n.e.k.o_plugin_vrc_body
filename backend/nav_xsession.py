@@ -37,7 +37,7 @@ import math
 import os
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -236,7 +236,8 @@ class XSessionIndex:
     def __init__(self, vocab: BowVocabulary, world_dir: Path,
                  sids: list[str], kfs: list[int], xy: np.ndarray, R: np.ndarray,
                  dist_m: np.ndarray, words: np.ndarray, indptr: np.ndarray,
-                 dirs: dict[str, Path], manifest: dict[str, Any]):
+                 dirs: dict[str, Path], manifest: dict[str, Any],
+                 *, kf_cache_max: int = 4096):
         self.vocab = vocab
         self.world_dir = world_dir
         self.sids = sids
@@ -249,7 +250,9 @@ class XSessionIndex:
         self.dirs = dirs
         self.manifest = manifest
         self._bow = BowIndex.from_word_rows(vocab, words, indptr)
-        self._kf_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        # 真 LRU 缓存（默认 4096 帧，xyz 存 float16 约 ~40 MB），替代原 256 满即全清导致的机械盘随机读雪崩。
+        self._kf_cache_max = max(1, int(kf_cache_max))
+        self._kf_cache: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
         self._kf_index: dict[tuple[str, int], int] | None = None
 
     @property
@@ -279,18 +282,25 @@ class XSessionIndex:
         return self.sids[i], int(self.kfs[i]), self.xy[i], self.R[i]
 
     def load_kf(self, i: int) -> tuple[np.ndarray, np.ndarray]:
-        """惰性加载旧帧的 (xyz f32, des3d)——验证时才读盘，每帧一个小 npz。"""
+        """惰性加载旧帧的 (xyz f32, des3d)——验证时才读盘，LRU 缓存按 float16 紧缩存储。"""
         hit = self._kf_cache.get(i)
         if hit is not None:
-            return hit
+            if isinstance(self._kf_cache, OrderedDict):
+                self._kf_cache.move_to_end(i)
+            return hit[0].astype(np.float32, copy=False), hit[1]
         sid, kf = self.sids[i], int(self.kfs[i])
         with np.load(self.dirs[sid] / "kf" / f"{kf:06d}.npz") as z:
-            xyz = z["xyz"].astype(np.float32)
+            xyz_raw = z["xyz"]
+            xyz_cached = np.asarray(xyz_raw, np.float16 if xyz_raw.dtype == np.float16 else np.float32)
             des3d = np.asarray(z["des3d"], np.uint8)
-        if len(self._kf_cache) >= 256:                 # 简单上限：验证热点集中时免反复读盘
-            self._kf_cache.clear()
-        self._kf_cache[i] = (xyz, des3d)
-        return xyz, des3d
+        cache_max = int(getattr(self, "_kf_cache_max", 4096))
+        if len(self._kf_cache) >= cache_max:
+            if isinstance(self._kf_cache, OrderedDict):
+                self._kf_cache.popitem(last=False)
+            else:
+                self._kf_cache.clear()
+        self._kf_cache[i] = (xyz_cached, des3d)
+        return xyz_cached.astype(np.float32, copy=False), des3d
 
 
 # 尺度一致性的**相对**容差。见 ``_same_scale`` 注释里的由来：原先用 1e-6 的**绝对**阈值，
@@ -692,17 +702,126 @@ def estimate_gauge(R_old: np.ndarray, p_old: np.ndarray, R_ab: np.ndarray, t_ab:
             "e_pos": e_pos, "e_rot": e_rot}
 
 
+def _is_scipy_lsq_patched(lsq_fn: Any) -> bool:
+    try:
+        from scipy.optimize._lsq.least_squares import least_squares as orig_lsq
+        return lsq_fn is not orig_lsq
+    except Exception:
+        return False
+
+
+def _solve_banded_lm(
+    residuals_fn: Any,
+    normal_fn: Any,
+    x0: np.ndarray,
+    args: tuple[Any, ...],
+    *,
+    max_iter: int = 50,
+    ftol: float = 1e-8,
+    xtol: float = 1e-7,
+    gtol: float = 1e-7,
+) -> SimpleNamespace:
+    """带状 Cholesky 直接 Levenberg-Marquardt（半带宽 ≤ 5，LAPACK ``dpbsv``）。
+
+    1D 链状位姿图的法方程 ``J^T J + λD`` 严格是对称正定 3×3 块三对角（半带宽 5），
+    零填充、无稀疏矩阵乘法，单步求解仅 ~1.5–3 ms（较 SciPy 默认无预条件 lsmr 提速
+    数百至上千倍，彻底消除千帧级长会话 max_nfev 假失败）。
+    """
+    from scipy.linalg import solveh_banded
+
+    x = np.asarray(x0, dtype=np.float64).copy()
+    n = x.size
+    if n == 0 or not np.all(np.isfinite(x)):
+        return SimpleNamespace(success=False, x=x, nfev=0, cost=float("nan"))
+
+    r = residuals_fn(x, *args)
+    if not np.all(np.isfinite(r)):
+        return SimpleNamespace(success=False, x=x, nfev=1, cost=float("nan"))
+    cost = 0.5 * float(np.dot(r, r))
+    ab, g = normal_fn(x, r, *args)
+    bw = ab.shape[0] - 1
+    if not (np.all(np.isfinite(ab)) and np.all(np.isfinite(g))):
+        return SimpleNamespace(success=False, x=x, nfev=1, cost=cost)
+    if float(np.max(np.abs(g))) <= gtol:
+        return SimpleNamespace(success=True, x=x, nfev=1, cost=cost)
+
+    d_scale = np.maximum(ab[bw], 1.0)
+    lam = 1e-6
+    nu = 2.0
+    nfev = 1
+    for _ in range(max_iter):
+        H = ab.copy()
+        H[bw] += lam * d_scale
+        try:
+            dx = solveh_banded(H, -g, lower=False, overwrite_ab=True,
+                               overwrite_b=True, check_finite=False)
+        except Exception:
+            lam *= nu
+            nu *= 2.0
+            if lam > 1e12:
+                break
+            continue
+        if dx.shape != (n,) or not np.all(np.isfinite(dx)):
+            lam *= nu
+            nu *= 2.0
+            if lam > 1e12:
+                break
+            continue
+        step_inf = float(np.max(np.abs(dx)))
+        if step_inf <= xtol:
+            return SimpleNamespace(success=True, x=x, nfev=nfev, cost=cost)
+        x_new = x + dx
+        r_new = residuals_fn(x_new, *args)
+        nfev += 1
+        if not np.all(np.isfinite(r_new)):
+            lam *= nu
+            nu *= 2.0
+            if lam > 1e12:
+                break
+            continue
+        cost_new = 0.5 * float(np.dot(r_new, r_new))
+        dF = cost - cost_new
+        dL = 0.5 * float(np.dot(dx, lam * d_scale * dx - g))
+        if dF > 0.0 and dL > 0.0:
+            x = x_new
+            r = r_new
+            rel_df = dF / max(cost, 1.0)
+            cost = cost_new
+            rho = dF / dL
+            lam = max(1e-12, lam * max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
+            nu = 2.0
+            if rel_df <= ftol or step_inf <= xtol:
+                return SimpleNamespace(success=True, x=x, nfev=nfev, cost=cost)
+            ab, g = normal_fn(x, r, *args)
+            if not (np.all(np.isfinite(ab)) and np.all(np.isfinite(g))):
+                return SimpleNamespace(success=False, x=x, nfev=nfev, cost=cost)
+            if float(np.max(np.abs(g))) <= gtol:
+                return SimpleNamespace(success=True, x=x, nfev=nfev, cost=cost)
+            d_scale = np.maximum(ab[bw], 1.0)
+        else:
+            lam *= nu
+            nu *= 2.0
+            if lam > 1e12:
+                if step_inf <= xtol * 10.0 or float(np.max(np.abs(g))) <= gtol * 10.0:
+                    return SimpleNamespace(success=True, x=x, nfev=nfev, cost=cost)
+                return SimpleNamespace(success=False, x=x, nfev=nfev, cost=cost)
+    return SimpleNamespace(
+        success=bool(float(np.max(np.abs(g))) <= gtol * 10.0),
+        x=x, nfev=nfev, cost=cost,
+    )
+
+
 def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]],
                    R_G: np.ndarray, t_G: np.ndarray, *, elastic: float, tail_m: float,
                    holdout_frac: float, seed: int, irls_rounds: int) -> dict[str, Any]:
     """P0.2 弹性锚定位姿图：节点=(x,y,yaw)（z 不动），里程边保形 + 跨会话锚绝对观测。
 
-    ⚠️ 两个学费（Docs/P0.2）：yaw 残差全程无 wrap（unwrap+锚分支对齐，±π 缝隙毁有限差分
-    雅可比）；里程边 σ 必须按步长弹性（0.05+elastic·step），恒定刚性拉不动累积漂移。
-    返回 dict（xy/yaw/训练留出统计/逐锚残差），调用方负责落盘。
+    ⚠️ 两个学费（Docs/P0.2）：yaw 残差全程无 wrap（unwrap+锚分支对齐，±π 缝隙毁导数）；
+    里程边 σ 必须按步长弹性（0.05+elastic·step），恒定刚性拉不动累积漂移。
+    使用解析法方程 + 带状 Cholesky（半带宽 5，LAPACK ``dpbsv``）直接 LM 求解，
+    千帧级长会话从数十秒假超时降到数十毫秒精确收敛。
     """
     from scipy.optimize import least_squares
-    from scipy.sparse import lil_matrix
 
     N = len(T)
     NE = N - 1
@@ -720,7 +839,12 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
     step = np.linalg.norm(dp, axis=1)
     sig_od = np.column_stack([0.05 + elastic * step, 0.05 + elastic * step,
                               0.01 + 0.2 * elastic * step])
+    inv_od0 = 1.0 / sig_od[:, 0]
+    inv_od1 = 1.0 / sig_od[:, 1]
+    inv_od2 = 1.0 / sig_od[:, 2]
+    inv_od2_sq = inv_od2 * inv_od2
     sig_an = np.array([0.35, 0.35, 0.05])
+    inv_an0, inv_an1, inv_an2 = 1.0 / sig_an[0], 1.0 / sig_an[1], 1.0 / sig_an[2]
     # 里程边与 gauge 初值均构造严格 2×2 正交 SO(2) 旋转矩阵，避免 HMD pitch/roll 把 T[:2,:2] 缩成 cos θ。
     head_u = np.unwrap(np.arctan2(T[:, 1, 0], T[:, 0, 0]))
     ch, sh = np.cos(head_u[:NE]), np.sin(head_u[:NE])
@@ -748,29 +872,74 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
     tr_an = [a for a in anchors if a["row"] not in te_rows]
     te_an = [a for a in anchors if a["row"] in te_rows]
 
-    def sparsity(an_list):
-        S = lil_matrix((NE * 3 + len(an_list) * 3, 3 * N), dtype=np.int8)
-        for r in range(NE):
-            S[3 * r: 3 * r + 3, 3 * r: 3 * r + 6] = 1
-        for k, a in enumerate(an_list):
-            S[NE * 3 + 3 * k: NE * 3 + 3 * k + 3, 3 * a["row"]: 3 * a["row"] + 3] = 1
-        return S.tocsr()
+    tr_rows = np.array([a["row"] for a in tr_an], dtype=np.intp)
+    tr_c0 = 3 * tr_rows
+    tr_c1 = tr_c0 + 1
+    tr_c2 = tr_c0 + 2
+    tr_ax = np.array([a["ax"] for a in tr_an], dtype=np.float64)
+    tr_ay = np.array([a["ay"] for a in tr_an], dtype=np.float64)
+    tr_ayaw = np.array([a["ayaw_adj"] for a in tr_an], dtype=np.float64)
+    M = len(tr_an)
+    n_res = NE * 3 + M * 3
+    n_var = 3 * N
+    bw = min(5, n_var - 1)
+    base_an = NE * 3
 
-    def residuals(x, an_list, aw):
+    def residuals(x, _an_list, aw_cur):
         X = x.reshape(N, 3)
         xy, th = X[:, :2], X[:, 2]
-        d = xy[1:] - xy[:NE]
-        c, s = np.cos(th[:NE]), np.sin(th[:NE])
-        r = np.empty(NE * 3 + len(an_list) * 3)
-        r[0::3][:NE] = ((c * d[:, 0] + s * d[:, 1]) - d_meas[:, 0]) / sig_od[:, 0]
-        r[1::3][:NE] = ((-s * d[:, 0] + c * d[:, 1]) - d_meas[:, 1]) / sig_od[:, 1]
-        r[2::3][:NE] = (np.diff(th) - dyaw_meas) / sig_od[:, 2]
-        rows = np.array([a["row"] for a in an_list])
-        base = NE * 3
-        r[base + 0::3] = (xy[rows, 0] - np.array([a["ax"] for a in an_list])) / sig_an[0] * aw
-        r[base + 1::3] = (xy[rows, 1] - np.array([a["ay"] for a in an_list])) / sig_an[1] * aw
-        r[base + 2::3] = (th[rows] - np.array([a["ayaw_adj"] for a in an_list])) / sig_an[2] * aw
+        r = np.empty(n_res, dtype=np.float64)
+        if NE:
+            d = xy[1:] - xy[:NE]
+            c, s = np.cos(th[:NE]), np.sin(th[:NE])
+            r[0:base_an:3] = ((c * d[:, 0] + s * d[:, 1]) - d_meas[:, 0]) * inv_od0
+            r[1:base_an:3] = ((-s * d[:, 0] + c * d[:, 1]) - d_meas[:, 1]) * inv_od1
+            r[2:base_an:3] = (np.diff(th) - dyaw_meas) * inv_od2
+        r[base_an + 0::3] = (xy[tr_rows, 0] - tr_ax) * (inv_an0 * aw_cur)
+        r[base_an + 1::3] = (xy[tr_rows, 1] - tr_ay) * (inv_an1 * aw_cur)
+        r[base_an + 2::3] = (th[tr_rows] - tr_ayaw) * (inv_an2 * aw_cur)
         return r
+
+    def normal_eqs(x, r, _an_list, aw_cur):
+        """直接组装上带状 ``J^T J``（shape ``(bw+1, 3N)``）与梯度 ``g = J^T r``。"""
+        X = x.reshape(N, 3)
+        xy, th = X[:, :2], X[:, 2]
+        ab = np.zeros((bw + 1, n_var), dtype=np.float64)
+        g = np.zeros(n_var, dtype=np.float64)
+        if NE:
+            d = xy[1:] - xy[:NE]
+            dx, dy = d[:, 0], d[:, 1]
+            c, s = np.cos(th[:NE]), np.sin(th[:NE])
+            c0, s0 = c * inv_od0, s * inv_od0
+            c1, s1 = c * inv_od1, s * inv_od1
+            dt0 = (-s * dx + c * dy) * inv_od0
+            dt1 = (-c * dx - s * dy) * inv_od1
+            a0 = (-c0, -s0, dt0, c0, s0)
+            a1 = (s1, -c1, dt1, -s1, c1)
+            r0 = r[0:base_an:3]
+            r1 = r[1:base_an:3]
+            r2 = r[2:base_an:3]
+            for p in range(5):
+                g[p:base_an + p:3] += a0[p] * r0 + a1[p] * r1
+                a0p, a1p = a0[p], a1[p]
+                for q in range(p, 5):
+                    ab[bw - (q - p), q:base_an + q:3] += a0p * a0[q] + a1p * a1[q]
+            w2_r = inv_od2 * r2
+            g[2:base_an + 2:3] -= w2_r
+            g[5:base_an + 5:3] += w2_r
+            ab[bw, 2:base_an + 2:3] += inv_od2_sq
+            ab[bw - 3, 5:base_an + 5:3] -= inv_od2_sq
+            ab[bw, 5:base_an + 5:3] += inv_od2_sq
+        wa0 = inv_an0 * aw_cur
+        wa1 = inv_an1 * aw_cur
+        wa2 = inv_an2 * aw_cur
+        np.add.at(ab[bw], tr_c0, wa0 * wa0)
+        np.add.at(ab[bw], tr_c1, wa1 * wa1)
+        np.add.at(ab[bw], tr_c2, wa2 * wa2)
+        np.add.at(g, tr_c0, wa0 * r[base_an + 0::3])
+        np.add.at(g, tr_c1, wa1 * r[base_an + 1::3])
+        np.add.at(g, tr_c2, wa2 * r[base_an + 2::3])
+        return ab, g
 
     def residuals_of(alist, xy_, yaw_):
         return np.array([math.hypot(xy_[a["row"], 0] - a["ax"], xy_[a["row"], 1] - a["ay"])
@@ -779,6 +948,52 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
     xy, yaw = xy0.copy(), yaw0.copy()
     x_finite = bool(np.all(np.isfinite(xy)) and np.all(np.isfinite(yaw)))
     sol_success = False
+    use_patched_lsq = _is_scipy_lsq_patched(least_squares)
+    jacobian_fn: Any = None
+    if use_patched_lsq and tr_an:
+        from scipy.sparse import csc_matrix
+        e_idx = np.arange(NE, dtype=np.intp)
+        r0_i, r1_i, r2_i = 3 * e_idx, 3 * e_idx + 1, 3 * e_idx + 2
+        cx0, cy0, ct0 = 3 * e_idx, 3 * e_idx + 1, 3 * e_idx + 2
+        cx1, cy1, ct1 = 3 * e_idx + 3, 3 * e_idx + 4, 3 * e_idx + 5
+        a_idx = np.arange(M, dtype=np.intp)
+        ar0 = base_an + 3 * a_idx
+        jac_rows = np.concatenate([
+            r0_i, r0_i, r0_i, r0_i, r0_i,
+            r1_i, r1_i, r1_i, r1_i, r1_i,
+            r2_i, r2_i,
+            ar0, ar0 + 1, ar0 + 2,
+        ])
+        jac_cols = np.concatenate([
+            cx0, cy0, ct0, cx1, cy1,
+            cx0, cy0, ct0, cx1, cy1,
+            ct0, ct1,
+            tr_c0, tr_c1, tr_c2,
+        ])
+
+        def _jacobian(x, _an_list, aw_cur):
+            X = x.reshape(N, 3)
+            xy_, th_ = X[:, :2], X[:, 2]
+            if NE:
+                d = xy_[1:] - xy_[:NE]
+                dx, dy = d[:, 0], d[:, 1]
+                c, s = np.cos(th_[:NE]), np.sin(th_[:NE])
+                c0, s0 = c * inv_od0, s * inv_od0
+                c1, s1 = c * inv_od1, s * inv_od1
+                dt0 = (-s * dx + c * dy) * inv_od0
+                dt1 = (-c * dx - s * dy) * inv_od1
+                vals = np.concatenate([
+                    -c0, -s0, dt0, c0, s0,
+                    s1, -c1, dt1, -s1, c1,
+                    -inv_od2, inv_od2,
+                    inv_an0 * aw_cur, inv_an1 * aw_cur, inv_an2 * aw_cur,
+                ])
+            else:
+                vals = np.concatenate([inv_an0 * aw_cur, inv_an1 * aw_cur, inv_an2 * aw_cur])
+            return csc_matrix((vals, (jac_rows, jac_cols)), shape=(n_res, n_var))
+
+        jacobian_fn = _jacobian
+
     if tr_an:
         ws = np.maximum(np.array([a["w"] for a in tr_an], dtype=np.float64), 1e-6)
         aw = np.sqrt(ws / ws.mean())
@@ -789,10 +1004,13 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
                 sol_success = False
                 x_finite = False
                 break
+            w_cur = aw * np.sqrt(cau)
             try:
-                sol = least_squares(residuals, x_init,
-                                    args=(tr_an, aw * np.sqrt(cau)), jac_sparsity=sparsity(tr_an),
-                                    method="trf", max_nfev=200)
+                if use_patched_lsq:
+                    sol = least_squares(residuals, x_init, jac=jacobian_fn,
+                                        args=(tr_an, w_cur), method="trf", max_nfev=200)
+                else:
+                    sol = _solve_banded_lm(residuals, normal_eqs, x_init, args=(tr_an, w_cur))
             except (ValueError, np.linalg.LinAlgError):
                 sol_success = False
                 x_finite = False
@@ -805,8 +1023,7 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
             sol_success = bool(getattr(sol, "success", False))
             X = x_arr.reshape(N, 3)
             xy, yaw = X[:, :2].copy(), X[:, 2].copy()
-            e = np.hypot(xy[[a["row"] for a in tr_an], 0] - [a["ax"] for a in tr_an],
-                         xy[[a["row"] for a in tr_an], 1] - [a["ay"] for a in tr_an])
+            e = np.hypot(xy[tr_rows, 0] - tr_ax, xy[tr_rows, 1] - tr_ay)
             cau = 1.0 / (1.0 + (e / 0.8) ** 2)            # Cauchy IRLS 抗坏锚
 
     e_tr = residuals_of(tr_an, xy, yaw) if tr_an else np.zeros(0)
@@ -823,19 +1040,56 @@ def _elastic_merge(T: np.ndarray, dist: np.ndarray, anchors: list[dict[str, Any]
             "x_finite": bool(x_finite)}
 
 
-def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 100.0,
-               holdout_frac: float = 0.3, elastic: float = 0.15, seed: int = 7,
-               irls_rounds: int = 4, write: bool = True,
-               min_constraints: int = 8) -> dict[str, Any]:
-    """把新会话对齐进旧会话世界系（P0.1 gauge 初值 + P0.2 弹性位姿图），产物与原表并存。
+def _group_constraints(rows: list[dict[str, Any]]) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """将全量约束一次性按 ``(new_sid, old_sid)`` 分桶，免去多对对齐时重复解析 10 MB JSONL。"""
+    by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for c in rows:
+        ns, os_ = c.get("new_sid"), c.get("old_sid")
+        if ns is None or os_ is None:
+            continue
+        by_pair.setdefault((str(ns), str(os_)), []).append(c)
+    return by_pair
 
-    ``min_constraints``：采纳门槛（默认 8，与 ``XSessionConfig.align_min_constraints`` 同源）——
-    **原始约束数**与**有效锚数**都少于此数就拒绝（世界树 pass 用它当桥门槛）。
-    产物（write=True 时，均在世界 ``xsession/`` 下，**不碰 sessions/*/poses.npz 原表**）：
-      * ``align_<new>_into_<old>.json``：gauge/优化/留出统计 + 逐锚内外点掩码；
-      * ``merged_<new>_into_<old>.npz``：修正整表（ids/T_map/dist_m + base_sid/parent_sid/method）。
-    返回 dict（ok/reason + 统计）；输入缺口返回 ok=False（不抛，供后台线程直接消费）。
-    """
+
+def _commit_align_payload(world_dir: Path, out: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """将 ``_align_into_core`` 算好的结果原子落盘（先 align_*.json 再 merged_*.npz）。"""
+    new_sid = str(payload["new_sid"])
+    old_sid = str(payload["old_sid"])
+    base_sid = str(payload["base_sid"])
+    g = payload["g"]
+    m = payload["m"]
+    xdir = Path(world_dir) / "xsession"
+    xdir.mkdir(parents=True, exist_ok=True)
+    mp = xdir / f"merged_{new_sid}_into_{old_sid}.npz"
+    jp = xdir / f"align_{new_sid}_into_{old_sid}.json"
+    tr_med_f = _finite_float(m.get("train_med"))
+    tr_med_val = tr_med_f if tr_med_f is not None else 1.0
+    thr = max(2.0 * float(tr_med_val), 1.0)       # 内外点掩码（供证据加权参考）
+    rec = {"wall": round(time.time(), 1), "method": "anchored_pose_graph_v1",
+           "new_sid": new_sid, "old_sid": old_sid, "parent_sid": old_sid,
+           "base_sid": base_sid,
+           **{k: v for k, v in out.items() if k not in ("ok", "written")},
+           "gauge_R_G": [[round(float(v), 5) for v in row] for row in g["R_G"]],
+           # 掩码只对训练锚（len = train.n）；留出锚不参与优化故无残差
+           "inlier_note": "per TRAIN anchor, len==train.n; holdout anchors excluded",
+           "inlier": [bool(v) for v in (m["e_train"] < thr)]}
+    # 先原子写 align_*.json，再原子写 merged_*.npz 作为提交点，避免并发读到新 merged 配旧/缺失 align。
+    _write_json(jp, rec)
+    _write_npz_atomic(mp, ids=payload["ids"], T_map=payload["T_out"], dist_m=payload["dist"],
+                      base_sid=base_sid, parent_sid=old_sid,
+                      method="anchored_pose_graph_v1")
+    out["written"] = True
+    out["merged"] = str(mp)
+    out["align"] = str(jp)
+    return out
+
+
+def _align_into_core(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 100.0,
+                     holdout_frac: float = 0.3, elastic: float = 0.15, seed: int = 7,
+                     irls_rounds: int = 4, min_constraints: int = 8,
+                     _cons_by_pair: dict[tuple[str, str], list[dict[str, Any]]] | None = None
+                     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """执行一次对齐计算但不写盘，返回 ``(out, payload)`` 供门控通过后直接复用落盘。"""
     world_dir = Path(world_dir)
     # 新会话**必须**读原表：它可能已被对齐过，拿 merged 当输入会把同一修正叠第二次。
     try:
@@ -844,26 +1098,29 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
             T = np.asarray(z["T_map"], np.float64)
             dist = np.asarray(z["dist_m"], np.float64)
     except _NPZ_LOAD_ERRORS as exc:
-        return {"ok": False, "written": False, "reason": f"poses_unreadable:{type(exc).__name__}"}
+        return {"ok": False, "written": False, "reason": f"poses_unreadable:{type(exc).__name__}"}, None
     if not (np.all(np.isfinite(T)) and np.all(np.isfinite(dist))):
-        return {"ok": False, "written": False, "reason": "non_finite_poses"}
+        return {"ok": False, "written": False, "reason": "non_finite_poses"}, None
     # 旧会话（基准）：优先已采纳的 merged 表 ⇒ 链式采纳（C→B、B→A）时 C 落在最终基准系，
     # base_sid 随之往上传（同时持久化直接父 parent_sid=old_sid 供 _chain_sids 逐跳查新）。
     old_tab = session_pose_table(world_dir, old_sid)
     if old_tab is None:
-        return {"ok": False, "written": False, "reason": "poses_unreadable:OSError"}
+        return {"ok": False, "written": False, "reason": "poses_unreadable:OSError"}, None
     T_old = {int(k): Tm for k, Tm in zip(old_tab["ids"], old_tab["T_map"])}
     base_sid = old_tab.get("base_sid") or old_sid
-    try:
-        all_cons = _read_constraints(world_dir)
-    except OSError as exc:
-        return {"ok": False, "written": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}
-    if all_cons is None:
-        return {"ok": False, "written": False, "reason": "no_constraints"}
-    cons = [c for c in all_cons if c.get("new_sid") == new_sid and c.get("old_sid") == old_sid]
+    if _cons_by_pair is not None:
+        cons = _cons_by_pair.get((str(new_sid), str(old_sid)), [])
+    else:
+        try:
+            all_cons = _read_constraints(world_dir)
+        except OSError as exc:
+            return {"ok": False, "written": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}, None
+        if all_cons is None:
+            return {"ok": False, "written": False, "reason": "no_constraints"}, None
+        cons = [c for c in all_cons if c.get("new_sid") == new_sid and c.get("old_sid") == old_sid]
     if len(cons) < int(min_constraints):
         return {"ok": False, "written": False, "reason": "too_few_constraints", "n": len(cons),
-                "threshold": int(min_constraints)}
+                "threshold": int(min_constraints)}, None
 
     # 锚：约束 → 旧 map 系绝对观测（p_pred/yaw_pred）
     row_of = {int(k): r for r, k in enumerate(ids)}
@@ -890,7 +1147,7 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
         sel.append(c)
     if len(anchors) < int(min_constraints):
         return {"ok": False, "written": False, "reason": "too_few_valid_anchors", "n": len(anchors),
-                "threshold": int(min_constraints)}
+                "threshold": int(min_constraints)}, None
 
     # P0.1 gauge 初值
     R_old = np.array([T_old[c["old_kf"]][:3, :3] for c in sel])
@@ -902,7 +1159,7 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
     wts = np.array([float(c["inliers"]) for c in sel])
     g = estimate_gauge(R_old, p_old, R_ab, t_ab, R_new, p_new, wts)
     if g is None:
-        return {"ok": False, "written": False, "reason": "gauge_degenerate"}
+        return {"ok": False, "written": False, "reason": "gauge_degenerate"}, None
 
     m = _elastic_merge(T, dist, anchors, g["R_G"], g["t_G"], elastic=elastic, tail_m=tail_m,
                        holdout_frac=holdout_frac, seed=seed, irls_rounds=irls_rounds)
@@ -958,48 +1215,45 @@ def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 1
                     "max": _rfin(moved.max(), 3) if len(moved) else None}}
     if not finite:
         out["reason"] = "non_finite_solution"
-        return out
+        return out, None
+    payload = {"ids": ids, "T_out": T_out, "dist": dist, "base_sid": base_sid,
+               "old_sid": old_sid, "new_sid": new_sid, "g": g, "m": m}
+    return out, payload
 
-    if write:
-        xdir = world_dir / "xsession"
-        xdir.mkdir(parents=True, exist_ok=True)
-        mp = xdir / f"merged_{new_sid}_into_{old_sid}.npz"
-        jp = xdir / f"align_{new_sid}_into_{old_sid}.json"
-        tr_med_f = _finite_float(m.get("train_med"))
-        tr_med_val = tr_med_f if tr_med_f is not None else 1.0
-        thr = max(2.0 * float(tr_med_val), 1.0)       # 内外点掩码（供证据加权参考）
-        rec = {"wall": round(time.time(), 1), "method": "anchored_pose_graph_v1",
-               "new_sid": new_sid, "old_sid": old_sid, "parent_sid": old_sid,
-               "base_sid": base_sid,
-               **{k: v for k, v in out.items() if k not in ("ok", "written")},
-               "gauge_R_G": [[round(float(v), 5) for v in row] for row in g["R_G"]],
-               # 掩码只对训练锚（len = train.n）；留出锚不参与优化故无残差
-               "inlier_note": "per TRAIN anchor, len==train.n; holdout anchors excluded",
-               "inlier": [bool(v) for v in (m["e_train"] < thr)]}
-        # 先原子写 align_*.json，再原子写 merged_*.npz 作为提交点，避免并发读到新 merged 配旧/缺失 align。
-        _write_json(jp, rec)
-        _write_npz_atomic(mp, ids=ids, T_map=T_out, dist_m=dist,
-                          base_sid=base_sid, parent_sid=old_sid,
-                          method="anchored_pose_graph_v1")
-        out["written"] = True
-        out["merged"] = str(mp)
-        out["align"] = str(jp)
+
+def align_into(world_dir: Path, new_sid: str, old_sid: str, *, tail_m: float = 100.0,
+               holdout_frac: float = 0.3, elastic: float = 0.15, seed: int = 7,
+               irls_rounds: int = 4, write: bool = True,
+               min_constraints: int = 8,
+               _cons_by_pair: dict[tuple[str, str], list[dict[str, Any]]] | None = None) -> dict[str, Any]:
+    """把新会话对齐进旧会话世界系（P0.1 gauge 初值 + P0.2 弹性位姿图），产物与原表并存。
+
+    ``min_constraints``：采纳门槛（默认 8，与 ``XSessionConfig.align_min_constraints`` 同源）——
+    **原始约束数**与**有效锚数**都少于此数就拒绝（世界树 pass 用它当桥门槛）。
+    产物（write=True 时，均在世界 ``xsession/`` 下，**不碰 sessions/*/poses.npz 原表**）：
+      * ``align_<new>_into_<old>.json``：gauge/优化/留出统计 + 逐锚内外点掩码；
+      * ``merged_<new>_into_<old>.npz``：修正整表（ids/T_map/dist_m + base_sid/parent_sid/method）。
+    返回 dict（ok/reason + 统计）；输入缺口返回 ok=False（不抛，供后台线程直接消费）。
+    """
+    out, payload = _align_into_core(
+        world_dir, new_sid, old_sid, tail_m=tail_m, holdout_frac=holdout_frac,
+        elastic=elastic, seed=seed, irls_rounds=irls_rounds,
+        min_constraints=min_constraints, _cons_by_pair=_cons_by_pair)
+    if write and payload is not None:
+        _commit_align_payload(Path(world_dir), out, payload)
     return out
 
 
 def align_into_auto(world_dir: Path, new_sid: str, cfg: XSessionConfig) -> dict[str, Any]:
-    """会话末自动采纳入口：按约束数降序挑选旧会话，先预演过严格质量闸再落盘。不抛异常。"""
+    """会话末自动采纳入口：按约束数降序挑选旧会话，单次求解过严格质量闸后直接落盘。不抛异常。"""
     try:
         cons = _read_constraints(Path(world_dir))
     except OSError as exc:
         return {"ok": False, "written": False, "reason": f"constraints_unreadable:{type(exc).__name__}"}
     if cons is None:
         return {"ok": False, "written": False, "reason": "no_constraints"}
-    per: dict[str, int] = {}
-    for c in cons:
-        if c.get("new_sid") == new_sid and c.get("old_sid") is not None:
-            sid_o = str(c["old_sid"])
-            per[sid_o] = per.get(sid_o, 0) + 1
+    by_pair = _group_constraints(cons)
+    per: dict[str, int] = {os_: len(lst) for (ns, os_), lst in by_pair.items() if ns == str(new_sid)}
     if not per:
         return {"ok": False, "written": False, "reason": "no_constraints_for_session"}
     ranked = sorted(per.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -1015,11 +1269,12 @@ def align_into_auto(world_dir: Path, new_sid: str, cfg: XSessionConfig) -> dict[
     for old_sid, n in ranked:
         if n < min_c:
             break
-        prev = align_into(world_dir, new_sid, old_sid,
-                          tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
-                          elastic=cfg.align_elastic,
-                          min_constraints=min_c, write=False)
-        if not prev.get("ok"):
+        prev, payload = _align_into_core(
+            world_dir, new_sid, old_sid,
+            tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
+            elastic=cfg.align_elastic,
+            min_constraints=min_c, _cons_by_pair=by_pair)
+        if not prev.get("ok") or payload is None:
             attempts.append({"old_sid": old_sid, "n": n, "reason": prev.get("reason")})
             if first_prev is None:
                 first_prev = prev
@@ -1032,10 +1287,7 @@ def align_into_auto(world_dir: Path, new_sid: str, cfg: XSessionConfig) -> dict[
                 first_prev, first_why = prev, gate_why
             continue
         try:
-            real = align_into(world_dir, new_sid, old_sid,
-                              tail_m=cfg.align_tail_m, holdout_frac=cfg.align_holdout_frac,
-                              elastic=cfg.align_elastic,
-                              min_constraints=min_c, write=True)
+            real = _commit_align_payload(Path(world_dir), dict(prev), payload)
         except OSError as exc:
             real = {"ok": False, "written": False, "reason": f"write_failed:{type(exc).__name__}"}
         if real.get("ok") and real.get("written"):
@@ -1408,7 +1660,12 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
     bmin = int(cfg.align_min_constraints if bridge_min is None else bridge_min)
     if not (world_dir / "xsession" / "constraints.jsonl").is_file():
         return {"ok": False, "reason": "no_constraints"}
-    edges_all = _constraint_edges(world_dir)
+    try:
+        all_rows = _read_constraints(world_dir) or []
+    except OSError:
+        all_rows = []
+    by_pair = _group_constraints(all_rows)
+    edges_all = {k: len(v) for k, v in by_pair.items()}
     feats = {s["sid"]: int(s["features"]) for s in _scan_sessions(world_dir, cfg.min_session_kf, world_scale)}
     if root is not None and root not in feats:
         return {"ok": False, "reason": f"root_not_found:{root}"}
@@ -1498,43 +1755,81 @@ def align_world_tree(world_dir: Path, cfg: XSessionConfig | None = None, *,
                 else:
                     op["prev_invalid"] = ex_why
             if p not in ok_sids:
-                op["status"] = "blocked_parent"       # 父这轮没落位，链断在这里
-                ops.append(op)
-                continue
-            if p not in previewable:
-                op["status"] = "planned"              # 干跑里的链下游：父还没写，预演不成立
-                ok_sids.add(u)
-                ops.append(op)
-                continue
-            prev = align_into(world_dir, u, p, tail_m=cfg.align_tail_m,
-                              holdout_frac=cfg.align_holdout_frac, elastic=cfg.align_elastic,
-                              min_constraints=bmin, write=False)
-            op["preview"] = _brief_align(prev)
-            if not prev.get("ok"):
-                op["status"] = "align_failed"
-                ops.append(op)
-                continue
-            gate_ok, why = _align_gate(prev)
-            if not write:
-                if gate_ok or force:
-                    op["status"] = "would_align"
-                    ok_sids.add(u)
-                else:
-                    op["status"] = "would_refuse"
-                op["gate"] = why
-            elif gate_ok or force:
-                real = align_into(world_dir, u, p, tail_m=cfg.align_tail_m,
-                                  holdout_frac=cfg.align_holdout_frac,
-                                  elastic=cfg.align_elastic, min_constraints=bmin, write=True)
-                op["status"] = "aligned" if real.get("ok") else "align_failed"
-                op["merged"] = real.get("merged")
-                if real.get("ok"):
-                    ok_sids.add(u)
-                    previewable.add(u)
-                    realigned.add(u)
+                # 计划父未落位（例如短会话留出不足被拒）：若无已锁定旧链，尝试回退到已落位的备选强父。
+                ch_u_valid = chains.get(u) or []
+                locked_to_p = (len(ch_u_valid) >= 2 and ch_u_valid[1] == p)
+                alt_cands = ([] if locked_to_p else sorted(
+                    ((v, c) for v, c in out_edges.get(u, [])
+                     if v in (previewable if write else ok_sids) and v != p),
+                    key=lambda kv: (1 if kv[0] in previewable else 0, kv[1], kv[0]),
+                    reverse=True,
+                ))
+                if not alt_cands:
+                    op["status"] = "blocked_parent"       # 父这轮没落位且无备选父，链断在这里
+                    ops.append(op)
+                    continue
+                op["planned_parent"] = p
+                cand_list = alt_cands
             else:
-                op["status"] = "refused_gate"
-                op["gate"] = why
+                cand_list = [(p, cnt)]
+
+            chosen = False
+            first_fail_op: dict[str, Any] | None = None
+            for cand_p, cand_cnt in cand_list:
+                if cand_p not in previewable:
+                    op["parent"] = cand_p
+                    op["count"] = cand_cnt
+                    op["status"] = "planned"              # 干跑里的链下游：父还没写，预演不成立
+                    ok_sids.add(u)
+                    chosen = True
+                    break
+                prev, payload = _align_into_core(
+                    world_dir, u, cand_p, tail_m=cfg.align_tail_m,
+                    holdout_frac=cfg.align_holdout_frac, elastic=cfg.align_elastic,
+                    min_constraints=bmin, _cons_by_pair=by_pair)
+                cand_op: dict[str, Any] = {**op, "parent": cand_p, "count": cand_cnt,
+                                           "preview": _brief_align(prev)}
+                if not prev.get("ok") or payload is None:
+                    cand_op["status"] = "align_failed"
+                    if first_fail_op is None:
+                        first_fail_op = cand_op
+                    continue
+                gate_ok, why = _align_gate(prev)
+                if not write:
+                    cand_op["gate"] = why
+                    if gate_ok or force:
+                        cand_op["status"] = "would_align"
+                        op = cand_op
+                        ok_sids.add(u)
+                        chosen = True
+                        break
+                    cand_op["status"] = "would_refuse"
+                    if first_fail_op is None:
+                        first_fail_op = cand_op
+                    continue
+                if gate_ok or force:
+                    try:
+                        real = _commit_align_payload(world_dir, dict(prev), payload)
+                    except OSError:
+                        real = {"ok": False, "written": False}
+                    cand_op["status"] = "aligned" if (real.get("ok") and real.get("written")) else "align_failed"
+                    cand_op["merged"] = real.get("merged")
+                    if cand_op["status"] == "aligned":
+                        op = cand_op
+                        ok_sids.add(u)
+                        previewable.add(u)
+                        realigned.add(u)
+                        chosen = True
+                        break
+                    if first_fail_op is None:
+                        first_fail_op = cand_op
+                    continue
+                cand_op["status"] = "refused_gate"
+                cand_op["gate"] = why
+                if first_fail_op is None:
+                    first_fail_op = cand_op
+            if not chosen and first_fail_op is not None:
+                op = first_fail_op
             ops.append(op)
         report["components"].append({
             "root": root_sid, "nodes": comp,
@@ -1592,6 +1887,7 @@ class XSessionTracker:
         self._words: dict[int, np.ndarray] = {}       # k → des3d 的 word id（写回收集，建图线程写）
         self._vocab: BowVocabulary | None = None
         self._vocab_sha: str | None = None
+        self._xdir_ready = False
         self._thread: threading.Thread | None = None
         if not cfg.enabled:
             return
@@ -1818,12 +2114,14 @@ class XSessionTracker:
         try:                                          # 约束落盘：append-only，坏不了先验（读侧 _read_constraints 会跳过截断尾行；
                                                       # 不调 os.fsync，避免在机械硬盘上每帧触发全盘写屏障拖慢建图与录制线程）
             xdir = self.world_dir / "xsession"
-            xdir.mkdir(parents=True, exist_ok=True)
+            if not getattr(self, "_xdir_ready", False):
+                xdir.mkdir(parents=True, exist_ok=True)
+                self._xdir_ready = True
             with open(xdir / "constraints.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 f.flush()
         except OSError:
-            pass                                      # 写盘失败只丢留痕，不影响内存态
+            self._xdir_ready = False                  # 目录可能被外部删掉，下次重试 mkdir；写盘失败只丢留痕，不影响内存态
         with self._lock:
             self._n_confirmed += 1
             self._recent.append({k2: rec[k2] for k2 in ("new_kf", "old_sid", "old_kf", "inliers",

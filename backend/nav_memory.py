@@ -62,9 +62,11 @@ class MemoryConfig:
     max_sessions_per_world: int = 30
     max_session_mb: float = 512.0        # 单会话上限：超了停写特征/缩略图，位姿照写
     min_session_keyframes: int = 20      # 结束时关键帧少于它的会话直接丢（误启动、没走动）
-    pose_flush_s: float = 10.0           # 位姿整表周期写入间隔；崩溃最多丢这么久的位姿
-    thumb_width: int = 320               # 720×405 → 320×180，q70 约 8 KB
-    thumb_quality: int = 70
+    pose_flush_s: float = 30.0           # 位姿整表周期写入间隔（有变更才写；停机强制落盘）
+    thumb_width: int = 640               # 1080×606 / 720×405 → 640×360，q75 约 25–35 KB
+    thumb_quality: int = 75
+    thumb_min_dist_m: float = 0.8        # 缩略图位移抽稀阈值（世界米；与转角阈值任一满足即存，均<=0关闭）
+    thumb_min_yaw_deg: float = 25.0      # 缩略图转角抽稀阈值（度）
     queue_max: int = 64
 
 
@@ -96,8 +98,8 @@ def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 5) -> None:
 
 
 @contextlib.contextmanager
-def _atomic_open(path: Path | str) -> Iterator[Any]:
-    """打开同目录唯一临时二进制文件：退出时 flush + fsync 并原子改名，任何失败均清理临时文件。"""
+def _atomic_open(path: Path | str, *, fsync: bool = True) -> Iterator[Any]:
+    """打开同目录唯一临时二进制文件：退出时 flush（默认含 fsync）并原子改名，任何失败均清理临时文件。"""
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = _unique_tmp_path(dst)
@@ -105,7 +107,8 @@ def _atomic_open(path: Path | str) -> Iterator[Any]:
         with open(tmp, "wb") as f:
             yield f
             f.flush()
-            os.fsync(f.fileno())
+            if fsync:
+                os.fsync(f.fileno())
         _replace_with_retry(tmp, dst)
     except BaseException:
         try:
@@ -115,8 +118,8 @@ def _atomic_open(path: Path | str) -> Iterator[Any]:
         raise
 
 
-def _write_atomic(path: Path | str, data: bytes) -> None:
-    """写唯一临时文件、flush + fsync 后再原子改名。
+def _write_atomic(path: Path | str, data: bytes, *, fsync: bool = True) -> None:
+    """写唯一临时文件、flush（可选 fsync）后再原子改名。
 
     ⚠️ Windows 上 ``os.replace`` 会**偶发** ``PermissionError: [WinError 5]``：
     目标文件正被另一个进程短暂打开（杀毒实时扫描 / 索引器 / 阅读器）时，
@@ -127,7 +130,7 @@ def _write_atomic(path: Path | str, data: bytes) -> None:
     这是**真实的写盘缺陷**，不是测试问题：线上同样会在同样的时机丢会话状态。
     重试几次即可——竞争窗口是毫秒级。超过预算仍然抛出，**不静默吞掉**。
     """
-    with _atomic_open(path) as f:
+    with _atomic_open(path, fsync=fsync) as f:
         f.write(data)
 
 
@@ -346,14 +349,16 @@ class SessionWriter:
             return
         if has_new:
             data = encode_features(feat)
-            _write_atomic(self.dir / "kf" / f"{k:06d}.npz", data)
+            # kf/*.npz 与 thumb/*.jpg 均为按编号新建的一次性文件，不逐帧触发 os.fsync 全盘写屏障，
+            # 避免机械硬盘在探索期每秒数次硬件刷盘；真正提交点 poses.npz / session.json 保留 fsync。
+            _write_atomic(self.dir / "kf" / f"{k:06d}.npz", data, fsync=False)
             self._feat_ids.add(k)
             self._add_bytes(len(data))
         if thumb is not None:
             img = thumb if thumb.ndim == 2 else cv2.cvtColor(thumb, cv2.COLOR_RGB2BGR)
             ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, int(self.cfg.thumb_quality)])
             if ok:
-                _write_atomic(self.dir / "thumb" / f"{k:06d}.jpg", buf.tobytes())
+                _write_atomic(self.dir / "thumb" / f"{k:06d}.jpg", buf.tobytes(), fsync=False)
                 self._add_bytes(len(buf))
                 with self._lock:
                     self._thumb_ids.add(k)
@@ -426,6 +431,7 @@ class NavMemoryStore:
         self._recovered = 0
         self._last_prune: dict[str, Any] | None = None
         self._size_cache: dict[str, tuple[float, int]] = {}
+        self._session_size_cache: dict[str, tuple[float, int]] = {}
         self._label_cache: dict[tuple[str, str | None], tuple[float, list[str]]] = {}
 
     # ---- 生命周期 ----
@@ -746,8 +752,10 @@ class NavMemoryStore:
         with self._lock:
             sdir = self._session(world_id, session_id)
             self._refuse_active(sdir)
-            freed = _dir_bytes(sdir)
+            freed = self._session_bytes(sdir)
             shutil.rmtree(sdir)
+            self._session_size_cache.pop(str(sdir), None)
+            self._size_cache.pop(str(sdir.parent.parent), None)
             return {"deleted": [session_id], "freed_mb": round(freed / 1e6, 2)}
 
     def delete_world(self, world_id: str) -> dict[str, Any]:
@@ -757,6 +765,10 @@ class NavMemoryStore:
                 raise PermissionError("session_active")
             freed = _dir_bytes(wdir)
             shutil.rmtree(wdir)
+            self._size_cache.pop(str(wdir), None)
+            prefix = str(wdir) + os.sep
+            for k in [k for k in self._session_size_cache if k.startswith(prefix)]:
+                self._session_size_cache.pop(k, None)
             return {"deleted_world": world_id, "freed_mb": round(freed / 1e6, 2)}
 
     def prune(self) -> dict[str, Any]:
@@ -770,8 +782,9 @@ class NavMemoryStore:
             deleted: list[str] = []
             freed = 0
             pruned_by_world: dict[Path, set[str]] = {}
+            remaining_all: list[tuple[Path, int]] = []
             for wdir in self._world_dirs():
-                sessions = [(s, _dir_bytes(s)) for s in self._session_dirs(wdir)]
+                sessions = [(s, self._session_bytes(s)) for s in self._session_dirs(wdir)]
                 surviving = {s.name for s, _ in sessions}
                 total = sum(b for _, b in sessions)
                 while (len(sessions) > self.cfg.max_sessions_per_world
@@ -785,6 +798,8 @@ class NavMemoryStore:
                         if self._protected(sdir, referenced=refs):
                             continue
                         shutil.rmtree(sdir, ignore_errors=True)
+                        self._session_size_cache.pop(str(sdir), None)
+                        self._size_cache.pop(str(wdir), None)
                         sessions.remove((sdir, b))
                         surviving.discard(sdir.name)
                         total -= b
@@ -795,8 +810,9 @@ class NavMemoryStore:
                         progressed = True
                     if not progressed:
                         break
-            everything = sorted(((s, _dir_bytes(s)) for w in self._world_dirs() for s in self._session_dirs(w)),
-                                key=lambda x: x[0].name)
+                remaining_all.extend(sessions)
+            # 复用第一遍收集的存活会话体积，不再全盘二次递归 stat。
+            everything = sorted(remaining_all, key=lambda x: x[0].name)
             surv_by_world: dict[Path, set[str]] = {}
             for sdir, _ in everything:
                 surv_by_world.setdefault(sdir.parent.parent, set()).add(sdir.name)
@@ -815,6 +831,8 @@ class NavMemoryStore:
                     if self._protected(sdir, referenced=refs):
                         continue
                     shutil.rmtree(sdir, ignore_errors=True)
+                    self._session_size_cache.pop(str(sdir), None)
+                    self._size_cache.pop(str(wdir), None)
                     everything.remove((sdir, b))
                     surv_by_world.setdefault(wdir, set()).discard(sdir.name)
                     refs_by_world.pop(wdir, None)
@@ -975,6 +993,19 @@ class NavMemoryStore:
             raise KeyError("session_not_found")
         return sdir
 
+    def _session_bytes(self, sdir: Path, meta: dict[str, Any] | None = None) -> int:
+        """优先读取活跃写入器内存计数或 ``session.json["bytes"]``，避免对机械硬盘递归 stat 上万个小文件。"""
+        if self._active is not None and self._active.dir == sdir:
+            with self._active._lock:
+                live_b = self._active._meta.get("bytes")
+            if isinstance(live_b, (int, float)) and live_b >= 0:
+                return int(live_b)
+        info = meta if meta is not None else (_read_json(sdir / "session.json") or {})
+        raw_b = info.get("bytes")
+        if info.get("status") != "recording" and isinstance(raw_b, (int, float)) and raw_b > 0:
+            return int(raw_b)
+        return _cached_dir_bytes(sdir, self._session_size_cache)
+
     def _session_info(self, sdir: Path) -> dict[str, Any]:
         meta = _read_json(sdir / "session.json") or {"status": "corrupt"}
         keep = ("session_id", "status", "label", "pinned", "started_wall", "ended_wall", "keyframes", "features",
@@ -982,7 +1013,7 @@ class NavMemoryStore:
                 "odometry_m", "loops", "frame")
         info = {k: meta.get(k) for k in keep}
         info["session_id"] = sdir.name
-        info["mb"] = round(_dir_bytes(sdir) / 1e6, 2)
+        info["mb"] = round(self._session_bytes(sdir, meta) / 1e6, 2)
         info["active"] = self._active_dir() == sdir
         return info
 
