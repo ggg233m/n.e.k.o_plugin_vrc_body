@@ -42,6 +42,8 @@ import threading
 
 import numpy as np
 
+from . import nav_native
+
 __all__ = ["BowVocabulary", "BowIndex", "bits"]
 
 # query_words 分块打分的单块元素上限（512 KB float32），避免物化完整 (n, V) 临时矩阵。
@@ -51,9 +53,6 @@ _QUERY_CHUNK_ELEMS = 131_072
 def bits(des: np.ndarray) -> np.ndarray:
     """(N,32) uint8 ORB 描述子 → (N,256) uint8 位平面。"""
     return np.unpackbits(np.ascontiguousarray(des, dtype=np.uint8), axis=1)
-
-
-_POPCOUNT = np.array([bin(i).count("1") for i in range(65536)], np.uint8)
 
 
 class BowVocabulary:
@@ -99,6 +98,8 @@ class BowVocabulary:
                 new_groups[m] = d.argmin(1)
             self.levels.append(cents)
             groups = groups * self.branching + new_groups
+        self._lv64 = None
+        self._lv64_flat = None
         return self
 
     @staticmethod
@@ -128,23 +129,31 @@ class BowVocabulary:
             self._lv64 = out
         return self._lv64
 
-    def transform(self, des: np.ndarray) -> np.ndarray:
-        """(N,32) 描述子 → (N,) 叶子 word id。
+    def _packed_flat(self) -> tuple[np.ndarray, np.ndarray]:
+        """将各层 uint64 质心拼成连续一维数组与层偏移，供 Rust popcount 内核零拷贝调用。"""
+        cached = getattr(self, "_lv64_flat", None)
+        if cached is None:
+            packed = self._packed()
+            parts = [np.ascontiguousarray(c, dtype=np.uint64).ravel() for c in packed]
+            offsets = np.empty(len(parts), dtype=np.uintp)
+            pos = 0
+            for i, p in enumerate(parts):
+                offsets[i] = pos
+                pos += p.size
+            flat = np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint64)
+            cached = (flat, offsets)
+            self._lv64_flat = cached
+        return cached
 
-        走**打包 popcount** 而不是"位平面 float32 + einsum"：后者每层要物化 (N,k,256) float32
-        （N=1000、k=16 时 16 MB/层）且 einsum 走不到 BLAS，实测 57.7 ms/帧；
-        打包版每层只要 (N,k,4) uint64（512 KB），**实测 6.5 ms/帧，快 8.9×，结果逐字一致**
-        （`.tmp/_speed.py`，前 60 帧逐一比对）。
-        """
+    def transform(self, des: np.ndarray) -> np.ndarray:
+        """(N,32) 描述子 → (N,) 叶子 word id（由必选 Rust 硬件 popcount 内核释放 GIL 执行）。"""
         if not self.levels:
             raise RuntimeError("词汇树未训练：先 train() 或 load()")
-        A = np.ascontiguousarray(des, dtype=np.uint8).view(np.uint64)      # (N,4)
-        node = np.zeros(len(A), np.int64)
-        for C in self._packed():
-            x = np.ascontiguousarray(A[:, None, :] ^ C[node])              # (N,k,4)
-            d = _POPCOUNT[x.view(np.uint16)].sum(-1, dtype=np.uint16)      # (N,k,8) → (N,k)
-            node = node * self.branching + d.argmin(1)
-        return node
+        des_u8 = np.ascontiguousarray(des, dtype=np.uint8)
+        if len(des_u8) == 0:
+            return np.zeros(0, np.int64)
+        flat, offsets = self._packed_flat()
+        return nav_native.bow_transform(des_u8, flat, offsets, self.branching)
 
     # ---------- 存取 ----------
     def save(self, path: str) -> None:

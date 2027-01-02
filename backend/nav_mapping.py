@@ -40,7 +40,7 @@ import cv2
 import numpy as np
 
 from . import nav_native
-from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, PathContract, build_grid_csr_topology, pack_walked_xy
+from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, PathContract, pack_walked_xy
 
 
 @dataclass
@@ -291,12 +291,42 @@ def _ground_model(h: np.ndarray, cnt: np.ndarray, rxy: np.ndarray, lim: float, m
     for _ in range(3):
         if len(sel) < 50:
             return off, off
-        A = np.column_stack([np.ones(len(sel)), rxy[sel].astype(np.float64)])
-        w = np.sqrt(cnt[sel].astype(np.float64))
-        sol = np.linalg.lstsq(A * w[:, None], (h[sel] - off) * w, rcond=None)[0]
-        if not bool(np.all(np.isfinite(sol))):
-            return off, off
-        sel = sel[np.abs(h[sel] - off - A @ sol) <= 0.06]
+        xy_sel = rxy[sel].astype(np.float64)
+        w_cnt = cnt[sel].astype(np.float64)
+        y_sel = h[sel] - off
+        # 3×3 正规方程替代 N×3 SVD lstsq（同权重下数学等价且快约 10×）；条件差或非正权时回退 lstsq。
+        sx = xy_sel[:, 0]
+        sy = xy_sel[:, 1]
+        wx = w_cnt * sx
+        wy = w_cnt * sy
+        G = np.array([
+            [float(w_cnt.sum()), float(wx.sum()), float(wy.sum())],
+            [0.0, float(np.dot(wx, sx)), float(np.dot(wx, sy))],
+            [0.0, 0.0, float(np.dot(wy, sy))],
+        ], dtype=np.float64)
+        G[1, 0] = G[0, 1]
+        G[2, 0] = G[0, 2]
+        G[2, 1] = G[1, 2]
+        rhs = np.array([
+            float(np.dot(w_cnt, y_sel)),
+            float(np.dot(wx, y_sel)),
+            float(np.dot(wy, y_sel)),
+        ], dtype=np.float64)
+        sol = None
+        if bool(np.all(w_cnt >= 0.0)) and bool(np.all(np.isfinite(G))) and bool(np.all(np.isfinite(rhs))):
+            try:
+                if abs(float(np.linalg.det(G))) > 1e-12:
+                    sol = np.linalg.solve(G, rhs)
+            except np.linalg.LinAlgError:
+                sol = None
+        if sol is None or not bool(np.all(np.isfinite(sol))):
+            A = np.column_stack([np.ones(len(sel)), xy_sel])
+            w = np.sqrt(w_cnt)
+            sol = np.linalg.lstsq(A * w[:, None], y_sel * w, rcond=None)[0]
+            if not bool(np.all(np.isfinite(sol))):
+                return off, off
+        resid = y_sel - (sol[0] + sol[1] * sx + sol[2] * sy)
+        sel = sel[np.abs(resid) <= 0.06]
     grad = math.hypot(sol[1], sol[2])
     cap = math.tan(math.radians(max_deg))
     if grad > cap:
@@ -330,108 +360,11 @@ def _ray_voxels(rxy: np.ndarray, h: np.ndarray, t: np.ndarray, cam_h: float, cfg
                            float(rxy[:, 0].max()) + float(t[0]), float(rxy[:, 1].max()) + float(t[1]), res):
             return empty, empty
 
-    def cells(xy: np.ndarray, hh: np.ndarray) -> np.ndarray:
-        # 一次分配写三列。column_stack + astype(int64) 会多出两次整块拷贝，
-        # 这里一行就要处理 6 万多个采样点（见下面 miss 那行的耗时对比）。
-        out = np.empty((len(xy), 3), np.int64)
-        out[:, 0] = np.floor((xy[:, 0] + t[0]) / res)
-        out[:, 1] = np.floor((xy[:, 1] + t[1]) / res)
-        out[:, 2] = np.floor((hh - tol) / zb)
-        return out
-
-    def _pack(ix: np.ndarray, iy: np.ndarray, iz: np.ndarray) -> tuple[int, int, int, int, int, int, np.ndarray]:
-        lx, hx = int(ix.min()), int(ix.max())
-        ly, hy = int(iy.min()), int(iy.max())
-        lz, hz = int(iz.min()), int(iz.max())
-        sy, sz = hy - ly + 1, hz - lz + 1
-        key = ((ix - lx) * sy + (iy - ly)) * sz + (iz - lz)
-        return lx, ly, lz, (hx - lx + 1) * sy * sz, sy, sz, key
-
-    def _decode(flat: np.ndarray, lx: int, ly: int, lz: int, sy: int, sz: int) -> np.ndarray:
-        out = np.empty((len(flat), 3), np.int64)
-        q_xy, rz = np.divmod(flat, sz)
-        qx, ry = np.divmod(q_xy, sy)
-        out[:, 0] = qx + lx
-        out[:, 1] = ry + ly
-        out[:, 2] = rz + lz
-        return out
-
-    def unique_rows(v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """按 (x, y, z) 升序打包键去重，返回 (唯一行, 首次出现下标)。
-
-        用稠密 bool/int32 标记数组代替 ``np.unique`` 排序，与 ``np.unique(return_index=True)``
-        结果逐位一致（``RayClearTests`` 依赖该确定性）。
-        """
-        lx, ly, lz, size, sy, sz, key = _pack(v[:, 0], v[:, 1], v[:, 2])
-        if size <= (1 << 22):
-            pos = np.zeros(size, np.int32)
-            pos[key[::-1]] = np.arange(len(key), 0, -1, dtype=np.int32)
-            first = pos[np.flatnonzero(pos)] - 1
-            return v[first], first
-        _u, first = np.unique(key, return_index=True)
-        return v[first], first
-
-    def unique_voxels(v: np.ndarray) -> np.ndarray:
-        lx, ly, lz, size, sy, sz, key = _pack(v[:, 0], v[:, 1], v[:, 2])
-        if size <= (1 << 22):
-            seen = np.zeros(size, bool)
-            seen[key] = True
-            return _decode(np.flatnonzero(seen), lx, ly, lz, sy, sz)
-        _u, first = np.unique(key, return_index=True)
-        return v[first]
-
-    o = (h > tol) & (h < top)
-    hits = unique_voxels(cells(rxy[o].astype(np.float64), h[o].astype(np.float64))) if o.any() else empty
-    sel = (h >= -tol) & (h < top)
-    if not sel.any():
-        return hits, empty
-    exy, eh = rxy[sel].astype(np.float64), h[sel].astype(np.float64)
-    q = np.empty((len(exy), 3), np.int64)
-    q[:, 0] = np.floor(exy[:, 0] / 0.1)
-    q[:, 1] = np.floor(exy[:, 1] / 0.1)
-    q[:, 2] = np.floor(eh / 0.1)
-    _, first = unique_rows(q)
-    exy, eh = exy[first], eh[first]
-    r = np.hypot(exy[:, 0], exy[:, 1])
-    n = np.maximum(0, np.floor((r - cfg.ray_stop_m) / cfg.ray_step_m).astype(np.int64))
-    total_n = int(n.sum())
-    if not total_n:
-        return hits, empty
-    idx = np.repeat(np.arange(len(r), dtype=np.int32), n)
-    j = np.arange(total_n, dtype=np.int64) - np.repeat(np.cumsum(n) - n, n) + 1
-    f = j * cfg.ray_step_m / r[idx]
-    sh = cam_h + f * (eh[idx] - cam_h)
-    ok = (sh > tol) & (sh < top)
-    if not ok.any():
-        return hits, empty
-    idx_ok = idx[ok]
-    f_ok = f[ok]
-    sh_ok = sh[ok]
-    mix = np.floor((exy[idx_ok, 0] * f_ok + float(t[0])) / res).astype(np.int64)
-    miy = np.floor((exy[idx_ok, 1] * f_ok + float(t[1])) / res).astype(np.int64)
-    miz = np.floor((sh_ok - tol) / zb).astype(np.int64)
-    # 合并 miss 去重与扣掉 hits：单次 bool 稠密掩码，免去重复 unique_rows(both) 与 np.isin 排序。
-    lx, ly, lz, size, sy, sz, mkey = _pack(mix, miy, miz)
-    if size <= (1 << 22):
-        seen = np.zeros(size, bool)
-        seen[mkey] = True
-        if len(hits):
-            hx = hits[:, 0] - lx
-            hy = hits[:, 1] - ly
-            hz = hits[:, 2] - lz
-            sx = size // (sy * sz)
-            inb = (hx >= 0) & (hx < sx) & (hy >= 0) & (hy < sy) & (hz >= 0) & (hz < sz)
-            if inb.any():
-                seen[(hx[inb] * sy + hy[inb]) * sz + hz[inb]] = False
-        miss = _decode(np.flatnonzero(seen), lx, ly, lz, sy, sz)
-        return hits, miss
-    _u, mfirst = np.unique(mkey, return_index=True)
-    miss = np.column_stack([mix[mfirst], miy[mfirst], miz[mfirst]])
-    if len(hits):
-        both = np.vstack([hits, miss])
-        _, _, _, _, _, _, bkey = _pack(both[:, 0], both[:, 1], both[:, 2])
-        miss = miss[~np.isin(bkey[len(hits):], bkey[:len(hits)])]
-    return hits, miss
+    return nav_native.ray_voxels(
+        rxy, h, float(t[0]), float(t[1]), float(cam_h),
+        float(res), float(tol), float(top), float(zb),
+        float(cfg.ray_step_m), float(cfg.ray_stop_m),
+    )
 
 
 def disparity_range_px(fx: float, *, base_fx: float = 202.5, base_px: int = 64) -> int:
@@ -524,6 +457,35 @@ _ACC_SLOTS: tuple[tuple[int, str], ...] = (
     (22, "_acc_cliff"),
 )
 _ACC_NAMES: tuple[str, ...] = tuple(name for _slot, name in _ACC_SLOTS)
+# 导航主链路每轮 rasterize 必须同步的槽（纯显示/旁路槽拆分到 _AUX_GROUPS 惰性同步）。
+_NAV_ACC_SLOTS: tuple[tuple[int, str], ...] = (
+    (2, "_acc_g"), (3, "_acc_o"),
+    (8, "_acc_on"), (9, "_acc_om"), (10, "_acc_gn"), (11, "_acc_omk"),
+    (19, "_acc_ob_h"), (20, "_acc_ob_h2"),
+    (22, "_acc_cliff"),
+)
+_AUX_GROUPS: dict[str, tuple[tuple[int, str], ...]] = {
+    "coverage": ((6, "_acc_near"), (7, "_acc_far")),
+    "bands": ((12, "_acc_b0"), (13, "_acc_b1"), (14, "_acc_b2"), (15, "_acc_b3")),
+    "surface": ((16, "_acc_sb_n"), (17, "_acc_sb_h")),
+    "surface_h2": ((18, "_acc_sb_h2"),),
+}
+_AUX_NAME_TO_GROUP: dict[str, str] = {
+    name: grp for grp, slots in _AUX_GROUPS.items() for _slot, name in slots
+}
+_NAV_ACC_NAMES: tuple[str, ...] = tuple(name for _slot, name in _NAV_ACC_SLOTS)
+# 槽权重编码：0=无权 1.0（omk 复用 om 坐标），1=int32 整数计数，2=float64 高度矩。
+_SLOT_VAL_KIND: dict[int, int] = {
+    2: 1, 3: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1, 11: 0,
+    12: 1, 13: 1, 14: 1, 15: 1, 16: 1, 17: 2, 18: 2,
+    19: 2, 20: 2, 22: 1,
+}
+_EMPTY_I32 = np.zeros(0, np.int32)
+_EMPTY_F64 = np.zeros(0, np.float64)
+_EMPTY_S_I32 = (_EMPTY_I32, _EMPTY_I32, _EMPTY_I32)
+_EMPTY_S_F64 = (_EMPTY_I32, _EMPTY_I32, _EMPTY_F64)
+_EMPTY_S_UNIT = (_EMPTY_I32, _EMPTY_I32, None)
+_EMPTY_RV = (_EMPTY_I32, _EMPTY_I32)
 
 # GM-9：稠密累加器与输出栅格的硬上限（272 B/格）。实测大图 539×429 ≈ 23.1 万格，
 # 4096 边长 / 400 万格留有 >17× 余量，同时阻断异常极端位姿（如 1e5–1e20 m）触发 MemoryError 或整型溢出。
@@ -735,25 +697,15 @@ class KeyframeGridMapper:
         # 变了就先减旧的再加新的：新关键帧只算自己，回环只挪整格，不重投点。
         self._acc_g: np.ndarray | None = None
         self._acc_o: np.ndarray | None = None
-        self._acc_near: np.ndarray | None = None    # 近看（≤ cov_near_m）点数，与 _acc_g 同布局同记账
-        self._acc_far: np.ndarray | None = None     # 远看点数；near+far>0 = 已观测格（覆盖原始数据）
         # 质量分层专用：障碍点按观测距离分带的票、近距地面证据、中距障碍的关键帧票数。
         # 与 _acc_g/_acc_o 同布局同记账（同样只在 (base, 整格平移) 变了时才动）。
         self._acc_on: np.ndarray | None = None      # 障碍点，观测距离 < q_near_m
         self._acc_om: np.ndarray | None = None      # 障碍点，q_near_m ≤ 距离 < q_mid_m
         self._acc_gn: np.ndarray | None = None      # 地面点，距离 < q_free_m（判回空地要的"这格是地板"证据）
         self._acc_omk: np.ndarray | None = None     # 有中距障碍票的关键帧数（本关键帧最多 +1）
-        # 高度分带（旁路，见 MapperConfig.hi_bands）：b0 地面以下 / b1 头顶 2~hi_band_m /
-        # b2 hi_band_m~hi_band_top_m / b3 再往上。**不进地面层判定**，只回答"这个高度有没有东西"。
-        self._acc_b0: np.ndarray | None = None
-        self._acc_b1: np.ndarray | None = None
-        self._acc_b2: np.ndarray | None = None
-        self._acc_b3: np.ndarray | None = None
-        # 头顶 obst_top_m 之上的三个**可加矩**（旁路，见 surface_counts）：n / Σw·h / Σw·h²。
-        # 众数不可加，矩可加——回环挪位时才能精确回退。
-        self._acc_sb_n: np.ndarray | None = None
-        self._acc_sb_h: np.ndarray | None = None
-        self._acc_sb_h2: np.ndarray | None = None
+        # 旁路显示累加器（near/far、b0..b3、sb_n/sb_h/sb_h2）延迟分配与惰性同步，
+        # 通过同名属性按需追平，不在 rasterize 导航热路径上分配或散射。
+        self._aux_arr: dict[str, np.ndarray | None] = {name: None for name in _AUX_NAME_TO_GROUP}
         # 障碍带（ground_tol, obst_top）内每格的 Σw·h / Σw·h²。给"这里有没有一张连贯的
         # 水平面"用（见 ``_near_plane`` 与 ``ray_near_exempt``）。**不是** n_o 的副本：n_o 会被
         # 看穿清零削掉，而这里要的恰恰是那些被清零之后**本该留住**的格。
@@ -767,7 +719,13 @@ class KeyframeGridMapper:
         self._grid_lo: tuple[int, int] | None = None
         self._last_grid: tuple[int, int] | None = None   # 上次 rasterize 的 (h, w)，供 band_grid 对齐
         self._acc_cam_h: float | None = None
+        self._acc_ver: int = 0
         self._applied: dict[int, tuple[tuple, int, int]] = {}
+        # 旁路显示组各自的同步水位（与 _applied 差分，只在消费方读取时惰性更新）。
+        self._aux_applied: dict[str, dict[int, tuple[tuple, int, int]]] = {
+            g: {} for g in _AUX_GROUPS
+        }
+        self._aux_ver: dict[str, int] = {g: -1 for g in _AUX_GROUPS}
         # 上次 rasterize 之后新增或换过位姿的关键帧；只有它们要重查缓存（1200 帧时逐帧查一遍要十几 ms）。
         self._dirty: set[int] = set()
         self._walked_cache: tuple[int, list[np.ndarray]] | None = None
@@ -795,6 +753,27 @@ class KeyframeGridMapper:
 
     def __len__(self) -> int:
         return len(self._pts)
+
+    def _get_aux(self, name: str) -> np.ndarray | None:
+        grp = _AUX_NAME_TO_GROUP[name]
+        if grp != "coverage" and not self.cfg.hi_bands:
+            return self._aux_arr[name]
+        if self._acc_g is not None and (self._aux_arr[name] is None or self._aux_ver[grp] != self._acc_ver):
+            self._sync_aux(grp)
+        return self._aux_arr[name]
+
+    def _set_aux(self, name: str, val: np.ndarray | None) -> None:
+        self._aux_arr[name] = val
+
+    _acc_near = property(lambda self: self._get_aux("_acc_near"), lambda self, v: self._set_aux("_acc_near", v))
+    _acc_far = property(lambda self: self._get_aux("_acc_far"), lambda self, v: self._set_aux("_acc_far", v))
+    _acc_b0 = property(lambda self: self._get_aux("_acc_b0"), lambda self, v: self._set_aux("_acc_b0", v))
+    _acc_b1 = property(lambda self: self._get_aux("_acc_b1"), lambda self, v: self._set_aux("_acc_b1", v))
+    _acc_b2 = property(lambda self: self._get_aux("_acc_b2"), lambda self, v: self._set_aux("_acc_b2", v))
+    _acc_b3 = property(lambda self: self._get_aux("_acc_b3"), lambda self, v: self._set_aux("_acc_b3", v))
+    _acc_sb_n = property(lambda self: self._get_aux("_acc_sb_n"), lambda self, v: self._set_aux("_acc_sb_n", v))
+    _acc_sb_h = property(lambda self: self._get_aux("_acc_sb_h"), lambda self, v: self._set_aux("_acc_sb_h", v))
+    _acc_sb_h2 = property(lambda self: self._get_aux("_acc_sb_h2"), lambda self, v: self._set_aux("_acc_sb_h2", v))
 
     def _acc_box(self) -> tuple[int, int, int, int] | None:
         if self._acc_g is None:
@@ -838,8 +817,17 @@ class KeyframeGridMapper:
                            max(x, x1 * res), max(y, y1 * res), res)
 
     def _empty_base(self, t: np.ndarray) -> tuple[Any, ...]:
-        z = np.zeros(0, np.int64)
-        return (z, z, z, z, t, self.cam_h, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
+        return (
+            _EMPTY_I32, _EMPTY_I32,
+            _EMPTY_S_I32, _EMPTY_S_I32,
+            t, self.cam_h,
+            _EMPTY_S_I32, _EMPTY_S_I32,
+            _EMPTY_S_I32, _EMPTY_S_I32, _EMPTY_S_I32, _EMPTY_S_UNIT,
+            _EMPTY_S_I32, _EMPTY_S_I32, _EMPTY_S_I32, _EMPTY_S_I32,
+            _EMPTY_S_I32, _EMPTY_S_F64, _EMPTY_S_F64,
+            _EMPTY_S_F64, _EMPTY_S_F64,
+            _EMPTY_RV, _EMPTY_S_I32,
+        )
 
     def add_keyframe(self, node_id: int, points_base: np.ndarray, pose_map_base: np.ndarray,
                      osc_dist_m: float | None = None, t_s: float | None = None) -> None:
@@ -1060,66 +1048,130 @@ class KeyframeGridMapper:
         w = cnt[sel]
         sg, so, shb = g[sel], o[sel], hb[sel]
         hh = h[sel].astype(np.float64)
-        # sel 变长了（多了高带点），但下面每个掩码都只在自己的集合里为真，
-        # 所以 ng/no/nn/nf 的口径与改动前**逐格相同**。
-        ng = np.bincount(flat, w * sg, minlength=size)
-        no = np.bincount(flat, w * so, minlength=size)
-        # 覆盖伴生：点到相机（base 系原点）的水平距离分近/远两桶，复用同一 flat 与权重。
-        # 口径仍是**地面层那两类点**（g|o），不带高带点——覆盖度显示层的语义不动。
+
+        def _sparse_count(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            if not mask.any():
+                return _EMPTY_S_I32
+            c_arr = np.bincount(flat[mask], w[mask])
+            idx = np.flatnonzero(c_arr)
+            if not idx.size:
+                return _EMPTY_S_I32
+            return (
+                (idx // bw + x0).astype(np.int32),
+                (idx % bw + y0).astype(np.int32),
+                c_arr[idx].astype(np.int32),
+            )
+
+        # 按槽仅对非零掩码做 bincount 并稀疏存储，避免 75%–98% 零项在每次回环中被反复扫描与常驻内存。
+        ng_s = _sparse_count(sg)
+        no_s = _sparse_count(so)
         r = np.hypot(rxy[sel, 0], rxy[sel, 1])
         if c.repl_clear:
             # 本帧的否决格：近距（≤ repl_r_m）见过地面、且本帧（未作废口径）在该格没有障碍点。
-            gr = np.bincount(flat, w * (sg & (r <= c.repl_r_m)), minlength=size)
-            na = np.bincount(flat, w * o_all[sel], minlength=size)
-            rv = ((gr > 0) & (na == 0)).astype(np.float64)
+            gr_mask = sg & (r <= c.repl_r_m)
+            oa_sel = o_all[sel]
+            gr = np.bincount(flat[gr_mask], w[gr_mask], minlength=size) if gr_mask.any() else np.zeros(size)
+            na = np.bincount(flat[oa_sel], w[oa_sel], minlength=size) if oa_sel.any() else np.zeros(size)
+            rv_idx = np.flatnonzero((gr > 0) & (na == 0))
+            rv_s = (
+                ((rv_idx // bw + x0).astype(np.int32), (rv_idx % bw + y0).astype(np.int32))
+                if rv_idx.size else _EMPTY_RV
+            )
             # 自带 t0/cam_h：否决后就地删掉命中项，不必为取下标重算整个 base。
             self._repl_vox[k] = (np.flatnonzero(sel)[so], ix[so], iy[so], t, self.cam_h)
         else:
-            rv = np.zeros(size)
+            rv_s = _EMPTY_RV
         go = sg | so
         near = r <= c.cov_near_m
-        nn = np.bincount(flat, w * (go & near), minlength=size)
-        nf = np.bincount(flat, w * (go & ~near), minlength=size)
-        # 质量分层：同一批点再按 q_near_m/q_mid_m 落带。分带只动竖直方向的判据，xy/flat/权重全复用。
+        nn_s = _sparse_count(go & near)
+        nf_s = _sparse_count(go & ~near)
         if c.q_tiers:
             bn = r < c.q_near_m
             bm = ~bn & (r < c.q_mid_m)
-            on = np.bincount(flat, w * (so & bn), minlength=size)
-            om = np.bincount(flat, w * (so & bm), minlength=size)
-            # 判回空地要的地面证据带（q_free_m，默认近带；调成 q_mid_m 就是离线那一版的近+中距）。
-            gn = np.bincount(flat, w * (sg & (r < c.q_free_m)), minlength=size)
-            omk = (om > 0).astype(np.float64)      # 本关键帧对每个格最多投一票，不是点数
+            on_s = _sparse_count(so & bn)
+            om_s = _sparse_count(so & bm)
+            gn_s = _sparse_count(sg & (r < c.q_free_m))
+            # omk 与 om 支撑集完全一致且格权恒为 1，直接共享坐标、零额外存储。
+            omk_s = (om_s[0], om_s[1], None) if len(om_s[0]) else _EMPTY_S_UNIT
         else:
-            zf = np.zeros(size)
-            on = om = gn = omk = zf
+            on_s = om_s = gn_s = _EMPTY_S_I32
+            omk_s = _EMPTY_S_UNIT
         if c.hi_bands:
-            bands = tuple(np.bincount(flat, w * (shb == b), minlength=size) for b in range(4))
-            # 头顶之上的面：三个可加矩。shb>=1 恰好就是 h>obst_top_m（band 1 的下界），与带边界无关。
+            bands_s = tuple(_sparse_count(shb == b) for b in range(4))
             shb_hi = shb >= 1
-            sbn = np.bincount(flat, w * shb_hi, minlength=size)
-            sbh = np.bincount(flat, w * shb_hi * hh, minlength=size)
-            sbh2 = np.bincount(flat, w * shb_hi * hh * hh, minlength=size)
-            cliff_pts = np.bincount(flat, w * (hh <= -c.cliff_drop_m), minlength=size)
+            if shb_hi.any():
+                f_hi = flat[shb_hi]
+                w_hi = w[shb_hi]
+                h_hi = hh[shb_hi]
+                c_sbn = np.bincount(f_hi, w_hi)
+                idx_sb = np.flatnonzero(c_sbn)
+                if idx_sb.size:
+                    sb_ix = (idx_sb // bw + x0).astype(np.int32)
+                    sb_iy = (idx_sb % bw + y0).astype(np.int32)
+                    sbn_s = (sb_ix, sb_iy, c_sbn[idx_sb].astype(np.int32))
+                    wh = w_hi * h_hi
+                    sbh_s = (sb_ix, sb_iy, np.bincount(f_hi, wh)[idx_sb])
+                    sbh2_s = (sb_ix, sb_iy, np.bincount(f_hi, wh * h_hi)[idx_sb])
+                else:
+                    sbn_s = _EMPTY_S_I32
+                    sbh_s = sbh2_s = _EMPTY_S_F64
+            else:
+                sbn_s = _EMPTY_S_I32
+                sbh_s = sbh2_s = _EMPTY_S_F64
+            cliff_s = _sparse_count(hh <= -c.cliff_drop_m)
         else:
-            zf = np.zeros(size)
-            bands = (zf, zf, zf, zf)
-            sbn = sbh = sbh2 = cliff_pts = zf
-        # 障碍带内的两个矩（仅 ray_near_exempt 启用时消费；关闭时填零免去 2 次无用 bincount）。
-        if c.ray_near_exempt:
-            obh = np.bincount(flat, w * so * hh, minlength=size)
-            obh2 = np.bincount(flat, w * so * hh * hh, minlength=size)
+            bands_s = (_EMPTY_S_I32, _EMPTY_S_I32, _EMPTY_S_I32, _EMPTY_S_I32)
+            sbn_s = cliff_s = _EMPTY_S_I32
+            sbh_s = sbh2_s = _EMPTY_S_F64
+        if c.ray_near_exempt and so.any():
+            f_ob = flat[so]
+            w_ob = w[so]
+            h_ob = hh[so]
+            wh_ob = w_ob * h_ob
+            c_obh = np.bincount(f_ob, wh_ob)
+            c_obh2 = np.bincount(f_ob, wh_ob * h_ob)
+            idx_ob = np.flatnonzero((c_obh != 0) | (c_obh2 != 0))
+            if idx_ob.size:
+                ob_ix = (idx_ob // bw + x0).astype(np.int32)
+                ob_iy = (idx_ob % bw + y0).astype(np.int32)
+                obh_s = (ob_ix, ob_iy, c_obh[idx_ob])
+                obh2_s = (ob_ix, ob_iy, c_obh2[idx_ob])
+            else:
+                obh_s = obh2_s = _EMPTY_S_F64
         else:
-            zf_ob = np.zeros(size)
-            obh = obh2 = zf_ob
-        nz = np.flatnonzero((ng > 0) | (no > 0)
-                            | (bands[0] > 0) | (bands[1] > 0) | (bands[2] > 0) | (bands[3] > 0)
-                            | (sbn > 0) | (cliff_pts > 0))
-        out = (nz // bw + x0, nz % bw + y0, ng[nz], no[nz], t, self.cam_h, nn[nz], nf[nz],
-               on[nz], om[nz], gn[nz], omk[nz],
-               bands[0][nz], bands[1][nz], bands[2][nz], bands[3][nz],
-               sbn[nz], sbh[nz], sbh2[nz],
-               obh[nz], obh2[nz], rv[nz], cliff_pts[nz])
+            obh_s = obh2_s = _EMPTY_S_F64
+
+        # 汇总与旧 nz 并集一致的紧凑格包围盒（仅存 2 个端值，_sync_acc 包围盒查询 O(1)）。
+        kxmin = kymin = 1 << 30
+        kxmax = kymax = -(1 << 30)
+        any_cell = False
+        for sp in (ng_s, no_s, bands_s[0], bands_s[1], bands_s[2], bands_s[3], sbn_s, cliff_s):
+            sx_a, sy_a = sp[0], sp[1]
+            if len(sx_a):
+                any_cell = True
+                x_lo, x_hi = int(sx_a[0]), int(sx_a[-1])  # idx 按 (ix*bw + iy) 升序，首尾即 ix 最小/最大
+                if x_lo < kxmin:
+                    kxmin = x_lo
+                if x_hi > kxmax:
+                    kxmax = x_hi
+                y_lo, y_hi = int(sy_a.min()), int(sy_a.max())
+                if y_lo < kymin:
+                    kymin = y_lo
+                if y_hi > kymax:
+                    kymax = y_hi
+        if any_cell:
+            bx_lim = np.array([kxmin, kxmax], np.int32)
+            by_lim = np.array([kymin, kymax], np.int32)
+        else:
+            bx_lim = by_lim = _EMPTY_I32
+        out = (bx_lim, by_lim, ng_s, no_s, t, self.cam_h, nn_s, nf_s,
+               on_s, om_s, gn_s, omk_s,
+               bands_s[0], bands_s[1], bands_s[2], bands_s[3],
+               sbn_s, sbh_s, sbh2_s,
+               obh_s, obh2_s, rv_s, cliff_s)
         self._base[k] = out
+        if not c.ray_clear:
+            self._gcorr.pop(k, None)
         return out
 
     def _shift(self, k: int, base: tuple) -> tuple[int, int]:
@@ -1247,10 +1299,16 @@ class KeyframeGridMapper:
             if self._acc_g is not None:
                 (ax0, ay0), (aH, aW) = self._acc_lo, self._acc_g.shape
                 prev_center = ((ax0 + 0.5 * aW) * self.cfg.res_m, (ay0 + 0.5 * aH) * self.cfg.res_m)
-            for name in _ACC_NAMES:
+            for name in _NAV_ACC_NAMES:
                 setattr(self, name, None)
+            for name in _AUX_NAME_TO_GROUP:
+                self._aux_arr[name] = None
             self._ray_hit = self._ray_mis = None
             self._applied.clear()
+            for grp, aux_app in self._aux_applied.items():
+                aux_app.clear()
+                self._aux_ver[grp] = -1
+            self._acc_ver += 1
             self._ray_applied.clear()
             self._ray.clear()
             self._outlier_keys.clear()
@@ -1325,51 +1383,93 @@ class KeyframeGridMapper:
             return keys
         if add_box is not None and not self._grow_acc(*add_box):
             return keys
+        self._acc_ver += 1
         cfg = self.cfg
         active_slots = tuple(
-            (slot, name) for slot, name in _ACC_SLOTS
+            (slot, name) for slot, name in _NAV_ACC_SLOTS
             if (cfg.q_tiers or slot not in (8, 9, 10, 11))
-            and (cfg.hi_bands or slot not in (12, 13, 14, 15, 16, 17, 18, 22))
+            and (cfg.hi_bands or slot != 22)
             and (cfg.ray_near_exempt or slot not in (19, 20))
         )
         if fast and len(work) > len(self._applied):
-            # 超过半数关键帧整格挪动（大回环）：清零后单遍累加，比逐帧"减旧加新"省近半写入（同 _sync_ray）。
+            # 超过半数关键帧整格挪动（大回环）：仅清零并单遍重建导航槽；旁路显示槽各自惰性同步。
             for _slot, name in active_slots:
                 getattr(self, name)[...] = 0.0
             work = [(*v, 1.0) for v in self._applied.values() if len(v[0][0])]
             if not work:
                 return keys
-        ix = np.concatenate([b[0] + sx for b, sx, _sy, _g in work])
-        iy = np.concatenate([b[1] + sy for b, _sx, sy, _g in work])
-        x0, y0 = self._acc_lo
-        # 仅对本次脏点的紧致包围盒做 bincount，避免 1–4 帧增量在大图上每次分配/清零 17 份整图缓冲。
-        bx0, bx1 = int(ix.min()) - x0, int(ix.max()) - x0 + 1
-        by0, by1 = int(iy.min()) - y0, int(iy.max()) - y0 + 1
-        bH, bW = by1 - by0, bx1 - bx0
-        flat = (iy - (y0 + by0)) * bW + (ix - (x0 + bx0))
-        all_positive = all(g > 0 for _b, _sx, _sy, g in work)
-        if all_positive and len(work) >= 4:
-            # 纯正权（回环全量重建/新帧批）：每槽一次 concat + bincount，省去逐帧 copyto 循环；
-            # 权重拼接顺序与旧 _buf 逐帧填充完全一致，浮点累加顺序不变。
-            for slot, name in active_slots:
-                vals = np.concatenate([b[slot] for b, _sx, _sy, _g in work])
-                acc = getattr(self, name)
-                acc[by0:by1, bx0:bx1] += np.bincount(flat, weights=vals, minlength=bH * bW).reshape(bH, bW)
-        else:
-            _lens = [len(b[0]) for b, _sx, _sy, _g in work]
-            _buf = np.empty(len(flat), np.float64)
-            for slot, name in active_slots:
-                off = 0
-                for (b, _sx, _sy, sg), n in zip(work, _lens):
-                    col = b[slot]
-                    if sg > 0:
-                        np.copyto(_buf[off:off + n], col)
-                    else:
-                        np.negative(col, out=_buf[off:off + n])
-                    off += n
-                acc = getattr(self, name)
-                acc[by0:by1, bx0:bx1] += np.bincount(flat, _buf, minlength=bH * bW).reshape(bH, bW)
+        for slot, name in active_slots:
+            self._scatter_slot(getattr(self, name), slot, work)
         return keys
+
+    def _scatter_slot(self, acc: np.ndarray, slot: int, work: list[tuple[tuple, int, int, float]]) -> None:
+        """按槽稀疏散射（由必选 Rust 原地散射内核释放 GIL 执行）。"""
+        vkind = _SLOT_VAL_KIND[slot]
+        ix_list: list[np.ndarray] = []
+        iy_list: list[np.ndarray] = []
+        val_list: list[np.ndarray] = []
+        sx_list: list[int] = []
+        sy_list: list[int] = []
+        signs: list[float] = []
+        for b, sx, sy, sg in work:
+            s_ix, s_iy, s_val = b[slot]
+            if len(s_ix):
+                ix_list.append(s_ix)
+                iy_list.append(s_iy)
+                if vkind != 0:
+                    val_list.append(s_val)
+                sx_list.append(sx)
+                sy_list.append(sy)
+                signs.append(sg)
+        if not ix_list:
+            return
+        x0, y0 = self._acc_lo
+        nav_native.scatter_acc(
+            acc, x0, y0, ix_list, iy_list, val_list if vkind != 0 else None,
+            sx_list, sy_list, signs, vkind,
+        )
+
+    def _sync_aux(self, group: str) -> None:
+        """按需将旁路显示组（coverage/bands/surface/surface_h2）追平到当前 ``_applied`` 状态。"""
+        if self._acc_g is None:
+            return
+        slots = _AUX_GROUPS[group]
+        shape = self._acc_g.shape
+        fresh = False
+        for _slot, name in slots:
+            if self._aux_arr[name] is None:
+                self._aux_arr[name] = np.zeros(shape)
+                fresh = True
+        if not fresh and self._aux_ver[group] == self._acc_ver:
+            return
+        aux_app = self._aux_applied[group]
+        work: list[tuple[tuple, int, int, float]] = []
+        for k, cur in self._applied.items():
+            prev = aux_app.get(k)
+            if prev is not None and prev[0] is cur[0] and prev[1] == cur[1] and prev[2] == cur[2]:
+                continue
+            if prev is not None and len(prev[0][0]):
+                work.append((*prev, -1.0))
+            if len(cur[0][0]):
+                work.append((*cur, 1.0))
+            aux_app[k] = cur
+        for k in [k for k in aux_app if k not in self._applied]:
+            prev = aux_app.pop(k)
+            if len(prev[0][0]):
+                work.append((*prev, -1.0))
+        self._aux_ver[group] = self._acc_ver
+        if not work:
+            return
+        if len(work) > len(self._applied):
+            for _slot, name in slots:
+                self._aux_arr[name][...] = 0.0  # type: ignore[index]
+            work = [(*v, 1.0) for v in self._applied.values() if len(v[0][0])]
+            if not work:
+                return
+        for slot, name in slots:
+            arr = self._aux_arr[name]
+            assert arr is not None
+            self._scatter_slot(arr, slot, work)
 
     def _ray_z(self) -> int:
         c = self.cfg
@@ -1383,8 +1483,13 @@ class KeyframeGridMapper:
         nx0, ny0, nx1, ny1 = nxt
         if cur is None:
             shape = (ny1 - ny0, nx1 - nx0)
-            for name in _ACC_NAMES:
-                setattr(self, name, np.zeros(shape))
+            cfg = self.cfg
+            # 仅初始化当前启用的导航槽；旁路显示槽按需在 _sync_aux 中延迟分配，大幅降低内存占用。
+            for slot, name in _NAV_ACC_SLOTS:
+                if ((cfg.q_tiers or slot not in (8, 9, 10, 11))
+                        and (cfg.hi_bands or slot != 22)
+                        and (cfg.ray_near_exempt or slot not in (19, 20))):
+                    setattr(self, name, np.zeros(shape))
             self._acc_lo = (nx0, ny0)
             if self.cfg.ray_clear:
                 self._ray_hit = np.zeros((self._ray_z(), *shape), np.int32)
@@ -1394,13 +1499,19 @@ class KeyframeGridMapper:
             return True
         x0, y0, x1, y1 = cur
         W, H = x1 - x0, y1 - y0
-        for name in _ACC_NAMES + ("_ray_hit", "_ray_mis"):
+        for name in _NAV_ACC_NAMES + ("_ray_hit", "_ray_mis"):
             old = getattr(self, name)
             if old is None:
                 continue
             new = np.zeros((*old.shape[:-2], ny1 - ny0, nx1 - nx0), old.dtype)
             new[..., y0 - ny0:y0 - ny0 + H, x0 - nx0:x0 - nx0 + W] = old
             setattr(self, name, new)
+        for name, old in self._aux_arr.items():
+            if old is None:
+                continue
+            new = np.zeros((ny1 - ny0, nx1 - nx0), old.dtype)
+            new[y0 - ny0:y0 - ny0 + H, x0 - nx0:x0 - nx0 + W] = old
+            self._aux_arr[name] = new
         self._acc_lo = (nx0, ny0)
         return True
 
@@ -1456,6 +1567,8 @@ class KeyframeGridMapper:
         box = (int(both[:, 0].min()), int(both[:, 1].min()), int(both[:, 0].max()), int(both[:, 1].max()))             if len(both) else None
         c = [rot, t, box, hits, miss, None, self.cam_h]
         self._ray[k] = c
+        # _base[k] 与 _ray[k] 均已落缓存，释放地面逐点修正向量（约 12 KB/帧）。
+        self._gcorr.pop(k, None)
         return c
 
     def _acc_layout(self) -> tuple[int, int, int, int]:
@@ -1576,15 +1689,18 @@ class KeyframeGridMapper:
         for r, _sx, _sy, _g in work:
             self._encode_ray(r)
         for i, acc in ((3, self._ray_hit), (4, self._ray_mis)):
-            flat = acc.reshape(-1)
-            # 正负权分开做标量 add.at：回环全量重建时不再构造与全部射线体素等长的 sg 数组
-            # （省掉 np.repeat）；混合增量则各做一次 ±1 标量写入，整数结果与逐帧加减完全一致。
-            for sign, delta in ((1, np.int32(1)), (-1, np.int32(-1))):
-                parts = [(r[i], sy * W + sx) for r, sx, sy, g in work if g == sign and len(r[i])]
-                if not parts:
-                    continue
-                idx = np.concatenate([f + off for f, off in parts])
-                np.add.at(flat, idx, delta)
+            arrays = []
+            offsets = []
+            signs = []
+            for r, sx, sy, g in work:
+                arr = r[i]
+                if len(arr):
+                    arrays.append(arr)
+                    offsets.append(sy * W + sx)
+                    signs.append(int(g))
+            if not arrays:
+                continue
+            nav_native.scatter_ray(acc, arrays, offsets, signs)
 
     def _near_plane_parts(self) -> dict[str, np.ndarray]:
         """``_near_plane`` 的逐项判据（**累加器行序**）。返回各条的掩码，供归因用。"""
@@ -1664,39 +1780,19 @@ class KeyframeGridMapper:
             return None
         c = self.cfg
         (x0, y0), (H, W) = self._acc_lo, self._acc_g.shape
-        veto = np.zeros((H, W), bool)
-        # 只看本来就够障碍点数的格：整块体素逐个比，1200 帧的图每次要几十 ms。
-        cand = np.flatnonzero(self._acc_o.reshape(-1) > c.min_pts - 0.5)
-        if not len(cand):
-            return veto
-        walk_votes = None
+        line = None
         if walked:
-            line = np.zeros((H, W), np.uint8)
             k = 1.0 / (c.world_scale * c.res_m)
             xy, cuts = pack_walked_xy(walked, cell_limit=(k, _MAX_CELL_COORD))
             if len(xy):
+                line = np.zeros((H, W), np.uint8)
                 # 批量换算后按原断点分开画，不能把跳变两端连成走过的路径。
                 p = (np.floor(xy * k) - (x0, y0)).astype(np.int32)
                 cv2.polylines(line, np.split(p.reshape(-1, 1, 2), cuts), False, 1, 1)
-            walk_votes = line.reshape(-1)[cand].astype(np.float32) * np.float32(c.ray_walk_w)
-        # 按高度层顺序读，避免一次跨层取列、转置并复制两份三维票数。
-        # 任意层有打中，且没有一层打中后仍然存活，才允许清除该格。
-        has_hit = np.zeros(len(cand), bool)
-        survives = np.zeros(len(cand), bool)
-        for hits, misses in zip(self._ray_hit, self._ray_mis):
-            hit = hits.reshape(-1)[cand].astype(np.float32)
-            mis = misses.reshape(-1)[cand].astype(np.float32)
-            if walk_votes is not None:
-                mis += walk_votes
-            positive = hit > 0
-            has_hit |= positive
-            survives |= positive & (mis < c.ray_beta * hit)
-        veto.reshape(-1)[cand] = has_hit & ~survives
-        # 近距票豁免（默认关）。1.5 m 处 δz 只有 9 cm，一次近距打中本身就是可信的，不该让
-        # **远距离**的"看穿"统计把它抹掉。现有判据要求整列**所有** z 层都不通过才清零，而一根
-        # 从相机掠过矮墙顶、往墙后地面俯冲的射线会在墙顶那一层 0.80~0.90 m 处穿过去记一次看穿，
-        # 于是真实矮墙被"自己上方的空间"判成透明。实测（research/tools/low_ceiling_nav.py，044153）：
-        # 0.85 m 那一层 349 个有打中的格，**349 个全部**被看穿票压过。
+        veto = nav_native.ray_veto(
+            self._acc_o, self._ray_hit, self._ray_mis, line,
+            c.min_pts - 0.5, c.ray_beta, c.ray_walk_w,
+        )
         if c.ray_near_exempt:
             veto &= ~self._near_plane()
         return veto
@@ -1733,6 +1829,20 @@ class KeyframeGridMapper:
             self._trail_arr[k] = c
         return c
 
+    def walked_readonly(self, *, gate_m: float = 0.15, gate_frac: float = 0.05,
+                        max_hop_m: float = 1.5) -> list[np.ndarray]:
+        """内部只读版本：复用缓存数组免逐段拷贝，调用方不得就地修改；实例覆写 walked 时透传。"""
+        if "walked" in self.__dict__:
+            return self.walked(gate_m=gate_m, gate_frac=gate_frac, max_hop_m=max_hop_m) if (
+                gate_m != 0.15 or gate_frac != 0.05 or max_hop_m != 1.5
+            ) else self.walked()
+        key = (self._ver, gate_m, gate_frac, max_hop_m)
+        if self._walked_cache is not None and self._walked_cache[0] == key:
+            return self._walked_cache[1]
+        out = self._walked(gate_m, gate_frac, max_hop_m)
+        self._walked_cache = (key, out)
+        return out
+
     def walked(self, *, gate_m: float = 0.15, gate_frac: float = 0.05,
                max_hop_m: float = 1.5) -> list[np.ndarray]:
         """关键帧 + 逐帧轨迹（按 id 顺序，当前位姿）→ 走过的折线，导航系世界米。
@@ -1740,12 +1850,7 @@ class KeyframeGridMapper:
         双目看不到脚下 ~1.6 m 以内的地面，身体实际走过的地方只能靠这条链当通行证据。
         相邻两点的 SLAM 位移超过 OSC 位移 ×(1+gate_frac) + gate_m 就断开（位姿跳变不能画成走廊）；
         没有 OSC 路程时退回 max_hop_m（追踪米）硬门限。"""
-        key = (self._ver, gate_m, gate_frac, max_hop_m)
-        if self._walked_cache is not None and self._walked_cache[0] == key:
-            return [q.copy() for q in self._walked_cache[1]]
-        out = self._walked(gate_m, gate_frac, max_hop_m)
-        self._walked_cache = (key, out)
-        return [q.copy() for q in out]
+        return [q.copy() for q in self.walked_readonly(gate_m=gate_m, gate_frac=gate_frac, max_hop_m=max_hop_m)]
 
     def _walked(self, gate_m: float, gate_frac: float, max_hop_m: float) -> list[np.ndarray]:
         s = self.cfg.world_scale
@@ -2072,7 +2177,7 @@ class KeyframeGridMapper:
         if c.repl_clear:
             dirty |= self._repl_veto(dirty)
         self._sync_ray(self._sync_acc(dirty))
-        veto = self._ray_veto(self.walked()) if self.cfg.ray_clear else None
+        veto = self._ray_veto(self.walked_readonly()) if self.cfg.ray_clear else None
         pts = []
         seen_box: tuple[float, float, float, float] | None = None
         if self._acc_g is not None:
@@ -2105,19 +2210,32 @@ class KeyframeGridMapper:
             overlap = ox1 > ox0 and oy1 > oy0
             if ox1 - ox0 == w and oy1 - oy0 == h:
                 # 裁剪范围完全落在累加器里时直接读切片。只有看穿清障会改票数，必须单独复制。
-                n_g, n_o, o_n, o_m, g_n, o_mk = (src[sv] for src in sources)
+                z_shared = None
+                slices = []
+                for src in sources:
+                    if src is None:
+                        if z_shared is None:
+                            z_shared = np.zeros((h, w))
+                        slices.append(z_shared)
+                    else:
+                        slices.append(src[sv])
+                n_g, n_o, o_n, o_m, g_n, o_mk = slices
                 if veto is not None:
                     n_o = n_o.copy()
             else:
-                n_g, n_o, o_n, o_m, g_n, o_mk = (np.zeros((h, w)) for _ in sources)
-                if overlap:
-                    for dst, src in zip((n_g, n_o, o_n, o_m, g_n, o_mk), sources):
-                        dst[dv] = src[sv]
-            # ray_clear 在 base_occ / label_cells（_by_quality）之前将 n_o 置 0，不改 n_g 且不写入
-            # rejected：因此若该格已有 n_g > 0.5（含单个远带地面点），assemble_labels 会将其标为
-            # FREE 而非留在 UNK。计划的行为审计（ray_exempt_conn.py + nav_audit + offline_fusion.py
-            # 同步）当前暂缓（GM-7）；切勿直接把原始 veto 并入 rejected（_ray_veto 未经 occ_ground_ratio
-            # 与 majority3 过滤，会误压纯 FREE 格）。
+                z_shared = None
+                dsts = []
+                for src in sources:
+                    if src is None:
+                        if z_shared is None:
+                            z_shared = np.zeros((h, w))
+                        dsts.append(z_shared)
+                    else:
+                        dst = np.zeros((h, w))
+                        if overlap:
+                            dst[dv] = src[sv]
+                        dsts.append(dst)
+                n_g, n_o, o_n, o_m, g_n, o_mk = dsts
             if veto is not None and overlap:
                 v, view = veto[sv], n_o[dv]
                 self.ray_cleared_cells = int((v & (view > c.min_pts - 0.5)).sum())
@@ -2130,7 +2248,7 @@ class KeyframeGridMapper:
         occ, restored, rejected = self._by_quality(occ, n_g, n_o, o_n, o_m, g_n, o_mk)
         g = assemble_labels(c, occ, restored, rejected, n_g)
         self._last_grid = (h, w)
-        return NavGrid(g[::-1].copy(), GridMeta(c.res_m, (float(lo[0]), float(lo[1])), c.world_scale))
+        return NavGrid(g[::-1].copy(), GridMeta(c.res_m, (float(lo[0]), float(lo[1])), c.world_scale), _validated=True)
 
     def _repl_veto(self, dirty: set[int]) -> set[int]:
         """重访替换（见 ``MapperConfig.repl_clear``）：新关键帧按时间序各否决一次旧帧的障碍体素。
@@ -2153,11 +2271,11 @@ class KeyframeGridMapper:
         for k in new:
             self._repl_seen.add(k)
             b = self._kf_base(k)
-            u = b[21] > 0.5
-            if not u.any():
+            ux_raw, uy_raw = b[21]
+            if not len(ux_raw):
                 continue
             sx, sy = self._shift(k, b)
-            ux, uy = b[0][u] + sx, b[1][u] + sy
+            ux, uy = ux_raw.astype(np.int64) + sx, uy_raw.astype(np.int64) + sy
             mg = int(c.repl_margin_cells)
             bx, by = int(ux.min()) - mg, int(uy.min()) - mg
             mw, mh = int(ux.max()) - bx + 1 + mg, int(uy.max()) - by + 1 + mg
@@ -2167,8 +2285,8 @@ class KeyframeGridMapper:
             mask[ux - bx, uy - by] = True
             if mg > 0:
                 # 新帧自己的障碍格膨胀 mg 格，从否决格里扣掉（新帧还没被否决过，b[3] 就是全量口径）。
-                ob = b[3] > 0
-                ox, oy = b[0][ob] + sx - bx, b[1][ob] + sy - by
+                ox_raw, oy_raw, _ow = b[3]
+                ox, oy = ox_raw.astype(np.int64) + sx - bx, oy_raw.astype(np.int64) + sy - by
                 inb = (ox >= 0) & (oy >= 0) & (ox < mask.shape[0]) & (oy < mask.shape[1])
                 om = np.zeros_like(mask)
                 om[ox[inb], oy[inb]] = True
@@ -2247,11 +2365,28 @@ class KeyframeGridMapper:
         total = near + far > 0 即"已观测格"；near = 近看（≤ cov_near_m）点数。
         布局与 _acc_g 相同：原点 ``lo``（格下标）、分辨率 ``res_m``（追踪米）。
         数组是引用不拷贝——调用方不得持有多轮更新之间的引用做写比较。"""
-        if self._acc_g is None or self._acc_near is None:
+        if self._acc_g is None:
             return None
-        return {"near": self._acc_near, "far": self._acc_far,
+        self._sync_aux("coverage")
+        near, far = self._aux_arr["_acc_near"], self._aux_arr["_acc_far"]
+        if near is None or far is None:
+            return None
+        return {"near": near, "far": far,
                 "lo": self._acc_lo, "res_m": float(self.cfg.res_m),
                 "cov_near_m": float(self.cfg.cov_near_m)}
+
+    def _cut_acc_into(self, acc: np.ndarray, out: np.ndarray) -> None:
+        assert self._last_grid is not None and self._grid_lo is not None
+        h, w = self._last_grid
+        (ax, ay) = self._acc_lo
+        lx, ly = self._grid_lo
+        dh, dw = ly - ay, lx - ax
+        s_lo, s_hi = max(0, dh), min(acc.shape[0], h + dh)
+        c_lo, c_hi = max(0, dw), min(acc.shape[1], w + dw)
+        if s_hi > s_lo and c_hi > c_lo:
+            sub = acc[s_lo:s_hi, c_lo:c_hi]
+            r0 = h - s_hi + dh                 # sub[-1] 翻转后落到 NavGrid 行 h-1-(s_hi-1+dh)
+            out[r0:r0 + sub.shape[0], c_lo - dw:c_lo - dw + sub.shape[1]] = sub[::-1]
 
     def _cut_acc(self, acc: np.ndarray) -> np.ndarray:
         """把一个累加器（无翻转行序）裁成 ``NavGrid`` 行序（行 0 = 最大 y）。
@@ -2263,49 +2398,40 @@ class KeyframeGridMapper:
         if self._last_grid is None or self._grid_lo is None:
             return np.zeros((0, 0))
         h, w = self._last_grid
-        (ax, ay) = self._acc_lo
-        lx, ly = self._grid_lo
-        dh, dw = ly - ay, lx - ax
-        s_lo, s_hi = max(0, dh), min(acc.shape[0], h + dh)
-        c_lo, c_hi = max(0, dw), min(acc.shape[1], w + dw)
         out = np.zeros((h, w), acc.dtype)
-        if s_hi > s_lo and c_hi > c_lo:
-            sub = acc[s_lo:s_hi, c_lo:c_hi]
-            r0 = h - s_hi + dh                 # sub[-1] 翻转后落到 NavGrid 行 h-1-(s_hi-1+dh)
-            out[r0:r0 + sub.shape[0], c_lo - dw:c_lo - dw + sub.shape[1]] = sub[::-1]
+        self._cut_acc_into(acc, out)
         return out
 
     def band_counts(self) -> dict[str, Any] | None:
-        """高度分带占用的只读快照（**仅建图线程可调**；旁路产物，不喂导航）。
-
-        每个格子带四个**点计数**（不是三态）：``below``（地面以下）、``lo``（头顶 obst_top_m
-        ~hi_band_m）、``mid``、``hi``。计数 >0 只说明"那个高度看到过东西"，**不等于障碍**——
-        楼板、天花板、横梁、栏杆、桥面全都会落进去。要区分得再做带内高度聚类（尚未做），
-        所以这里只交原始计数，不替上层下结论。
-
-        布局与 ``_acc_g`` 相同：原点 ``lo``（累加器格下标）、分辨率 ``res_m``（追踪米）。
-        带边界是 h 的上界（h = 离地高）：below=−ground_tol、lo=obst_top_m、mid=hi_band_m、
-        hi=hi_band_top_m，末带无上界。数组是引用不拷贝。
-        """
-        if not self.cfg.hi_bands or self._acc_g is None or self._acc_b1 is None:
+        """高度分带占用的只读快照（**仅建图线程可调**；旁路产物，不喂导航）。"""
+        if not self.cfg.hi_bands or self._acc_g is None:
+            return None
+        self._sync_aux("bands")
+        b0, b1, b2, b3 = (self._aux_arr[k] for k in ("_acc_b0", "_acc_b1", "_acc_b2", "_acc_b3"))
+        if b1 is None:
             return None
         c = self.cfg
-        return {"below": self._acc_b0, "lo": self._acc_b1, "mid": self._acc_b2, "hi": self._acc_b3,
+        return {"below": b0, "lo": b1, "mid": b2, "hi": b3,
                 "lo_xy": self._acc_lo, "res_m": float(c.res_m),
                 "edges_m": [float(-c.ground_tol_m), float(c.obst_top_m),
                             float(c.hi_band_m), float(c.hi_band_top_m)]}
 
     def band_grid(self) -> np.ndarray | None:
-        """把分带计数按 NavGrid 布局裁好（4, h, w）。调用方按 ``res_m`` 乘回世界米。
-
-        ⚠️ 只覆盖 NavGrid 图幅，而图幅是按 ``_acc_g``/``_acc_o`` 定的。真实场景总有地面，
-        所以图幅罩得住全部数据；但**只有头顶点、没有地面点**的格会被裁掉——那种格要拿全量的话
-        直接读 ``band_counts()`` 里的原始累加器（自带 ``lo_xy`` 原点）。
-        """
-        if not self.cfg.hi_bands or self._acc_b1 is None:
+        """把分带计数按 NavGrid 布局裁好（4, h, w）。调用方按 ``res_m`` 乘回世界米。"""
+        if not self.cfg.hi_bands or self._acc_g is None:
             return None
-        return np.stack([self._cut_acc(a) for a in
-                         (self._acc_b0, self._acc_b1, self._acc_b2, self._acc_b3)])
+        self._sync_aux("bands")
+        b0, b1, b2, b3 = (self._aux_arr[k] for k in ("_acc_b0", "_acc_b1", "_acc_b2", "_acc_b3"))
+        if b1 is None:
+            return None
+        if self._last_grid is None or self._grid_lo is None:
+            return np.zeros((4, 0, 0), b1.dtype)
+        h, w = self._last_grid
+        out = np.zeros((4, h, w), b1.dtype)
+        for i, a in enumerate((b0, b1, b2, b3)):
+            assert a is not None
+            self._cut_acc_into(a, out[i])
+        return out
 
     def cliff_grid(self) -> np.ndarray | None:
         """把深落差点计数（``h <= -cliff_drop_m``）按 NavGrid 布局裁好（h, w）。"""
@@ -2313,32 +2439,23 @@ class KeyframeGridMapper:
             return None
         return self._cut_acc(self._acc_cliff)
 
-    def surface_counts(self) -> dict[str, Any] | None:
-        """头顶 ``obst_top_m`` 之上那张面的三个**可加矩**（旁路，不喂导航）。
-
-        每格带 ``n``（点权重和）、``sum_h``（Σ w·h）、``sum_h2``（Σ w·h²），
-        由此得**均值高度** ``mean = sum_h/n`` 与**格内标准差** ``sd = sqrt(sum_h2/n − mean²)``。
-        为什么存矩而不是众数：现有累加器全靠 ``acc += 贡献`` 增减（回环挪位要能精确回退），
-        而**众数不可加**——两帧各投一批点，并集的众数不等于各自众数的平均。
-        h 是**离地高**，与带边界无关：改 ``hi_band_m`` 不用迁移历史。
-
-        ⚠️ 均值与本格众数的**中位只差约 1 cm**（044153 +0.010 m / 045615 +0.0125 m，
-        `research/tools/height_accuracy_report.py` 实测），但**均值的尾部松一倍**：
-        3x3 平面残差 p90，众数场 2.72 cm vs 均值场 5.20 cm；< 5 cm 的格 100% vs 89.5%。
-        （旧稿写的"均值系统性偏高 0.17 m"是把 p90 = +0.138 m 的**尾部值**当成了中位偏差。）
-        所以判「这里有没有一张平整的面」够用；判「面正好在 3.0 m、能不能站上去」不够——
-        那要众数，也就是带内高度直方图，尚未做。
-        详见 Docs/建图实测能力边界（2026-10-05）.md §二。
-        """
-        if not self.cfg.hi_bands or self._acc_sb_h is None:
+    def surface_counts(self, *, need_h2: bool = True) -> dict[str, Any] | None:
+        """头顶 ``obst_top_m`` 之上那张面的三个**可加矩**（旁路，不喂导航）。"""
+        if not self.cfg.hi_bands or self._acc_g is None:
             return None
-        return {"n": self._acc_sb_n, "sum_h": self._acc_sb_h, "sum_h2": self._acc_sb_h2,
+        self._sync_aux("surface")
+        if need_h2:
+            self._sync_aux("surface_h2")
+        sbn, sbh, sbh2 = (self._aux_arr["_acc_sb_n"], self._aux_arr["_acc_sb_h"], self._aux_arr["_acc_sb_h2"])
+        if sbh is None:
+            return None
+        return {"n": sbn, "sum_h": sbh, "sum_h2": sbh2,
                 "lo_xy": self._acc_lo, "res_m": float(self.cfg.res_m),
                 "above_m": float(self.cfg.obst_top_m)}
 
     def surface_grid(self, *, mean_only: bool = False) -> dict[str, np.ndarray] | None:
         """按 NavGrid 布局裁出独立数组。显示快照只需权重和平均高度，跳过二阶矩和标准差。"""
-        sc = self.surface_counts()
+        sc = self.surface_counts(need_h2=not mean_only)
         if sc is None:
             return None
         keys = ("n", "sum_h") if mean_only else ("n", "sum_h", "sum_h2")
@@ -2364,74 +2481,9 @@ class Frontier:
                 "path_dist_m": round(self.path_dist_m, 2), "size_m": round(self.size_m, 2)}
 
 
-def _geodesic_heapq(mask: np.ndarray, start: tuple[int, int]) -> np.ndarray:
-    """纯 Python 8 邻域 Dijkstra 回退（缺少 scipy 时使用）。"""
-    import heapq
-
-    dist = np.full(mask.shape, np.inf, np.float32)
-    dist[start] = 0.0
-    pq = [(0.0, start)]
-    steps = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
-             (-1, -1, math.sqrt(2)), (-1, 1, math.sqrt(2)), (1, -1, math.sqrt(2)), (1, 1, math.sqrt(2))]
-    H, W = mask.shape
-    while pq:
-        d, (r, c) = heapq.heappop(pq)
-        if d > dist[r, c]:
-            continue
-        for dr, dc, w in steps:
-            rr, cc = r + dr, c + dc
-            if 0 <= rr < H and 0 <= cc < W and mask[rr, cc] and d + w < dist[rr, cc]:
-                dist[rr, cc] = d + w
-                heapq.heappush(pq, (d + w, (rr, cc)))
-    return dist
-
-
-def _geodesic(
-    mask: np.ndarray,
-    start: tuple[int, int],
-    *,
-    _topo: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
-) -> np.ndarray:
-    """中心区上的 8 邻域 Dijkstra（格为单位）；不可达为 inf。"""
-    H, W = mask.shape
-    sr, sc = start
-    try:
-        from scipy.sparse import csr_matrix
-        from scipy.sparse.csgraph import dijkstra
-    except ImportError:
-        return _geodesic_heapq(mask, start)
-    if _topo is not None and mask[sr, sc]:
-        rr, cc, idx_pad, indptr, indices, w_base = _topo
-    else:
-        if mask[sr, sc]:
-            m = mask
-        else:
-            # 与 heapq 回退语义一致：即使 mask[start] 为 False，仍从 start 向 8 邻域展开，
-            # 且 dist[start] == 0 为全局最小，回流经过 start 不会改变任何最短路。
-            m = mask.copy()
-            m[sr, sc] = True
-        rr, cc, idx_pad, indptr, indices, w_base = build_grid_csr_topology(m)
-    n = int(rr.size)
-    if n <= 1:
-        dist = np.full((H, W), np.inf, np.float32)
-        dist[sr, sc] = 0.0
-        return dist
-    sid = int(idx_pad[sr + 1, sc + 1])
-    if indices.size:
-        result = nav_native.dijkstra(indptr, indices, w_base, sid, predecessors=False)
-        if result is None:
-            g = csr_matrix((w_base, indices, indptr), shape=(n, n), copy=False)
-            g.has_sorted_indices = True
-            g.has_canonical_format = True
-            d = dijkstra(g, directed=True, indices=sid, return_predecessors=False)
-        else:
-            d = result[0]
-    else:
-        d = np.full(n, np.inf, np.float64)
-        d[sid] = 0.0
-    dist = np.full((H, W), np.inf, np.float32)
-    dist[rr, cc] = d.astype(np.float32)
-    return dist
+def _geodesic(mask: np.ndarray, start: tuple[int, int]) -> np.ndarray:
+    """中心区上的 8 邻域 Dijkstra（格为单位，由必选 Rust 内核释放 GIL 求解）；不可达为 inf。"""
+    return nav_native.grid_geodesic(mask, start)
 
 
 def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float = 0.5,
@@ -2467,15 +2519,12 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     reach = ng.center & (ng.labels == lbl_s)
     if not bool((reach & (g == FREE)).any()):
         return []
-    topo = ng.component_topology(lbl_s) if (lbl_s > 0 and ng.center[s]) else None
-    geo = _geodesic(reach, s, _topo=topo)
+    geo = _geodesic(reach, s)
     k = max(1, int(math.ceil(reach_m / cw)))
     ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
-    # 单次整图 erode 替代 ~200 次分段 dilate：MORPH_ELLIPSE 对称，min_{p in disk(E)} geo_f[p]
-    # == min_{e in E} erode(geo_f)[e]；命中最小值的边缘格再在局部 (2k+1)^2 内取字典序最小格，逐位等价。
+    # 仅在前沿边缘点上求椭圆邻域最小（由必选 Rust 内核释放 GIL 执行，免整图 17×17 非可分离 erode）。
     big = np.float32(np.finfo(np.float32).max)
     geo_f = np.where(np.isfinite(geo) & (g == FREE), geo, big)
-    eroded = cv2.erode(geo_f, ker, borderType=cv2.BORDER_CONSTANT, borderValue=float(big))
     ker_bool = ker > 0
     sizes = np.bincount(lab.ravel(), minlength=n)
     # 段 = (分量, 方块)；太碎的段（方块切角剩下的几格）并不单独出目标。
@@ -2485,6 +2534,10 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     keys_s = keys[order]
     rr_s = rr_e[order]
     cc_s = cc_e[order]
+    kr_off, kc_off = np.nonzero(ker_bool)
+    eroded_e = nav_native.frontier_erode(
+        geo_f, rr_s, cc_s, (kr_off - k).astype(np.int32), (kc_off - k).astype(np.int32), float(big),
+    )
     uniq, starts_i, counts = np.unique(keys_s, return_index=True, return_counts=True)
     min_seg_m = min(min_size_m, chunk_m / 3)
     best: dict[tuple[int, int], Frontier] = {}
@@ -2494,7 +2547,7 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
             continue
         rs = rr_s[st:st + cnt]
         cs = cc_s[st:st + cnt]
-        ev = eroded[rs, cs]
+        ev = eroded_e[st:st + cnt]
         d_min = ev.min()
         if d_min >= big:
             continue
@@ -3337,7 +3390,7 @@ class NavSession:
         ng = self.mapper.rasterize(extra)
         _t("rasterize", _t0)
         _tc("rasterize_cpu", _c0)
-        walked = self.mapper.walked()
+        walked = self.mapper.walked_readonly()
         # 脚下 ~1.6 m 双目看不到，身体走过的走廊（OSC 门控）是当前位置可走的唯一证据。
         # 先验必须在 build 之前叠：可走区/中心区都从三态图算，晚一步等于没叠。
         # 叠层顺序固定为 ovl.apply_into → hazard_stamper → _stamp_blocks → ng.build，
@@ -3353,6 +3406,7 @@ class NavSession:
             except Exception:  # noqa: BLE001 - 语义危险区刷写失败不拖垮建图
                 haz_n = 0
             _t("semantic_hazards", _t0)
+        _t0 = time.perf_counter()
         cliff_mask = np.zeros(ng.grid.shape, dtype=bool)
         cliff_sealed = self._stamp_cliff_drops(ng, self.mapper.cliff_grid(), here, cliff_mask)
         fall_hz = snap.get("fall_hazards") or ()
@@ -3371,6 +3425,7 @@ class NavSession:
         removed_idx: list[int] = []
         saved = self._stamp_blocks(ng, here=here, blocks=snap_blocks, removed_indices=removed_idx)
         removed_ids: set[int] = {snap_ids[i] for i in removed_idx} if has_ids else set()
+        _t("stamp", _t0)
         _t0 = time.perf_counter()
         stats = ng.build(
             radius_m=self.radius_m,
@@ -3557,7 +3612,9 @@ class NavSession:
                 info["accepted"] = False
                 info["reason"] = "frontier_too_close"
                 return res
+            _t0 = time.perf_counter()
             metrics = self._frontier_metrics(ng, far)
+            _t("frontier_metrics", _t0)
             sat_free = snap.get("exp_sat_free_m2")
             gain_thr = max(
                 float(self.EXPLORE_SAT_GAIN_M2),

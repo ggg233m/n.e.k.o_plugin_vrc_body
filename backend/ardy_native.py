@@ -14,9 +14,15 @@ def _load() -> tuple[ct.CDLL | None, str]:
     if os.getenv("VRC_ARDY_RUST", "1").strip().lower() in {"0", "false", "off"}:
         return None, "disabled"
     name = {"win32": "vrc_ardy.dll", "darwin": "libvrc_ardy.dylib"}.get(sys.platform, "libvrc_ardy.so")
-    path = Path(__file__).resolve().parents[1] / "native" / "ardy" / "target" / "release" / name
-    if not path.is_file():
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parent / "_native" / name,
+        here.parents[1] / "native" / "ardy" / "target" / "release" / name,
+    ]
+    existing = [p for p in candidates if p.is_file()]
+    if not existing:
         return None, "not_built"
+    path = existing[0] if len(existing) == 1 else max(existing, key=lambda p: p.stat().st_mtime_ns)
     try:
         # CDLL 调用期间释放 GIL。符号名与缓冲区布局一起版本化，旧构建不可混用。
         lib = ct.CDLL(str(path))

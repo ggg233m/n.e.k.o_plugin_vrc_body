@@ -15,7 +15,6 @@
 """
 from __future__ import annotations
 
-import heapq
 import json
 import math
 import zlib
@@ -30,6 +29,8 @@ import numpy as np
 from . import nav_native
 
 FREE, OCC, UNK = 178, 0, 89
+_VALID_CELL_LUT = np.zeros(256, dtype=bool)
+_VALID_CELL_LUT[[FREE, OCC, UNK]] = True
 
 
 class TerrainClass(IntEnum):
@@ -107,53 +108,6 @@ class PathContract:
                 "start_snapped_m": round(self.start_snapped_m, 3)}
 
 
-_SQRT2 = math.sqrt(2.0)
-_DIRS8_SORTED: tuple[tuple[int, int, float], ...] = (
-    (-1, -1, _SQRT2), (-1, 0, 1.0), (-1, 1, _SQRT2),
-    (0, -1, 1.0), (0, 1, 1.0),
-    (1, -1, _SQRT2), (1, 0, 1.0), (1, 1, _SQRT2),
-)
-_DIRS8_WEIGHTS = np.array([d[2] for d in _DIRS8_SORTED], dtype=np.float64)
-
-
-def build_grid_csr_topology(
-    mask: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """为二维布尔掩码直接构建行内升序的 8 邻域 CSR 拓扑（免去 COO→CSR 排序）。
-
-    返回 ``(rr, cc, idx_pad, indptr, indices, w_base)``，其中 ``idx_pad`` 外扩 1 圈 ``-1`` 哨兵
-    （原格 ``(r, c)`` 对应 ``idx_pad[r + 1, c + 1]``）。因 ``np.nonzero`` 按行主序编号且
-    ``_DIRS8_SORTED`` 按行主序排列，每行 ``indices`` 天然严格递增，可直接置
-    ``has_sorted_indices = has_canonical_format = True``。
-    """
-    h, w = mask.shape
-    rr, cc = np.nonzero(mask)
-    n = int(rr.size)
-    pw = w + 2
-    idx_pad = np.full((h + 2, pw), -1, np.int32)
-    if n == 0:
-        return (
-            rr, cc, idx_pad,
-            np.zeros(1, np.int32), np.zeros(0, np.int32), np.zeros(0, np.float64),
-        )
-    idx_pad[rr + 1, cc + 1] = np.arange(n, dtype=np.int32)
-    if n == 1:
-        return (
-            rr, cc, idx_pad,
-            np.zeros(2, np.int32), np.zeros(0, np.int32), np.zeros(0, np.float64),
-        )
-    u_flat = (rr + 1).astype(np.intp) * pw + (cc + 1).astype(np.intp)
-    offsets = np.array([dr * pw + dc for dr, dc, _w in _DIRS8_SORTED], dtype=np.intp)
-    nbs = idx_pad.ravel()[u_flat[:, None] + offsets[None, :]]
-    ok = nbs >= 0
-    indptr = np.empty(n + 1, np.int32)
-    indptr[0] = 0
-    np.cumsum(ok.sum(axis=1, dtype=np.int32), out=indptr[1:])
-    indices = nbs[ok]
-    w_base = np.broadcast_to(_DIRS8_WEIGHTS, (n, 8))[ok]
-    return rr, cc, idx_pad, indptr, indices, w_base
-
-
 def pack_walked_xy(walked: Iterable[np.ndarray], *,
                    cell_limit: tuple[float, int] | None = None) -> tuple[np.ndarray, np.ndarray]:
     """合并轨迹点以批量投影，保留各段的切分位置。异常点所在的整段不可参与画线。
@@ -183,13 +137,14 @@ def pack_walked_xy(walked: Iterable[np.ndarray], *,
 
 
 class NavGrid:
-    def __init__(self, grid: np.ndarray, meta: GridMeta) -> None:
+    def __init__(self, grid: np.ndarray, meta: GridMeta, *, _validated: bool = False) -> None:
         g = np.asarray(grid, np.uint8)
-        bad = ~np.isin(g, (FREE, OCC, UNK))
-        if bad.any():
-            # 非三态值（插值/压缩伪影）一律按 unknown，不猜成 free。
-            g = g.copy()
-            g[bad] = UNK
+        if not _validated:
+            bad = ~_VALID_CELL_LUT[g]
+            if bad.any():
+                # 非三态值（插值/压缩伪影）一律按 unknown，不猜成 free。
+                g = g.copy()
+                g[bad] = UNK
         self.grid = g
         self.meta = meta
         self.center = np.zeros_like(g, bool)
@@ -210,9 +165,6 @@ class NavGrid:
         # build()/attach_terrain() 调用时失效。无地形层时不写入缓存，保持与改动前逐位一致。
         self._cost_cache: tuple[tuple[Any, ...], tuple[Any, ...], np.ndarray] | None = None
         self._passable_cache: tuple[tuple[Any, ...], tuple[Any, ...], np.ndarray] | None = None
-        self._graph_cache: tuple[tuple[int, int], int, Any, np.ndarray, np.ndarray, np.ndarray] | None = None
-        self._topo_cache: tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
-        self._comp_graph_cache: tuple[int, tuple[int, int], int, Any, np.ndarray, np.ndarray, np.ndarray] | None = None
         # 每张图仅保留最近一次总览几何查询，不跨地图发布复用。
         self._overview_frontiers: tuple[tuple[int, int], tuple[Any, ...]] | None = None
         self._overview_zones: tuple[tuple[Any, ...], tuple[Any, ...]] | None = None
@@ -222,9 +174,6 @@ class NavGrid:
         self._overview_zones = None
         self._cost_cache = None
         self._passable_cache = None
-        self._graph_cache = None
-        self._topo_cache = None
-        self._comp_graph_cache = None
 
     @property
     def has_terrain(self) -> bool:
@@ -369,10 +318,22 @@ class NavGrid:
         passable = (free_obs | (walked_mask > 0)) & ~occ
         # pad 一圈 0：图外与未知、障碍一样算"非可走"。
         dt = cv2.distanceTransform(np.pad(passable, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1] * cw
-        d_occ = cv2.distanceTransform((~occ).astype(np.uint8), cv2.DIST_L2, 5) * cw
         center = dt >= radius_m
         # 身体实际走过的中心线就是"装得下"的证据，但离观测障碍仍需 ≥ 半径。
-        center |= (line > 0) & passable & (d_occ >= radius_m)
+        # 仅对落在线上且尚未进中心区的格在其紧凑 ROI 内算 d_occ，免去整图第二次 distanceTransform。
+        need_line = (line > 0) & passable & ~center
+        if need_line.any():
+            nr, nc = np.nonzero(need_line)
+            pad = int(math.ceil(radius_m / max(cw, 1e-6))) + 3
+            r0, r1 = max(0, int(nr.min()) - pad), min(g.shape[0], int(nr.max()) + pad + 1)
+            c0, c1 = max(0, int(nc.min()) - pad), min(g.shape[1], int(nc.max()) + pad + 1)
+            occ_roi = occ[r0:r1, c0:c1]
+            if not occ_roi.any():
+                center |= need_line
+            else:
+                d_occ_roi = cv2.distanceTransform((~occ_roi).astype(np.uint8), cv2.DIST_L2, 5) * cw
+                ok = d_occ_roi[nr - r0, nc - c0] >= radius_m
+                center[nr[ok], nc[ok]] = True
         if cliff_mask is not None and cliff_mask.shape == g.shape and bool(cliff_mask.any()):
             cm = np.asarray(cliff_mask, dtype=bool)
             d_cliff = cv2.distanceTransform((~cm).astype(np.uint8), cv2.DIST_L2, 5) * cw
@@ -578,179 +539,12 @@ class NavGrid:
         self._cost_cache = (refs, sig, out)
         return out
 
-    def _astar_heapq(self, s: tuple[int, int], t: tuple[int, int],
-                     cost_2d: np.ndarray | None = None) -> list[tuple[int, int]] | None:
-        """纯 Python 8 邻域 A*（小图或缺少 scipy 时使用）。"""
-        h, w = self.grid.shape
-        cost = (self._cost() if cost_2d is None else cost_2d).ravel()
-        g = np.full(h * w, np.inf)
-        prev = np.full(h * w, -1, np.int64)
-        si, ti = s[0] * w + s[1], t[0] * w + t[1]
-        g[si] = 0.0
-        pq = [(0.0, si)]
-        nb = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
-              (-1, -1, math.sqrt(2)), (-1, 1, math.sqrt(2)), (1, -1, math.sqrt(2)), (1, 1, math.sqrt(2)))
-        closed = np.zeros(h * w, bool)
-        while pq:
-            _, cur = heapq.heappop(pq)
-            if closed[cur]:
-                continue
-            closed[cur] = True
-            if cur == ti:
-                out = [cur]
-                while prev[out[-1]] >= 0:
-                    out.append(int(prev[out[-1]]))
-                return [(i // w, i % w) for i in reversed(out)]
-            r, c = divmod(cur, w)
-            for dr, dc, d in nb:
-                nr, nc = r + dr, c + dc
-                if not (0 <= nr < h and 0 <= nc < w):
-                    continue
-                ni = nr * w + nc
-                if closed[ni] or not math.isfinite(cost[ni]):
-                    continue
-                ng = g[cur] + d * cost[ni]
-                if ng < g[ni]:
-                    g[ni], prev[ni] = ng, cur
-                    heapq.heappush(pq, (ng + math.hypot(nr - t[0], nc - t[1]), ni))
-        return None
-
-    def component_topology(
-        self, label_id: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """构建并缓存指定连通分量的 8 邻域有序 CSR 拓扑，供 ``frontiers`` 与 ``plan`` 共享。"""
-        lbl = int(label_id)
-        cached = self._topo_cache
-        if cached is not None and cached[0] == lbl:
-            return cached[1:]
-        topo = build_grid_csr_topology(self.center & (self.labels == lbl))
-        self._topo_cache = (lbl, *topo)
-        return topo
-
-    def _astar_scipy(self, s: tuple[int, int], t: tuple[int, int],
-                     cost_2d: np.ndarray, *, _center_cost: bool = False) -> list[tuple[int, int]] | None:
-        """有向 CSR 最短路。Rust 与 SciPy 共用同一份加权图和路径回溯逻辑。"""
-        from scipy.sparse import csr_matrix
-        from scipy.sparse.csgraph import dijkstra
-
-        h, w = cost_2d.shape
-        sr, sc = s
-        tr, tc = t
-        if not math.isfinite(float(cost_2d[tr, tc])):
-            return None
-        use_cache = math.isfinite(float(cost_2d[sr, sc]))
-        graph = idx = rr = cc = None
-        crc = 0
-        # 无地形层且来自 _cost() 时，s/t 同属一个 center 连通分量：直接复用 component_topology
-        # 的已排序 8 邻域 CSR 拓扑（与 frontiers() 共享，跳过重复建图与 COO→CSR 排序）。
-        comp_lbl = 0
-        if (_center_cost and use_cache and self.terrain_class is None
-                and self.center[sr, sc] and self.center[tr, tc]):
-            lbl_s = int(self.labels[sr, sc])
-            if lbl_s > 0 and int(self.labels[tr, tc]) == lbl_s:
-                comp_lbl = lbl_s
-        if use_cache:
-            crc = self._array_crc(cost_2d)
-            if comp_lbl > 0:
-                ccached = self._comp_graph_cache
-                if ccached is not None and ccached[0] == comp_lbl and ccached[1] == (h, w) and ccached[2] == crc:
-                    _, _, _, graph, idx, rr, cc = ccached
-            else:
-                cached = self._graph_cache
-                if cached is not None and cached[0] == (h, w) and cached[1] == crc:
-                    _, _, graph, idx, rr, cc = cached
-        if graph is None and comp_lbl > 0:
-            rr, cc, idx_pad, indptr, indices, w_base = self.component_topology(comp_lbl)
-            n = int(rr.size)
-            if n <= 1 or indices.size == 0:
-                return None
-            cvals = cost_2d[rr, cc].astype(np.float64, copy=False)
-            if bool(np.all(np.isfinite(cvals) & (cvals > 0.0))):
-                graph = csr_matrix((w_base * cvals[indices], indices, indptr), shape=(n, n), copy=False)
-                graph.has_sorted_indices = True
-                graph.has_canonical_format = True
-                idx = idx_pad[1:-1, 1:-1]
-                self._comp_graph_cache = (comp_lbl, (h, w), crc, graph, idx, rr, cc)
-            else:
-                comp_lbl = 0
-        if graph is None:
-            fin = np.isfinite(cost_2d)
-            start_forced = not bool(fin[sr, sc])
-            if start_forced:
-                # 与 _astar_heapq 语义一致：即使 cost[s] 为 inf，仍允许从起点向外展开（不回流）。
-                fin = fin.copy()
-                fin[sr, sc] = True
-            rr, cc = np.nonzero(fin)
-            n = int(rr.size)
-            if n <= 1:
-                return None
-            idx = np.full((h, w), -1, np.int32)
-            idx[rr, cc] = np.arange(n, dtype=np.int32)
-            cvals = cost_2d[rr, cc].astype(np.float64, copy=False)
-            if start_forced:
-                cvals = cvals.copy()
-                cvals[int(idx[sr, sc])] = np.inf
-            finite_c = cvals[np.isfinite(cvals)]
-            if finite_c.size == 0 or bool(np.any(finite_c <= 0.0)):
-                return self._astar_heapq(s, t, cost_2d)
-            s2 = math.sqrt(2.0)
-            rows: list[np.ndarray] = []
-            cols: list[np.ndarray] = []
-            vals: list[np.ndarray] = []
-            for dr, dc, d in ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
-                              (-1, -1, s2), (-1, 1, s2), (1, -1, s2), (1, 1, s2)):
-                r0 = max(0, -dr)
-                r1 = h - max(0, dr)
-                c0 = max(0, -dc)
-                c1 = w - max(0, dc)
-                a = idx[r0:r1, c0:c1]
-                b = idx[r0 + dr:r1 + dr, c0 + dc:c1 + dc]
-                ok = (a >= 0) & (b >= 0)
-                if start_forced:
-                    ok &= (b != int(idx[sr, sc]))
-                if ok.any():
-                    v = b[ok]
-                    rows.append(a[ok])
-                    cols.append(v)
-                    vals.append(d * cvals[v])
-            if not rows:
-                return None
-            graph = csr_matrix(
-                (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
-                shape=(n, n),
-            )
-            if use_cache:
-                self._graph_cache = ((h, w), crc, graph, idx, rr, cc)
-        assert idx is not None and rr is not None and cc is not None
-        si = int(idx[sr, sc])
-        ti = int(idx[tr, tc])
-        if si < 0 or ti < 0:
-            return None
-        result = nav_native.dijkstra(graph.indptr, graph.indices, graph.data, si, predecessors=True)
-        if result is None:
-            dist, pred = dijkstra(graph, directed=True, indices=si, return_predecessors=True)
-        else:
-            dist, pred = result
-            assert pred is not None
-        if not math.isfinite(float(dist[ti])):
-            return None
-        out = [ti]
-        while pred[out[-1]] >= 0:
-            out.append(int(pred[out[-1]]))
-        if out[-1] != si:
-            return None
-        return [(int(rr[i]), int(cc[i])) for i in reversed(out)]
-
-    def _astar(self, s: tuple[int, int], t: tuple[int, int]) -> list[tuple[int, int]] | None:
+    def _astar(self, s: tuple[int, int], t: tuple[int, int],
+               cost_2d: np.ndarray | None = None) -> list[tuple[int, int]] | None:
+        """二维加权网格目标早停最短路（由必选 Rust 内核释放 GIL 执行）。"""
         if s == t:
             return [s]
-        cost_2d = self._cost()
-        if self.grid.size > 4096 or math.hypot(s[0] - t[0], s[1] - t[1]) > 20.0:
-            try:
-                return self._astar_scipy(s, t, cost_2d, _center_cost=(self.terrain_class is None))
-            except ImportError:
-                pass
-        return self._astar_heapq(s, t, cost_2d)
+        return nav_native.grid_dijkstra_target(self._cost() if cost_2d is None else cost_2d, s, t)
 
     def _line_ok(self, a: Sequence[int], b: Sequence[int],
                  passable: np.ndarray | None = None) -> bool:

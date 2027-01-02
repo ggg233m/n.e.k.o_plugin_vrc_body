@@ -1,30 +1,57 @@
-"""导航 Rust 路径、回退路径及回环批处理的离线对照。"""
+"""导航必选 Rust 原生内核、与纯 Python 参考真值对照及 orphan 产物分支管理测试。"""
+import json
 import math
+import shutil
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
+import cv2
 import numpy as np
 import pytest
 
 from tests import _bootstrap  # noqa: F401
+from tests._nav_ref import (
+    astar_heapq,
+    bow_transform_py,
+    build_grid_csr_topology,
+    geodesic_heapq,
+    ray_veto_py,
+    ray_voxels_py,
+    scatter_acc_py,
+    scatter_ray_py,
+)
 from neko_anyadance_body.backend import nav_mapping, nav_native
-from neko_anyadance_body.backend.nav_grid import FREE, GridMeta, NavGrid, build_grid_csr_topology
+from neko_anyadance_body.backend.nav_bow import BowVocabulary
+from neko_anyadance_body.backend.nav_grid import FREE, GridMeta, NavGrid
 
 
 requires_rust = pytest.mark.skipif(nav_native.STATUS != "ready", reason="未加载导航 Rust 内核")
 
 
-def test_disabled_kernel_falls_back(monkeypatch):
-    monkeypatch.setenv("VRC_NAV_RUST", "off")
-    assert nav_native._load() == (None, "disabled")
+def _path_cost(path: list[tuple[int, int]], cost_2d: np.ndarray) -> float:
+    return sum(
+        math.hypot(r1 - r0, c1 - c0) * float(cost_2d[r1, c1])
+        for (r0, c0), (r1, c1) in zip(path, path[1:])
+    )
+
+
+def test_missing_native_kernel_raises_clear_error(monkeypatch):
     monkeypatch.setattr(nav_native, "_lib", None)
-    mask = np.eye(7, dtype=bool)
-    np.testing.assert_array_equal(nav_mapping._geodesic(mask, (0, 0)),
-                                  nav_mapping._geodesic_heapq(mask, (0, 0)))
+    monkeypatch.setattr(nav_native, "STATUS", "not_built")
+    with pytest.raises(RuntimeError, match="native_artifacts.py"):
+        nav_native.require_lib()
+    with pytest.raises(RuntimeError, match="native_artifacts.py"):
+        nav_mapping._geodesic(np.eye(5, dtype=bool), (0, 0))
+    vocab = BowVocabulary(branching=4, depth=1, seed=0)
+    vocab.levels = [np.zeros((1, 4, 256), dtype=np.uint8)]
+    with pytest.raises(RuntimeError, match="native_artifacts.py"):
+        vocab.transform(np.zeros((3, 32), dtype=np.uint8))
 
 
 @requires_rust
-def test_invalid_graph_and_unsupported_buffer_fall_back():
+def test_invalid_graph_and_unsupported_buffer_return_none():
     offsets = np.array([0, 1, 1], np.int32)
     cols = np.array([1], np.int32)
     weights = np.ones(1)
@@ -60,8 +87,7 @@ def test_csr_distances_and_predecessors_match_scipy():
 
 
 @requires_rust
-def test_parallel_frontier_and_plan_preserve_forced_start_and_cache():
-    pytest.importorskip("scipy.sparse")
+def test_parallel_frontier_and_plan_preserve_forced_start_and_thread_safety():
     grid = NavGrid(np.full((93, 95), FREE, np.uint8), GridMeta(.1, (0., 0.), 1.))
     grid.build(.2)
     start, goal = (15, 16), (78, 69)
@@ -72,20 +98,30 @@ def test_parallel_frontier_and_plan_preserve_forced_start_and_cache():
     disconnected = forced.copy()
     disconnected[:, 40] = np.inf
 
+    ref_p0 = astar_heapq(cost, start, goal)
+    ref_p1 = astar_heapq(forced, start, goal)
+    ref_p2 = astar_heapq(disconnected, start, goal)
+    ref_geo = geodesic_heapq(grid.center, start)
+    assert ref_p0 and ref_p1 and ref_p2 is None
+
     def paths():
-        return (grid._astar_scipy(start, goal, cost, _center_cost=True),
-                grid._astar_scipy(start, goal, forced),
-                grid._astar_scipy(start, goal, disconnected),
+        return (grid._astar(start, goal, cost),
+                grid._astar(start, goal, forced),
+                grid._astar(start, goal, disconnected),
                 nav_mapping._geodesic(grid.center, start))
 
-    with patch.object(nav_native, "_lib", None):
-        ref = paths()
-    assert ref[0] and ref[1] and ref[2] is None
-    with patch("scipy.sparse.csgraph.dijkstra", side_effect=AssertionError("意外回退到 SciPy")):
+    with patch("scipy.sparse.csgraph.dijkstra", side_effect=AssertionError("不应调用 SciPy")):
         with ThreadPoolExecutor(max_workers=3) as pool:
-            for result in pool.map(lambda _: paths(), range(6)):
-                assert result[:3] == ref[:3]
-                np.testing.assert_array_equal(result[3], ref[3])
+            results = list(pool.map(lambda _: paths(), range(6)))
+    for p0, p1, p2, geo in results:
+        assert p0 is not None and p0[0] == start and p0[-1] == goal
+        assert p1 is not None and p1[0] == start and p1[-1] == goal
+        assert p2 is None
+        assert math.isclose(_path_cost(p0, cost), _path_cost(ref_p0, cost), rel_tol=0.0, abs_tol=1e-9)
+        assert math.isclose(_path_cost(p1, forced), _path_cost(ref_p1, forced), rel_tol=0.0, abs_tol=1e-9)
+        np.testing.assert_array_equal(geo, ref_geo)
+        # 多线程同输入结果完全确定一致
+        assert (p0, p1) == (results[0][0], results[0][1])
 
 
 def test_anchor_cache_preserves_order_and_excludes_new_outliers():
@@ -131,3 +167,240 @@ def test_batch_update_matches_individual_cell_shifts(rays):
     assert mapper.skipped_poses == 1
     updates[0][0, 3] = 10.
     assert mapper.pose(0)[0, 3] == .0625
+
+
+@requires_rust
+def test_rust_grid_geodesic_target_dijkstra_and_erode_match_ref():
+    rng = np.random.default_rng(2027)
+    grid = np.full((80, 90), FREE, np.uint8)
+    grid[20:60, 45] = 0
+    grid[40, 45] = FREE
+    grid[5:15, 70:85] = 89
+    grid[60:75, 10:25] = 89
+    ng = NavGrid(grid, GridMeta(0.1, (0.0, 0.0), 0.755))
+    ng.build(0.25)
+
+    ref_geo = geodesic_heapq(ng.center, (40, 20))
+    got_geo = nav_mapping._geodesic(ng.center, (40, 20))
+    np.testing.assert_array_equal(got_geo, ref_geo)
+
+    cost = ng._cost()
+    ref_path = astar_heapq(cost, (40, 20), (40, 70))
+    got_path = ng._astar((40, 20), (40, 70), cost)
+    assert ref_path is not None and got_path is not None
+    assert math.isclose(_path_cost(got_path, cost), _path_cost(ref_path, cost), rel_tol=0.0, abs_tol=1e-9)
+
+    # 直接验证 frontier_erode 与 cv2.erode 逐位一致
+    geo_f = rng.uniform(0.0, 50.0, size=(60, 70)).astype(np.float32)
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    big = float(np.finfo(np.float32).max)
+    ref_er = cv2.erode(geo_f, ker, borderType=cv2.BORDER_CONSTANT, borderValue=big)
+    er = rng.integers(0, 60, size=300, dtype=np.int32)
+    ec = rng.integers(0, 70, size=300, dtype=np.int32)
+    kr, kc = np.nonzero(ker > 0)
+    got_er = nav_native.frontier_erode(geo_f, er, ec, (kr - 8).astype(np.int32), (kc - 8).astype(np.int32), big)
+    np.testing.assert_array_equal(got_er, ref_er[er, ec])
+
+
+@requires_rust
+def test_rust_ray_voxels_veto_scatter_and_bow_match_ref():
+    from neko_anyadance_body.backend import nav_loop
+
+    rng = np.random.default_rng(7788)
+    cfg = nav_mapping.MapperConfig(res_m=0.10, ray_clear=True, hi_bands=True, q_tiers=True)
+
+    # 1a. _ray_voxels 常规稠密包围盒逐位一致
+    rxy = rng.uniform(-4.5, 4.5, size=(1800, 2)).astype(np.float32)
+    h = rng.uniform(-0.4, 2.2, size=1800).astype(np.float32)
+    t = np.array([1.23, -0.77], dtype=np.float64)
+    ref_hits, ref_miss = ray_voxels_py(rxy, h, t, 1.73, cfg)
+    got_hits, got_miss = nav_mapping._ray_voxels(rxy, h, t, 1.73, cfg)
+    np.testing.assert_array_equal(got_hits, ref_hits)
+    np.testing.assert_array_equal(got_miss, ref_miss)
+
+    # 1b. _ray_voxels 超大稀疏包围盒（800×800×10 > 1<<22，同时通过 _xy_span_ok）走 Rust 稀疏排序分支
+    sparse_rxy = np.array([
+        [-40.0, -40.0],
+        [40.0, 40.0],
+        [2.5, 0.3],
+        [2.5, 0.3],
+        [-3.0, 1.2],
+    ], dtype=np.float32)
+    sparse_h = np.array([0.4, 1.8, 0.5, 0.5, 0.0], dtype=np.float32)
+    ref_sh, ref_sm = ray_voxels_py(sparse_rxy, sparse_h, t, 1.73, cfg)
+    got_sh, got_sm = nav_mapping._ray_voxels(sparse_rxy, sparse_h, t, 1.73, cfg)
+    np.testing.assert_array_equal(got_sh, ref_sh)
+    np.testing.assert_array_equal(got_sm, ref_sm)
+
+    # 1c. _ray_voxels 动态扩容重试（单帧 miss 数超过初始 131_072 缓冲上限）
+    ang = np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False)
+    heights = np.array([0.0, 0.3, 0.6, 0.9, 1.2, 1.5], dtype=np.float32)
+    ring = np.column_stack([np.cos(ang) * 4.8, np.sin(ang) * 4.8]).astype(np.float32)
+    dense_rxy = np.vstack([ring for _ in heights])
+    dense_h = np.repeat(heights, len(ring))
+    cfg_fine = nav_mapping.MapperConfig(res_m=0.02, ray_step_m=0.02, ray_z_m=0.05, ray_stop_m=0.10)
+    got_dh, got_dm = nav_mapping._ray_voxels(dense_rxy, dense_h, np.zeros(2), 1.73, cfg_fine)
+    assert len(got_dm) > 131_072
+    ref_dh, ref_dm = ray_voxels_py(dense_rxy, dense_h, np.zeros(2), 1.73, cfg_fine)
+    np.testing.assert_array_equal(got_dh, ref_dh)
+    np.testing.assert_array_equal(got_dm, ref_dm)
+
+    # 2a. scatter_acc（val_kind=0/1/2 + 混合 ±1 权重）与 scatter_ray 逐位一致
+    for vkind in (0, 1, 2):
+        acc0 = np.zeros((40, 50), dtype=np.float64)
+        ix_l = [rng.integers(-5, 30, size=120, dtype=np.int32) for _ in range(4)]
+        iy_l = [rng.integers(-3, 25, size=120, dtype=np.int32) for _ in range(4)]
+        if vkind == 0:
+            val_l = None
+        elif vkind == 1:
+            val_l = [rng.integers(1, 8, size=120, dtype=np.int32) for _ in range(4)]
+        else:
+            val_l = [rng.uniform(-2.0, 5.0, size=120).astype(np.float64) for _ in range(4)]
+        sx_l, sy_l, sg_l = [0, 2, -1, 3], [0, -1, 2, 1], [1.0, -1.0, 1.0, -1.0]
+        ref_acc = scatter_acc_py(acc0, -10, -10, ix_l, iy_l, val_l, sx_l, sy_l, sg_l, vkind)
+        got_acc = acc0.copy()
+        nav_native.scatter_acc(got_acc, -10, -10, ix_l, iy_l, val_l, sx_l, sy_l, sg_l, vkind)
+        np.testing.assert_allclose(got_acc, ref_acc, rtol=0.0, atol=1e-12)
+
+    ray_acc0 = np.zeros((6, 20, 25), dtype=np.int32)
+    r_arrs = [rng.integers(10, ray_acc0.size - 10, size=300, dtype=np.int32) for _ in range(4)]
+    r_offs, r_sgs = [0, 3, -4, 2], [1, -1, 1, -1]
+    ref_racc = scatter_ray_py(ray_acc0, r_arrs, r_offs, r_sgs)
+    got_racc = ray_acc0.copy()
+    nav_native.scatter_ray(got_racc, r_arrs, r_offs, r_sgs)
+    np.testing.assert_array_equal(got_racc, ref_racc)
+
+    # 2b. ray_veto（整数/小数 beta，带/不带 walk_line）逐位一致
+    acc_o = rng.uniform(0.0, 6.0, size=(24, 30)).astype(np.float64)
+    r_hit = rng.integers(0, 4, size=(8, 24, 30), dtype=np.int32)
+    r_mis = rng.integers(0, 6, size=(8, 24, 30), dtype=np.int32)
+    wline = (rng.random((24, 30)) > 0.7).astype(np.uint8)
+    for beta, wl in ((1.0, None), (1.0, wline), (1.5, wline), (2.25, None)):
+        got_v = nav_native.ray_veto(acc_o, r_hit, r_mis, wl, 2.5, beta, 2.0)
+        ref_v = ray_veto_py(acc_o, r_hit, r_mis, wl, 2.5, beta, 2.0)
+        np.testing.assert_array_equal(got_v, ref_v)
+
+    # 2c. Mapper 增量建图 + 回环混合平移 + 旁路延迟分配不变量
+    pts_list = [rng.uniform([-0.2, -3.5, -1.8], [4.5, 3.5, 2.5], size=(900, 3)).astype(np.float32) for _ in range(6)]
+    poses = {}
+    for k in range(6):
+        T = np.eye(4)
+        T[0, 3] = k * 0.45
+        T[1, 3] = math.sin(k) * 0.2
+        poses[k] = T
+    shifted = {k: T.copy() for k, T in poses.items()}
+    for k in (1, 3, 5):
+        shifted[k][0, 3] += 0.30
+        shifted[k][1, 3] -= 0.20
+    m = nav_mapping.KeyframeGridMapper(cfg)
+    for k in range(6):
+        m.add_keyframe(k, pts_list[k], poses[k], osc_dist_m=float(k))
+    m.rasterize()
+    assert all(v is None for v in m._aux_arr.values())
+    m.update_poses(shifted)
+    ng = m.rasterize()
+    assert m._aux_arr["_acc_sb_h2"] is None
+    sg_light = m.surface_grid(mean_only=True)
+    assert m._aux_arr["_acc_sb_h2"] is None
+    # 增量混合平移结果必须与直接按新位姿从头重建逐位一致
+    m_fresh = nav_mapping.KeyframeGridMapper(cfg)
+    for k in range(6):
+        m_fresh.add_keyframe(k, pts_list[k], shifted[k], osc_dist_m=float(k))
+    ng_fresh = m_fresh.rasterize()
+    np.testing.assert_array_equal(ng.grid, ng_fresh.grid)
+    np.testing.assert_allclose(sg_light["mean_h"], m_fresh.surface_grid(mean_only=True)["mean_h"], rtol=0.0, atol=1e-9, equal_nan=True)
+    np.testing.assert_allclose(m._cut_acc(m.coverage_counts()["near"]), m_fresh._cut_acc(m_fresh.coverage_counts()["near"]), rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(m.band_grid(), m_fresh.band_grid(), rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(m.surface_grid(mean_only=False)["sd_h"], m_fresh.surface_grid(mean_only=False)["sd_h"], rtol=0.0, atol=1e-9, equal_nan=True)
+
+    # 3. BowVocabulary.transform Rust 与 NumPy 查表真值逐位一致
+    des = rng.integers(0, 256, size=(400, 32), dtype=np.uint8)
+    vocab = BowVocabulary(branching=8, depth=2, seed=0).train(des, iters=2)
+    np.testing.assert_array_equal(vocab.transform(des), bow_transform_py(vocab, des))
+
+    # 4. _match_mutual 子集反向匹配与早退逐位一致
+    q_des = rng.integers(0, 256, size=(120, 32), dtype=np.uint8)
+    t_des = np.vstack([q_des[:40], rng.integers(0, 256, size=(80, 32), dtype=np.uint8)])
+    pairs_all = nav_loop._match_mutual(q_des, t_des, 0.8)
+    assert len(pairs_all) >= 35
+    pairs_early = nav_loop._match_mutual(q_des, t_des, 0.8, min_matches=100)
+    assert len(pairs_early) == 0
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+    fwd = {m[0].queryIdx: m[0].trainIdx for m in bf.knnMatch(q_des, t_des, k=2)
+           if len(m) == 2 and m[0].distance < 0.8 * m[1].distance}
+    rev = {m[0].queryIdx: m[0].trainIdx for m in bf.knnMatch(t_des, q_des, k=2)
+           if len(m) == 2 and m[0].distance < 0.8 * m[1].distance}
+    ref_pairs = np.array([(q, t) for q, t in fwd.items() if rev.get(t) == q], int).reshape(-1, 2)
+    np.testing.assert_array_equal(pairs_all, ref_pairs)
+
+
+def test_native_artifacts_orphan_branch_and_packaging(tmp_path: Path, monkeypatch):
+    from tools import native_artifacts as na
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    subprocess.run(["git", "config", "user.name", "tester"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=repo, check=True)
+
+    # 准备假源码树与两版动态库产物
+    nav_src = repo / "native" / "nav" / "src"
+    nav_src.mkdir(parents=True)
+    (repo / "native" / "nav" / "Cargo.toml").write_text("[package]\nname='vrc_nav'\n", encoding="utf-8")
+    (nav_src / "lib.rs").write_text("pub fn v() -> i32 { 1 }\n", encoding="utf-8")
+    out_dir = repo / "backend" / "_native"
+    out_dir.mkdir(parents=True)
+    nav_name = na.CRATES["nav"].lib_filename()
+    plat = na.platform_tag()
+
+    def _write_fake_stage(payload: bytes):
+        lib_p = out_dir / nav_name
+        lib_p.write_bytes(payload)
+        manifest = {
+            "schema": 1,
+            "platform": plat,
+            "artifacts": {
+                "nav": {
+                    "crate": "nav",
+                    "file": nav_name,
+                    "platform": plat,
+                    "bytes": len(payload),
+                    "sha256": na.file_sha256(lib_p),
+                    "source_sha256": na.crate_source_sha256(repo / "native" / "nav"),
+                    "required": True,
+                },
+            },
+        }
+        (out_dir / na.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+
+    # 连续两次 publish_orphan：历史深度必须始终为 1（0 父提交，不累计二进制历史）
+    _write_fake_stage(b"FAKE-DLL-V1" * 64)
+    r1 = na.publish_orphan(repo, build=False, push=False)
+    _write_fake_stage(b"FAKE-DLL-V2" * 128)
+    r2 = na.publish_orphan(repo, build=False, push=False)
+    assert r1["commit"] != r2["commit"]
+
+    rev_count = subprocess.check_output(
+        ["git", "rev-list", "--count", na.DEFAULT_BRANCH], cwd=repo, text=True,
+    ).strip()
+    assert rev_count == "1"
+    commit_obj = subprocess.check_output(
+        ["git", "cat-file", "-p", na.DEFAULT_BRANCH], cwd=repo, text=True,
+    )
+    assert "\nparent " not in f"\n{commit_obj}"
+
+    # 清空本地 backend/_native，执行 pull_orphan 恢复并核对字节与哈希
+    shutil.rmtree(out_dir)
+    pulled = na.pull_orphan(repo, fetch=False)
+    assert pulled["files"] == [nav_name]
+    assert (out_dir / nav_name).read_bytes() == b"FAKE-DLL-V2" * 128
+    st = na.status_native(repo)
+    assert st["crates"]["nav"]["staged_matches_manifest"] is True
+    assert st["crates"]["nav"]["source_matches_manifest"] is True
+
+    # 模拟无 Rust 环境打包暂存：直接从 backend/_native 拷贝进 stage
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    stage_dir = tmp_path / "stage_native"
+    staged = na.ensure_packaged_native(repo, stage_dir)
+    assert nav_name in staged["copied"] and na.MANIFEST_NAME in staged["copied"]
+    assert (stage_dir / nav_name).read_bytes() == b"FAKE-DLL-V2" * 128

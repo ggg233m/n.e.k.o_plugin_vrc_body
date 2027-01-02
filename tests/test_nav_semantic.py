@@ -4453,10 +4453,11 @@ def test_frontiers_and_explore_ignore_unk_walked_strip_near_outer_free() -> None
 
 
 def test_geodesic_and_frontiers_fast_matches_heapq_and_edges() -> None:
-    """scipy 测地距离与 ROI 裁剪 frontiers 与纯 Python heapq 回退语义一致（含 mask[start]=False 与四边边界）。"""
+    """Rust 测地距离与边缘腐蚀 frontiers 与纯 Python heapq 参考语义一致（含 mask[start]=False 与四边边界）。"""
     import cv2
     from backend.nav_grid import FREE, OCC, UNK, GridMeta, NavGrid
-    from backend.nav_mapping import Frontier, _geodesic, _geodesic_heapq, frontiers
+    from backend.nav_mapping import Frontier, _geodesic, frontiers
+    from tests._nav_ref import geodesic_heapq
 
     rng = np.random.default_rng(42)
     mask = rng.random((35, 42)) > 0.28
@@ -4466,14 +4467,14 @@ def test_geodesic_and_frontiers_fast_matches_heapq_and_edges() -> None:
         m = mask.copy()
         m[start] = not force_false
         d_fast = _geodesic(m, start)
-        d_ref = _geodesic_heapq(m, start)
+        d_ref = geodesic_heapq(m, start)
         assert np.array_equal(np.isfinite(d_fast), np.isfinite(d_ref))
         fin = np.isfinite(d_ref)
         assert np.max(np.abs(d_fast[fin] - d_ref[fin])) == 0.0
 
     # 单格/空掩码
     empty = np.zeros((6, 6), dtype=bool)
-    assert np.array_equal(_geodesic(empty, (2, 3)), _geodesic_heapq(empty, (2, 3)))
+    assert np.array_equal(_geodesic(empty, (2, 3)), geodesic_heapq(empty, (2, 3)))
 
     # 贴近栅格四边的 frontier（验证紧致 ROI cv2.dilate 在图像边界与整图一致）
     g = np.full((30, 32), FREE, dtype=np.uint8)
@@ -4494,7 +4495,7 @@ def test_geodesic_and_frontiers_fast_matches_heapq_and_edges() -> None:
     cw = ng.meta.cell_world_m
     touch = cv2.dilate((g == UNK).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     n, lab = cv2.connectedComponents(((g == FREE) & touch).astype(np.uint8), connectivity=8)
-    geo = _geodesic_heapq(ng.center & (ng.labels == ng.labels[s]), s)
+    geo = geodesic_heapq(ng.center & (ng.labels == ng.labels[s]), s)
     k = max(1, int(math.ceil(0.6 / cw)))
     ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
     sizes = np.bincount(lab.ravel(), minlength=n)
@@ -4582,8 +4583,9 @@ def test_stereo_frame_fingerprint_and_osc_lag_default() -> None:
 
 
 def test_nav_grid_astar_scipy_matches_heapq_and_invalidates_on_mutation() -> None:
-    """大图 scipy Dijkstra 与 heapq A* 最优代价一致，且原地改 center 时自动失效缓存。"""
+    """大图 Rust 二维 Dijkstra 与 heapq A* 最优代价一致，且原地改 center 时即时反映。"""
     from backend.nav_grid import FREE, OCC, GridMeta, NavGrid
+    from tests._nav_ref import astar_heapq
 
     g = np.full((90, 90), FREE, dtype=np.uint8)
     g[25:65, 45] = OCC
@@ -4594,7 +4596,7 @@ def test_nav_grid_astar_scipy_matches_heapq_and_invalidates_on_mutation() -> Non
     s, t = (15, 15), (75, 75)
     assert ng._astar(s, s) == [s]
     p_sp = ng._astar(s, t)
-    p_hq = ng._astar_heapq(s, t, cost)
+    p_hq = astar_heapq(cost, s, t)
     assert p_sp is not None and p_hq is not None
 
     def _pc(path: list[tuple[int, int]]) -> float:
@@ -4605,11 +4607,12 @@ def test_nav_grid_astar_scipy_matches_heapq_and_invalidates_on_mutation() -> Non
     # cost[s] == inf 时仍应与 heapq 一致向外展开
     cost_inf = cost.copy()
     cost_inf[s] = np.inf
-    p_sp_inf = ng._astar_scipy(s, t, cost_inf)
-    p_hq_inf = ng._astar_heapq(s, t, cost_inf)
+    p_sp_inf = ng._astar(s, t, cost_inf)
+    p_hq_inf = astar_heapq(cost_inf, s, t)
     assert p_sp_inf is not None and p_hq_inf is not None
+    assert abs(_pc(p_sp_inf) - _pc(p_hq_inf)) < 1e-9
 
-    # 原地堵死整条中线：缓存 CRC 必须失效并返回 None
+    # 原地堵死整条中线：即时返回 None
     ng.center[:, 45] = False
     assert ng._astar(s, t) is None
 
@@ -5442,26 +5445,22 @@ def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) ->
     ng2.build(0.20)
     s_rc = (45, 30)
     s_xy = ng2.to_world(s_rc)
-    with mock.patch.object(ng_mod, "build_grid_csr_topology", wraps=ng_mod.build_grid_csr_topology) as spy_topo:
-        fs = frontiers(ng2, s_xy, limit=100)
-        assert spy_topo.call_count == 1
-        assert ng2._topo_cache is not None
-        assert len(fs) > 0
-        c_plan = ng2.plan(s_xy, fs[-1].goal_xy_m)
-        assert c_plan.accepted
-        # plan() 复用 frontiers() 已缓存的同连通分量 CSR 拓扑，不重复构建
-        assert spy_topo.call_count == 1
-        # 与全图 _astar_scipy(_center_cost=False) 代价逐位一致
-        t_rc = ng2.to_cell(fs[-1].goal_xy_m)
-        cost_2d = ng2._cost()
-        p_comp = ng2._astar_scipy(s_rc, t_rc, cost_2d, _center_cost=True)
-        p_full = ng2._astar_scipy(s_rc, t_rc, cost_2d, _center_cost=False)
-        assert p_comp is not None and p_full is not None
-        def _pcost(path: list[tuple[int, int]]) -> float:
-            return sum(math.hypot(b[0] - a[0], b[1] - a[1]) * float(cost_2d[b]) for a, b in zip(path, path[1:]))
-        assert math.isclose(_pcost(p_comp), _pcost(p_full), rel_tol=0.0, abs_tol=1e-9)
-    ng2._invalidate_cache()
-    assert ng2._topo_cache is None and ng2._comp_graph_cache is None
+    from tests._nav_ref import astar_heapq, geodesic_heapq
+    fs = frontiers(ng2, s_xy, limit=100)
+    assert len(fs) > 0
+    c_plan = ng2.plan(s_xy, fs[-1].goal_xy_m)
+    assert c_plan.accepted
+    t_rc = ng2.to_cell(fs[-1].goal_xy_m)
+    cost_2d = ng2._cost()
+    p_rust = ng2._astar(s_rc, t_rc, cost_2d)
+    p_ref = astar_heapq(cost_2d, s_rc, t_rc)
+    assert p_rust is not None and p_ref is not None
+    def _pcost(path: list[tuple[int, int]]) -> float:
+        return sum(math.hypot(b[0] - a[0], b[1] - a[1]) * float(cost_2d[b]) for a, b in zip(path, path[1:]))
+    assert math.isclose(_pcost(p_rust), _pcost(p_ref), rel_tol=0.0, abs_tol=1e-9)
+    # 同时验证最远前沿路径长度与纯 Python 测地参考一致
+    geo_ref = geodesic_heapq(ng2.center & (ng2.labels == ng2.labels[s_rc]), s_rc)
+    assert math.isclose(fs[-1].path_dist_m, float(geo_ref[t_rc]) * ng2.meta.cell_world_m, rel_tol=0.0, abs_tol=1e-5)
 
     # 3) OnlineNavigator A2 静置 trail 去重（录制仍保留，mapper.add_trail 跳过 < 2 cm）+ A3/A4 节流与免 sd_h
     import threading, time

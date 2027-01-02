@@ -37,6 +37,10 @@ def main() -> None:
         module = importlib.import_module(name)
         assert Path(module.__file__).resolve().is_relative_to(root / "vendor"), name
     import numpy as np
+    nav_native = importlib.import_module("backend.nav_native")
+    assert nav_native.STATUS == "ready", f"vrc_nav 原生内核未就绪: {nav_native.STATUS}"
+    assert nav_native.LIB_PATH is not None and nav_native.LIB_PATH.resolve().is_relative_to(root / "backend" / "_native")
+    assert np.isfinite(nav_native.grid_geodesic(np.ones((3, 3), dtype=np.uint8), (0, 0))[2, 2])
     detector_class = importlib.import_module("backend.local_perception").OpenVinoLocalDetector
     detector = detector_class(
         model_path=str(root / "models/person_detect_v1.3_s/person_detect_v1.3_s_model.onnx"),

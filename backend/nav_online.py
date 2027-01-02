@@ -4133,20 +4133,12 @@ class OnlineNavigator:
                 math.inf if not math.isfinite(max_corr_m)
                 else (progress.loop_sync_accum_m + max_corr_m)
             )
-            now_lp = self._clock()
-            if progress.sync_due(now_lp, c):
-                _ls_t0 = time.perf_counter()
-                _ls_c0 = _cpu_clock_now()
-                self._apply_loop_poses(c.world_scale, {"keyframe": k, "loops": found})
-                progress.loop_sync_ms += max(0.0, (time.perf_counter() - _ls_t0) * 1000.0)
-                _ls_cpu = _cpu_elapsed_ms(_ls_c0)
-                if _ls_cpu is not None:
-                    progress.loop_sync_cpu_ms += _ls_cpu
-                progress.mark_synced(now_lp)
-            else:
-                self._last_loop = {"keyframe": k, "loops": found,
-                                   "map_shift_m": round(max_corr_m, 3),
-                                   "deferred": True}
+            # 批内多帧连续触发回环时，统一留到批末（compute 之前）做一次 _apply_loop_poses，
+            # 避免在 rasterize 尚未执行前重复刷新全量 1000+ 帧位姿。
+            progress.latest_loop_info = {"keyframe": k, "loops": found}
+            self._last_loop = {"keyframe": k, "loops": found,
+                               "map_shift_m": round(max_corr_m, 3),
+                               "deferred": True}
         _tkf_sem0 = time.perf_counter()
         _tkf_sem_c0 = _cpu_clock_now()
         self._map_semantic_keyframe(frame, refresh, gen, stop_ev)
@@ -4346,7 +4338,7 @@ class OnlineNavigator:
                     if progress.sync_due(now_ls, c):
                         _ls_t0 = time.perf_counter()
                         _ls_c0 = _cpu_clock_now()
-                        self._apply_loop_poses(c.world_scale)
+                        self._apply_loop_poses(c.world_scale, progress.latest_loop_info)
                         progress.loop_sync_ms += max(0.0, (time.perf_counter() - _ls_t0) * 1000.0)
                         _ls_cpu = _cpu_elapsed_ms(_ls_c0)
                         if _ls_cpu is not None:

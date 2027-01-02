@@ -168,14 +168,25 @@ def extract_features(left_gray: np.ndarray, disp: np.ndarray, *, fx: float, cx: 
     return KeyframeFeatures(uv, des, P.astype(np.float32), des[ok], K, (w, h), baseline_f / 2.0)
 
 
-def _match_mutual(query: np.ndarray, train: np.ndarray, ratio: float) -> np.ndarray:
+def _match_mutual(query: np.ndarray, train: np.ndarray, ratio: float, *,
+                  min_matches: int = 0) -> np.ndarray:
     if len(query) < 2 or len(train) < 2:
         return np.zeros((0, 2), int)
     bf = cv2.BFMatcher(cv2.NORM_HAMMING)
     fwd = {m[0].queryIdx: m[0].trainIdx for m in bf.knnMatch(query, train, k=2)
            if len(m) == 2 and m[0].distance < ratio * m[1].distance}
-    rev = {m[0].queryIdx: m[0].trainIdx for m in bf.knnMatch(train, query, k=2)
-           if len(m) == 2 and m[0].distance < ratio * m[1].distance}
+    # 前向通过比率测试的对数都达不到门槛时，双向互匹配必不可能通过，直接跳过反向暴力匹配。
+    if not fwd or (min_matches > 0 and len(fwd) < min_matches):
+        return np.zeros((0, 2), int)
+    # 反向匹配各 train 描述子彼此独立，只需对前向命中过的 train 子集查 query（与全量逐位等价）。
+    uniq_t = sorted(set(fwd.values()))
+    if len(uniq_t) == len(train):
+        rev = {m[0].queryIdx: m[0].trainIdx for m in bf.knnMatch(train, query, k=2)
+               if len(m) == 2 and m[0].distance < ratio * m[1].distance}
+    else:
+        sub_train = np.ascontiguousarray(train[uniq_t])
+        rev = {uniq_t[m[0].queryIdx]: m[0].trainIdx for m in bf.knnMatch(sub_train, query, k=2)
+               if len(m) == 2 and m[0].distance < ratio * m[1].distance}
     pairs = [(q, t) for q, t in fwd.items() if rev.get(t) == q]
     return np.array(pairs, int).reshape(-1, 2)
 
@@ -183,7 +194,7 @@ def _match_mutual(query: np.ndarray, train: np.ndarray, ratio: float) -> np.ndar
 def relative_pose(map_kf: KeyframeFeatures, query: KeyframeFeatures, cfg: LoopConfig
                   ) -> tuple[dict[str, Any] | None, str]:
     """``query`` 头部在 ``map_kf`` 头部 base 系下的位姿 (R_ab, t_ab)，或 (None, 拒绝原因)。"""
-    pairs = _match_mutual(query.des, map_kf.des3d, cfg.ratio)
+    pairs = _match_mutual(query.des, map_kf.des3d, cfg.ratio, min_matches=cfg.min_inliers)
     if len(pairs) < cfg.min_inliers:
         return None, "few_matches"
     obj = map_kf.xyz[pairs[:, 1]].astype(np.float64)
@@ -777,7 +788,25 @@ class LoopCloser:
             if math.isfinite(delta_d) and 0.0 <= delta_d < cd_m:
                 in_cooldown = True
         max_acc = int(self.cfg.max_accept_per_kf)
-        for a in (() if in_cooldown else self._candidates(k)):
+        # 同一关键帧的 BoW 量化只做一次，通过实例暂存给 _bow_candidates 与 add_words 复用
+        # （保持 _candidates(b) 单参签名不变，兼容外部覆盖/单测打桩）。
+        bow_words: np.ndarray | None = None
+        can_add_bow = (
+            self._bow_ready and node.feat is not None
+            and len(node.feat.des) > 0 and len(node.feat.des3d) >= self.cfg.min_inliers
+        )
+        if self._bow_ready and node.feat is not None and len(node.feat.des) > 0 and (not in_cooldown or can_add_bow):
+            try:
+                bow_words = self._bow.v.transform(node.feat.des)
+            except Exception:                               # pragma: no cover
+                self._bow_ready = False
+                self._bow_reason = "query_error" if not in_cooldown else "add_error"
+        self._pending_bow_words = (k, bow_words) if bow_words is not None else None
+        try:
+            cands = () if in_cooldown else self._candidates(k)
+        finally:
+            self._pending_bow_words = None
+        for a in cands:
             loop, why = self._verify(a, k)
             if loop is None:
                 self.rejects[why] = self.rejects.get(why, 0) + 1
@@ -796,7 +825,10 @@ class LoopCloser:
         if (self._bow_ready and node.feat is not None
                 and len(node.feat.des) and len(node.feat.des3d) >= self.cfg.min_inliers):
             try:
-                self._bow.add(k, node.feat.des)
+                if bow_words is not None:
+                    self._bow.add_words(k, bow_words)
+                else:
+                    self._bow.add(k, node.feat.des)
                 self._bow_docs = len(self._bow)
             except Exception:                               # pragma: no cover
                 self._bow_ready = False
@@ -914,7 +946,12 @@ class LoopCloser:
         if nb.feat is None or not len(nb.feat.des):
             return []
         try:
-            ranked = self._bow.query(nb.feat.des, top_n=int(max(1, c.bow_shortlist)))
+            top_n = int(max(1, c.bow_shortlist))
+            pending = getattr(self, "_pending_bow_words", None)
+            if pending is not None and pending[0] == b:
+                ranked = self._bow.query_words(pending[1], top_n=top_n)
+            else:
+                ranked = self._bow.query(nb.feat.des, top_n=top_n)
         except Exception:                                   # pragma: no cover
             self._bow_ready = False
             self._bow_reason = "query_error"

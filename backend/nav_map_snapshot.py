@@ -71,10 +71,11 @@ def needs_height_refresh(
         cur_shape is not None and prev_bg is not None
         and getattr(prev_bg, "ndim", 0) == 3 and prev_bg.shape[1:] != cur_shape
     )
+    active_view = (now_snap - view_at) <= 10.0
     return (
         layers is None
-        or loop_updated
-        or (shape_changed and (now_snap - view_at) <= 10.0)
+        or (loop_updated and (active_view or (now_snap - snap_at) >= 1.5))
+        or (shape_changed and active_view)
         or (not backlogged and (now_snap - snap_at) >= 1.5)
     )
 
@@ -84,7 +85,8 @@ def annotation_data(
 ) -> tuple[tuple[np.ndarray, ...], dict[int, tuple[float, float, float]], frozenset[int]]:
     """排除离群和不可用位姿，将关键帧平移换算为世界米。"""
     try:
-        return tuple(mapper.walked()), mapper.keyframe_poses_world(), frozenset(thumb_kfs)
+        walked_fn = getattr(mapper, "walked_readonly", mapper.walked)
+        return tuple(walked_fn()), mapper.keyframe_poses_world(), frozenset(thumb_kfs)
     except Exception:  # noqa: BLE001 - 标注快照失败不阻断主图发布
         return (), {}, frozenset()
 
@@ -190,7 +192,8 @@ def build_coverage(
     cw = c.cov_coarse_m * s           # 粗格世界米
     ox, oy = m.origin_xy_m[0], m.origin_xy_m[1]
     cov_polys: list[np.ndarray] = []
-    for poly in mapper.walked():
+    walked_fn = getattr(mapper, "walked_readonly", mapper.walked)
+    for poly in walked_fn():
         p = np.asarray(poly, float)
         if p.ndim != 2 or len(p) < 2 or p.shape[1] < 2:
             continue

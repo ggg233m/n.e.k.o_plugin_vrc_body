@@ -548,19 +548,31 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 `GET /worldmodel/navmesh` 返回状态（含 `vrchat_log` 字段），`?grid=1` 附带栅格。全部沿用后端 token 鉴权。
 地图坐标是自建地图系（追踪米），不是 VRChat 世界坐标。
 
-#### 可选 Rust 导航加速
+#### Rust 原生导航内核（必选）与二进制产物分发
 
-在仓库根目录构建后，下次启动 Body 后端会自动加载。这个模块独立于 ARDY 和外部推理服务。
+导航热路径（二维网格测地距离、目标早停加权 Dijkstra、前沿边缘邻域腐蚀、射线体素化/散射/看穿否决、
+累加器稀疏散射与 BoW 硬件 popcount 量化）统一由 `native/nav`（`vrc_nav.dll`）在释放 Python GIL
+下执行，生产代码不再维护第二份 Python 热路径实现。`backend/nav_native.py` 会在
+`backend/_native/`（发行包内置 / 预编译同步目录，已被 `.gitignore` 忽略，不进入主分支历史）与
+`native/nav/target/release/` 之间自动加载较新的库文件；缺失或 ABI 不兼容时调用即抛出明确指引异常。
+
+产物构建、校验与无历史膨胀分发统一由 `tools/native_artifacts.py` 管理：
 
 ```powershell
-cargo build --locked --release --manifest-path native/nav/Cargo.toml
-.\.venv\Scripts\python.exe -c "from backend.nav_native import STATUS; print(STATUS)"
-.\.venv\Scripts\python.exe -m pytest -q tests/test_nav_native.py
+# 有 Rust 工具链的机器：本地编译并写入 backend/_native/（同时打包可选 vrc_ardy.dll）
+.\.venv\Scripts\python.exe tools/native_artifacts.py build
+# 检查本地产物、manifest 与源码哈希是否一致
+.\.venv\Scripts\python.exe tools/native_artifacts.py status
+# 刷新单提交孤儿分支 native-bin（0 父提交，动态覆写不累计二进制历史）并可选推送
+.\.venv\Scripts\python.exe tools/native_artifacts.py publish --push
+# 无 Rust 的开发机：从 native-bin 拉取并校验 SHA-256 到 backend/_native/
+.\.venv\Scripts\python.exe tools/native_artifacts.py pull
 ```
 
-在 `GET /worldmodel/navmesh` 查看 `rust_dijkstra`。值为 `ready` 表示库已加载。探索前沿使用几何距离，路径规划使用原来的有向加权图，两者在 Rust 搜索期间释放 Python GIL。小图原有的堆搜索保持不变。加载失败或缓冲区不兼容时仍可走原有路径。
-
-Windows 发布库为 `native/nav/target/release/vrc_nav.dll`，构建产物不入库。启动前设置 `$env:VRC_NAV_RUST="0"` 可关闭该模块，移除环境变量后恢复自动检测。更新已被加载的 DLL 前需先退出使用它的 Body 进程。
+`packaging/build_neko.py` 打包 `.neko-plugin` 时会自动把 `backend/_native/` 下的编译产物与
+`manifest.json` 打进包内，`packaging/verify_runtime.py` 会验收 `nav_native.STATUS == "ready"`
+且原生内核可执行。在 `GET /worldmodel/navmesh` 中 `rust_dijkstra` 为 `ready` 表示库已就绪。
+`tools/native_artifacts.py` 在 Windows 下替换已被运行中进程锁定的 DLL 时会自动改名让位。
 
 #### Agent 工具面与新增接口
 
