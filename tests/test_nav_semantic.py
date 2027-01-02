@@ -5519,11 +5519,17 @@ def test_perf_batch_a_b_parity_and_throttles(monkeypatch: pytest.MonkeyPatch) ->
             time.sleep(0.02)
             assert spy_hl.call_count == 1
             assert cov_calls[0] == 1
-            # 第 3 轮跨过 2.0s 节流窗 -> 两者均刷新
+            # 第 3 轮跨过 2.0s 节流窗但无人查看高度层 -> 覆盖率刷新，高度层保持跳过（0 开销）
             now[0] = 13.0
             nav._pending.append(("kick", None))
             nav._map_event.set()
             _wait_until(lambda: nav._map_updates >= 3 and cov_calls[0] >= 2)
+            assert spy_hl.call_count == 1
+            # 第 4 轮打开 surface 高度视图并触发更新 -> 高度层按需刷新且仍仅算 mean_only
+            assert nav.grid_view("surface") is not None
+            nav._pending.append(("kick", None))
+            nav._map_event.set()
+            _wait_until(lambda: nav._map_updates >= 4 and spy_hl.call_count >= 2)
             assert spy_hl.call_count == 2
         finally:
             nav._stop.set()

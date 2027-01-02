@@ -62,20 +62,26 @@ class MapObservation:
 def needs_height_refresh(
     res: dict[str, Any], layers: dict[str, Any] | None, *, now_snap: float,
     view_at: float, snap_at: float, loop_updated: bool, backlogged: bool,
+    refresh_requested: bool = False,
 ) -> bool:
-    """回环或近期查看的栅格尺寸变化时优先刷新，积压时暂缓普通刷新。"""
+    """仅在首次建图或近期有活跃高度图层查看（<=10 s）时刷新旁路高度快照，无人查看时零开销跳过。"""
+    if layers is None:
+        return True
+    active_view = (now_snap - view_at) <= 10.0
+    if not active_view:
+        return False
+    if refresh_requested:
+        return True
     ng_cur = res.get("ng") if isinstance(res, dict) else None
     cur_shape = None if ng_cur is None else getattr(getattr(ng_cur, "grid", None), "shape", None)
-    prev_bg = None if layers is None else layers.get("bands")
+    prev_bg = layers.get("bands")
     shape_changed = bool(
         cur_shape is not None and prev_bg is not None
         and getattr(prev_bg, "ndim", 0) == 3 and prev_bg.shape[1:] != cur_shape
     )
-    active_view = (now_snap - view_at) <= 10.0
     return (
-        layers is None
-        or (loop_updated and (active_view or (now_snap - snap_at) >= 1.5))
-        or (shape_changed and active_view)
+        loop_updated
+        or shape_changed
         or (not backlogged and (now_snap - snap_at) >= 1.5)
     )
 

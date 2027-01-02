@@ -899,10 +899,12 @@ class OnlineNavigator:
         self._cov_at = -math.inf
         self._cov_hist: deque = deque(maxlen=c.cov_hist_len)
         self._cov_png = nav_map_snapshot.CoveragePngCache()
-        # 高度分带/表面层快照（mapping 线程在 _nav_lock 内随 session.apply 原子发布，HTTP 线程只读引用）。
+        # 高度分带/表面层快照（mapping 线程在 session.apply 发布主图后按需构建，HTTP 线程只读引用）。
         self._band_snap: dict[str, Any] | None = None
         self._layer_snap: dict[str, Any] | None = None
         self._layer_snap_at = -math.inf
+        self._layer_snap_seq = -1
+        self._layer_refresh_pending = False
         # 栅格视图版本缓存（按图层分槽；_reset 时清空）。
         self._grid_view_cache: dict[str, dict[str, Any]] = {}
         self._layer_view_at = -math.inf
@@ -4404,22 +4406,11 @@ class OnlineNavigator:
                         if self._is_stale(gen, stop_ev):
                             return
                         now_snap = self._clock()
-                        need_layers = nav_map_snapshot.needs_height_refresh(
+                        need_layers = bool(getattr(self.mapper.cfg, "hi_bands", False)) and nav_map_snapshot.needs_height_refresh(
                             res, self._layer_snap, now_snap=now_snap, view_at=self._layer_view_at,
                             snap_at=self._layer_snap_at, loop_updated=progress.loop_updated, backlogged=backlogged,
+                            refresh_requested=self._layer_refresh_pending,
                         )
-                        update_layers = False
-                        band_snap = self._band_snap
-                        layer_snap = self._layer_snap
-                        if need_layers:
-                            try:
-                                band_snap, layer_snap = self._snapshot_height_layers()
-                                self._layer_snap_at = now_snap
-                                update_layers = True
-                            except Exception as exc:  # noqa: BLE001 - 旁路显示快照不得阻断主图发布
-                                self._fail_if_current("height_layers", exc, gen, stop_ev)
-                                band_snap, layer_snap = None, None
-                                update_layers = True
                         walked_snap, kf_poses_snap, thumb_kfs_snap = nav_map_snapshot.annotation_data(
                             self.mapper, self._thumb_kfs,
                         )
@@ -4437,9 +4428,6 @@ class OnlineNavigator:
                                 self._map_published_kf = progress.pending_obs.kf
                                 self._map_publish_latency_s = max(0.0, self._clock() - progress.pending_obs.at_s)
                                 progress.pending_obs = None
-                            if update_layers:
-                                self._band_snap = band_snap
-                                self._layer_snap = layer_snap
                             self._walked_snap = walked_snap
                             self._kf_poses_snap = kf_poses_snap
                             self._thumb_kfs_snap = thumb_kfs_snap
@@ -4550,6 +4538,25 @@ class OnlineNavigator:
                         progress.loop_sync_ms = 0.0
                         progress.loop_sync_cpu_ms = 0.0
                         progress.dirty = False
+                        # 旁路高度层快照移到主图 apply 与 map_ms 之后按需执行，彻底移出导航发布关键路径。
+                        if need_layers and not self._is_stale(gen, stop_ev):
+                            t_hl0 = time.perf_counter()
+                            try:
+                                band_snap, layer_snap = self._snapshot_height_layers()
+                            except Exception as exc:  # noqa: BLE001 - 旁路显示快照不得阻断主图发布
+                                self._fail_if_current("height_layers", exc, gen, stop_ev)
+                                band_snap, layer_snap = None, None
+                            seg["height_layers_ms"] = (time.perf_counter() - t_hl0) * 1000.0
+                            if self._is_stale(gen, stop_ev):
+                                return
+                            with self._nav_lock:
+                                if self._is_stale(gen, stop_ev):
+                                    return
+                                self._band_snap = band_snap
+                                self._layer_snap = layer_snap
+                                self._layer_snap_at = now_snap
+                                self._layer_snap_seq = self._map_updates + 1
+                                self._layer_refresh_pending = False
                         self._map_updates += 1
                         # 2026-10-29 修：判据原来是「因 map_max_kf_per_batch 上限被截断的 kf 数」，
                         # 而 20261029_060258 实测每批平均只有 3.23 帧 < 上限 4 ⇒ **永不触发**，
@@ -8705,16 +8712,30 @@ class OnlineNavigator:
         配色范围是**固定**的（不从数据取分位），这样两帧之间颜色可直接比较；
         每层都随 ``ramp`` 返回自己的取值范围，UI 照着画色条。
         """
+        kick_layers = False
         with self._nav_lock:
             ng = self.session.ng
             if ng is None:
                 return None
             if layer in ("surface", "bands"):
-                self._layer_view_at = self._clock()
+                now_view = self._clock()
+                was_inactive = (now_view - self._layer_view_at) > 10.0
+                self._layer_view_at = now_view
+                if (
+                    (was_inactive or (now_view - self._layer_snap_at) >= 1.5)
+                    and getattr(self, "_layer_snap_seq", -1) < self._map_updates
+                    and not getattr(self, "_layer_refresh_pending", False)
+                    and getattr(getattr(self, "mapper", None), "cfg", None) is not None
+                    and getattr(self.mapper.cfg, "hi_bands", False)
+                ):
+                    self._layer_refresh_pending = True
+                    kick_layers = True
             img, ramp = render_grid_layer(ng, layer, prior=self._prior, layer_snap=self._layer_snap)
             contract = self.session.contract
             goal = self.session.goal_xy()
             walked_snap = self._walked_snap if annotate else ()
+        if kick_layers and self.running:
+            self._request_map_update()
         est = self._est()
         annotations = None
         if annotate:
@@ -8751,13 +8772,25 @@ class OnlineNavigator:
         """
         uses_layer = layer in ("surface", "bands")
         uses_prior = layer == "prior"
+        kick_layers = False
         with self._nav_lock:
             ng = self.session.ng
             if ng is None:
                 self._grid_view_cache = {}
                 return None, None, False
             if uses_layer:
-                self._layer_view_at = self._clock()
+                now_view = self._clock()
+                was_inactive = (now_view - self._layer_view_at) > 10.0
+                self._layer_view_at = now_view
+                if (
+                    (was_inactive or (now_view - self._layer_snap_at) >= 1.5)
+                    and getattr(self, "_layer_snap_seq", -1) < self._map_updates
+                    and not getattr(self, "_layer_refresh_pending", False)
+                    and getattr(getattr(self, "mapper", None), "cfg", None) is not None
+                    and getattr(self.mapper.cfg, "hi_bands", False)
+                ):
+                    self._layer_refresh_pending = True
+                    kick_layers = True
             est = self._est()
             contract = self.session.contract
             goal = self.session.goal_xy()
@@ -8828,11 +8861,15 @@ class OnlineNavigator:
                     or (cached.get("ovl") is ovl and cached.get("applied_mask") is applied_mask)
                 )
             ):
+                if kick_layers and self.running:
+                    self._request_map_update()
                 return None, token, True
             img, ramp = render_grid_layer(
                 ng, layer, prior=self._prior, layer_snap=layer_snap,
                 prior_view=overlay_view if uses_prior else None,
             )
+        if kick_layers and self.running:
+            self._request_map_update()
         view = encode_grid_view(
             img, ng, layer, ramp, est, contract=contract, goal=goal, walked_snap=(),
             annotations=None, semantic=self._semantic,

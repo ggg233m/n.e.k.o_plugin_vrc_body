@@ -27,11 +27,11 @@ _REQUIRED_SPECS: tuple[tuple[str, list[object]], ...] = (
         ct.c_size_t, ct.c_size_t, ct.c_size_t, ct.c_size_t,
         ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.POINTER(ct.c_size_t),
     ]),
-    ("nav_frontier_erode_v1", [
-        ct.c_void_p, ct.c_size_t, ct.c_size_t,
+    ("nav_frontier_erode_v2", [
+        ct.c_void_p, ct.c_void_p, ct.c_uint8, ct.c_size_t, ct.c_size_t,
         ct.c_void_p, ct.c_void_p, ct.c_size_t,
         ct.c_void_p, ct.c_void_p, ct.c_size_t,
-        ct.c_float, ct.c_void_p,
+        ct.c_float, ct.c_void_p, ct.c_void_p, ct.c_void_p,
     ]),
     ("nav_ray_veto_v1", [
         ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
@@ -58,6 +58,11 @@ _REQUIRED_SPECS: tuple[tuple[str, list[object]], ...] = (
         ct.c_void_p, ct.c_size_t,
         ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_size_t,
         ct.c_void_p,
+    ]),
+    ("nav_match_mutual_v1", [
+        ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_size_t,
+        ct.c_double, ct.c_size_t, ct.c_void_p, ct.c_void_p, ct.c_size_t,
+        ct.POINTER(ct.c_size_t),
     ]),
 )
 
@@ -189,32 +194,48 @@ def grid_dijkstra_target(
 
 
 def frontier_erode(
-    geo_f: np.ndarray,
+    geo: np.ndarray,
     er: np.ndarray,
     ec: np.ndarray,
     kr: np.ndarray,
     kc: np.ndarray,
     big: float,
-) -> np.ndarray:
-    """仅在前沿边缘格上求椭圆邻域测地距离最小值。"""
+    *,
+    grid: np.ndarray | None = None,
+    free_val: int = 1,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """在前沿边缘格上求椭圆邻域测地距离最小值与字典序最小 argmin 坐标（可选按 grid==free_val 过滤）。"""
     lib = require_lib()
-    if geo_f.ndim != 2:
-        raise ValueError(f"geo_f 必须为二维数组，收到 shape={geo_f.shape}")
-    h, w = geo_f.shape
-    g = np.ascontiguousarray(geo_f, dtype=np.float32)
+    if geo.ndim != 2:
+        raise ValueError(f"geo 必须为二维数组，收到 shape={geo.shape}")
+    h, w = geo.shape
     er_i = np.ascontiguousarray(er, dtype=np.int32)
     ec_i = np.ascontiguousarray(ec, dtype=np.int32)
+    n_edges = len(er_i)
+    if n_edges == 0:
+        return np.empty(0, np.float32), np.empty(0, np.int32), np.empty(0, np.int32)
+    g = np.ascontiguousarray(geo, dtype=np.float32)
+    grid_c: np.ndarray | None = None
+    if grid is not None:
+        if grid.shape != (h, w):
+            raise ValueError(f"grid 形状 {grid.shape} 与 geo {(h, w)} 不一致")
+        grid_c = np.ascontiguousarray(grid, dtype=np.uint8)
     kr_i = np.ascontiguousarray(kr, dtype=np.int32)
     kc_i = np.ascontiguousarray(kc, dtype=np.int32)
-    out = np.empty(len(er_i), np.float32)
-    if not lib.nav_frontier_erode_v1(
-        g.ctypes.data, h, w,
-        er_i.ctypes.data, ec_i.ctypes.data, len(er_i),
+    out_min = np.empty(n_edges, np.float32)
+    out_r = np.empty(n_edges, np.int32)
+    out_c = np.empty(n_edges, np.int32)
+    if not lib.nav_frontier_erode_v2(
+        g.ctypes.data,
+        grid_c.ctypes.data if grid_c is not None else None,
+        int(free_val) & 0xFF,
+        h, w,
+        er_i.ctypes.data, ec_i.ctypes.data, n_edges,
         kr_i.ctypes.data, kc_i.ctypes.data, len(kr_i),
-        float(big), out.ctypes.data,
+        float(big), out_min.ctypes.data, out_r.ctypes.data, out_c.ctypes.data,
     ):
-        raise RuntimeError("nav_frontier_erode_v1 执行失败")
-    return out
+        raise RuntimeError("nav_frontier_erode_v2 执行失败")
+    return out_min, out_r, out_c
 
 
 def ray_veto(
@@ -405,3 +426,39 @@ def bow_transform(
     ):
         raise RuntimeError("nav_bow_transform_v1 执行失败")
     return out
+
+
+def match_mutual(
+    query: np.ndarray,
+    train: np.ndarray,
+    ratio: float,
+    *,
+    min_matches: int = 0,
+) -> np.ndarray:
+    """双向二进制描述子汉明距离比率互匹配（前向早退 + 子集反向，释放 GIL）。"""
+    lib = require_lib()
+    if query.ndim != 2 or train.ndim != 2 or query.shape[1] != train.shape[1]:
+        raise ValueError(f"描述子形状不匹配: query={query.shape}, train={train.shape}")
+    nq, des_bytes = int(query.shape[0]), int(query.shape[1])
+    nt = int(train.shape[0])
+    if nq < 2 or nt < 2 or des_bytes <= 0:
+        return np.zeros((0, 2), dtype=int)
+    q_c = np.ascontiguousarray(query, dtype=np.uint8)
+    t_c = np.ascontiguousarray(train, dtype=np.uint8)
+    cap = min(nq, nt)
+    out_q = np.empty(cap, dtype=np.int32)
+    out_t = np.empty(cap, dtype=np.int32)
+    out_len = ct.c_size_t(0)
+    if not lib.nav_match_mutual_v1(
+        q_c.ctypes.data, nq, t_c.ctypes.data, nt, des_bytes,
+        float(ratio), max(0, int(min_matches)),
+        out_q.ctypes.data, out_t.ctypes.data, cap, ct.byref(out_len),
+    ):
+        raise RuntimeError("nav_match_mutual_v1 执行失败")
+    cnt = int(out_len.value)
+    if cnt == 0:
+        return np.zeros((0, 2), dtype=int)
+    pairs = np.empty((cnt, 2), dtype=int)
+    pairs[:, 0] = out_q[:cnt]
+    pairs[:, 1] = out_t[:cnt]
+    return pairs

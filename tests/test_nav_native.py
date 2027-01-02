@@ -224,16 +224,35 @@ def test_rust_grid_geodesic_target_dijkstra_and_erode_match_ref():
     assert ref_path is not None and got_path is not None
     assert math.isclose(_path_cost(got_path, cost), _path_cost(ref_path, cost), rel_tol=0.0, abs_tol=1e-9)
 
-    # 直接验证 frontier_erode 与 cv2.erode 逐位一致
-    geo_f = rng.uniform(0.0, 50.0, size=(60, 70)).astype(np.float32)
+    # 直接验证 frontier_erode_v2（含 argmin 坐标与可选 grid==FREE 过滤）与 cv2.erode 逐位一致
+    geo_raw = rng.uniform(0.0, 50.0, size=(60, 70)).astype(np.float32)
+    geo_raw[rng.random((60, 70)) < 0.15] = np.inf
+    grid_mask = (rng.random((60, 70)) > 0.25).astype(np.uint8)
     ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
     big = float(np.finfo(np.float32).max)
+    geo_f = np.where(np.isfinite(geo_raw) & (grid_mask == FREE), geo_raw, np.float32(big))
     ref_er = cv2.erode(geo_f, ker, borderType=cv2.BORDER_CONSTANT, borderValue=big)
     er = rng.integers(0, 60, size=300, dtype=np.int32)
     ec = rng.integers(0, 70, size=300, dtype=np.int32)
     kr, kc = np.nonzero(ker > 0)
-    got_er = nav_native.frontier_erode(geo_f, er, ec, (kr - 8).astype(np.int32), (kc - 8).astype(np.int32), big)
+    kr_off = (kr - 8).astype(np.int32)
+    kc_off = (kc - 8).astype(np.int32)
+    got_er, got_r, got_c = nav_native.frontier_erode(geo_raw, er, ec, kr_off, kc_off, big, grid=grid_mask, free_val=FREE)
     np.testing.assert_array_equal(got_er, ref_er[er, ec])
+    for i in range(len(er)):
+        if got_er[i] < big:
+            assert 0 <= got_r[i] < 60 and 0 <= got_c[i] < 70
+            assert grid_mask[got_r[i], got_c[i]] == FREE
+            assert geo_raw[got_r[i], got_c[i]] == got_er[i]
+            # 校验字典序最小 argmin 与窗口扫描完全一致
+            r_lo, r_hi = max(0, int(er[i]) - 8), min(60, int(er[i]) + 9)
+            c_lo, c_hi = max(0, int(ec[i]) - 8), min(70, int(ec[i]) + 9)
+            km = (ker > 0)[r_lo - (int(er[i]) - 8):r_hi - (int(er[i]) - 8),
+                           c_lo - (int(ec[i]) - 8):c_hi - (int(ec[i]) - 8)]
+            pr, pc = np.nonzero(km & (geo_f[r_lo:r_hi, c_lo:c_hi] == got_er[i]))
+            assert (int(got_r[i]), int(got_c[i])) == (int(pr[0]) + r_lo, int(pc[0]) + c_lo)
+        else:
+            assert got_r[i] == -1 and got_c[i] == -1
 
 
 @requires_rust
@@ -352,13 +371,14 @@ def test_rust_ray_voxels_veto_scatter_and_bow_match_ref():
     vocab = BowVocabulary(branching=8, depth=2, seed=0).train(des, iters=2)
     np.testing.assert_array_equal(vocab.transform(des), bow_transform_py(vocab, des))
 
-    # 4. _match_mutual 子集反向匹配与早退逐位一致
+    # 4. _match_mutual（Rust nav_match_mutual_v1）与 OpenCV BFMatcher 双向匹配逐位一致（含重复平局与早退）
     q_des = rng.integers(0, 256, size=(120, 32), dtype=np.uint8)
-    t_des = np.vstack([q_des[:40], rng.integers(0, 256, size=(80, 32), dtype=np.uint8)])
+    t_des = np.vstack([q_des[:40], q_des[:2], rng.integers(0, 256, size=(80, 32), dtype=np.uint8)])
     pairs_all = nav_loop._match_mutual(q_des, t_des, 0.8)
     assert len(pairs_all) >= 35
     pairs_early = nav_loop._match_mutual(q_des, t_des, 0.8, min_matches=100)
     assert len(pairs_early) == 0
+    assert len(nav_loop._match_mutual(q_des[:1], t_des, 0.8)) == 0
     bf = cv2.BFMatcher(cv2.NORM_HAMMING)
     fwd = {m[0].queryIdx: m[0].trainIdx for m in bf.knnMatch(q_des, t_des, k=2)
            if len(m) == 2 and m[0].distance < 0.8 * m[1].distance}
@@ -366,6 +386,30 @@ def test_rust_ray_voxels_veto_scatter_and_bow_match_ref():
            if len(m) == 2 and m[0].distance < 0.8 * m[1].distance}
     ref_pairs = np.array([(q, t) for q, t in fwd.items() if rev.get(t) == q], int).reshape(-1, 2)
     np.testing.assert_array_equal(pairs_all, ref_pairs)
+
+    # 5. needs_height_refresh 按需策略：首图放行、无人查看跳过（含回环）、活跃查看按节流/回环/切入请求刷新
+    from neko_anyadance_body.backend import nav_map_snapshot
+    dummy_res = {"ng": NavGrid(np.full((10, 10), FREE, np.uint8), GridMeta(0.1, (0.0, 0.0), 1.0))}
+    dummy_layers = {"bands": np.zeros((4, 10, 10), np.float64)}
+    assert nav_map_snapshot.needs_height_refresh(
+        dummy_res, None, now_snap=10.0, view_at=-math.inf, snap_at=-math.inf, loop_updated=False, backlogged=False,
+    ) is True
+    assert nav_map_snapshot.needs_height_refresh(
+        dummy_res, dummy_layers, now_snap=50.0, view_at=-math.inf, snap_at=10.0, loop_updated=True, backlogged=False,
+    ) is False
+    assert nav_map_snapshot.needs_height_refresh(
+        dummy_res, dummy_layers, now_snap=50.0, view_at=48.0, snap_at=49.0, loop_updated=False, backlogged=False,
+    ) is False
+    assert nav_map_snapshot.needs_height_refresh(
+        dummy_res, dummy_layers, now_snap=50.0, view_at=48.0, snap_at=49.0, loop_updated=True, backlogged=False,
+    ) is True
+    assert nav_map_snapshot.needs_height_refresh(
+        dummy_res, dummy_layers, now_snap=50.0, view_at=48.0, snap_at=49.0, loop_updated=False, backlogged=True,
+        refresh_requested=True,
+    ) is True
+    assert nav_map_snapshot.needs_height_refresh(
+        dummy_res, dummy_layers, now_snap=50.0, view_at=48.0, snap_at=48.0, loop_updated=False, backlogged=False,
+    ) is True
 
 
 def test_native_artifacts_orphan_branch_and_packaging(tmp_path: Path, monkeypatch):

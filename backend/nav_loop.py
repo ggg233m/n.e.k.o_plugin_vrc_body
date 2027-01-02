@@ -32,6 +32,11 @@ from typing import Any
 import cv2
 import numpy as np
 
+try:
+    from . import nav_native
+except ImportError:
+    import nav_native  # type: ignore[no-redef]
+
 # 列 = 光学系（x 右 y 下 z 前）的轴在 base（x 前 y 左 z 上）中的坐标。
 M_OPT = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
 # Cauchy IRLS 权重阈值（1 / (1 + (r / (robust_k * sigma))²) 在 r == robust_k * sigma 时为 0.5）：
@@ -170,25 +175,10 @@ def extract_features(left_gray: np.ndarray, disp: np.ndarray, *, fx: float, cx: 
 
 def _match_mutual(query: np.ndarray, train: np.ndarray, ratio: float, *,
                   min_matches: int = 0) -> np.ndarray:
+    """双向汉明距离比率互匹配（由必选 Rust 内核无 GIL 完成，免 cv2.DMatch 包装开销）。"""
     if len(query) < 2 or len(train) < 2:
         return np.zeros((0, 2), int)
-    bf = cv2.BFMatcher(cv2.NORM_HAMMING)
-    fwd = {m[0].queryIdx: m[0].trainIdx for m in bf.knnMatch(query, train, k=2)
-           if len(m) == 2 and m[0].distance < ratio * m[1].distance}
-    # 前向通过比率测试的对数都达不到门槛时，双向互匹配必不可能通过，直接跳过反向暴力匹配。
-    if not fwd or (min_matches > 0 and len(fwd) < min_matches):
-        return np.zeros((0, 2), int)
-    # 反向匹配各 train 描述子彼此独立，只需对前向命中过的 train 子集查 query（与全量逐位等价）。
-    uniq_t = sorted(set(fwd.values()))
-    if len(uniq_t) == len(train):
-        rev = {m[0].queryIdx: m[0].trainIdx for m in bf.knnMatch(train, query, k=2)
-               if len(m) == 2 and m[0].distance < ratio * m[1].distance}
-    else:
-        sub_train = np.ascontiguousarray(train[uniq_t])
-        rev = {uniq_t[m[0].queryIdx]: m[0].trainIdx for m in bf.knnMatch(sub_train, query, k=2)
-               if len(m) == 2 and m[0].distance < ratio * m[1].distance}
-    pairs = [(q, t) for q, t in fwd.items() if rev.get(t) == q]
-    return np.array(pairs, int).reshape(-1, 2)
+    return nav_native.match_mutual(query, train, float(ratio), min_matches=int(min_matches))
 
 
 def relative_pose(map_kf: KeyframeFeatures, query: KeyframeFeatures, cfg: LoopConfig

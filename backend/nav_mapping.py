@@ -2486,6 +2486,13 @@ def _geodesic(mask: np.ndarray, start: tuple[int, int]) -> np.ndarray:
     return nav_native.grid_geodesic(mask, start)
 
 
+@lru_cache(maxsize=8)
+def _frontier_ellipse_offsets(k: int) -> tuple[np.ndarray, np.ndarray]:
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+    kr_off, kc_off = np.nonzero(ker > 0)
+    return (kr_off - k).astype(np.int32), (kc_off - k).astype(np.int32)
+
+
 def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float = 0.5,
               chunk_m: float = 1.5, reach_m: float = 0.6, start_snap_m: float = 0.5,
               limit: int = 8) -> list[Frontier]:
@@ -2515,56 +2522,52 @@ def frontiers(ng: NavGrid, start_xy: tuple[float, float], *, min_size_m: float =
     rr_e, cc_e = np.nonzero(lab > 0)
     if rr_e.size == 0:
         return []
+    sizes = np.bincount(lab.ravel(), minlength=n)
+    lab_e = lab[rr_e, cc_e]
+    keep_comp = sizes[lab_e] * cw >= min_size_m
+    if not bool(keep_comp.all()):
+        rr_e, cc_e, lab_e = rr_e[keep_comp], cc_e[keep_comp], lab_e[keep_comp]
+        if rr_e.size == 0:
+            return []
     lbl_s = int(ng.labels[s])
     reach = ng.center & (ng.labels == lbl_s)
     if not bool((reach & (g == FREE)).any()):
         return []
     geo = _geodesic(reach, s)
     k = max(1, int(math.ceil(reach_m / cw)))
-    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
-    # 仅在前沿边缘点上求椭圆邻域最小（由必选 Rust 内核释放 GIL 执行，免整图 17×17 非可分离 erode）。
-    big = np.float32(np.finfo(np.float32).max)
-    geo_f = np.where(np.isfinite(geo) & (g == FREE), geo, big)
-    ker_bool = ker > 0
-    sizes = np.bincount(lab.ravel(), minlength=n)
+    kr_off, kc_off = _frontier_ellipse_offsets(k)
+    big = float(np.finfo(np.float32).max)
     # 段 = (分量, 方块)；太碎的段（方块切角剩下的几格）并不单独出目标。
     blk = max(1, int(round(chunk_m / cw)))
-    keys = lab[rr_e, cc_e].astype(np.int64) * 1_000_000 + (rr_e // blk) * 1000 + (cc_e // blk)
+    keys = lab_e.astype(np.int64) * 1_000_000 + (rr_e // blk) * 1000 + (cc_e // blk)
     order = np.argsort(keys, kind="mergesort")
     keys_s = keys[order]
     rr_s = rr_e[order]
     cc_s = cc_e[order]
-    kr_off, kc_off = np.nonzero(ker_bool)
-    eroded_e = nav_native.frontier_erode(
-        geo_f, rr_s, cc_s, (kr_off - k).astype(np.int32), (kc_off - k).astype(np.int32), float(big),
+    # 直接在 Rust 端按 g == FREE 过滤并返回 (d_min, argmin_r, argmin_c)，免整图 geo_f 拷贝与窗口二次扫描。
+    eroded_e, arg_r, arg_c = nav_native.frontier_erode(
+        geo, rr_s, cc_s, kr_off, kc_off, big, grid=g, free_val=FREE,
     )
     uniq, starts_i, counts = np.unique(keys_s, return_index=True, return_counts=True)
     min_seg_m = min(min_size_m, chunk_m / 3)
     best: dict[tuple[int, int], Frontier] = {}
-    for key, st, cnt in zip(uniq, starts_i, counts):
-        comp = int(key // 1_000_000)
-        if sizes[comp] * cw < min_size_m or cnt * cw < min_seg_m:
+    for _key, st, cnt in zip(uniq, starts_i, counts):
+        if cnt * cw < min_seg_m:
             continue
-        rs = rr_s[st:st + cnt]
-        cs = cc_s[st:st + cnt]
         ev = eroded_e[st:st + cnt]
         d_min = ev.min()
         if d_min >= big:
             continue
-        best_rc: tuple[int, int] | None = None
-        for hi in np.flatnonzero(ev == d_min):
-            er, ec = int(rs[hi]), int(cs[hi])
-            r_lo, r_hi = max(0, er - k), min(H, er + k + 1)
-            c_lo, c_hi = max(0, ec - k), min(W, ec + k + 1)
-            km = ker_bool[r_lo - (er - k):r_hi - (er - k), c_lo - (ec - k):c_hi - (ec - k)]
-            pr, pc = np.nonzero(km & (geo_f[r_lo:r_hi, c_lo:c_hi] == d_min))
-            if pr.size:
-                rc_cand = (int(pr[0]) + r_lo, int(pc[0]) + c_lo)
-                if best_rc is None or rc_cand < best_rc:
-                    best_rc = rc_cand
-        if best_rc is None:
+        hits = np.flatnonzero(ev == d_min)
+        hr = arg_r[st:st + cnt][hits]
+        hc = arg_c[st:st + cnt][hits]
+        if len(hits) == 1:
+            rc = (int(hr[0]), int(hc[0]))
+        else:
+            best_i = int(np.argmin(hr.astype(np.int64) * W + hc.astype(np.int64)))
+            rc = (int(hr[best_i]), int(hc[best_i]))
+        if rc[0] < 0:
             continue
-        rc = best_rc
         f = Frontier(ng.to_world(rc), float(geo[rc]) * cw, float(cnt) * cw)
         if rc not in best or f.size_m > best[rc].size_m:     # 两段落到同一个目标格只留一个
             best[rc] = f

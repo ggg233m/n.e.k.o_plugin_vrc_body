@@ -354,6 +354,8 @@ pub unsafe extern "C" fn nav_grid_dijkstra_target_v1(
 
 fn frontier_erode(
     geo: &[f32],
+    grid: Option<&[u8]>,
+    free_val: u8,
     h: usize,
     w: usize,
     er: &[i32],
@@ -362,11 +364,19 @@ fn frontier_erode(
     kc: &[i32],
     big: f32,
     out_min: &mut [f32],
+    out_r: &mut [i32],
+    out_c: &mut [i32],
 ) -> bool {
     let Some(hw) = h.checked_mul(w) else {
         return false;
     };
-    if geo.len() != hw || er.len() != ec.len() || er.len() != out_min.len() || kr.len() != kc.len()
+    if geo.len() != hw
+        || grid.is_some_and(|g| g.len() != hw)
+        || er.len() != ec.len()
+        || er.len() != out_min.len()
+        || er.len() != out_r.len()
+        || er.len() != out_c.len()
+        || kr.len() != kc.len()
     {
         return false;
     }
@@ -376,28 +386,48 @@ fn frontier_erode(
         let r0 = er[i] as isize;
         let c0 = ec[i] as isize;
         let mut best = big;
+        let mut br: i32 = -1;
+        let mut bc: i32 = -1;
         for j in 0..kr.len() {
             let nr = r0 + kr[j] as isize;
             let nc = c0 + kc[j] as isize;
             if nr >= 0 && nr < hi && nc >= 0 && nc < wi {
-                let v = geo[(nr as usize) * w + (nc as usize)];
-                if v < best {
+                let idx = (nr as usize) * w + (nc as usize);
+                if let Some(gr) = grid {
+                    if gr[idx] != free_val {
+                        continue;
+                    }
+                }
+                let v = geo[idx];
+                if v.is_finite()
+                    && (v < best
+                        || (v == best
+                            && best < big
+                            && ((nr as i32) < br || ((nr as i32) == br && (nc as i32) < bc))))
+                {
                     best = v;
+                    br = nr as i32;
+                    bc = nc as i32;
                 }
             }
         }
         out_min[i] = best;
+        out_r[i] = br;
+        out_c[i] = bc;
     }
     true
 }
 
-/// 仅在前沿边缘点上求椭圆邻域测地距离最小值（替代整图非可分离 cv2.erode）。
+/// 仅在前沿边缘点上求椭圆邻域测地距离最小值与字典序最小 argmin 坐标
+/// （可选直接按 `grid == free_val` 过滤，免整图 `geo_f` 拷贝与 Python 窗口二次扫描）。
 ///
 /// # Safety
-/// 调用方保证所有输入/输出缓冲区按声明长度对齐有效。
+/// 调用方保证所有输入/输出缓冲区按声明长度对齐有效；`grid` 可为空。
 #[no_mangle]
-pub unsafe extern "C" fn nav_frontier_erode_v1(
+pub unsafe extern "C" fn nav_frontier_erode_v2(
     geo: *const f32,
+    grid: *const u8,
+    free_val: u8,
     h: usize,
     w: usize,
     er: *const i32,
@@ -408,6 +438,8 @@ pub unsafe extern "C" fn nav_frontier_erode_v1(
     n_ker: usize,
     big: f32,
     out_min: *mut f32,
+    out_r: *mut i32,
+    out_c: *mut i32,
 ) -> bool {
     let Some(hw) = h.checked_mul(w) else {
         return false;
@@ -418,12 +450,20 @@ pub unsafe extern "C" fn nav_frontier_erode_v1(
     if n_edges == 0 {
         return true;
     }
-    if er.is_null() || ec.is_null() || out_min.is_null() || (n_ker > 0 && (kr.is_null() || kc.is_null())) {
+    if er.is_null()
+        || ec.is_null()
+        || out_min.is_null()
+        || out_r.is_null()
+        || out_c.is_null()
+        || (n_ker > 0 && (kr.is_null() || kc.is_null()))
+    {
         return false;
     }
     std::panic::catch_unwind(|| {
         frontier_erode(
             slice::from_raw_parts(geo, hw),
+            (!grid.is_null()).then(|| slice::from_raw_parts(grid, hw)),
+            free_val,
             h,
             w,
             slice::from_raw_parts(er, n_edges),
@@ -432,6 +472,8 @@ pub unsafe extern "C" fn nav_frontier_erode_v1(
             if n_ker == 0 { &[] } else { slice::from_raw_parts(kc, n_ker) },
             big,
             slice::from_raw_parts_mut(out_min, n_edges),
+            slice::from_raw_parts_mut(out_r, n_edges),
+            slice::from_raw_parts_mut(out_c, n_edges),
         )
     })
     .unwrap_or(false)
@@ -1098,7 +1140,8 @@ pub unsafe extern "C" fn nav_ray_voxels_v1(
     .unwrap_or(false)
 }
 
-fn bow_transform(
+#[inline(always)]
+fn bow_transform_inner(
     des: &[u8],
     n: usize,
     levels_u64: &[u64],
@@ -1136,12 +1179,11 @@ fn bow_transform(
             }
             let mut best_b = 0usize;
             let mut best_d = u32::MAX;
-            for b in 0..branching {
-                let p = off + b * 4;
-                let d = (a0 ^ levels_u64[p]).count_ones()
-                    + (a1 ^ levels_u64[p + 1]).count_ones()
-                    + (a2 ^ levels_u64[p + 2]).count_ones()
-                    + (a3 ^ levels_u64[p + 3]).count_ones();
+            for (b, chunk) in levels_u64[off..end].chunks_exact(4).enumerate() {
+                let d = (a0 ^ chunk[0]).count_ones()
+                    + (a1 ^ chunk[1]).count_ones()
+                    + (a2 ^ chunk[2]).count_ones()
+                    + (a3 ^ chunk[3]).count_ones();
                 if d < best_d {
                     best_d = d;
                     best_b = b;
@@ -1152,6 +1194,37 @@ fn bow_transform(
         out_words[i] = node as i64;
     }
     true
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "popcnt")]
+unsafe fn bow_transform_popcnt(
+    des: &[u8],
+    n: usize,
+    levels_u64: &[u64],
+    level_offsets: &[usize],
+    branching: usize,
+    out_words: &mut [i64],
+) -> bool {
+    bow_transform_inner(des, n, levels_u64, level_offsets, branching, out_words)
+}
+
+fn bow_transform(
+    des: &[u8],
+    n: usize,
+    levels_u64: &[u64],
+    level_offsets: &[usize],
+    branching: usize,
+    out_words: &mut [i64],
+) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("popcnt") {
+        // SAFETY: 运行期已检测 CPU 支持 POPCNT 指令。
+        return unsafe {
+            bow_transform_popcnt(des, n, levels_u64, level_offsets, branching, out_words)
+        };
+    }
+    bow_transform_inner(des, n, levels_u64, level_offsets, branching, out_words)
 }
 
 /// 词袋树硬件 popcount 量化（替代 NumPy 64 KB 查表，释放 GIL）。
@@ -1190,6 +1263,289 @@ pub unsafe extern "C" fn nav_bow_transform_v1(
             branching,
             slice::from_raw_parts_mut(out_words, n),
         )
+    })
+    .unwrap_or(false)
+}
+
+#[inline(always)]
+fn hamming_u64x4(a: &[u64; 4], b: &[u64; 4]) -> u32 {
+    (a[0] ^ b[0]).count_ones()
+        + (a[1] ^ b[1]).count_ones()
+        + (a[2] ^ b[2]).count_ones()
+        + (a[3] ^ b[3]).count_ones()
+}
+
+#[inline(always)]
+fn match_mutual_32_inner(
+    q4: &[[u64; 4]],
+    t4: &[[u64; 4]],
+    ratio: f64,
+    min_matches: usize,
+    fwd_t: &mut [i32],
+    train_seen: &mut [bool],
+    uniq_t: &mut Vec<usize>,
+    mutual_t: &mut [i32],
+) -> bool {
+    let mut fwd_count = 0usize;
+    for (q, qa) in q4.iter().enumerate() {
+        let mut d1 = u32::MAX;
+        let mut d2 = u32::MAX;
+        let mut best_t = 0usize;
+        for (t, tb) in t4.iter().enumerate() {
+            let d = hamming_u64x4(qa, tb);
+            if d < d1 {
+                d2 = d1;
+                d1 = d;
+                best_t = t;
+            } else if d < d2 {
+                d2 = d;
+            }
+        }
+        if (d1 as f64) < ratio * (d2 as f64) {
+            fwd_t[q] = best_t as i32;
+            fwd_count += 1;
+            if !train_seen[best_t] {
+                train_seen[best_t] = true;
+                uniq_t.push(best_t);
+            }
+        }
+    }
+    if fwd_count == 0 || (min_matches > 0 && fwd_count < min_matches) {
+        return false;
+    }
+    for &t in uniq_t.iter() {
+        let ta = &t4[t];
+        let mut d1 = u32::MAX;
+        let mut d2 = u32::MAX;
+        let mut best_q = 0usize;
+        for (q, qb) in q4.iter().enumerate() {
+            let d = hamming_u64x4(ta, qb);
+            if d < d1 {
+                d2 = d1;
+                d1 = d;
+                best_q = q;
+            } else if d < d2 {
+                d2 = d;
+            }
+        }
+        if (d1 as f64) < ratio * (d2 as f64) && fwd_t[best_q] == t as i32 {
+            mutual_t[best_q] = t as i32;
+        }
+    }
+    true
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "popcnt")]
+unsafe fn match_mutual_32_popcnt(
+    q4: &[[u64; 4]],
+    t4: &[[u64; 4]],
+    ratio: f64,
+    min_matches: usize,
+    fwd_t: &mut [i32],
+    train_seen: &mut [bool],
+    uniq_t: &mut Vec<usize>,
+    mutual_t: &mut [i32],
+) -> bool {
+    match_mutual_32_inner(q4, t4, ratio, min_matches, fwd_t, train_seen, uniq_t, mutual_t)
+}
+
+#[inline]
+fn hamming_bytes(a: &[u8], b: &[u8]) -> u32 {
+    let mut s = 0u32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        s += (x ^ y).count_ones();
+    }
+    s
+}
+
+fn pack_u64x4(raw: &[u8], n: usize) -> Vec<[u64; 4]> {
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let b = i * 32;
+        out.push([
+            u64::from_ne_bytes(raw[b..b + 8].try_into().unwrap()),
+            u64::from_ne_bytes(raw[b + 8..b + 16].try_into().unwrap()),
+            u64::from_ne_bytes(raw[b + 16..b + 24].try_into().unwrap()),
+            u64::from_ne_bytes(raw[b + 24..b + 32].try_into().unwrap()),
+        ]);
+    }
+    out
+}
+
+fn match_mutual(
+    query: &[u8],
+    nq: usize,
+    train: &[u8],
+    nt: usize,
+    des_bytes: usize,
+    ratio: f64,
+    min_matches: usize,
+    out_q: &mut [i32],
+    out_t: &mut [i32],
+) -> Option<usize> {
+    if !ratio.is_finite() || ratio <= 0.0 || des_bytes == 0 {
+        return None;
+    }
+    if query.len() != nq.checked_mul(des_bytes)? || train.len() != nt.checked_mul(des_bytes)? {
+        return None;
+    }
+    if nq < 2 || nt < 2 {
+        return Some(0);
+    }
+    let max_pairs = nq.min(nt);
+    if out_q.len() < max_pairs || out_t.len() < max_pairs {
+        return None;
+    }
+    let mut fwd_t = vec![-1_i32; nq];
+    let mut train_seen = vec![false; nt];
+    let mut uniq_t: Vec<usize> = Vec::with_capacity(max_pairs);
+    let mut mutual_t = vec![-1_i32; nq];
+
+    if des_bytes == 32 {
+        let q4 = pack_u64x4(query, nq);
+        let t4 = pack_u64x4(train, nt);
+        let has_any = {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if std::arch::is_x86_feature_detected!("popcnt") {
+                    // SAFETY: 运行期已检测 CPU 支持 POPCNT 指令。
+                    unsafe {
+                        match_mutual_32_popcnt(
+                            &q4, &t4, ratio, min_matches,
+                            &mut fwd_t, &mut train_seen, &mut uniq_t, &mut mutual_t,
+                        )
+                    }
+                } else {
+                    match_mutual_32_inner(
+                        &q4, &t4, ratio, min_matches,
+                        &mut fwd_t, &mut train_seen, &mut uniq_t, &mut mutual_t,
+                    )
+                }
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                match_mutual_32_inner(
+                    &q4, &t4, ratio, min_matches,
+                    &mut fwd_t, &mut train_seen, &mut uniq_t, &mut mutual_t,
+                )
+            }
+        };
+        if !has_any {
+            return Some(0);
+        }
+    } else {
+        let mut fwd_count = 0usize;
+        for q in 0..nq {
+            let qa = &query[q * des_bytes..(q + 1) * des_bytes];
+            let mut d1 = u32::MAX;
+            let mut d2 = u32::MAX;
+            let mut best_t = 0usize;
+            for t in 0..nt {
+                let tb = &train[t * des_bytes..(t + 1) * des_bytes];
+                let d = hamming_bytes(qa, tb);
+                if d < d1 {
+                    d2 = d1;
+                    d1 = d;
+                    best_t = t;
+                } else if d < d2 {
+                    d2 = d;
+                }
+            }
+            if (d1 as f64) < ratio * (d2 as f64) {
+                fwd_t[q] = best_t as i32;
+                fwd_count += 1;
+                if !train_seen[best_t] {
+                    train_seen[best_t] = true;
+                    uniq_t.push(best_t);
+                }
+            }
+        }
+        if fwd_count == 0 || (min_matches > 0 && fwd_count < min_matches) {
+            return Some(0);
+        }
+        for &t in &uniq_t {
+            let ta = &train[t * des_bytes..(t + 1) * des_bytes];
+            let mut d1 = u32::MAX;
+            let mut d2 = u32::MAX;
+            let mut best_q = 0usize;
+            for q in 0..nq {
+                let qb = &query[q * des_bytes..(q + 1) * des_bytes];
+                let d = hamming_bytes(ta, qb);
+                if d < d1 {
+                    d2 = d1;
+                    d1 = d;
+                    best_q = q;
+                } else if d < d2 {
+                    d2 = d;
+                }
+            }
+            if (d1 as f64) < ratio * (d2 as f64) && fwd_t[best_q] == t as i32 {
+                mutual_t[best_q] = t as i32;
+            }
+        }
+    }
+
+    let mut cnt = 0usize;
+    for q in 0..nq {
+        let t = mutual_t[q];
+        if t >= 0 {
+            out_q[cnt] = q as i32;
+            out_t[cnt] = t;
+            cnt += 1;
+        }
+    }
+    Some(cnt)
+}
+
+/// 双向二进制描述子汉明距离比率互匹配（前向早退 + 子集反向，免 cv2.DMatch 对象与 GIL）。
+///
+/// # Safety
+/// `query` 长度 `nq*des_bytes`，`train` 长度 `nt*des_bytes`，`out_q`/`out_t` 长度 `out_cap`，`out_len` 有效。
+#[no_mangle]
+pub unsafe extern "C" fn nav_match_mutual_v1(
+    query: *const u8,
+    nq: usize,
+    train: *const u8,
+    nt: usize,
+    des_bytes: usize,
+    ratio: f64,
+    min_matches: usize,
+    out_q: *mut i32,
+    out_t: *mut i32,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> bool {
+    if out_len.is_null() {
+        return false;
+    }
+    *out_len = 0;
+    if nq < 2 || nt < 2 {
+        return ratio.is_finite() && ratio > 0.0 && des_bytes > 0;
+    }
+    let (Some(q_bytes), Some(t_bytes)) = (nq.checked_mul(des_bytes), nt.checked_mul(des_bytes))
+    else {
+        return false;
+    };
+    if query.is_null() || train.is_null() || out_q.is_null() || out_t.is_null() {
+        return false;
+    }
+    std::panic::catch_unwind(|| {
+        let Some(cnt) = match_mutual(
+            slice::from_raw_parts(query, q_bytes),
+            nq,
+            slice::from_raw_parts(train, t_bytes),
+            nt,
+            des_bytes,
+            ratio,
+            min_matches,
+            slice::from_raw_parts_mut(out_q, out_cap),
+            slice::from_raw_parts_mut(out_t, out_cap),
+        ) else {
+            return false;
+        };
+        *out_len = cnt;
+        true
     })
     .unwrap_or(false)
 }
@@ -1289,5 +1645,71 @@ mod tests {
             }
             _ => panic!("expected NeedCapacity for small miss_cap"),
         }
+    }
+
+    #[test]
+    fn frontier_erode_argmin_and_free_mask() {
+        // 3x3 网格，(0,2) 与 (1,1) 同为最小值 2.0；即使核偏移乱序也须取字典序最小 (0,2)
+        // (0,0) 值更小但不是 FREE(1)，必须跳过；(0,1) 为 +inf 也必须跳过。
+        let geo = [
+            0.5f32, f32::INFINITY, 2.0,
+            3.0,    2.0,           4.0,
+            5.0,    6.0,           7.0,
+        ];
+        let grid = [
+            0u8, 1, 1,
+            1,   1, 1,
+            1,   1, 1,
+        ];
+        let er = [1i32, 2];
+        let ec = [1i32, 2];
+        // 故意倒序传核偏移，验证 argmin 字典序稳定
+        let kr = [0i32, -1, -1, -1];
+        let kc = [0i32,  1,  0, -1];
+        let mut out_min = [0.0f32; 2];
+        let mut out_r = [-9i32; 2];
+        let mut out_c = [-9i32; 2];
+        assert!(frontier_erode(
+            &geo, Some(&grid), 1, 3, 3, &er, &ec, &kr, &kc, f32::MAX,
+            &mut out_min, &mut out_r, &mut out_c,
+        ));
+        assert_eq!(out_min[0], 2.0);
+        assert_eq!((out_r[0], out_c[0]), (0, 2));
+        assert_eq!(out_min[1], 2.0);
+        assert_eq!((out_r[1], out_c[1]), (1, 1));
+    }
+
+    #[test]
+    fn match_mutual_ratio_tie_and_early_exit() {
+        // 3 个 32B 描述子：q0==t1，q1==t0，q2 与 t2/t3 距离打平（应被 ratio<1 淘汰）。
+        let mut q = vec![0u8; 3 * 32];
+        let mut t = vec![0u8; 4 * 32];
+        q[0..32].fill(0x00);
+        q[32..64].fill(0xFF);
+        q[64..96].fill(0xAA);
+        t[0..32].fill(0xFF);      // 匹配 q1
+        t[32..64].fill(0x00);     // 匹配 q0
+        t[64..96].fill(0xAA);     // 与 t3 重复，打平淘汰 q2
+        t[96..128].fill(0xAA);
+        let mut oq = [0i32; 3];
+        let mut ot = [0i32; 3];
+        let n = match_mutual(&q, 3, &t, 4, 32, 0.8, 0, &mut oq, &mut ot).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(&oq[..n], &[0, 1]);
+        assert_eq!(&ot[..n], &[1, 0]);
+        // 前向早退
+        let n_early = match_mutual(&q, 3, &t, 4, 32, 0.8, 3, &mut oq, &mut ot).unwrap();
+        assert_eq!(n_early, 0);
+        // 非 32B 通用路径
+        let mut q8 = [0x00u8; 2 * 8];
+        q8[8..16].fill(0xFF);
+        let mut t8 = [0xFFu8; 2 * 8];
+        t8[8..16].fill(0x00);
+        let mut oq2 = [0i32; 2];
+        let mut ot2 = [0i32; 2];
+        let n2 = match_mutual(&q8, 2, &t8, 2, 8, 0.8, 0, &mut oq2, &mut ot2).unwrap();
+        assert_eq!(n2, 2);
+        assert_eq!((oq2[0], ot2[0]), (0, 1));
+        assert_eq!((oq2[1], ot2[1]), (1, 0));
     }
 }
