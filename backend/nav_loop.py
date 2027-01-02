@@ -440,7 +440,7 @@ class LoopCloser:
         return T
 
     def poses(self) -> dict[int, np.ndarray]:
-        return {k: self.pose(k) for k in self._order}
+        return dict(zip(self._order, self.pose_batch(self._order)))
 
     def pose_batch(self, ids: list[int]) -> np.ndarray:
         """按调用方顺序批量构造 pose，避免为每帧单独分配单位矩阵。"""

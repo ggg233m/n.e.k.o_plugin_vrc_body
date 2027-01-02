@@ -41,7 +41,7 @@ import numpy as np
 # 读数台阶 16.000 ms。两者叠加让 pose_hz=20 的循环实测只有 16.1 Hz（gap p50 62 ms）。
 # Pacer 用绝对截止点 + time.sleep（高精度 waitable timer，不受 tick 影响）+ 1.5 ms
 # 自旋收尾，实测 |err|p99 = 0.014 ms、spin_frac 2.32%。详见 backend/pacing.py。
-from . import nav_avoidance, nav_landmarks, nav_map_snapshot, nav_semantic_bridge, nav_spatial, nav_targets
+from . import nav_avoidance, nav_landmarks, nav_map_snapshot, nav_native, nav_semantic_bridge, nav_spatial, nav_targets
 from .nav_avoidance import EscapeStep, EscapeWait
 from .nav_map_snapshot import MapObservation as _MapObservation
 from .nav_dashboard import DashboardAutoClose
@@ -8568,6 +8568,7 @@ class OnlineNavigator:
                 "publish_latency_ms": None if latency is None else _rnd(latency * 1000.0, 1),
             },
             "map_update_ms": None if self._map_ms is None else round(self._map_ms, 1),
+            "rust_dijkstra": nav_native.STATUS,
             # 分段：哪一段吃掉了 map_update_ms。空字典 = 还没建过图。
             "map_segments_ms": {k: round(v, 1) for k, v in self._map_segments.items()},
             "stereo_ms": None if stereo_ms is None else round(stereo_ms, 1),

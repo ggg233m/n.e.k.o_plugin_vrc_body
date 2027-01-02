@@ -27,6 +27,8 @@ from typing import Any, Iterable, Sequence
 import cv2
 import numpy as np
 
+from . import nav_native
+
 FREE, OCC, UNK = 178, 0, 89
 
 
@@ -627,7 +629,7 @@ class NavGrid:
 
     def _astar_scipy(self, s: tuple[int, int], t: tuple[int, int],
                      cost_2d: np.ndarray, *, _center_cost: bool = False) -> list[tuple[int, int]] | None:
-        """基于 scipy 有向 CSR Dijkstra 的等代价最短路（C/Cython 释放 GIL，大图实测 ~16× 提速）。"""
+        """有向 CSR 最短路。Rust 与 SciPy 共用同一份加权图和路径回溯逻辑。"""
         from scipy.sparse import csr_matrix
         from scipy.sparse.csgraph import dijkstra
 
@@ -724,7 +726,12 @@ class NavGrid:
         ti = int(idx[tr, tc])
         if si < 0 or ti < 0:
             return None
-        dist, pred = dijkstra(graph, directed=True, indices=si, return_predecessors=True)
+        result = nav_native.dijkstra(graph.indptr, graph.indices, graph.data, si, predecessors=True)
+        if result is None:
+            dist, pred = dijkstra(graph, directed=True, indices=si, return_predecessors=True)
+        else:
+            dist, pred = result
+            assert pred is not None
         if not math.isfinite(float(dist[ti])):
             return None
         out = [ti]

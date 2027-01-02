@@ -39,6 +39,7 @@ from typing import Any, Callable, Sequence
 import cv2
 import numpy as np
 
+from . import nav_native
 from .nav_grid import FREE, OCC, UNK, GridMeta, NavGrid, PathContract, build_grid_csr_topology, pack_walked_xy
 
 
@@ -549,6 +550,13 @@ def _pose_xy_ok(t: np.ndarray, res_m: float) -> bool:
     return _xy_coord_ok(float(t[0]), float(t[1]), res_m)
 
 
+def _valid_xy_rows(xy: np.ndarray, res_m: float) -> np.ndarray:
+    """与 _xy_coord_ok 相同的坐标上限，用于成批位姿和射线基准点。"""
+    if not math.isfinite(res_m) or res_m <= 0:
+        return np.zeros(len(xy), dtype=bool)
+    return (np.isfinite(xy) & (np.abs(xy) <= _MAX_CELL_COORD * res_m)).all(axis=1)
+
+
 def _xy_span_ok(lo_x: float, lo_y: float, hi_x: float, hi_y: float, res_m: float) -> bool:
     """在浮点米域先校验坐标有限性、格下标范围与跨度/格数上限，再允许做 floor / int 转换。"""
     if not (math.isfinite(lo_x) and math.isfinite(lo_y)
@@ -707,6 +715,7 @@ class KeyframeGridMapper:
         self._world_dirty: dict[int, None] = {}
         self._world_invalid: set[int] = set()
         self._world_units: tuple[float, float] | None = None
+        self._anchor_cache: tuple[int, float, frozenset[int], list[int], np.ndarray] | None = None
         self._osc: dict[int, float] = {}
         self._trail: dict[int, list[tuple[np.ndarray, np.ndarray, float | None]]] = {}
         self._trail_arr: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -1803,48 +1812,67 @@ class KeyframeGridMapper:
 
     def update_poses(self, poses: dict[int, np.ndarray]) -> float:
         """回环优化后整体换位姿；返回关键帧的最大平移变化（追踪米），便于记录。"""
+        keys = [k for k in poses if k in self._pose]
         moved = 0.0
-        for k, T in poses.items():
-            if k in self._pose:
-                T = np.array(T, np.float64).reshape(4, 4)
-                if not bool(np.all(np.isfinite(T))):
-                    self.skipped_poses += 1
-                    continue
-                prev_T = self._pose[k]
-                if np.array_equal(T, prev_T):
-                    continue
-                with np.errstate(over="ignore", invalid="ignore"):
-                    step = float(np.linalg.norm(T[:3, 3] - prev_T[:3, 3]))
-                if math.isfinite(step):
-                    moved = max(moved, step)
-                self._pose[k] = T
+        # 分块限制数组转换时持有 GIL 的时间，也避免缺少点云的历史帧留住整个大表。
+        for start in range(0, len(keys), 512):
+            ids = keys[start:start + 512]
+            new = np.asarray([np.asarray(poses[k], float).reshape(4, 4) for k in ids])
+            old = np.asarray([self._pose[k] for k in ids])
+            finite = np.isfinite(new).all(axis=(1, 2))
+            self.skipped_poses += len(ids) - int(finite.sum())
+            changed = np.flatnonzero(finite & (new != old).any(axis=(1, 2)))
+            if not changed.size:
+                continue
+            with np.errstate(over="ignore", invalid="ignore"):
+                delta = new[changed, :3, 3] - old[changed, :3, 3]
+                steps = np.linalg.norm(delta, axis=1)
+            moved = max(moved, float(np.max(steps, where=np.isfinite(steps), initial=0.)))
+            rotated = (new[:, :3, :3] != old[:, :3, :3]).any(axis=(1, 2))
+            usable = _valid_xy_rows(new[:, :2, 3], self.cfg.res_m)
+            check = []
+            for i in changed.tolist():
+                k = ids[i]
+                self._pose[k] = new[i].copy()
                 self._world_dirty[k] = None
                 was_outlier = k in self._outlier_keys
-                if was_outlier:
-                    self._outlier_keys.discard(k)
-                self._ver += 1
-                if k in self._pts:
-                    res = self.cfg.res_m
-                    need_dirty = (
-                        was_outlier
-                        or not np.array_equal(T[:3, :3], prev_T[:3, :3])
-                        or not _pose_xy_ok(T[:2, 3], res)
-                    )
-                    if not need_dirty:
-                        prev_app = self._applied.get(k)
-                        if prev_app is None or self._shift(k, prev_app[0]) != (prev_app[1], prev_app[2]):
-                            need_dirty = True
-                        elif self.cfg.ray_clear:
-                            prev_ray = self._ray_applied.get(k)
-                            if prev_ray is None or not _pose_xy_ok(prev_ray[0][1], res):
-                                need_dirty = True
-                            else:
-                                dr = (T[:2, 3] - prev_ray[0][1]) / res
-                                if (int(round(float(dr[0]))), int(round(float(dr[1])))) != (prev_ray[1], prev_ray[2]):
-                                    need_dirty = True
-                    if need_dirty:
-                        self._dirty.add(k)
+                self._outlier_keys.discard(k)
+                if k not in self._pts:
+                    continue
+                if was_outlier or rotated[i] or not usable[i]:
+                    self._dirty.add(k)
+                else:
+                    check.append(i)
+            self._ver += len(changed)
+            self._check_shifts(ids, new, check, self._applied, 4)
+            if self.cfg.ray_clear:
+                self._check_shifts(ids, new, check, self._ray_applied, 1)
         return moved
+
+    def _check_shifts(self, ids: list[int], poses: np.ndarray, check: list[int],
+                      applied: dict[int, tuple], origin_slot: int) -> None:
+        """点云与射线各有自己的投影原点。只在整格平移变化时重新栅格化。"""
+        active, origins, shifts = [], [], []
+        for i in check:
+            k = ids[i]
+            if k in self._dirty:
+                continue
+            prev = applied.get(k)
+            if prev is None:
+                self._dirty.add(k)
+                continue
+            active.append(i)
+            origins.append(prev[0][origin_slot])
+            shifts.append((prev[1], prev[2]))
+        if not active:
+            return
+        res = self.cfg.res_m
+        xy = np.asarray(origins, float)
+        # rint 与原逐帧 round 都以偶数方向处理半格。
+        with np.errstate(over="ignore", invalid="ignore"):
+            delta = np.rint((poses[active, :2, 3] - xy) / res)
+        changed = ~_valid_xy_rows(xy, res) | (delta != shifts).any(axis=1)
+        self._dirty.update(ids[active[j]] for j in np.flatnonzero(changed))
 
     def pose(self, node_id: int) -> np.ndarray | None:
         """关键帧在**当前**地图系的位姿（回环修正后）；没有这个关键帧返回 None。
@@ -1856,7 +1884,28 @@ class KeyframeGridMapper:
         return None if T is None else np.array(T, np.float64, copy=True)
 
     def _usable_pose_ids(self) -> list[int]:
-        return [k for k in self._pose if k not in self._outlier_keys and self._pose_usable(k)]
+        # 边界计算会就地排序，不能把索引中的编号列表交给调用者修改。
+        return self._anchor_points()[0].copy()
+
+    def _anchor_points(self) -> tuple[list[int], np.ndarray]:
+        """按插入顺序缓存追踪米坐标。栅格化可能单独改变离群集合。"""
+        # 数组运算可能释放 GIL，始终用读取前的版本标记，防止旧结果冒用新版本。
+        version, res = self._ver, self.cfg.res_m
+        cache = self._anchor_cache
+        if cache is not None and cache[0] == version and cache[1] == res and cache[2] == self._outlier_keys:
+            return cache[3], cache[4]
+        outliers = frozenset(self._outlier_keys)
+        ids = list(self._pose)
+        if outliers:
+            ids = [k for k in ids if k not in outliers]
+        batch = np.asarray([self._pose[k] for k in ids], dtype=float).reshape(-1, 4, 4)
+        xy = batch[:, :2, 3].copy()
+        valid = np.isfinite(batch).all(axis=(1, 2)) & _valid_xy_rows(xy, res)
+        if not valid.all():
+            ids = [ids[i] for i in np.flatnonzero(valid)]
+            xy = xy[valid]
+        self._anchor_cache = version, res, outliers, ids, xy
+        return ids, xy
 
     def keyframe_poses_world(self) -> dict[int, tuple[float, float, float]]:
         """导出与锚点选择口径一致的有效位姿，平移用世界米，朝向用弧度。"""
@@ -1907,11 +1956,16 @@ class KeyframeGridMapper:
         p = np.asarray(xy_track, float)
         if not bool(np.all(np.isfinite(p))):
             return None
-        cands = self._usable_pose_ids()
+        cands, xy = self._anchor_points()
         if not cands:
             return None
         px, py = float(p[0]), float(p[1])
-        k = min(cands, key=lambda i: math.hypot(float(self._pose[i][0, 3]) - px, float(self._pose[i][1, 3]) - py))
+        distances = np.hypot(xy[:, 0] - px, xy[:, 1] - py)
+        # 极近或重合的候选沿用 math.hypot 和原顺序，保持等距决胜规则。
+        nearest = distances.min()
+        ties = np.flatnonzero(distances <= math.nextafter(nearest, math.inf))
+        k = min((cands[i] for i in ties),
+                key=lambda i: math.hypot(float(self._pose[i][0, 3]) - px, float(self._pose[i][1, 3]) - py))
         T = self._pose[k]
         yaw = math.atan2(T[1, 0], T[0, 0])
         d = p - T[:2, 3]
@@ -2364,10 +2418,14 @@ def _geodesic(
         return dist
     sid = int(idx_pad[sr + 1, sc + 1])
     if indices.size:
-        g = csr_matrix((w_base, indices, indptr), shape=(n, n), copy=False)
-        g.has_sorted_indices = True
-        g.has_canonical_format = True
-        d = dijkstra(g, directed=True, indices=sid, return_predecessors=False)
+        result = nav_native.dijkstra(indptr, indices, w_base, sid, predecessors=False)
+        if result is None:
+            g = csr_matrix((w_base, indices, indptr), shape=(n, n), copy=False)
+            g.has_sorted_indices = True
+            g.has_canonical_format = True
+            d = dijkstra(g, directed=True, indices=sid, return_predecessors=False)
+        else:
+            d = result[0]
     else:
         d = np.full(n, np.inf, np.float64)
         d[sid] = 0.0

@@ -548,6 +548,20 @@ endpoint 可用 `VRC_VLM_ENDPOINT`、模型用 `VRC_VLM_MODEL`），没有运行
 `GET /worldmodel/navmesh` 返回状态（含 `vrchat_log` 字段），`?grid=1` 附带栅格。全部沿用后端 token 鉴权。
 地图坐标是自建地图系（追踪米），不是 VRChat 世界坐标。
 
+#### 可选 Rust 导航加速
+
+在仓库根目录构建后，下次启动 Body 后端会自动加载。这个模块独立于 ARDY 和外部推理服务。
+
+```powershell
+cargo build --locked --release --manifest-path native/nav/Cargo.toml
+.\.venv\Scripts\python.exe -c "from backend.nav_native import STATUS; print(STATUS)"
+.\.venv\Scripts\python.exe -m pytest -q tests/test_nav_native.py
+```
+
+在 `GET /worldmodel/navmesh` 查看 `rust_dijkstra`。值为 `ready` 表示库已加载。探索前沿使用几何距离，路径规划使用原来的有向加权图，两者在 Rust 搜索期间释放 Python GIL。小图原有的堆搜索保持不变。加载失败或缓冲区不兼容时仍可走原有路径。
+
+Windows 发布库为 `native/nav/target/release/vrc_nav.dll`，构建产物不入库。启动前设置 `$env:VRC_NAV_RUST="0"` 可关闭该模块，移除环境变量后恢复自动检测。更新已被加载的 DLL 前需先退出使用它的 Body 进程。
+
 #### Agent 工具面与新增接口
 
 后端提供在线建图接口：`GET /worldmodel/navmesh/brief`（一跳读取地标、玩家名单、可选 3D SoM/俯视图与
