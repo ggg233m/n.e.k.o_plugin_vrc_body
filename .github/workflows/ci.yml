@@ -53,6 +53,14 @@ jobs:
       - name: Install pytest
         run: uv pip install --python .venv\Scripts\python.exe "pytest>=8,<10"
 
+      - name: Build and test required nav Rust kernel
+        run: |
+          cargo test --locked --manifest-path native/nav/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --manifest-path native/nav/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .venv\Scripts\python.exe -c "from backend.nav_native import STATUS; assert STATUS == 'ready', STATUS"
+
       - name: Run core test suite
         run: .venv\Scripts\python.exe -m pytest --tb=short
 
